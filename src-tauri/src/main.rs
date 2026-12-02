@@ -849,9 +849,9 @@ fn main() {
                             };
 
                             let (hx, hy) = clamp_pos_for_app(&app_c, x + 12, y + 18, 320, 180, sw, sh);
-                            show_popup_at(&app_c, "hover", hx, hy);
 
                             if st.capturer.needs_wayland_auth() {
+                                show_popup_at(&app_c, "hover", hx, hy);
                                 let _ = app_c.emit_to(
                                     "hover",
                                     "hover-state",
@@ -860,11 +860,18 @@ fn main() {
                                 return;
                             }
 
-                            let _ = app_c.emit_to(
-                                "hover",
-                                "hover-state",
-                                serde_json::json!({"state": "focusing"}),
-                            );
+                            // On Linux (PipeWire/Wayland), show focusing card immediately;
+                            // on Windows/macOS, capture first (<5ms) so the hover card never
+                            // overlaps descenders (e.g. 'g'/'p'/'y') under the cursor!
+                            #[cfg(target_os = "linux")]
+                            {
+                                show_popup_at(&app_c, "hover", hx, hy);
+                                let _ = app_c.emit_to(
+                                    "hover",
+                                    "hover-state",
+                                    serde_json::json!({"state": "focusing"}),
+                                );
+                            }
 
                             let crop_opt = st
                                 .capturer
@@ -872,6 +879,16 @@ fn main() {
                                 .await;
                             if st.hover_seq.load(Ordering::SeqCst) != gen {
                                 return;
+                            }
+
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                show_popup_at(&app_c, "hover", hx, hy);
+                                let _ = app_c.emit_to(
+                                    "hover",
+                                    "hover-state",
+                                    serde_json::json!({"state": "focusing"}),
+                                );
                             }
 
                             if crop_opt.is_none() && st.capturer.needs_wayland_auth() {

@@ -68,6 +68,24 @@ fn encode_png(gray: &GrayImage) -> Vec<u8> {
     buf.into_inner()
 }
 
+#[cfg(not(target_os = "linux"))]
+fn encode_rgb_png_scaled(rgb: &RgbImage, scale: u32) -> (Vec<u8>, u32, u32) {
+    let resized = if scale > 1 {
+        imageops::resize(
+            rgb,
+            rgb.width() * scale,
+            rgb.height() * scale,
+            imageops::FilterType::Lanczos3,
+        )
+    } else {
+        rgb.clone()
+    };
+    let (w, h) = (resized.width(), resized.height());
+    let mut buf = Cursor::new(Vec::new());
+    let _ = DynamicImage::ImageRgb8(resized).write_to(&mut buf, image::ImageFormat::Png);
+    (buf.into_inner(), w, h)
+}
+
 fn run_tesseract(png_bytes: &[u8], psm: &str, tsv: bool) -> Option<String> {
     let mut args = vec!["stdin", "stdout", "-l", "chi_sim+eng", "--psm", psm];
     if tsv {
@@ -138,14 +156,56 @@ fn is_cjk(ch: char) -> bool {
     (0x4E00..=0x9FFF).contains(&cp) || (0x3040..=0x30FF).contains(&cp) || (0xAC00..=0xD7AF).contains(&cp)
 }
 
-fn refine_cjk(b: &OcrBox, rel_x: i32) -> String {
+fn refine_word(b: &OcrBox, rel_x: i32) -> String {
     let chars: Vec<char> = b.text.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    // 1. Long CJK phrase: pick 3-4 chars centered around cursor
     if chars.len() > 5 && chars.iter().any(|&c| is_cjk(c)) {
         let ratio = ((rel_x - b.x) as f32 / b.w.max(1) as f32).clamp(0.0, 0.999);
         let idx = (ratio * chars.len() as f32) as usize;
         let start = idx.saturating_sub(1);
         let end = (start + 4).min(chars.len());
         return chars[start..end].iter().collect();
+    }
+    // 2. Compound tokens like "README.md", "dismiss/crash", "hover_lookup", "foo-bar":
+    //    split on separators and pick the exact sub-word under rel_x.
+    let is_sep = |c: char| matches!(c, '.' | '/' | '\\' | '_' | '-' | ':' | ';' | ',' | '(' | ')' | '[' | ']');
+    if chars.iter().any(|&c| is_sep(c)) {
+        let mut segs: Vec<(usize, usize, String)> = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            while i < chars.len() && is_sep(chars[i]) {
+                i += 1;
+            }
+            let start = i;
+            while i < chars.len() && !is_sep(chars[i]) {
+                i += 1;
+            }
+            if i > start {
+                let s: String = chars[start..i].iter().collect();
+                if s.chars().any(|c| c.is_alphabetic() || is_cjk(c)) {
+                    segs.push((start, i, s));
+                }
+            }
+        }
+        if !segs.is_empty() {
+            let ratio = ((rel_x - b.x) as f32 / b.w.max(1) as f32).clamp(0.0, 0.999);
+            let target_idx = (ratio * chars.len() as f32) as usize;
+            if let Some((_, _, hit)) = segs
+                .iter()
+                .find(|(s, e, _)| target_idx >= *s && target_idx < *e)
+                .or_else(|| {
+                    segs.iter().min_by_key(|(s, e, _)| {
+                        let mid = (*s + *e) / 2;
+                        mid.abs_diff(target_idx)
+                    })
+                })
+            {
+                return hit.clone();
+            }
+        }
     }
     b.text.clone()
 }
@@ -165,7 +225,7 @@ fn hit_test(boxes: &[OcrBox], rel_x: i32, rel_y: i32, tol: i32) -> Option<String
         let dy = (b.y + b.h / 2 - rel_y) as i64;
         dx * dx + dy * dy
     }) {
-        return Some(refine_cjk(best, rel_x));
+        return Some(refine_word(best, rel_x));
     }
 
     let same_line: Vec<&OcrBox> = boxes
@@ -178,7 +238,7 @@ fn hit_test(boxes: &[OcrBox], rel_x: i32, rel_y: i32, tol: i32) -> Option<String
     {
         let dx = (rel_x - best.x).abs().min((rel_x - (best.x + best.w)).abs());
         if dx <= 28 {
-            return Some(refine_cjk(best, rel_x));
+            return Some(refine_word(best, rel_x));
         }
     }
     None
@@ -188,23 +248,34 @@ pub fn ocr_word_at_crop(crop: &RgbImage, rel_x: i32, rel_y: i32) -> Option<Strin
     if crop.width() == 0 || crop.height() == 0 {
         return None;
     }
-    let scale = if crop.width().min(crop.height()) < 180 { 3 } else { 2 };
-    let proc1 = preprocess_crop(crop, scale);
-    let png1 = encode_png(&proc1);
 
+    // Windows / macOS: feed clean RGB image (2x Lanczos3) directly to native OCR
+    // without Tesseract-style destructive grayscale/contrast stretching.
     #[cfg(target_os = "windows")]
-    if let Some(boxes) = run_windows_ocr_boxes(&png1, scale as i32) {
-        if let Some(hit) = hit_test(&boxes, rel_x, rel_y, 8) {
-            return Some(hit);
+    {
+        let native_scale = 2u32;
+        let (rgb_png, _, _) = encode_rgb_png_scaled(crop, native_scale);
+        if let Some(boxes) = run_windows_ocr_boxes(&rgb_png, native_scale as i32) {
+            if let Some(hit) = hit_test(&boxes, rel_x, rel_y, 8) {
+                return Some(hit);
+            }
         }
     }
 
     #[cfg(target_os = "macos")]
-    if let Some(boxes) = run_macos_ocr_boxes(&png1, proc1.width(), proc1.height(), scale as i32) {
-        if let Some(hit) = hit_test(&boxes, rel_x, rel_y, 8) {
-            return Some(hit);
+    {
+        let native_scale = 2u32;
+        let (rgb_png, rw, rh) = encode_rgb_png_scaled(crop, native_scale);
+        if let Some(boxes) = run_macos_ocr_boxes(&rgb_png, rw, rh, native_scale as i32) {
+            if let Some(hit) = hit_test(&boxes, rel_x, rel_y, 8) {
+                return Some(hit);
+            }
         }
     }
+
+    let scale = if crop.width().min(crop.height()) < 180 { 3 } else { 2 };
+    let proc1 = preprocess_crop(crop, scale);
+    let png1 = encode_png(&proc1);
 
     if let Some(tsv) = run_tesseract(&png1, "6", true) {
         let boxes = parse_tsv(&tsv, scale as i32);
@@ -217,22 +288,29 @@ pub fn ocr_word_at_crop(crop: &RgbImage, rel_x: i32, rel_y: i32) -> Option<Strin
     let sy2 = ((rel_y + 22).max(0) as u32).min(crop.height());
     if sy2 > sy1 + 14 && sy1 < crop.height() {
         let strip = imageops::crop_imm(crop, 0, sy1, crop.width(), sy2 - sy1).to_image();
-        let proc2 = preprocess_crop(&strip, 3);
-        let png2 = encode_png(&proc2);
 
         #[cfg(target_os = "windows")]
-        if let Some(boxes2) = run_windows_ocr_boxes(&png2, 3) {
-            if let Some(hit2) = hit_test(&boxes2, rel_x, rel_y - sy1 as i32, 10) {
-                return Some(hit2);
+        {
+            let (rgb_png2, _, _) = encode_rgb_png_scaled(&strip, 2);
+            if let Some(boxes2) = run_windows_ocr_boxes(&rgb_png2, 2) {
+                if let Some(hit2) = hit_test(&boxes2, rel_x, rel_y - sy1 as i32, 10) {
+                    return Some(hit2);
+                }
             }
         }
 
         #[cfg(target_os = "macos")]
-        if let Some(boxes2) = run_macos_ocr_boxes(&png2, proc2.width(), proc2.height(), 3) {
-            if let Some(hit2) = hit_test(&boxes2, rel_x, rel_y - sy1 as i32, 10) {
-                return Some(hit2);
+        {
+            let (rgb_png2, rw2, rh2) = encode_rgb_png_scaled(&strip, 2);
+            if let Some(boxes2) = run_macos_ocr_boxes(&rgb_png2, rw2, rh2, 2) {
+                if let Some(hit2) = hit_test(&boxes2, rel_x, rel_y - sy1 as i32, 10) {
+                    return Some(hit2);
+                }
             }
         }
+
+        let proc2 = preprocess_crop(&strip, 3);
+        let png2 = encode_png(&proc2);
 
         if let Some(tsv2) = run_tesseract(&png2, "7", true) {
             let boxes2 = parse_tsv(&tsv2, 3);
@@ -309,6 +387,16 @@ fn run_windows_ocr_raw(path: &PathBuf, words_mode: bool) -> Option<String> {
            }} \
            if ($null -ne $engine) {{ \
              $res = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult]); \
+             if ($res.Text -notmatch '[\u4e00-\u9fff]') {{ \
+               $enLang = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | Where-Object {{ $_.LanguageTag -like 'en*' }} | Select-Object -First 1; \
+               if ($null -ne $enLang -and $engine.RecognizerLanguage.LanguageTag -ne $enLang.LanguageTag) {{ \
+                 $enEng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($enLang); \
+                 if ($null -ne $enEng) {{ \
+                   $enRes = Await ($enEng.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult]); \
+                   if (-not [string]::IsNullOrWhiteSpace($enRes.Text)) {{ $res = $enRes }} \
+                 }} \
+               }} \
+             }} \
              {output_snippet} \
            }} \
          }} finally {{ \
@@ -361,7 +449,7 @@ fn run_windows_ocr_boxes(png_bytes: &[u8], scale: i32) -> Option<Vec<OcrBox>> {
         }
         let rw = (w / scale).max(1);
         let rh = (h / scale).max(1);
-        if rh > 65 {
+        if rh > 140 {
             continue;
         }
         boxes.push(OcrBox {
@@ -467,7 +555,7 @@ fn run_macos_ocr_boxes(png_bytes: &[u8], img_w: u32, img_h: u32, scale: i32) -> 
         }
         let rw = (w / scale).max(1);
         let rh = (h / scale).max(1);
-        if rh > 65 {
+        if rh > 140 {
             continue;
         }
         boxes.push(OcrBox {
