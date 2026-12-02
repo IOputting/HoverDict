@@ -82,6 +82,48 @@ fn resolve_dark(cfg: &AppConfig) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn clamp_pos_for_app(_app: &AppHandle, x: i32, y: i32, w: i32, h: i32, sw: i32, sh: i32) -> (i32, i32) {
+    clamp_pos(x, y, w, h, sw, sh)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clamp_pos_for_app(app: &AppHandle, x: i32, y: i32, w: i32, h: i32, sw: i32, sh: i32) -> (i32, i32) {
+    if let Ok(monitors) = app.available_monitors() {
+        let picked = monitors
+            .iter()
+            .find(|m| {
+                let p = m.position();
+                let s = m.size();
+                x >= p.x && x < p.x + s.width as i32 && y >= p.y && y < p.y + s.height as i32
+            })
+            .or_else(|| {
+                monitors.iter().min_by_key(|m| {
+                    let p = m.position();
+                    let s = m.size();
+                    let cx = p.x + (s.width as i32) / 2;
+                    let cy = p.y + (s.height as i32) / 2;
+                    let dx = (x - cx) as i64;
+                    let dy = (y - cy) as i64;
+                    dx * dx + dy * dy
+                })
+            });
+        if let Some(m) = picked {
+            let p = m.position();
+            let s = m.size();
+            let scale = m.scale_factor();
+            let pw = (w as f64 * scale).round() as i32;
+            let ph = (h as f64 * scale).round() as i32;
+            let min_x = p.x + 8;
+            let max_x = (p.x + s.width as i32 - pw - 8).max(min_x);
+            let min_y = p.y + 8;
+            let max_y = (p.y + s.height as i32 - ph - 8).max(min_y);
+            return (x.clamp(min_x, max_x), y.clamp(min_y, max_y));
+        }
+    }
+    clamp_pos(x, y, w, h, sw, sh)
+}
+
 fn clamp_pos(x: i32, y: i32, w: i32, h: i32, sw: i32, sh: i32) -> (i32, i32) {
     let nx = x.clamp(8, (sw - w - 8).max(8));
     let ny = y.clamp(8, (sh - h - 8).max(8));
@@ -114,13 +156,17 @@ fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
     let lbl = label.to_string();
     let _ = app.run_on_main_thread(move || {
         if let Some(win) = app_c.get_webview_window(&lbl) {
+            #[cfg(target_os = "linux")]
             if lbl == "pop" {
-                #[cfg(target_os = "linux")]
                 let _ = win.set_size(PhysicalSize::new(36, 36));
-                #[cfg(not(target_os = "linux"))]
-                let _ = win.set_size(tauri::LogicalSize::new(36.0, 36.0));
             }
             let _ = win.set_position(PhysicalPosition::new(px, py));
+            #[cfg(not(target_os = "linux"))]
+            if lbl == "pop" {
+                let _ = win.set_size(tauri::LogicalSize::new(36.0, 36.0));
+            } else if lbl == "hover" {
+                let _ = win.set_size(tauri::LogicalSize::new(320.0, 180.0));
+            }
             let _ = win.show();
             let _ = win.set_position(PhysicalPosition::new(px, py));
             #[cfg(target_os = "linux")]
@@ -773,7 +819,7 @@ fn main() {
 
                             if let Ok(Some((x, y, sw, sh))) = pos_res {
                                 // Snug right next to the selected text!
-                                let (px, py) = clamp_pos(x + 4, y + 6, 36, 36, sw, sh);
+                                let (px, py) = clamp_pos_for_app(&app_c, x + 4, y + 6, 36, 36, sw, sh);
                                 show_popup_at(&app_c, "pop", px, py);
                                 let _ = app_c.emit_to("pop", "pop-show", ());
                             }
@@ -795,7 +841,7 @@ fn main() {
                                 return;
                             };
 
-                            let (hx, hy) = clamp_pos(x + 12, y + 18, 320, 180, sw, sh);
+                            let (hx, hy) = clamp_pos_for_app(&app_c, x + 12, y + 18, 320, 180, sw, sh);
                             show_popup_at(&app_c, "hover", hx, hy);
 
                             if st.capturer.needs_wayland_auth() {

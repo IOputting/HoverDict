@@ -359,6 +359,10 @@ mod imp {
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
         SRCCOPY,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
 
     pub struct SilentCapturer;
 
@@ -381,13 +385,21 @@ mod imp {
             y: i32,
             w: i32,
             h: i32,
-            sw: i32,
-            sh: i32,
+            _sw: i32,
+            _sh: i32,
         ) -> Option<(RgbImage, i32, i32, f32, f32)> {
-            let ax = x.max(0);
-            let ay = y.max(0);
-            let aw = w.min((sw - ax).max(1)).max(1);
-            let ah = h.min((sh - ay).max(1)).max(1);
+            let (vx, vy, vw, vh) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+                )
+            };
+            let ax = x.clamp(vx, vx + vw - 1);
+            let ay = y.clamp(vy, vy + vh - 1);
+            let aw = w.min((vx + vw - ax).max(1)).max(1);
+            let ah = h.min((vy + vh - ay).max(1)).max(1);
 
             tokio::task::spawn_blocking(move || unsafe {
                 let hdc_screen = GetDC(std::ptr::null_mut());
@@ -483,13 +495,13 @@ mod imp {
             y: i32,
             w: i32,
             h: i32,
-            sw: i32,
-            sh: i32,
+            _sw: i32,
+            _sh: i32,
         ) -> Option<(RgbImage, i32, i32, f32, f32)> {
-            let ax = x.max(0);
-            let ay = y.max(0);
-            let aw = w.min((sw - ax).max(1)).max(1);
-            let ah = h.min((sh - ay).max(1)).max(1);
+            let ax = x;
+            let ay = y;
+            let aw = w.max(1);
+            let ah = h.max(1);
 
             tokio::task::spawn_blocking(move || {
                 let tmp = std::env::temp_dir()
