@@ -397,14 +397,20 @@ function mountHover() {
   const root = document.getElementById("app");
   let hovered = false;
   let hideTimer = null;
+  let currentState = "";
 
   root.onmouseenter = () => { hovered = true; clearTimeout(hideTimer); };
   root.onmouseleave = () => {
     hovered = false;
+    if (currentState === "focusing" || currentState === "loading") return;
     hideTimer = setTimeout(() => invoke("hide_window", { label: "hover" }), 900);
   };
 
   listen("hover-release", () => {
+    // Do NOT prematurely hide while OCR or translation is still in flight!
+    if (currentState === "focusing" || currentState === "loading" || currentState === "need_auth") {
+      return;
+    }
     if (!hovered) {
       clearTimeout(hideTimer);
       hideTimer = setTimeout(() => {
@@ -415,6 +421,7 @@ function mountHover() {
 
   listen("hover-state", (e) => {
     const p = e.payload;
+    currentState = p.state || "";
     clearTimeout(hideTimer);
 
     if (p.state === "focusing") {

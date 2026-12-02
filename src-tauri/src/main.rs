@@ -82,43 +82,53 @@ fn resolve_dark(cfg: &AppConfig) -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn clamp_pos_for_app(_app: &AppHandle, x: i32, y: i32, w: i32, h: i32, sw: i32, sh: i32) -> (i32, i32) {
-    clamp_pos(x, y, w, h, sw, sh)
-}
-
-#[cfg(not(target_os = "linux"))]
 fn clamp_pos_for_app(app: &AppHandle, x: i32, y: i32, w: i32, h: i32, sw: i32, sh: i32) -> (i32, i32) {
     if let Ok(monitors) = app.available_monitors() {
-        let picked = monitors
-            .iter()
-            .find(|m| {
-                let p = m.position();
-                let s = m.size();
-                x >= p.x && x < p.x + s.width as i32 && y >= p.y && y < p.y + s.height as i32
-            })
-            .or_else(|| {
-                monitors.iter().min_by_key(|m| {
+        // On Linux single-monitor, keep the battle-tested original clamp_pos;
+        // on multi-monitor Linux or any Windows/macOS setup, clamp to the active monitor.
+        #[cfg(target_os = "linux")]
+        let use_monitor_clamp = monitors.len() > 1;
+        #[cfg(not(target_os = "linux"))]
+        let use_monitor_clamp = !monitors.is_empty();
+
+        if use_monitor_clamp {
+            let picked = monitors
+                .iter()
+                .find(|m| {
                     let p = m.position();
                     let s = m.size();
-                    let cx = p.x + (s.width as i32) / 2;
-                    let cy = p.y + (s.height as i32) / 2;
-                    let dx = (x - cx) as i64;
-                    let dy = (y - cy) as i64;
-                    dx * dx + dy * dy
+                    x >= p.x && x < p.x + s.width as i32 && y >= p.y && y < p.y + s.height as i32
                 })
-            });
-        if let Some(m) = picked {
-            let p = m.position();
-            let s = m.size();
-            let scale = m.scale_factor();
-            let pw = (w as f64 * scale).round() as i32;
-            let ph = (h as f64 * scale).round() as i32;
-            let min_x = p.x + 8;
-            let max_x = (p.x + s.width as i32 - pw - 8).max(min_x);
-            let min_y = p.y + 8;
-            let max_y = (p.y + s.height as i32 - ph - 8).max(min_y);
-            return (x.clamp(min_x, max_x), y.clamp(min_y, max_y));
+                .or_else(|| {
+                    monitors.iter().min_by_key(|m| {
+                        let p = m.position();
+                        let s = m.size();
+                        let cx = p.x + (s.width as i32) / 2;
+                        let cy = p.y + (s.height as i32) / 2;
+                        let dx = (x - cx) as i64;
+                        let dy = (y - cy) as i64;
+                        dx * dx + dy * dy
+                    })
+                });
+            if let Some(m) = picked {
+                let p = m.position();
+                let s = m.size();
+                #[cfg(target_os = "linux")]
+                let (pw, ph) = (w, h);
+                #[cfg(not(target_os = "linux"))]
+                let (pw, ph) = {
+                    let scale = m.scale_factor();
+                    (
+                        (w as f64 * scale).round() as i32,
+                        (h as f64 * scale).round() as i32,
+                    )
+                };
+                let min_x = p.x + 8;
+                let max_x = (p.x + s.width as i32 - pw - 8).max(min_x);
+                let min_y = p.y + 8;
+                let max_y = (p.y + s.height as i32 - ph - 8).max(min_y);
+                return (x.clamp(min_x, max_x), y.clamp(min_y, max_y));
+            }
         }
     }
     clamp_pos(x, y, w, h, sw, sh)
@@ -830,9 +840,6 @@ fn main() {
                             let st = app_c.state::<AppState>();
                             let gen = st.hover_seq.fetch_add(1, Ordering::SeqCst) + 1;
 
-                            if let Some(hw) = app_c.get_webview_window("hover") {
-                                let _ = hw.hide();
-                            }
                             let Some((x, y, sw, sh)) = tokio::task::spawn_blocking(probe_exact_cursor)
                                 .await
                                 .ok()

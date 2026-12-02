@@ -161,8 +161,8 @@ fn hit_test(boxes: &[OcrBox], rel_x: i32, rel_y: i32, tol: i32) -> Option<String
         })
         .collect();
     if let Some(best) = direct.into_iter().min_by_key(|b| {
-        let dx = b.x + b.w / 2 - rel_x;
-        let dy = b.y + b.h / 2 - rel_y;
+        let dx = (b.x + b.w / 2 - rel_x) as i64;
+        let dy = (b.y + b.h / 2 - rel_y) as i64;
         dx * dx + dy * dy
     }) {
         return Some(refine_cjk(best, rel_x));
@@ -185,6 +185,9 @@ fn hit_test(boxes: &[OcrBox], rel_x: i32, rel_y: i32, tol: i32) -> Option<String
 }
 
 pub fn ocr_word_at_crop(crop: &RgbImage, rel_x: i32, rel_y: i32) -> Option<String> {
+    if crop.width() == 0 || crop.height() == 0 {
+        return None;
+    }
     let scale = if crop.width().min(crop.height()) < 180 { 3 } else { 2 };
     let proc1 = preprocess_crop(crop, scale);
     let png1 = encode_png(&proc1);
@@ -210,9 +213,9 @@ pub fn ocr_word_at_crop(crop: &RgbImage, rel_x: i32, rel_y: i32) -> Option<Strin
         }
     }
     // Pass 2: tight single-line strip (--psm 7)
-    let sy1 = (rel_y - 22).max(0) as u32;
-    let sy2 = ((rel_y + 22) as u32).min(crop.height());
-    if sy2 > sy1 + 14 {
+    let sy1 = ((rel_y - 22).max(0) as u32).min(crop.height());
+    let sy2 = ((rel_y + 22).max(0) as u32).min(crop.height());
+    if sy2 > sy1 + 14 && sy1 < crop.height() {
         let strip = imageops::crop_imm(crop, 0, sy1, crop.width(), sy2 - sy1).to_image();
         let proc2 = preprocess_crop(&strip, 3);
         let png2 = encode_png(&proc2);
