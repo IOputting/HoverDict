@@ -137,7 +137,7 @@ fn parse_tsv(tsv: &str, scale: i32) -> Vec<OcrBox> {
         }
         let rw = (width / scale).max(1);
         let rh = (height / scale).max(1);
-        if rh > 65 {
+        if rh > 140 {
             continue;
         }
         boxes.push(OcrBox {
@@ -476,7 +476,8 @@ fn run_macos_ocr(path: &PathBuf) -> Option<String> {
                let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else {{ exit(1) }}; \
          let req = VNRecognizeTextRequest(); \
          req.recognitionLevel = .accurate; \
-         req.recognitionLanguages = [\"zh-Hans\", \"en-US\"]; \
+         req.usesLanguageCorrection = true; \
+         req.recognitionLanguages = [\"en-US\", \"zh-Hans\"]; \
          try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([req]); \
          let lines = (req.results ?? []).compactMap {{ $0.topCandidates(1).first?.string }}; \
          print(lines.joined(separator: \"\\n\"))"
@@ -507,7 +508,8 @@ fn run_macos_ocr_boxes(png_bytes: &[u8], img_w: u32, img_h: u32, scale: i32) -> 
          let W = Double({img_w}); let H = Double({img_h}); \
          let req = VNRecognizeTextRequest(); \
          req.recognitionLevel = .accurate; \
-         req.recognitionLanguages = [\"zh-Hans\", \"en-US\"]; \
+         req.usesLanguageCorrection = true; \
+         req.recognitionLanguages = [\"en-US\", \"zh-Hans\"]; \
          try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([req]); \
          for obs in (req.results ?? []) {{ \
            guard let cand = obs.topCandidates(1).first else {{ continue }}; \

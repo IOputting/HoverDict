@@ -860,19 +860,8 @@ fn main() {
                                 return;
                             }
 
-                            // On Linux (PipeWire/Wayland), show focusing card immediately;
-                            // on Windows/macOS, capture first (<5ms) so the hover card never
-                            // overlaps descenders (e.g. 'g'/'p'/'y') under the cursor!
-                            #[cfg(target_os = "linux")]
-                            {
-                                show_popup_at(&app_c, "hover", hx, hy);
-                                let _ = app_c.emit_to(
-                                    "hover",
-                                    "hover-state",
-                                    serde_json::json!({"state": "focusing"}),
-                                );
-                            }
-
+                            // Capture BEFORE showing the hover card on all platforms so the
+                            // card never overlaps descenders (e.g. 'g'/'p'/'y') under the cursor!
                             let crop_opt = st
                                 .capturer
                                 .capture_region(x - 210, y - 60, 420, 120, sw, sh)
@@ -881,15 +870,12 @@ fn main() {
                                 return;
                             }
 
-                            #[cfg(not(target_os = "linux"))]
-                            {
-                                show_popup_at(&app_c, "hover", hx, hy);
-                                let _ = app_c.emit_to(
-                                    "hover",
-                                    "hover-state",
-                                    serde_json::json!({"state": "focusing"}),
-                                );
-                            }
+                            show_popup_at(&app_c, "hover", hx, hy);
+                            let _ = app_c.emit_to(
+                                "hover",
+                                "hover-state",
+                                serde_json::json!({"state": "focusing"}),
+                            );
 
                             if crop_opt.is_none() && st.capturer.needs_wayland_auth() {
                                 if let Ok(mut c) = st.config.lock() {
