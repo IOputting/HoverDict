@@ -1,6 +1,6 @@
 [package]
 name = "hoverdict"
-version = "0.1.0"
+version = "0.1.1"
 description = "HoverDict — minimalist, fast Rust + Tauri v2 translator for Linux, Windows, and macOS"
 edition = "2021"
 

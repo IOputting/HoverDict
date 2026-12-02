@@ -50,21 +50,31 @@ fn spawn_audio_player(path: &std::path::Path, key: String) -> bool {
         #[cfg(not(target_os = "macos"))]
         {
             if which("mpv") {
-                Command::new("mpv")
-                    .args(["--no-video", "--really-quiet"])
+                let mut cmd = Command::new("mpv");
+                cmd.args(["--no-video", "--really-quiet"])
                     .arg(path)
+                    .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .ok()
+                    .stderr(Stdio::null());
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x08000000);
+                }
+                cmd.spawn().ok()
             } else if which("ffplay") {
-                Command::new("ffplay")
-                    .args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
+                let mut cmd = Command::new("ffplay");
+                cmd.args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
                     .arg(path)
+                    .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .ok()
+                    .stderr(Stdio::null());
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x08000000);
+                }
+                cmd.spawn().ok()
             } else {
                 #[cfg(target_os = "windows")]
                 {
@@ -74,12 +84,16 @@ fn spawn_audio_player(path: &std::path::Path, key: String) -> bool {
                         "Add-Type -AssemblyName presentationCore; \
                          $m = New-Object System.Windows.Media.MediaPlayer; \
                          $m.Open([Uri]'{p}'); $m.Play(); \
-                         Start-Sleep -Milliseconds 300; \
-                         while ($m.Position -lt $m.NaturalDuration.TimeSpan) {{ Start-Sleep -Milliseconds 100 }}"
+                         for ($i = 0; $i -lt 30 -and -not $m.NaturalDuration.HasTimeSpan; $i++) {{ Start-Sleep -Milliseconds 100 }}; \
+                         if ($m.NaturalDuration.HasTimeSpan) {{ \
+                           while ($m.Position -lt $m.NaturalDuration.TimeSpan) {{ Start-Sleep -Milliseconds 100 }} \
+                         }} else {{ Start-Sleep -Milliseconds 1500 }}; \
+                         $m.Close()"
                     );
                     Command::new("powershell")
                         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
                         .creation_flags(0x08000000)
+                        .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .spawn()
