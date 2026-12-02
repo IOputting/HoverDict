@@ -212,7 +212,7 @@ fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
 
 fn restore_geometry(win: &tauri::WebviewWindow, cfg: &AppConfig, key: &str) {
     if let Some([x, y, w, h]) = cfg.window_geometry.get(key) {
-        let cw = (*w).clamp(340, 960) as u32;
+        let cw = (*w).clamp(280, 960) as u32;
         let ch = (*h).clamp(190, 720) as u32;
         let _ = win.set_size(PhysicalSize::new(cw, ch));
         let _ = win.set_position(PhysicalPosition::new(*x, *y));
@@ -839,6 +839,12 @@ fn main() {
                         tauri::async_runtime::spawn(async move {
                             let st = app_c.state::<AppState>();
                             let gen = st.hover_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                            // Immediately reset frontend hover state to cancel any stale hideTimer
+                            let _ = app_c.emit_to(
+                                "hover",
+                                "hover-state",
+                                serde_json::json!({"state": "focusing"}),
+                            );
 
                             let Some((x, y, sw, sh)) = tokio::task::spawn_blocking(probe_exact_cursor)
                                 .await

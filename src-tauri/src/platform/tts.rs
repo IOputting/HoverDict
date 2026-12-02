@@ -4,6 +4,7 @@
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(not(target_os = "macos"))]
 use super::which;
 use crate::core::config::cache_dir;
 

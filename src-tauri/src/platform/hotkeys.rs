@@ -716,7 +716,7 @@ pub fn start_input_listener<F>(cfg: Arc<Mutex<ListenerConfig>>, on_event: F)
 where
     F: Fn(InputAction) + Send + 'static,
 {
-    use std::ffi::{c_char, c_void};
+    use std::ffi::c_char;
 
     type KeyStateFn = unsafe extern "C" fn(i32, u16) -> bool;
     type ButtonStateFn = unsafe extern "C" fn(i32, u32) -> bool;

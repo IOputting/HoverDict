@@ -72,7 +72,7 @@ function mountMini() {
       <div class="brand">
         <img src="app-icon.png" alt="" />
         <span>HoverDict</span>
-        <span id="detected-badge" class="badge" style="display:none;"></span>
+        <button id="detected-badge" class="badge badge-btn" title="点击切换翻译语种">中英自动</button>
       </div>
       <div class="toolbar">
         <button class="icon-btn" id="btn-pin" title="置顶锁定（开启后失焦不自动关闭）">${SVG.pin}</button>
@@ -83,6 +83,11 @@ function mountMini() {
       <div class="input-pane" id="input-pane">
         <div class="card input-card">
           <textarea id="src" class="source-input" rows="1" placeholder="输入或粘贴要翻译的文本… (Enter 翻译)"></textarea>
+          <div class="lang-drawer" id="lang-drawer" style="display:none;">
+            <select id="from-lang" class="select-compact">${langOpts}</select>
+            <button class="icon-btn" id="btn-swap" title="互换语种" style="width:24px;height:24px;">${SVG.swap}</button>
+            <select id="to-lang" class="select-compact">${langOpts}</select>
+          </div>
           <div class="input-footer">
             <div class="input-actions">
               <button class="icon-btn" id="btn-speak-src" title="朗读 / 停止">${SVG.volume}</button>
@@ -90,12 +95,7 @@ function mountMini() {
               <button class="icon-btn" id="btn-ocr" title="OCR 截图翻译">${SVG.ocr}</button>
               <button class="icon-btn" id="btn-clear" title="清空">${SVG.clear}</button>
             </div>
-            <div class="inline-lang">
-              <select id="from-lang" class="select-compact">${langOpts}</select>
-              <button class="icon-btn" id="btn-swap" title="互换语种" style="width:24px;height:24px;">${SVG.swap}</button>
-              <select id="to-lang" class="select-compact">${langOpts}</select>
-              <button class="btn btn-primary" id="btn-go" style="padding:4px 12px;margin-left:2px;">翻译</button>
-            </div>
+            <button class="btn btn-primary" id="btn-go" style="padding:4px 12px;">翻译</button>
           </div>
         </div>
       </div>
@@ -323,12 +323,18 @@ function mountMini() {
   });
 
   document.getElementById("btn-go").onclick = () => doTranslate();
+  const langDrawer = document.getElementById("lang-drawer");
+  badgeEl.onclick = () => {
+    const open = langDrawer.style.display === "none";
+    langDrawer.style.display = open ? "flex" : "none";
+    scheduleFitWindow();
+  };
   document.getElementById("btn-clear").onclick = () => {
     manualHeight = false;
     userResizedWin = false;
     srcEl.value = "";
     resultsEl.innerHTML = "";
-    badgeEl.style.display = "none";
+    badgeEl.textContent = "中英自动";
     autoFitInput();
     scheduleFitWindow();
   };
@@ -402,8 +408,8 @@ function mountHover() {
   root.onmouseenter = () => { hovered = true; clearTimeout(hideTimer); };
   root.onmouseleave = () => {
     hovered = false;
-    if (currentState === "focusing" || currentState === "loading") return;
-    hideTimer = setTimeout(() => invoke("hide_window", { label: "hover" }), 900);
+    if (currentState === "focusing" || currentState === "loading" || currentState === "need_auth") return;
+    hideTimer = setTimeout(() => invoke("hide_window", { label: "hover" }), 1100);
   };
 
   listen("hover-release", () => {
@@ -415,7 +421,7 @@ function mountHover() {
       clearTimeout(hideTimer);
       hideTimer = setTimeout(() => {
         if (!hovered) invoke("hide_window", { label: "hover" });
-      }, 900);
+      }, 3500);
     }
   });
 

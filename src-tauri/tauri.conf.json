@@ -15,7 +15,7 @@
         "url": "index.html#mini",
         "width": 440,
         "height": 380,
-        "minWidth": 340,
+        "minWidth": 280,
         "minHeight": 190,
         "resizable": true,
         "alwaysOnTop": true,
