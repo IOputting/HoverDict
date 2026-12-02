@@ -387,7 +387,7 @@ fn run_windows_ocr_raw(path: &PathBuf, words_mode: bool) -> Option<String> {
            }} \
            if ($null -ne $engine) {{ \
              $res = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult]); \
-             if ($res.Text -notmatch '[\u4e00-\u9fff]') {{ \
+             if ($res.Text -notmatch '[\\u4e00-\\u9fff]') {{ \
                $enLang = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | Where-Object {{ $_.LanguageTag -like 'en*' }} | Select-Object -First 1; \
                if ($null -ne $enLang -and $engine.RecognizerLanguage.LanguageTag -ne $enLang.LanguageTag) {{ \
                  $enEng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($enLang); \
