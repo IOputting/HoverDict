@@ -1,0 +1,79 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "HoverDict",
+  "version": "0.1.0",
+  "identifier": "io.github.hoverdict.linux",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "mini",
+        "title": "HoverDict",
+        "url": "index.html#mini",
+        "width": 440,
+        "height": 380,
+        "minWidth": 340,
+        "minHeight": 190,
+        "resizable": true,
+        "alwaysOnTop": true,
+        "visible": false,
+        "decorations": true
+      },
+      {
+        "label": "pop",
+        "title": "",
+        "url": "index.html#pop",
+        "width": 36,
+        "height": 36,
+        "resizable": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "focus": false,
+        "visible": false
+      },
+      {
+        "label": "hover",
+        "title": "",
+        "url": "index.html#hover",
+        "width": 320,
+        "height": 180,
+        "resizable": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "focus": false,
+        "visible": false
+      },
+      {
+        "label": "settings",
+        "title": "HoverDict 设置",
+        "url": "index.html#settings",
+        "width": 640,
+        "height": 460,
+        "minWidth": 540,
+        "minHeight": 400,
+        "resizable": true,
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico",
+      "icons/icon.icns"
+    ]
+  }
+}

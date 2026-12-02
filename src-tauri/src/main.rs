@@ -1,0 +1,1053 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod core;
+mod platform;
+mod services;
+
+#[cfg(target_os = "linux")]
+use gtk::prelude::GtkWindowExt;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent};
+
+use crate::core::config::{AppConfig, ServiceConfig};
+use crate::core::lang::{detect_language, lang_label, resolve_target_language};
+use crate::platform::clipboard::{read_primary_selection, read_selection_or_clipboard, write_clipboard};
+use crate::platform::cursor::{probe_exact_cursor, query_pointer_fast};
+use crate::platform::hotkeys::{
+    check_hotkey_conflicts, start_input_listener, sync_gnome_hotkeys, InputAction, ListenerConfig,
+};
+use crate::platform::ipc;
+use crate::platform::ocr::{capture_interactive_area, ocr_image_file, ocr_word_at_crop};
+use crate::platform::screencast::SilentCapturer;
+use crate::platform::tts::{speak_start, speak_toggle, stop_speaking};
+use crate::platform::{desktop_env, detect_system_dark_mode, send_notification, sync_autostart};
+use crate::services::{resolve_service_icon, ServiceEngine, TranslationResult};
+
+struct AppState {
+    config: Mutex<AppConfig>,
+    engine: Arc<ServiceEngine>,
+    capturer: Arc<SilentCapturer>,
+    listener_cfg: Arc<Mutex<ListenerConfig>>,
+    query_seq: AtomicU64,
+    hover_seq: AtomicU64,
+    mini_pinned: AtomicBool,
+    mini_shown_at: Mutex<Instant>,
+    mini_geom_at: Mutex<Instant>,
+    internal_clicks: Mutex<HashMap<String, Instant>>,
+    pending_pop_text: Mutex<String>,
+    last_primary_text: Mutex<String>,
+    exe_path: String,
+}
+
+#[derive(Serialize, Clone)]
+struct ThemeInfo {
+    dark: bool,
+    font_size: u32,
+}
+
+#[derive(Serialize, Clone)]
+struct QueryMeta {
+    query_id: u64,
+    detected_lang: String,
+    detected_label: String,
+    target_lang: String,
+    target_label: String,
+    services: Vec<ServiceCardInit>,
+}
+
+#[derive(Serialize, Clone)]
+struct ServiceCardInit {
+    service_id: String,
+    service_name: String,
+    icon: String,
+}
+
+#[derive(Serialize, Clone)]
+struct SaveConfigResponse {
+    ok: bool,
+    conflicts: Vec<String>,
+}
+
+fn resolve_dark(cfg: &AppConfig) -> bool {
+    match cfg.theme.as_str() {
+        "dark" => true,
+        "light" => false,
+        _ => detect_system_dark_mode(),
+    }
+}
+
+fn clamp_pos(x: i32, y: i32, w: i32, h: i32, sw: i32, sh: i32) -> (i32, i32) {
+    let nx = x.clamp(8, (sw - w - 8).max(8));
+    let ny = y.clamp(8, (sh - h - 8).max(8));
+    (nx, ny)
+}
+
+fn configure_popup_window(win: &tauri::WebviewWindow) {
+    #[cfg(target_os = "linux")]
+    if let Ok(gtk_win) = win.gtk_window() {
+        gtk_win.set_decorated(false);
+        gtk_win.set_accept_focus(false);
+        gtk_win.set_skip_taskbar_hint(true);
+        gtk_win.set_skip_pager_hint(true);
+        gtk_win.set_keep_above(true);
+        gtk_win.set_type_hint(gdk::WindowTypeHint::Tooltip);
+        if win.label() == "pop" {
+            gtk_win.resize(36, 36);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if win.label() == "pop" {
+            let _ = win.set_size(tauri::LogicalSize::new(36.0, 36.0));
+        }
+    }
+}
+
+fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
+    let app_c = app.clone();
+    let lbl = label.to_string();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_c.get_webview_window(&lbl) {
+            if lbl == "pop" {
+                #[cfg(target_os = "linux")]
+                let _ = win.set_size(PhysicalSize::new(36, 36));
+                #[cfg(not(target_os = "linux"))]
+                let _ = win.set_size(tauri::LogicalSize::new(36.0, 36.0));
+            }
+            let _ = win.set_position(PhysicalPosition::new(px, py));
+            let _ = win.show();
+            let _ = win.set_position(PhysicalPosition::new(px, py));
+            #[cfg(target_os = "linux")]
+            if let Ok(gtk_win) = win.gtk_window() {
+                if lbl == "pop" {
+                    gtk_win.resize(36, 36);
+                }
+                gtk_win.move_(px, py);
+            }
+        }
+    });
+    // On Linux/Mutter, re-apply once 25ms later in case WM finishes mapping asynchronously.
+    #[cfg(target_os = "linux")]
+    {
+        let app_c2 = app.clone();
+        let lbl2 = label.to_string();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let app_c3 = app_c2.clone();
+            let _ = app_c2.run_on_main_thread(move || {
+                if let Some(win) = app_c3.get_webview_window(&lbl2) {
+                    if win.is_visible().unwrap_or(false) {
+                        let _ = win.set_position(PhysicalPosition::new(px, py));
+                        if let Ok(gtk_win) = win.gtk_window() {
+                            gtk_win.move_(px, py);
+                        }
+                    }
+                }
+            });
+        });
+    }
+}
+
+fn restore_geometry(win: &tauri::WebviewWindow, cfg: &AppConfig, key: &str) {
+    if let Some([x, y, w, h]) = cfg.window_geometry.get(key) {
+        let cw = (*w).clamp(340, 960) as u32;
+        let ch = (*h).clamp(190, 720) as u32;
+        let _ = win.set_size(PhysicalSize::new(cw, ch));
+        let _ = win.set_position(PhysicalPosition::new(*x, *y));
+    }
+}
+
+fn save_window_geom(win: &tauri::WebviewWindow, state: &AppState, key: &str) {
+    if !win.is_visible().unwrap_or(false) {
+        return;
+    }
+    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) {
+        if size.width >= 320 && size.height >= 180 && size.height <= 900 {
+            let geom = [pos.x, pos.y, size.width as i32, size.height as i32];
+            if let Ok(mut cfg) = state.config.lock() {
+                if cfg.window_geometry.get(key) != Some(&geom) {
+                    cfg.window_geometry.insert(key.to_string(), geom);
+                    let _ = cfg.save();
+                }
+            }
+        }
+    }
+}
+
+fn show_managed_window(app: &AppHandle, label: &str) {
+    if let Some(win) = app.get_webview_window(label) {
+        let state = app.state::<AppState>();
+        if label == "mini" {
+            if let Ok(cfg) = state.config.lock() {
+                restore_geometry(&win, &cfg, "mini");
+            }
+            if let Ok(mut t) = state.mini_shown_at.lock() {
+                *t = Instant::now();
+            }
+        }
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn maybe_stop_tts(state: &AppState) {
+    if state.config.lock().map(|c| c.stop_tts_on_hide).unwrap_or(true) {
+        stop_speaking();
+    }
+}
+
+fn hide_mini(win: &tauri::WebviewWindow, state: &AppState) {
+    save_window_geom(win, state, "mini");
+    maybe_stop_tts(state);
+    let _ = win.hide();
+}
+
+fn toggle_mini(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("mini") {
+        if win.is_visible().unwrap_or(false) {
+            let state = app.state::<AppState>();
+            hide_mini(&win, &state);
+        } else {
+            show_managed_window(app, "mini");
+        }
+    }
+}
+
+fn query_in_mini(app: &AppHandle, text: &str) {
+    show_managed_window(app, "mini");
+    let _ = app.emit_to("mini", "set-query", text.to_string());
+}
+
+fn run_ocr_flow(app: AppHandle, silent: bool) {
+    tauri::async_runtime::spawn(async move {
+        let Some(path) = capture_interactive_area().await else {
+            return;
+        };
+        let res = tokio::task::spawn_blocking({
+            let p = path.clone();
+            move || ocr_image_file(&p)
+        })
+        .await;
+
+        if path.starts_with(std::env::temp_dir()) {
+            let _ = std::fs::remove_file(&path);
+        }
+
+        match res {
+            Ok(Ok(text)) if !text.trim().is_empty() => {
+                if silent {
+                    write_clipboard(&text);
+                    send_notification(
+                        "HoverDict OCR",
+                        &format!("已复制识别文字\n{}", &text[..text.len().min(120)]),
+                    );
+                } else {
+                    query_in_mini(&app, &text);
+                }
+            }
+            Ok(Ok(_)) => send_notification("HoverDict OCR", "未识别到文字"),
+            Ok(Err(e)) => send_notification("HoverDict OCR", &e),
+            Err(_) => {}
+        }
+    });
+}
+
+fn handle_action(app: &AppHandle, action: &str, payload: Option<String>) {
+    match action {
+        "toggle_mini" => toggle_mini(app),
+        "show_mini" => show_managed_window(app, "mini"),
+        "translate_selection" => {
+            let txt = read_selection_or_clipboard();
+            if txt.is_empty() {
+                show_managed_window(app, "mini");
+            } else {
+                query_in_mini(app, &txt);
+            }
+        }
+        "ocr_translate" => run_ocr_flow(app.clone(), false),
+        "ocr_silent" => run_ocr_flow(app.clone(), true),
+        "query" => {
+            if let Some(t) = payload {
+                query_in_mini(app, &t);
+            }
+        }
+        "settings" => show_managed_window(app, "settings"),
+        "quit" => {
+            app.state::<AppState>().capturer.stop();
+            let _ = std::fs::remove_file(crate::core::config::runtime_socket_path());
+            app.exit(0);
+        }
+        _ => {}
+    }
+}
+
+// ---- Tauri Commands ----
+
+#[tauri::command]
+fn get_theme(state: State<'_, AppState>) -> ThemeInfo {
+    let cfg = state.config.lock().unwrap();
+    ThemeInfo {
+        dark: resolve_dark(&cfg),
+        font_size: cfg.font_size,
+    }
+}
+
+#[tauri::command]
+fn get_config(state: State<'_, AppState>) -> AppConfig {
+    state.config.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn save_config(app: AppHandle, state: State<'_, AppState>, mut new_cfg: AppConfig) -> SaveConfigResponse {
+    new_cfg.normalize();
+    let conflicts = check_hotkey_conflicts(&new_cfg.hotkeys);
+    if !conflicts.is_empty() {
+        return SaveConfigResponse {
+            ok: false,
+            conflicts,
+        };
+    }
+
+    {
+        let old = state.config.lock().unwrap();
+        if new_cfg.screencast_restore_token.is_empty() {
+            new_cfg.screencast_restore_token = old.screencast_restore_token.clone();
+        }
+        if new_cfg.window_geometry.is_empty() {
+            new_cfg.window_geometry = old.window_geometry.clone();
+        }
+    }
+
+    let _ = new_cfg.save();
+    let theme_info = ThemeInfo {
+        dark: resolve_dark(&new_cfg),
+        font_size: new_cfg.font_size,
+    };
+
+    if let Ok(mut lc) = state.listener_cfg.lock() {
+        lc.hotkeys = new_cfg.hotkeys.clone();
+        lc.enable_mouse_selection = new_cfg.enable_mouse_selection_popup;
+        lc.enable_hover_lookup = new_cfg.enable_hover_lookup;
+        lc.hover_modifier = new_cfg.hover_lookup_modifier.clone();
+        lc.hover_delay_ms = new_cfg.hover_lookup_delay_ms;
+    }
+
+    if desktop_env() == "gnome" {
+        let _ = sync_gnome_hotkeys(&new_cfg.hotkeys, &state.exe_path);
+    }
+    sync_autostart(new_cfg.auto_start, &state.exe_path, new_cfg.start_hidden);
+
+    *state.config.lock().unwrap() = new_cfg;
+    let _ = app.emit("theme-changed", theme_info);
+    SaveConfigResponse {
+        ok: true,
+        conflicts: Vec::new(),
+    }
+}
+
+#[tauri::command]
+async fn test_service(
+    state: State<'_, AppState>,
+    service_id: String,
+    scfg: ServiceConfig,
+) -> Result<TranslationResult, String> {
+    let mut cfg = state.config.lock().unwrap().clone();
+    cfg.services.insert(service_id.clone(), scfg);
+    let res = state
+        .engine
+        .translate_one(0, &service_id, &cfg, "hello", "en", "zh-CN", true, |_| {})
+        .await;
+    Ok(res)
+}
+
+#[tauri::command]
+async fn start_translate(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: String,
+    from_lang: String,
+    to_lang: String,
+    bypass_cache: bool,
+) -> Result<QueryMeta, String> {
+    let cleaned = text.trim().to_string();
+    if cleaned.is_empty() {
+        return Err("empty".into());
+    }
+    let query_id = state.query_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let detected = if from_lang == "auto" || from_lang.is_empty() {
+        detect_language(&cleaned).to_string()
+    } else {
+        from_lang.clone()
+    };
+    let resolved_to = resolve_target_language(&detected, &to_lang);
+
+    let cfg = state.config.lock().unwrap().clone();
+    let enabled_ids: Vec<String> = cfg
+        .service_order
+        .iter()
+        .filter(|id| cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false))
+        .cloned()
+        .collect();
+
+    let services_init: Vec<ServiceCardInit> = enabled_ids
+        .iter()
+        .map(|id| {
+            let scfg = cfg.services.get(id).cloned().unwrap_or_default();
+            ServiceCardInit {
+                service_id: id.clone(),
+                service_name: if scfg.name.is_empty() {
+                    id.clone()
+                } else {
+                    scfg.name.clone()
+                },
+                icon: resolve_service_icon(id, &scfg),
+            }
+        })
+        .collect();
+
+    for sid in enabled_ids {
+        let app_c = app.clone();
+        let engine = state.engine.clone();
+        let cfg_c = cfg.clone();
+        let txt_c = cleaned.clone();
+        let from_c = from_lang.clone();
+        let to_c = resolved_to.clone();
+
+        tauri::async_runtime::spawn(async move {
+            let res = engine
+                .translate_one(query_id, &sid, &cfg_c, &txt_c, &from_c, &to_c, bypass_cache, |partial| {
+                    let _ = app_c.emit_to("mini", "translate-result", partial.clone());
+                })
+                .await;
+            let _ = app_c.emit_to("mini", "translate-result", res);
+        });
+    }
+
+    Ok(QueryMeta {
+        query_id,
+        detected_label: lang_label(&detected).into(),
+        detected_lang: detected,
+        target_label: lang_label(&resolved_to).into(),
+        target_lang: resolved_to,
+        services: services_init,
+    })
+}
+
+#[tauri::command]
+fn copy_text(text: String) {
+    write_clipboard(&text);
+}
+
+#[tauri::command]
+fn speak_text(state: State<'_, AppState>, text: String, lang: String, audio_url: Option<String>) {
+    speak_toggle(state.engine.http.clone(), text, lang, audio_url);
+}
+
+#[tauri::command]
+fn trigger_ocr(app: AppHandle) {
+    run_ocr_flow(app, false);
+}
+
+#[tauri::command]
+fn open_window(app: AppHandle, label: String, query: Option<String>) {
+    if let Some(q) = query {
+        query_in_mini(&app, &q);
+    } else {
+        show_managed_window(&app, &label);
+    }
+}
+
+#[tauri::command]
+fn hide_window(app: AppHandle, label: String) {
+    if let Some(win) = app.get_webview_window(&label) {
+        let state = app.state::<AppState>();
+        if label == "mini" {
+            hide_mini(&win, &state);
+        } else {
+            if label == "hover" {
+                maybe_stop_tts(&state);
+            }
+            let _ = win.hide();
+        }
+    }
+}
+
+#[tauri::command]
+fn resize_mini_height(app: AppHandle, state: State<'_, AppState>, height: u32) {
+    let clamped = height.clamp(190, 660);
+    if let Some(win) = app.get_webview_window("mini") {
+        if let Ok(cur) = win.inner_size() {
+            #[cfg(target_os = "linux")]
+            let target_h = clamped;
+            #[cfg(not(target_os = "linux"))]
+            let target_h = (clamped as f64 * win.scale_factor().unwrap_or(1.0)).round() as u32;
+            if (cur.height as i32 - target_h as i32).abs() > 12 {
+                if let Ok(mut t) = state.mini_geom_at.lock() {
+                    *t = Instant::now();
+                }
+                let _ = win.set_size(PhysicalSize::new(cur.width, target_h));
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn set_mini_pinned(state: State<'_, AppState>, pinned: bool) {
+    state.mini_pinned.store(pinned, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn mark_internal_click(state: State<'_, AppState>, label: String) {
+    if let Ok(mut map) = state.internal_clicks.lock() {
+        map.insert(label, Instant::now());
+    }
+}
+
+#[tauri::command]
+fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) {
+    let txt = state.pending_pop_text.lock().unwrap().clone();
+    if let Some(w) = app.get_webview_window("pop") {
+        let _ = w.hide();
+    }
+    if !txt.is_empty() {
+        query_in_mini(&app, &txt);
+    }
+}
+
+#[tauri::command]
+async fn authorize_screencast(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    if let Some(w) = app.get_webview_window("hover") {
+        let _ = w.hide();
+    }
+    match state.capturer.start_portal_session().await {
+        Ok(token) => {
+            if !token.is_empty() {
+                let mut cfg = state.config.lock().unwrap();
+                cfg.screencast_restore_token = token;
+                let _ = cfg.save();
+            }
+            send_notification("HoverDict", "静默截屏授权成功，悬浮取词已就绪");
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// ---- CLI --ctl mode (<2ms fast IPC) ----
+fn try_handle_cli() -> Option<i32> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 3 && args[1] == "--ctl" {
+        let action = args[2].as_str();
+        let text = if args.len() > 3 {
+            Some(args[3..].join(" "))
+        } else {
+            None
+        };
+        if action == "quit" {
+            return Some(if ipc::send_command("quit", None) { 0 } else { 1 });
+        }
+        if !ipc::is_instance_running() {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe)
+                    .arg("--hidden")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                for _ in 0..40 {
+                    std::thread::sleep(Duration::from_millis(80));
+                    if ipc::is_instance_running() {
+                        break;
+                    }
+                }
+            }
+        }
+        return Some(if ipc::send_command(action, text.as_deref()) { 0 } else { 1 });
+    }
+    None
+}
+
+fn main() {
+    if let Some(code) = try_handle_cli() {
+        std::process::exit(code);
+    }
+
+    let start_hidden = std::env::args().any(|a| a == "--hidden");
+
+    if ipc::is_instance_running() {
+        let _ = ipc::send_command("show_mini", None);
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("GDK_BACKEND").is_none() && std::env::var_os("DISPLAY").is_some() {
+            std::env::set_var("GDK_BACKEND", "x11");
+        }
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+    }
+
+    let cfg = AppConfig::load();
+    let start_hidden = start_hidden || cfg.start_hidden;
+    let exe_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| "hoverdict".into());
+
+    let listener_cfg = Arc::new(Mutex::new(ListenerConfig {
+        hotkeys: cfg.hotkeys.clone(),
+        enable_mouse_selection: cfg.enable_mouse_selection_popup,
+        enable_hover_lookup: cfg.enable_hover_lookup,
+        hover_modifier: cfg.hover_lookup_modifier.clone(),
+        hover_delay_ms: cfg.hover_lookup_delay_ms,
+    }));
+
+    let state = AppState {
+        capturer: Arc::new(SilentCapturer::new(cfg.screencast_restore_token.clone())),
+        config: Mutex::new(cfg),
+        engine: Arc::new(ServiceEngine::new()),
+        listener_cfg: listener_cfg.clone(),
+        query_seq: AtomicU64::new(0),
+        hover_seq: AtomicU64::new(0),
+        mini_pinned: AtomicBool::new(false),
+        mini_shown_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
+        mini_geom_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
+        internal_clicks: Mutex::new(HashMap::new()),
+        pending_pop_text: Mutex::new(String::new()),
+        last_primary_text: Mutex::new(String::new()),
+        exe_path,
+    };
+
+    tauri::Builder::default()
+        .manage(state)
+        .invoke_handler(tauri::generate_handler![
+            get_theme,
+            get_config,
+            save_config,
+            test_service,
+            start_translate,
+            copy_text,
+            speak_text,
+            trigger_ocr,
+            open_window,
+            hide_window,
+            resize_mini_height,
+            set_mini_pinned,
+            mark_internal_click,
+            pop_button_clicked,
+            authorize_screencast,
+        ])
+        .on_window_event(|win, event| {
+            let label = win.label().to_string();
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    if label == "mini" {
+                        let st = win.app_handle().state::<AppState>();
+                        if let Some(wv) = win.app_handle().get_webview_window("mini") {
+                            hide_mini(&wv, &st);
+                            return;
+                        }
+                    }
+                    let _ = win.hide();
+                }
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                    if label == "mini" {
+                        let st = win.app_handle().state::<AppState>();
+                        if let Ok(mut t) = st.mini_geom_at.lock() {
+                            *t = Instant::now();
+                        }
+                        if let Some(wv) = win.app_handle().get_webview_window("mini") {
+                            save_window_geom(&wv, &st, "mini");
+                        }
+                    }
+                }
+                WindowEvent::Focused(false) => {
+                    if label == "mini" {
+                        let st = win.app_handle().state::<AppState>();
+                        let pinned = st.mini_pinned.load(Ordering::SeqCst);
+                        let shown_age = st.mini_shown_at.lock().unwrap().elapsed();
+                        let geom_age = st.mini_geom_at.lock().unwrap().elapsed();
+                        let auto_hide = st.config.lock().unwrap().mini_auto_hide;
+                        if auto_hide
+                            && !pinned
+                            && shown_age > Duration::from_millis(320)
+                            && geom_age > Duration::from_millis(450)
+                        {
+                            if let Some(wv) = win.app_handle().get_webview_window("mini") {
+                                hide_mini(&wv, &st);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        })
+        .setup(move |app| {
+            let handle = app.handle().clone();
+
+            for lbl in ["pop", "hover"] {
+                if let Some(w) = app.get_webview_window(lbl) {
+                    configure_popup_window(&w);
+                }
+            }
+
+            // Streamlined System Tray
+            let m_mini = MenuItem::with_id(app, "show_mini", "显示翻译窗口", true, None::<&str>)?;
+            let m_sel = MenuItem::with_id(app, "translate_selection", "翻译选中 / 剪贴板", true, None::<&str>)?;
+            let m_ocr = MenuItem::with_id(app, "ocr_translate", "OCR 截图翻译", true, None::<&str>)?;
+            let m_set = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
+            let m_quit = MenuItem::with_id(app, "quit", "退出 HoverDict", true, None::<&str>)?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let menu = Menu::with_items(app, &[&m_mini, &sep1, &m_sel, &m_ocr, &sep2, &m_set, &m_quit])?;
+
+            let _tray = TrayIconBuilder::new()
+                .icon(app.default_window_icon().unwrap().clone())
+                .menu(&menu)
+                .tooltip("HoverDict")
+                .on_menu_event(|app, event| {
+                    handle_action(app, event.id.as_ref(), None);
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        toggle_mini(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+
+            let h_ipc = handle.clone();
+            ipc::start_server(move |action, payload| {
+                handle_action(&h_ipc, &action, payload);
+            });
+
+            let h_ev = handle.clone();
+            start_input_listener(listener_cfg, move |ev| {
+                let app_c = h_ev.clone();
+                match ev {
+                    InputAction::Hotkey(act) => handle_action(&app_c, &act, None),
+                    InputAction::SelectionGesture { is_multi_click } => {
+                        tauri::async_runtime::spawn(async move {
+                            for own in ["mini", "settings"] {
+                                if let Some(w) = app_c.get_webview_window(own) {
+                                    if w.is_focused().unwrap_or(false) {
+                                        return;
+                                    }
+                                }
+                            }
+                            // Wait briefly so the target app finishes updating PRIMARY selection
+                            let delay = if is_multi_click { 24 } else { 38 };
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+
+                            // Probe cursor & read PRIMARY selection in parallel for instant popup!
+                            let (text_res, pos_res) = tokio::join!(
+                                tokio::task::spawn_blocking(read_primary_selection),
+                                tokio::task::spawn_blocking(probe_exact_cursor),
+                            );
+                            let text = text_res.unwrap_or_default();
+                            if text.is_empty() || text.len() > 4000 {
+                                return;
+                            }
+                            let st = app_c.state::<AppState>();
+                            {
+                                // Ignore unchanged stale PRIMARY (prevents popping on empty double-clicks!)
+                                let mut prev = st.last_primary_text.lock().unwrap();
+                                if *prev == text {
+                                    return;
+                                }
+                                *prev = text.clone();
+                            }
+                            *st.pending_pop_text.lock().unwrap() = text;
+
+                            if let Ok(Some((x, y, sw, sh))) = pos_res {
+                                // Snug right next to the selected text!
+                                let (px, py) = clamp_pos(x + 4, y + 6, 36, 36, sw, sh);
+                                show_popup_at(&app_c, "pop", px, py);
+                                let _ = app_c.emit_to("pop", "pop-show", ());
+                            }
+                        });
+                    }
+                    InputAction::HoverTrigger => {
+                        tauri::async_runtime::spawn(async move {
+                            let st = app_c.state::<AppState>();
+                            let gen = st.hover_seq.fetch_add(1, Ordering::SeqCst) + 1;
+
+                            if let Some(hw) = app_c.get_webview_window("hover") {
+                                let _ = hw.hide();
+                            }
+                            let Some((x, y, sw, sh)) = tokio::task::spawn_blocking(probe_exact_cursor)
+                                .await
+                                .ok()
+                                .flatten()
+                            else {
+                                return;
+                            };
+
+                            let (hx, hy) = clamp_pos(x + 12, y + 18, 320, 180, sw, sh);
+                            show_popup_at(&app_c, "hover", hx, hy);
+
+                            if st.capturer.needs_wayland_auth() {
+                                let _ = app_c.emit_to(
+                                    "hover",
+                                    "hover-state",
+                                    serde_json::json!({"state": "need_auth"}),
+                                );
+                                return;
+                            }
+
+                            let _ = app_c.emit_to(
+                                "hover",
+                                "hover-state",
+                                serde_json::json!({"state": "focusing"}),
+                            );
+
+                            let crop_opt = st
+                                .capturer
+                                .capture_region(x - 210, y - 60, 420, 120, sw, sh)
+                                .await;
+                            if st.hover_seq.load(Ordering::SeqCst) != gen {
+                                return;
+                            }
+
+                            if crop_opt.is_none() && st.capturer.needs_wayland_auth() {
+                                if let Ok(mut c) = st.config.lock() {
+                                    c.screencast_restore_token.clear();
+                                    let _ = c.save();
+                                }
+                                let _ = app_c.emit_to(
+                                    "hover",
+                                    "hover-state",
+                                    serde_json::json!({"state": "need_auth"}),
+                                );
+                                return;
+                            }
+
+                            let word_opt = match crop_opt {
+                                Some((crop, ax, ay, sx, sy)) => {
+                                    let rx = ((x - ax) as f32 * sx).round() as i32;
+                                    let ry = ((y - ay) as f32 * sy).round() as i32;
+                                    tokio::task::spawn_blocking(move || ocr_word_at_crop(&crop, rx, ry))
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                }
+                                None => None,
+                            };
+                            if st.hover_seq.load(Ordering::SeqCst) != gen {
+                                return;
+                            }
+
+                            let Some(word) = word_opt.filter(|w| !w.trim().is_empty()) else {
+                                let _ = app_c.emit_to(
+                                    "hover",
+                                    "hover-state",
+                                    serde_json::json!({"state": "miss", "message": "未识别到单词"}),
+                                );
+                                return;
+                            };
+
+                            let _ = app_c.emit_to(
+                                "hover",
+                                "hover-state",
+                                serde_json::json!({"state": "loading", "word": word}),
+                            );
+
+                            let cfg = st.config.lock().unwrap().clone();
+                            let detected = detect_language(&word);
+                            let target = resolve_target_language(detected, "auto");
+                            let svc_id = if cfg.hover_service != "auto"
+                                && cfg.services.contains_key(&cfg.hover_service)
+                            {
+                                cfg.hover_service.clone()
+                            } else {
+                                // Strictly follow the user's configured service_order (first enabled service)
+                                cfg.service_order
+                                    .iter()
+                                    .find(|id| {
+                                        cfg.services
+                                            .get(*id)
+                                            .map(|s| s.enabled)
+                                            .unwrap_or(false)
+                                    })
+                                    .cloned()
+                                    .unwrap_or_else(|| "youdao".into())
+                            };
+
+                            let res = st
+                                .engine
+                                .translate_one(gen, &svc_id, &cfg, &word, "auto", &target, false, |_| {})
+                                .await;
+                            if st.hover_seq.load(Ordering::SeqCst) != gen {
+                                return;
+                            }
+                            if cfg.hover_auto_speak {
+                                let audio_url = res
+                                    .phonetics
+                                    .iter()
+                                    .find(|p| !p.audio_url.is_empty())
+                                    .map(|p| p.audio_url.clone());
+                                speak_start(
+                                    st.engine.http.clone(),
+                                    word.clone(),
+                                    detected.to_string(),
+                                    audio_url,
+                                );
+                            }
+                            let _ = app_c.emit_to(
+                                "hover",
+                                "hover-state",
+                                serde_json::json!({"state": "result", "word": word, "result": res}),
+                            );
+                        });
+                    }
+                    InputAction::HoverRelease => {
+                        let _ = app_c.emit_to("hover", "hover-release", ());
+                    }
+                    InputAction::OutsideClick => {
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(85)).await;
+                            let st = app_c.state::<AppState>();
+                            let now = Instant::now();
+                            let clicks = st.internal_clicks.lock().unwrap().clone();
+
+                            for label in ["pop", "hover"] {
+                                let recent = clicks
+                                    .get(label)
+                                    .map(|t| now.duration_since(*t) < Duration::from_millis(220))
+                                    .unwrap_or(false);
+                                if !recent {
+                                    if let Some(w) = app_c.get_webview_window(label) {
+                                        if w.is_visible().unwrap_or(false) {
+                                            if label == "hover" {
+                                                maybe_stop_tts(&st);
+                                            }
+                                            let _ = w.hide();
+                                        }
+                                    }
+                                }
+                            }
+
+                            let mini_recent = clicks
+                                .get("mini")
+                                .map(|t| now.duration_since(*t) < Duration::from_millis(260))
+                                .unwrap_or(false);
+                            let mini_geom_recent = st.mini_geom_at.lock().unwrap().elapsed() < Duration::from_millis(450);
+                            let mini_pinned = st.mini_pinned.load(Ordering::SeqCst);
+                            let mini_age = st.mini_shown_at.lock().unwrap().elapsed();
+                            let auto_hide = st.config.lock().unwrap().mini_auto_hide;
+                            if auto_hide && !mini_pinned && !mini_recent && !mini_geom_recent && mini_age > Duration::from_millis(350) {
+                                if let Some(w) = app_c.get_webview_window("mini") {
+                                    // If mini is still focused (e.g. clicking inside, titlebar, or resize edge),
+                                    // NEVER close it! Clicking truly outside will unfocus mini.
+                                    if w.is_visible().unwrap_or(false) && !w.is_focused().unwrap_or(false) {
+                                        let inside_frame = match (w.outer_position(), w.outer_size(), query_pointer_fast()) {
+                                            (Ok(pos), Ok(sz), Some((cx, cy))) => {
+                                                cx >= pos.x - 16
+                                                    && cx <= pos.x + sz.width as i32 + 16
+                                                    && cy >= pos.y - 44
+                                                    && cy <= pos.y + sz.height as i32 + 16
+                                            }
+                                            _ => false,
+                                        };
+                                        if !inside_frame {
+                                            hide_mini(&w, &st);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    InputAction::Dismiss => {
+                        for label in ["pop", "hover"] {
+                            if let Some(w) = app_c.get_webview_window(label) {
+                                if w.is_visible().unwrap_or(false) {
+                                    let _ = w.hide();
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            // Pre-warm initial PRIMARY snapshot + PipeWire ScreenCast silently in background
+            let h_pw = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(init_sel) = tokio::task::spawn_blocking(read_primary_selection).await {
+                    if !init_sel.is_empty() {
+                        if let Ok(mut prev) = h_pw.state::<AppState>().last_primary_text.lock() {
+                            if prev.is_empty() {
+                                *prev = init_sel;
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let st = h_pw.state::<AppState>();
+                let has_tok = !st.capturer.restore_token().is_empty();
+                let enabled = st.config.lock().unwrap().enable_hover_lookup;
+                if enabled && has_tok && crate::platform::is_wayland() {
+                    if let Ok(new_tok) = st.capturer.start_portal_session().await {
+                        if !new_tok.is_empty() {
+                            if let Ok(mut c) = st.config.lock() {
+                                if c.screencast_restore_token != new_tok {
+                                    c.screencast_restore_token = new_tok;
+                                    let _ = c.save();
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            if !start_hidden {
+                show_managed_window(&handle, "mini");
+            }
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error running HoverDict");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lang_detect_and_target() {
+        assert_eq!(detect_language("Hello world"), "en");
+        assert_eq!(detect_language("你好世界"), "zh-CN");
+        assert_eq!(detect_language("こんにちは"), "ja");
+        assert_eq!(resolve_target_language("en", "auto"), "zh-CN");
+        assert_eq!(resolve_target_language("zh-CN", "auto"), "en");
+    }
+
+    #[test]
+    fn test_hotkey_accel_and_conflict() {
+        assert_eq!(
+            crate::platform::hotkeys::to_gnome_accel("Ctrl+Alt+Shift+S"),
+            "<Control><Alt><Shift>s"
+        );
+        let mut hk = HashMap::new();
+        hk.insert("toggle_mini".into(), "Ctrl+Alt+T".into());
+        hk.insert("ocr_translate".into(), "Ctrl+Alt+T".into());
+        let conflicts = check_hotkey_conflicts(&hk);
+        assert!(conflicts.iter().any(|c| c.contains("重复")));
+    }
+
+    #[test]
+    fn test_ocr_clean() {
+        assert_eq!(crate::platform::ocr::clean_ocr_text("你 好 世 界"), "你好世界");
+    }
+}

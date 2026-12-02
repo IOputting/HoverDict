@@ -1,0 +1,749 @@
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+
+const ROUTE = (location.hash || "#mini").slice(1);
+
+// Crisp Lucide-style inline SVG icons
+const SVG = {
+  ocr: `<svg viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><line x1="7" y1="12" x2="17" y2="12"/></svg>`,
+  settings: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
+  volume: `<svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`,
+  copy: `<svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+  check: `<svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>`,
+  retry: `<svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>`,
+  swap: `<svg viewBox="0 0 24 24"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>`,
+  clear: `<svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
+  pin: `<svg viewBox="0 0 24 24"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>`,
+  expand: `<svg viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>`,
+  reticle: `<svg class="reticle" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3H4a1 1 0 0 0-1 1v3"/><path d="M17 3h3a1 1 0 0 1 1 1v3"/><path d="M21 17v3a1 1 0 0 1-1 1h-3"/><path d="M7 21H4a1 1 0 0 1-1-1v-3"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/></svg>`,
+  fail: `<svg class="shake" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>`,
+};
+
+const LANGUAGES = [
+  ["auto", "自动"],
+  ["zh-CN", "中文"],
+  ["en", "英文"],
+  ["ja", "日语"],
+  ["ko", "韩语"],
+  ["fr", "法语"],
+  ["de", "德语"],
+  ["es", "西语"],
+  ["ru", "俄语"],
+  ["zh-TW", "繁体"],
+];
+
+function esc(s) {
+  return String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function applyTheme(info) {
+  document.documentElement.dataset.theme = info.dark ? "dark" : "light";
+  if (info.font_size) {
+    document.documentElement.style.setProperty("--font-size", `${info.font_size}px`);
+  }
+}
+
+if (["mini", "pop", "hover"].includes(ROUTE)) {
+  window.addEventListener("pointerdown", () => {
+    invoke("mark_internal_click", { label: ROUTE }).catch(() => {});
+  }, true);
+}
+
+async function boot() {
+  try {
+    const info = await invoke("get_theme");
+    applyTheme(info);
+  } catch {}
+  listen("theme-changed", (e) => applyTheme(e.payload));
+
+  if (ROUTE === "pop") return mountPop();
+  if (ROUTE === "hover") return mountHover();
+  if (ROUTE === "settings") return mountSettings();
+  return mountMini();
+}
+
+// ---------------- 1. Unified Mini Translator Window ----------------
+function mountMini() {
+  const root = document.getElementById("app");
+  const langOpts = LANGUAGES.map(([k, v]) => `<option value="${k}">${v}</option>`).join("");
+
+  root.innerHTML = `
+    <div class="topbar">
+      <div class="brand">
+        <img src="app-icon.png" alt="" />
+        <span>HoverDict</span>
+        <span id="detected-badge" class="badge" style="display:none;"></span>
+      </div>
+      <div class="toolbar">
+        <button class="icon-btn" id="btn-pin" title="置顶锁定（开启后失焦不自动关闭）">${SVG.pin}</button>
+        <button class="icon-btn" id="btn-settings" title="设置">${SVG.settings}</button>
+      </div>
+    </div>
+    <div class="query-wrap" id="query-wrap">
+      <div class="input-pane" id="input-pane">
+        <div class="card input-card">
+          <textarea id="src" class="source-input" rows="1" placeholder="输入或粘贴要翻译的文本… (Enter 翻译)"></textarea>
+          <div class="input-footer">
+            <div class="input-actions">
+              <button class="icon-btn" id="btn-speak-src" title="朗读 / 停止">${SVG.volume}</button>
+              <button class="icon-btn" id="btn-copy-src" title="复制原文">${SVG.copy}</button>
+              <button class="icon-btn" id="btn-ocr" title="OCR 截图翻译">${SVG.ocr}</button>
+              <button class="icon-btn" id="btn-clear" title="清空">${SVG.clear}</button>
+            </div>
+            <div class="inline-lang">
+              <select id="from-lang" class="select-compact">${langOpts}</select>
+              <button class="icon-btn" id="btn-swap" title="互换语种" style="width:24px;height:24px;">${SVG.swap}</button>
+              <select id="to-lang" class="select-compact">${langOpts}</select>
+              <button class="btn btn-primary" id="btn-go" style="padding:4px 12px;margin-left:2px;">翻译</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="splitter" id="splitter" title="拖动调整原文区域高度"></div>
+      <div id="results" class="results-list"></div>
+    </div>
+  `;
+
+  const queryWrap = document.getElementById("query-wrap");
+  const inputPane = document.getElementById("input-pane");
+  const splitter = document.getElementById("splitter");
+  const srcEl = document.getElementById("src");
+  const fromEl = document.getElementById("from-lang");
+  const toEl = document.getElementById("to-lang");
+  const badgeEl = document.getElementById("detected-badge");
+  const resultsEl = document.getElementById("results");
+
+  let manualHeight = false;
+  let userResizedWin = false;
+  let lastAutoWinAt = 0;
+  let fitWinTimer = null;
+
+  function scheduleFitWindow() {
+    if (userResizedWin || window.innerWidth >= 720) return;
+    clearTimeout(fitWinTimer);
+    fitWinTimer = setTimeout(() => {
+      if (userResizedWin || window.innerWidth >= 720) return;
+      const topH = document.querySelector(".topbar")?.offsetHeight || 40;
+      const inpH = inputPane.offsetHeight || 86;
+      const resH = resultsEl.children.length ? resultsEl.scrollHeight : 0;
+      const desired = Math.round(topH + inpH + 14 + resH + 22);
+      lastAutoWinAt = Date.now();
+      invoke("resize_mini_height", { height: desired }).catch(() => {});
+    }, 55);
+  }
+
+  // Content-adaptive height: 1 crisp line for single words (no giant white void!),
+  // smoothly expands up to 180px for long English paragraphs.
+  function autoFitInput() {
+    if (manualHeight || window.innerWidth >= 720) return;
+    inputPane.style.height = "auto";
+    srcEl.style.height = "auto";
+    const desired = Math.max(28, Math.min(srcEl.scrollHeight, 180));
+    srcEl.style.height = `${desired}px`;
+  }
+
+  srcEl.addEventListener("input", () => {
+    manualHeight = false;
+    autoFitInput();
+    scheduleFitWindow();
+  });
+  window.addEventListener("resize", () => {
+    if (Date.now() - lastAutoWinAt > 250) {
+      userResizedWin = true;
+    }
+    autoFitInput();
+  });
+
+  // Draggable vertical splitter
+  let dragging = false;
+  splitter.addEventListener("pointerdown", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    dragging = true;
+    manualHeight = true;
+    splitter.classList.add("dragging");
+    splitter.setPointerCapture(ev.pointerId);
+    invoke("mark_internal_click", { label: "mini" }).catch(() => {});
+  });
+  splitter.addEventListener("pointermove", (ev) => {
+    if (!dragging) return;
+    const rect = queryWrap.getBoundingClientRect();
+    const h = Math.max(86, Math.min(rect.height - 130, ev.clientY - rect.top));
+    inputPane.style.height = `${Math.round(h)}px`;
+    srcEl.style.height = "100%";
+  });
+  const endDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    splitter.classList.remove("dragging");
+    invoke("mark_internal_click", { label: "mini" }).catch(() => {});
+  };
+  splitter.addEventListener("pointerup", endDrag);
+  splitter.addEventListener("pointercancel", endDrag);
+
+  let currentQid = 0;
+  let detectedLang = "auto";
+  const cardMap = new Map();
+  const pendingResults = new Map();
+
+  function applyResultToCard(r) {
+    if (r.query_id !== currentQid) return;
+    const card = cardMap.get(r.service_id);
+    if (!card) return;
+    card._data = r;
+    const metaEl = card.querySelector("[data-meta]");
+    const phEl = card.querySelector("[data-ph]");
+    const bodyEl = card.querySelector("[data-body]");
+    const partsEl = card.querySelector("[data-parts]");
+
+    if (r.error) {
+      metaEl.textContent = `${r.timing_ms} ms`;
+      bodyEl.innerHTML = `<span class="result-error">${esc(r.error)}</span>`;
+      return;
+    }
+    metaEl.textContent = r.is_streaming ? "流式输出…" : (r.timing_ms === 0 ? "缓存" : `${r.timing_ms} ms`);
+    bodyEl.textContent = r.translated_text || "";
+
+    if (r.phonetics && r.phonetics.length) {
+      phEl.style.display = "flex";
+      phEl.innerHTML = r.phonetics.map((p) =>
+        `<button class="phonetic-pill" data-audio="${esc(p.audio_url)}">${esc(p.accent ? p.accent + " " : "")}${esc(p.text)}</button>`
+      ).join("");
+      phEl.querySelectorAll("button").forEach((b) => {
+        b.onclick = () => invoke("speak_text", { text: r.original_text, lang: "en", audioUrl: b.dataset.audio || null });
+      });
+    }
+    if (r.parts && r.parts.length) {
+      partsEl.style.display = "flex";
+      partsEl.innerHTML = r.parts.map((pt) =>
+        `<div>${pt.pos ? `<span class="part-pos">${esc(pt.pos)}</span>` : ""}${esc(pt.means.join("；"))}</div>`
+      ).join("");
+    }
+    scheduleFitWindow();
+  }
+
+  async function doTranslate(bypassCache = false) {
+    const text = srcEl.value.trim();
+    if (!text) return;
+    try {
+      const meta = await invoke("start_translate", {
+        text,
+        fromLang: fromEl.value,
+        toLang: toEl.value,
+        bypassCache,
+      });
+      currentQid = meta.query_id;
+      detectedLang = meta.detected_lang;
+      badgeEl.textContent = `${meta.detected_label} → ${meta.target_label}`;
+      badgeEl.style.display = "inline-block";
+
+      resultsEl.innerHTML = "";
+      cardMap.clear();
+      if (!meta.services.length) {
+        resultsEl.innerHTML = `<div class="muted" style="padding:12px;">没有启用的翻译服务，请在设置中启用。</div>`;
+        return;
+      }
+      for (const svc of meta.services) {
+        const card = document.createElement("div");
+        card.className = "card result-card";
+        card.innerHTML = `
+          <div class="result-head">
+            <img src="${esc(svc.icon)}" onerror="this.src='icons/CustomOpenAI.png'" />
+            <span class="result-title">${esc(svc.service_name)}</span>
+            <span class="result-meta" data-meta>翻译中…</span>
+            <div class="result-tools">
+              <button class="icon-btn" data-act="speak" title="朗读 / 停止">${SVG.volume}</button>
+              <button class="icon-btn" data-act="copy" title="复制">${SVG.copy}</button>
+              <button class="icon-btn" data-act="retry" title="重试">${SVG.retry}</button>
+            </div>
+          </div>
+          <div class="phonetics-row" data-ph style="display:none;"></div>
+          <div class="result-body" data-body><span class="muted">…</span></div>
+          <div class="parts-list" data-parts style="display:none;"></div>
+        `;
+        card._data = null;
+        card.addEventListener("click", (ev) => {
+          const btn = ev.target.closest("button[data-act]");
+          if (!btn) return;
+          const act = btn.dataset.act;
+          const d = card._data;
+          if (act === "copy" && d?.translated_text) {
+            invoke("copy_text", { text: d.translated_text });
+            btn.innerHTML = SVG.check;
+            btn.style.color = "#22c55e";
+            setTimeout(() => { btn.innerHTML = SVG.copy; btn.style.color = ""; }, 1100);
+          } else if (act === "speak" && d?.translated_text) {
+            invoke("speak_text", { text: d.translated_text, lang: d.target_lang || "zh-CN", audioUrl: null });
+          } else if (act === "retry") {
+            doTranslate(true);
+          }
+        });
+        resultsEl.appendChild(card);
+        cardMap.set(svc.service_id, card);
+      }
+
+      const buffered = pendingResults.get(currentQid);
+      if (buffered) {
+        pendingResults.delete(currentQid);
+        for (const r of buffered) applyResultToCard(r);
+      }
+      scheduleFitWindow();
+    } catch {}
+  }
+
+  listen("translate-result", (e) => {
+    const r = e.payload;
+    if (r.query_id === currentQid && cardMap.has(r.service_id)) {
+      applyResultToCard(r);
+    } else if (r.query_id > currentQid || (r.query_id === currentQid && !cardMap.has(r.service_id))) {
+      const list = pendingResults.get(r.query_id) || [];
+      list.push(r);
+      pendingResults.set(r.query_id, list);
+    }
+  });
+
+  listen("set-query", (e) => {
+    manualHeight = false;
+    userResizedWin = false;
+    srcEl.value = e.payload || "";
+    requestAnimationFrame(() => {
+      autoFitInput();
+      scheduleFitWindow();
+    });
+    doTranslate();
+  });
+
+  srcEl.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey) {
+      ev.preventDefault();
+      doTranslate();
+    } else if (ev.key === "Escape") {
+      invoke("hide_window", { label: "mini" });
+    }
+  });
+
+  document.getElementById("btn-go").onclick = () => doTranslate();
+  document.getElementById("btn-clear").onclick = () => {
+    manualHeight = false;
+    userResizedWin = false;
+    srcEl.value = "";
+    resultsEl.innerHTML = "";
+    badgeEl.style.display = "none";
+    autoFitInput();
+    scheduleFitWindow();
+  };
+  document.getElementById("btn-copy-src").onclick = () => invoke("copy_text", { text: srcEl.value });
+  document.getElementById("btn-speak-src").onclick = () => invoke("speak_text", { text: srcEl.value, lang: detectedLang, audioUrl: null });
+  document.getElementById("btn-ocr").onclick = () => invoke("trigger_ocr");
+  document.getElementById("btn-settings").onclick = () => invoke("open_window", { label: "settings", query: null });
+  document.getElementById("btn-swap").onclick = () => {
+    const f = fromEl.value === "auto" ? detectedLang : fromEl.value;
+    const t = toEl.value;
+    if (t !== "auto") fromEl.value = t;
+    if (f !== "auto") toEl.value = f;
+    if (srcEl.value.trim()) doTranslate();
+  };
+
+  let pinned = false;
+  const pinBtn = document.getElementById("btn-pin");
+  pinBtn.onclick = () => {
+    pinned = !pinned;
+    pinBtn.classList.toggle("active", pinned);
+    invoke("set_mini_pinned", { pinned });
+  };
+
+  requestAnimationFrame(autoFitInput);
+}
+
+// ---------------- 2. Floating '译' Pop Button ----------------
+function mountPop() {
+  document.documentElement.classList.add("transparent-mode");
+  document.body.classList.add("transparent-mode");
+  document.getElementById("app").innerHTML = `
+    <div class="pop-wrap">
+      <button class="pop-btn" id="pop-go" title="点击翻译选中文字">译</button>
+    </div>
+  `;
+  let timer = null;
+  const resetTimer = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => invoke("hide_window", { label: "pop" }), 5000);
+  };
+  const btn = document.getElementById("pop-go");
+  btn.onclick = () => {
+    clearTimeout(timer);
+    invoke("pop_button_clicked");
+  };
+  btn.onmouseenter = () => clearTimeout(timer);
+  btn.onmouseleave = () => {
+    timer = setTimeout(() => invoke("hide_window", { label: "pop" }), 2200);
+  };
+  listen("pop-show", resetTimer);
+}
+
+// ---------------- 3. Hover Word Lookup Card ----------------
+function mountHover() {
+  document.documentElement.classList.add("transparent-mode");
+  document.body.classList.add("transparent-mode");
+  const root = document.getElementById("app");
+  let hovered = false;
+  let hideTimer = null;
+
+  root.onmouseenter = () => { hovered = true; clearTimeout(hideTimer); };
+  root.onmouseleave = () => {
+    hovered = false;
+    hideTimer = setTimeout(() => invoke("hide_window", { label: "hover" }), 900);
+  };
+
+  listen("hover-release", () => {
+    if (!hovered) {
+      clearTimeout(hideTimer);
+      hideTimer = setTimeout(() => {
+        if (!hovered) invoke("hide_window", { label: "hover" });
+      }, 900);
+    }
+  });
+
+  listen("hover-state", (e) => {
+    const p = e.payload;
+    clearTimeout(hideTimer);
+
+    if (p.state === "focusing") {
+      root.innerHTML = `
+        <div class="hover-wrap">
+          <div class="hover-card">
+            <div class="focus-row">${SVG.reticle}<span class="muted">正在取词…</span></div>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (p.state === "need_auth") {
+      root.innerHTML = `
+        <div class="hover-wrap">
+          <div class="hover-card">
+            <div style="font-weight:600;font-size:13px;">需要一次静默截屏授权</div>
+            <div class="muted">悬浮取词通过本地 OCR 识别单词，授权一次后永久记住。</div>
+            <div style="display:flex;justify-content:flex-end;gap:6px;margin-top:4px;">
+              <button class="btn" id="auth-cancel">取消</button>
+              <button class="btn btn-primary" id="auth-ok">立即授权</button>
+            </div>
+          </div>
+        </div>
+      `;
+      document.getElementById("auth-cancel").onclick = () => invoke("hide_window", { label: "hover" });
+      document.getElementById("auth-ok").onclick = () => invoke("authorize_screencast");
+      return;
+    }
+
+    if (p.state === "miss") {
+      root.innerHTML = `
+        <div class="hover-wrap">
+          <div class="hover-card">
+            <div class="focus-row">${SVG.fail}<span class="muted">${esc(p.message || "未识别到单词")}</span></div>
+          </div>
+        </div>
+      `;
+      hideTimer = setTimeout(() => invoke("hide_window", { label: "hover" }), 1100);
+      return;
+    }
+
+    if (p.state === "loading") {
+      root.innerHTML = `
+        <div class="hover-wrap">
+          <div class="hover-card">
+            <div class="hover-head"><span class="hover-word">${esc(p.word)}</span></div>
+            <div class="muted">正在查询释义…</div>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (p.state === "result") {
+      const r = p.result || {};
+      const phHtml = (r.phonetics || []).slice(0, 2).map((x) => `${x.accent ? x.accent + " " : ""}${x.text}`).join("  ");
+      let bodyHtml = "";
+      if (r.error) {
+        bodyHtml = `<span class="result-error">${esc(r.error)}</span>`;
+      } else if (r.parts && r.parts.length) {
+        bodyHtml = r.parts.slice(0, 3).map((pt) =>
+          `<div>${pt.pos ? `<span class="part-pos">${esc(pt.pos)}</span>` : ""}${esc(pt.means.slice(0, 3).join("；"))}</div>`
+        ).join("");
+      } else {
+        bodyHtml = esc(r.translated_text || "(无结果)").replace(/\n/g, "<br>");
+      }
+
+      const audioUrl = (r.phonetics && r.phonetics.find((x) => x.audio_url)?.audio_url) || null;
+      root.innerHTML = `
+        <div class="hover-wrap">
+          <div class="hover-card">
+            <div class="hover-head">
+              <span class="hover-word">${esc(p.word)}</span>
+              ${r.service_name ? `<span class="muted" style="font-size:11px;">${esc(r.service_name)}</span>` : ""}
+              <div class="result-tools">
+                <button class="icon-btn" id="hv-spk" title="朗读 / 停止">${SVG.volume}</button>
+                <button class="icon-btn" id="hv-cp" title="复制">${SVG.copy}</button>
+                <button class="icon-btn" id="hv-open" title="在翻译窗口打开">${SVG.expand}</button>
+                <button class="icon-btn" id="hv-x" title="关闭">${SVG.clear}</button>
+              </div>
+            </div>
+            ${phHtml ? `<div class="muted">${esc(phHtml)}</div>` : ""}
+            <div class="hover-body">${bodyHtml}</div>
+          </div>
+        </div>
+      `;
+      document.getElementById("hv-spk").onclick = () => invoke("speak_text", { text: p.word, lang: r.detected_lang || "en", audioUrl });
+      document.getElementById("hv-cp").onclick = () => invoke("copy_text", { text: r.translated_text || p.word });
+      document.getElementById("hv-open").onclick = () => {
+        invoke("hide_window", { label: "hover" });
+        invoke("open_window", { label: "mini", query: p.word });
+      };
+      document.getElementById("hv-x").onclick = () => invoke("hide_window", { label: "hover" });
+    }
+  });
+}
+
+// ---------------- 4. Streamlined 3-Tab Settings ----------------
+async function mountSettings() {
+  let cfg = await invoke("get_config");
+  let tab = "appearance";
+  let selectedSvc = cfg.service_order[0] || "youdao";
+  const root = document.getElementById("app");
+
+  function render() {
+    root.innerHTML = `
+      <div class="settings-wrap">
+        <div class="settings-body">
+          <div class="settings-nav">
+            <button class="nav-item ${tab === "appearance" ? "active" : ""}" data-tab="appearance">外观</button>
+            <button class="nav-item ${tab === "services" ? "active" : ""}" data-tab="services">翻译服务</button>
+            <button class="nav-item ${tab === "hotkeys" ? "active" : ""}" data-tab="hotkeys">快捷键与取词</button>
+          </div>
+          <div class="settings-pane" id="pane"></div>
+        </div>
+        <div class="settings-footer">
+          <span class="muted" id="save-status"></span>
+          <button class="btn btn-primary" id="btn-save">保存设置</button>
+        </div>
+      </div>
+    `;
+
+    root.querySelectorAll(".nav-item").forEach((b) => {
+      b.onclick = () => { tab = b.dataset.tab; render(); };
+    });
+
+    const pane = document.getElementById("pane");
+    if (tab === "appearance") {
+      pane.innerHTML = `
+        <div class="form-row">
+          <span class="form-label">外观主题</span>
+          <select id="s-theme" class="select">
+            <option value="auto" ${cfg.theme === "auto" ? "selected" : ""}>跟随系统</option>
+            <option value="dark" ${cfg.theme === "dark" ? "selected" : ""}>深色模式</option>
+            <option value="light" ${cfg.theme === "light" ? "selected" : ""}>浅色模式</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <span class="form-label">界面字号</span>
+          <input id="s-font" type="number" min="12" max="20" value="${cfg.font_size}" class="text-input" />
+        </div>
+        <label class="check-row"><input type="checkbox" id="s-autostart" ${cfg.auto_start ? "checked" : ""} /> 开机自动启动</label>
+        <label class="check-row"><input type="checkbox" id="s-hidden" ${cfg.start_hidden ? "checked" : ""} /> 静默启动（启动时隐藏到系统托盘）</label>
+        <label class="check-row"><input type="checkbox" id="s-stop-tts" ${cfg.stop_tts_on_hide !== false ? "checked" : ""} /> 窗口失焦或关闭时自动停止朗读</label>
+        <div class="muted">默认自动识别中英互译，支持在翻译窗口随时切换任意语种。</div>
+      `;
+      document.getElementById("s-theme").onchange = (e) => { cfg.theme = e.target.value; };
+      document.getElementById("s-font").onchange = (e) => { cfg.font_size = Number(e.target.value) || 14; };
+      document.getElementById("s-autostart").onchange = (e) => { cfg.auto_start = e.target.checked; };
+      document.getElementById("s-hidden").onchange = (e) => { cfg.start_hidden = e.target.checked; };
+      document.getElementById("s-stop-tts").onchange = (e) => { cfg.stop_tts_on_hide = e.target.checked; };
+    } else if (tab === "services") {
+      const scfg = cfg.services[selectedSvc] || {};
+      const isBuiltin = !!scfg.builtin;
+      const listHtml = cfg.service_order.map((sid) => {
+        const s = cfg.services[sid] || {};
+        const ic = sid === "youdao" ? "icons/Youdao.png" : sid === "google" ? "icons/google_web.png" : sid === "bing" ? "icons/Bing.png" : "icons/CustomOpenAI.png";
+        return `
+          <button class="svc-item ${sid === selectedSvc ? "active" : ""}" data-sid="${esc(sid)}" draggable="true" title="拖动可调整翻译显示与取词优先级顺序">
+            <span class="svc-grip">⋮⋮</span>
+            <img src="${ic}" />
+            <span>${esc(s.name || sid)}</span>
+            <span class="svc-dot ${s.enabled ? "on" : ""}"></span>
+          </button>
+        `;
+      }).join("");
+
+      pane.innerHTML = `
+        <div class="svc-split">
+          <div class="svc-list-col">
+            <div class="svc-list">${listHtml}</div>
+            <div style="display:flex;gap:4px;">
+              <button class="btn" id="svc-add" style="flex:1;">+ 添加 AI</button>
+              <button class="btn" id="svc-up">↑</button>
+              <button class="btn" id="svc-dn">↓</button>
+            </div>
+          </div>
+          <div class="svc-detail">
+            <div style="font-weight:700;font-size:15px;">${esc(scfg.name || selectedSvc)}</div>
+            <label class="check-row"><input type="checkbox" id="svc-en" ${scfg.enabled ? "checked" : ""} /> 启用此服务</label>
+            ${isBuiltin ? `<div class="muted">免配置服务，开箱即用。</div>` : `
+              <div class="form-row"><span class="form-label">名称</span><input class="text-input" id="svc-name" value="${esc(scfg.name)}" placeholder="DeepSeek / OpenAI / Ollama" /></div>
+              <div class="form-row"><span class="form-label">接口地址</span><input class="text-input" id="svc-ep" value="${esc(scfg.endpoint)}" placeholder="https://api.openai.com/v1/chat/completions" /></div>
+              <div class="form-row"><span class="form-label">API Key</span><input class="text-input" type="password" id="svc-key" value="${esc(scfg.api_key)}" placeholder="本地模型可留空" /></div>
+              <div class="form-row"><span class="form-label">模型</span><input class="text-input" id="svc-model" value="${esc(scfg.model)}" placeholder="gpt-4o-mini / deepseek-chat" /></div>
+            `}
+            <div style="display:flex;gap:8px;margin-top:4px;">
+              <button class="btn" id="svc-test">测试连接</button>
+              ${!isBuiltin ? `<button class="btn btn-danger" id="svc-del">删除</button>` : ""}
+            </div>
+            <div class="muted" id="svc-test-out"></div>
+          </div>
+        </div>
+      `;
+
+      let dragSid = null;
+      pane.querySelectorAll(".svc-item").forEach((b) => {
+        b.onclick = () => { selectedSvc = b.dataset.sid; render(); };
+        b.ondragstart = (ev) => {
+          dragSid = b.dataset.sid;
+          b.classList.add("dragging");
+          ev.dataTransfer.effectAllowed = "move";
+          ev.dataTransfer.setData("text/plain", dragSid);
+        };
+        b.ondragend = () => {
+          b.classList.remove("dragging");
+          pane.querySelectorAll(".svc-item.drag-over").forEach((x) => x.classList.remove("drag-over"));
+          dragSid = null;
+        };
+        b.ondragover = (ev) => {
+          ev.preventDefault();
+          ev.dataTransfer.dropEffect = "move";
+          if (dragSid && b.dataset.sid !== dragSid) {
+            b.classList.add("drag-over");
+          }
+        };
+        b.ondragleave = () => b.classList.remove("drag-over");
+        b.ondrop = (ev) => {
+          ev.preventDefault();
+          b.classList.remove("drag-over");
+          const targetSid = b.dataset.sid;
+          if (!dragSid || dragSid === targetSid) return;
+          const from = cfg.service_order.indexOf(dragSid);
+          const to = cfg.service_order.indexOf(targetSid);
+          if (from >= 0 && to >= 0) {
+            cfg.service_order.splice(from, 1);
+            cfg.service_order.splice(to, 0, dragSid);
+            selectedSvc = dragSid;
+            render();
+          }
+        };
+      });
+      document.getElementById("svc-en").onchange = (e) => { scfg.enabled = e.target.checked; render(); };
+      if (!isBuiltin) {
+        document.getElementById("svc-name").oninput = (e) => { scfg.name = e.target.value; };
+        document.getElementById("svc-ep").oninput = (e) => { scfg.endpoint = e.target.value; };
+        document.getElementById("svc-key").oninput = (e) => { scfg.api_key = e.target.value; };
+        document.getElementById("svc-model").oninput = (e) => { scfg.model = e.target.value; };
+        document.getElementById("svc-del").onclick = () => {
+          delete cfg.services[selectedSvc];
+          cfg.service_order = cfg.service_order.filter((x) => x !== selectedSvc);
+          selectedSvc = cfg.service_order[0] || "youdao";
+          render();
+        };
+      }
+      document.getElementById("svc-add").onclick = () => {
+        const sid = "custom_" + Math.random().toString(36).slice(2, 8);
+        cfg.services[sid] = { enabled: true, builtin: false, name: "自定义 AI", endpoint: "https://api.openai.com/v1/chat/completions", api_key: "", model: "gpt-4o-mini", icon_url: "" };
+        cfg.service_order.push(sid);
+        selectedSvc = sid;
+        render();
+      };
+      const move = (d) => {
+        const i = cfg.service_order.indexOf(selectedSvc);
+        const j = i + d;
+        if (i >= 0 && j >= 0 && j < cfg.service_order.length) {
+          [cfg.service_order[i], cfg.service_order[j]] = [cfg.service_order[j], cfg.service_order[i]];
+          render();
+        }
+      };
+      document.getElementById("svc-up").onclick = () => move(-1);
+      document.getElementById("svc-dn").onclick = () => move(1);
+      document.getElementById("svc-test").onclick = async () => {
+        const out = document.getElementById("svc-test-out");
+        out.textContent = "测试中…";
+        const r = await invoke("test_service", { serviceId: selectedSvc, scfg });
+        out.textContent = r.error ? `失败：${r.error}` : `成功 (${r.timing_ms} ms)：hello → ${r.translated_text}`;
+      };
+    } else if (tab === "hotkeys") {
+      const hkDefs = [
+        ["toggle_mini", "显示 / 隐藏翻译窗口"],
+        ["translate_selection", "翻译选中 / 剪贴板"],
+        ["ocr_translate", "OCR 截图翻译"],
+        ["ocr_silent", "静默 OCR 仅复制"],
+      ];
+      pane.innerHTML = `
+        ${hkDefs.map(([k, lbl]) => `
+          <div class="form-row">
+            <span class="form-label">${lbl}</span>
+            <input class="text-input" data-hk="${k}" value="${esc(cfg.hotkeys[k] || "")}" />
+          </div>
+        `).join("")}
+        <label class="check-row"><input type="checkbox" id="hk-pop" ${cfg.enable_mouse_selection_popup ? "checked" : ""} /> 划词弹出「译」图标，点击翻译选中文字</label>
+        <label class="check-row"><input type="checkbox" id="hk-hov" ${cfg.enable_hover_lookup ? "checked" : ""} /> 鼠标悬停 + 按住修饰键，本地静默 OCR 极速取词</label>
+        <label class="check-row"><input type="checkbox" id="hk-hov-spk" ${cfg.hover_auto_speak !== false ? "checked" : ""} /> 悬浮取词时自动朗读识别到的单词</label>
+        <div class="form-row">
+          <span class="form-label">悬浮取词触发键</span>
+          <select id="hk-mod" class="select">
+            <option value="ctrl" ${cfg.hover_lookup_modifier === "ctrl" ? "selected" : ""}>Ctrl</option>
+            <option value="alt" ${cfg.hover_lookup_modifier === "alt" ? "selected" : ""}>Alt</option>
+            <option value="shift" ${cfg.hover_lookup_modifier === "shift" ? "selected" : ""}>Shift</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <span class="form-label">悬浮取词翻译服务</span>
+          <select id="hk-svc" class="select">
+            <option value="auto" ${(!cfg.hover_service || cfg.hover_service === "auto") ? "selected" : ""}>自动（按服务列表首个启用）</option>
+            ${cfg.service_order.map((sid) => {
+              const s = cfg.services[sid] || {};
+              return `<option value="${esc(sid)}" ${cfg.hover_service === sid ? "selected" : ""}>${esc(s.name || sid)}</option>`;
+            }).join("")}
+          </select>
+        </div>
+        <div class="form-row">
+          <span class="form-label">鼠标悬停时长 (ms)</span>
+          <input id="hk-delay" type="number" min="150" max="3000" step="50" value="${cfg.hover_lookup_delay_ms || 350}" class="text-input" />
+        </div>
+        <div class="muted">仅单独按住触发键且鼠标静止满该时长才触发（不会误触 Ctrl+C 等组合键）。保存设置时自动检测冲突并同步系统快捷键，立即生效。</div>
+      `;
+      pane.querySelectorAll("input[data-hk]").forEach((el) => {
+        el.oninput = () => { cfg.hotkeys[el.dataset.hk] = el.value.trim(); };
+      });
+      document.getElementById("hk-pop").onchange = (e) => { cfg.enable_mouse_selection_popup = e.target.checked; };
+      document.getElementById("hk-hov").onchange = (e) => { cfg.enable_hover_lookup = e.target.checked; };
+      document.getElementById("hk-hov-spk").onchange = (e) => { cfg.hover_auto_speak = e.target.checked; };
+      document.getElementById("hk-mod").onchange = (e) => { cfg.hover_lookup_modifier = e.target.value; };
+      document.getElementById("hk-svc").onchange = (e) => { cfg.hover_service = e.target.value; };
+      document.getElementById("hk-delay").onchange = (e) => {
+        const v = Number(e.target.value) || 350;
+        cfg.hover_lookup_delay_ms = Math.max(150, Math.min(3000, v));
+      };
+    }
+
+    document.getElementById("btn-save").onclick = async () => {
+      const st = document.getElementById("save-status");
+      const res = await invoke("save_config", { newCfg: cfg });
+      if (!res.ok) {
+        st.style.color = "var(--danger)";
+        st.textContent = "快捷键冲突：" + res.conflicts.join("；");
+      } else {
+        st.style.color = "#22c55e";
+        st.textContent = "已保存并立即生效";
+      }
+    };
+  }
+  render();
+}
+
+boot();

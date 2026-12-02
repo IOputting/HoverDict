@@ -1,0 +1,260 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+
+pub const BUILTIN_SERVICES: [&str; 3] = ["youdao", "google", "bing"];
+
+pub fn config_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let dir = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("HoverDict");
+
+    #[cfg(target_os = "macos")]
+    let dir = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+        .join("Library")
+        .join("Application Support")
+        .join("HoverDict");
+
+    #[cfg(target_os = "linux")]
+    let dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+        })
+        .join("easydict-linux");
+
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn cache_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let dir = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("HoverDict")
+        .join("cache");
+
+    #[cfg(target_os = "macos")]
+    let dir = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+        .join("Library")
+        .join("Caches")
+        .join("HoverDict");
+
+    #[cfg(target_os = "linux")]
+    let dir = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")
+        })
+        .join("easydict-linux");
+
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn runtime_socket_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        cache_dir().join("hoverdict-ipc.port")
+    }
+    #[cfg(unix)]
+    {
+        if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let p = PathBuf::from(rt);
+            if p.is_dir() {
+                return p.join("hoverdict.sock");
+            }
+        }
+        std::env::temp_dir().join(format!("hoverdict-{}.sock", unsafe { libc::getuid() }))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServiceConfig {
+    pub enabled: bool,
+    pub builtin: bool,
+    pub name: String,
+    pub endpoint: String,
+    pub api_key: String,
+    pub model: String,
+    pub icon_url: String,
+}
+
+impl Default for ServiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            builtin: false,
+            name: String::new(),
+            endpoint: String::new(),
+            api_key: String::new(),
+            model: String::new(),
+            icon_url: String::new(),
+        }
+    }
+}
+
+pub fn default_hotkeys() -> HashMap<String, String> {
+    HashMap::from([
+        ("toggle_mini".into(), "Ctrl+Alt+T".into()),
+        ("translate_selection".into(), "Ctrl+Alt+D".into()),
+        ("ocr_translate".into(), "Ctrl+Alt+S".into()),
+        ("ocr_silent".into(), "Ctrl+Alt+Shift+S".into()),
+    ])
+}
+
+pub fn default_services() -> HashMap<String, ServiceConfig> {
+    HashMap::from([
+        (
+            "youdao".into(),
+            ServiceConfig {
+                enabled: true,
+                builtin: true,
+                name: "有道词典".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "google".into(),
+            ServiceConfig {
+                enabled: true,
+                builtin: true,
+                name: "Google 翻译".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "bing".into(),
+            ServiceConfig {
+                enabled: true,
+                builtin: true,
+                name: "Bing 翻译".into(),
+                ..Default::default()
+            },
+        ),
+    ])
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub theme: String, // "auto" | "dark" | "light"
+    pub font_size: u32,
+    pub auto_start: bool,
+    pub start_hidden: bool,
+    pub enable_mouse_selection_popup: bool,
+    pub enable_hover_lookup: bool,
+    pub hover_auto_speak: bool,
+    pub hover_service: String, // "auto" or any service_id in `services`
+    pub stop_tts_on_hide: bool,
+    pub hover_lookup_modifier: String, // "ctrl" | "alt" | "shift"
+    pub hover_lookup_delay_ms: u64,
+    pub screencast_restore_token: String,
+    pub mini_auto_hide: bool,
+    pub hotkeys: HashMap<String, String>,
+    pub service_order: Vec<String>,
+    pub services: HashMap<String, ServiceConfig>,
+    pub window_geometry: HashMap<String, [i32; 4]>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            theme: "auto".into(),
+            font_size: 14,
+            auto_start: false,
+            start_hidden: false,
+            enable_mouse_selection_popup: true,
+            enable_hover_lookup: true,
+            hover_auto_speak: true,
+            hover_service: "auto".into(),
+            stop_tts_on_hide: true,
+            hover_lookup_modifier: "ctrl".into(),
+            hover_lookup_delay_ms: 350,
+            screencast_restore_token: String::new(),
+            mini_auto_hide: true,
+            hotkeys: default_hotkeys(),
+            service_order: BUILTIN_SERVICES.iter().map(|s| s.to_string()).collect(),
+            services: default_services(),
+            window_geometry: HashMap::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn config_path() -> PathBuf {
+        config_dir().join("config.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
+                cfg.normalize();
+                return cfg;
+            }
+        }
+        let cfg = AppConfig::default();
+        let _ = cfg.save();
+        cfg
+    }
+
+    pub fn normalize(&mut self) {
+        let defaults = default_services();
+        for sid in BUILTIN_SERVICES {
+            let entry = self
+                .services
+                .entry(sid.to_string())
+                .or_insert_with(|| defaults[sid].clone());
+            entry.builtin = true;
+            if entry.name.is_empty() {
+                entry.name = defaults[sid].name.clone();
+            }
+        }
+        // Keep only built-in and valid custom_* services
+        self.services
+            .retain(|k, v| BUILTIN_SERVICES.contains(&k.as_str()) || (k.starts_with("custom_") && !v.endpoint.is_empty()));
+
+        let valid_hk = default_hotkeys();
+        self.hotkeys.retain(|k, _| valid_hk.contains_key(k));
+        for (k, v) in valid_hk {
+            self.hotkeys.entry(k).or_insert(v);
+        }
+
+        self.service_order.retain(|id| self.services.contains_key(id));
+        for sid in BUILTIN_SERVICES {
+            if !self.service_order.iter().any(|x| x == sid) {
+                self.service_order.push(sid.to_string());
+            }
+        }
+        let extra: Vec<String> = self
+            .services
+            .keys()
+            .filter(|k| !self.service_order.contains(k))
+            .cloned()
+            .collect();
+        self.service_order.extend(extra);
+        self.font_size = self.font_size.clamp(12, 20);
+        if self.hover_lookup_delay_ms == 80 {
+            self.hover_lookup_delay_ms = 350;
+        }
+        self.hover_lookup_delay_ms = self.hover_lookup_delay_ms.clamp(150, 3000);
+        if self.hover_service != "auto" && !self.services.contains_key(&self.hover_service) {
+            self.hover_service = "auto".into();
+        }
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = Self::config_path();
+        let tmp = path.with_extension("json.tmp");
+        let text = serde_json::to_string_pretty(self).unwrap_or_default();
+        fs::write(&tmp, text)?;
+        fs::rename(tmp, path)?;
+        Ok(())
+    }
+}

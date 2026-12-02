@@ -1,0 +1,209 @@
+pub mod bing;
+pub mod google;
+pub mod openai;
+pub mod youdao;
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use crate::core::config::{AppConfig, ServiceConfig};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Phonetic {
+    pub text: String,
+    pub accent: String,
+    pub audio_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WordPart {
+    pub pos: String,
+    pub means: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranslationResult {
+    pub query_id: u64,
+    pub service_id: String,
+    pub service_name: String,
+    pub icon: String,
+    pub original_text: String,
+    pub translated_text: String,
+    pub detected_lang: String,
+    pub target_lang: String,
+    pub phonetics: Vec<Phonetic>,
+    pub parts: Vec<WordPart>,
+    pub is_streaming: bool,
+    pub is_finished: bool,
+    pub error: Option<String>,
+    pub timing_ms: u64,
+}
+
+const KNOWN_ICONS: &[(&str, &str)] = &[
+    ("deepseek", "icons/DeepSeek.png"),
+    ("openai", "icons/OpenAI.png"),
+    ("gemini", "icons/Gemini.png"),
+    ("generativelanguage", "icons/Gemini.png"),
+    ("ollama", "icons/Ollama.png"),
+    ("11434", "icons/Ollama.png"),
+    ("groq", "icons/Groq.png"),
+    ("moonshot", "icons/Kimi.png"),
+    ("kimi", "icons/Kimi.png"),
+    ("bigmodel", "icons/Zhipu.png"),
+    ("zhipu", "icons/Zhipu.png"),
+    ("openrouter", "icons/OpenRouter.png"),
+    ("github", "icons/GitHub.png"),
+    ("claude", "icons/claude-code.png"),
+    ("anthropic", "icons/claude-code.png"),
+    ("deepl", "icons/DeepL.png"),
+    ("volc", "icons/Volcano.png"),
+    ("doubao", "icons/Doubao.png"),
+];
+
+pub fn resolve_service_icon(service_id: &str, cfg: &ServiceConfig) -> String {
+    match service_id {
+        "youdao" => "icons/Youdao.png".into(),
+        "google" => "icons/google_web.png".into(),
+        "bing" => "icons/Bing.png".into(),
+        _ => {
+            if !cfg.icon_url.is_empty() {
+                return cfg.icon_url.clone();
+            }
+            let hay = format!("{} {}", cfg.name, cfg.endpoint).to_lowercase();
+            for (kw, path) in KNOWN_ICONS {
+                if hay.contains(kw) {
+                    return (*path).to_string();
+                }
+            }
+            if let Ok(u) = url::Url::parse(&cfg.endpoint) {
+                if let Some(host) = u.host_str() {
+                    if !host.starts_with("localhost") && !host.starts_with("127.") {
+                        return format!("{}://{}/favicon.ico", u.scheme(), host);
+                    }
+                }
+            }
+            "icons/CustomOpenAI.png".into()
+        }
+    }
+}
+
+pub struct ServiceEngine {
+    pub http: reqwest::Client,
+    cache: Mutex<HashMap<(String, String, String, String), TranslationResult>>,
+}
+
+impl ServiceEngine {
+    pub fn new() -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(25))
+            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .build()
+            .expect("reqwest client");
+        Self {
+            http,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub async fn translate_one<F>(
+        &self,
+        query_id: u64,
+        service_id: &str,
+        cfg: &AppConfig,
+        text: &str,
+        from_lang: &str,
+        to_lang: &str,
+        bypass_cache: bool,
+        on_stream: F,
+    ) -> TranslationResult
+    where
+        F: Fn(&TranslationResult) + Send + Sync,
+    {
+        let scfg = cfg.services.get(service_id).cloned().unwrap_or_default();
+        let name = if scfg.name.is_empty() {
+            service_id.to_string()
+        } else {
+            scfg.name.clone()
+        };
+        let icon = resolve_service_icon(service_id, &scfg);
+        let cache_key = (
+            service_id.to_string(),
+            text.to_string(),
+            from_lang.to_string(),
+            to_lang.to_string(),
+        );
+
+        if !bypass_cache {
+            if let Ok(map) = self.cache.lock() {
+                if let Some(mut hit) = map.get(&cache_key).cloned() {
+                    hit.query_id = query_id;
+                    hit.timing_ms = 0;
+                    return hit;
+                }
+            }
+        }
+
+        let t0 = Instant::now();
+        let mut res = match service_id {
+            "youdao" => youdao::translate(&self.http, text, from_lang, to_lang).await,
+            "google" => google::translate(&self.http, text, from_lang, to_lang).await,
+            "bing" => bing::translate(&self.http, text, from_lang, to_lang).await,
+            _ => {
+                openai::translate_stream(
+                    &self.http,
+                    query_id,
+                    service_id,
+                    &name,
+                    &icon,
+                    &scfg,
+                    text,
+                    from_lang,
+                    to_lang,
+                    &on_stream,
+                )
+                .await
+            }
+        };
+
+        res.query_id = query_id;
+        res.service_id = service_id.to_string();
+        res.service_name = name;
+        res.icon = icon;
+        res.original_text = text.to_string();
+        res.target_lang = to_lang.to_string();
+        res.timing_ms = t0.elapsed().as_millis() as u64;
+        res.is_streaming = false;
+        res.is_finished = true;
+
+        if res.error.is_none() && (!res.translated_text.is_empty() || !res.parts.is_empty()) {
+            if let Ok(mut map) = self.cache.lock() {
+                if map.len() > 256 {
+                    map.clear();
+                }
+                map.insert(cache_key, res.clone());
+            }
+        }
+        res
+    }
+}
+
+pub fn empty_result(service_id: &str, text: &str, to_lang: &str) -> TranslationResult {
+    TranslationResult {
+        query_id: 0,
+        service_id: service_id.to_string(),
+        service_name: String::new(),
+        icon: String::new(),
+        original_text: text.to_string(),
+        translated_text: String::new(),
+        detected_lang: "auto".into(),
+        target_lang: to_lang.to_string(),
+        phonetics: Vec::new(),
+        parts: Vec::new(),
+        is_streaming: false,
+        is_finished: true,
+        error: None,
+        timing_ms: 0,
+    }
+}

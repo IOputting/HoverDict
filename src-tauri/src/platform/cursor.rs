@@ -1,0 +1,350 @@
+//! Cross-platform exact cursor position probe (Linux X11/XWayland, Windows Win32, macOS CoreGraphics).
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+    use std::ptr;
+    use std::time::Duration;
+
+    use crate::platform::is_wayland;
+
+#[repr(C)]
+struct XVisualInfo {
+    visual: *mut c_void,
+    visualid: c_ulong,
+    screen: c_int,
+    depth: c_int,
+    class: c_int,
+    red_mask: c_ulong,
+    green_mask: c_ulong,
+    blue_mask: c_ulong,
+    colormap_size: c_int,
+    bits_per_rgb: c_int,
+}
+
+#[repr(C)]
+struct XSetWindowAttributes {
+    background_pixmap: c_ulong,
+    background_pixel: c_ulong,
+    border_pixmap: c_ulong,
+    border_pixel: c_ulong,
+    bit_gravity: c_int,
+    win_gravity: c_int,
+    backing_store: c_int,
+    backing_planes: c_ulong,
+    backing_pixel: c_ulong,
+    save_under: c_int,
+    event_mask: i64,
+    do_not_propagate_mask: i64,
+    override_redirect: c_int,
+    colormap: c_ulong,
+    cursor: c_ulong,
+}
+
+const INPUT_OUTPUT: c_uint = 1;
+const TRUE_COLOR: c_int = 4;
+const CW_BACK_PIXEL: c_ulong = 1 << 1;
+const CW_BORDER_PIXEL: c_ulong = 1 << 3;
+const CW_OVERRIDE_REDIRECT: c_ulong = 1 << 9;
+const CW_COLORMAP: c_ulong = 1 << 13;
+
+type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+type XCloseDisplayFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type XDefaultScreenFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type XDefaultRootWindowFn = unsafe extern "C" fn(*mut c_void) -> c_ulong;
+type XDisplayWidthFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type XDisplayHeightFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type XMatchVisualInfoFn =
+    unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, *mut XVisualInfo) -> c_int;
+type XInternAtomFn = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_ulong;
+type XChangePropertyFn = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    c_ulong,
+    c_ulong,
+    c_int,
+    c_int,
+    *const u8,
+    c_int,
+) -> c_int;
+type XCreateColormapFn = unsafe extern "C" fn(*mut c_void, c_ulong, *mut c_void, c_int) -> c_ulong;
+type XFreeColormapFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type XCreateWindowFn = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    c_int,
+    c_int,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_int,
+    c_uint,
+    *mut c_void,
+    c_ulong,
+    *mut XSetWindowAttributes,
+) -> c_ulong;
+type XMapRaisedFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type XClearWindowFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type XUnmapWindowFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type XDestroyWindowFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type XSyncFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type XQueryPointerFn = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    *mut c_ulong,
+    *mut c_ulong,
+    *mut c_int,
+    *mut c_int,
+    *mut c_int,
+    *mut c_int,
+    *mut c_uint,
+) -> c_int;
+
+unsafe fn load_sym<T>(handle: *mut c_void, name: &[u8]) -> Option<T> {
+    let ptr = libc::dlsym(handle, name.as_ptr() as *const c_char);
+    if ptr.is_null() {
+        None
+    } else {
+        Some(std::mem::transmute_copy(&ptr))
+    }
+}
+
+/// Fast 0ms XQueryPointer without mapping any probe window.
+/// Reliable whenever the cursor is over an XWayland window (such as HoverDict's own MiniWindow).
+pub fn query_pointer_fast() -> Option<(i32, i32)> {
+    unsafe {
+        let lib = libc::dlopen(b"libX11.so.6\0".as_ptr() as *const c_char, libc::RTLD_LAZY);
+        if lib.is_null() {
+            return None;
+        }
+        let open_display: XOpenDisplayFn = load_sym(lib, b"XOpenDisplay\0")?;
+        let close_display: XCloseDisplayFn = load_sym(lib, b"XCloseDisplay\0")?;
+        let default_root: XDefaultRootWindowFn = load_sym(lib, b"XDefaultRootWindow\0")?;
+        let query_ptr: XQueryPointerFn = load_sym(lib, b"XQueryPointer\0")?;
+
+        let dpy = open_display(ptr::null());
+        if dpy.is_null() {
+            return None;
+        }
+        let root = default_root(dpy);
+        let (mut rw, mut cw) = (0 as c_ulong, 0 as c_ulong);
+        let (mut rx, mut ry, mut wx, mut wy) = (0, 0, 0, 0);
+        let mut mask: c_uint = 0;
+        let ok = query_ptr(
+            dpy, root, &mut rw, &mut cw, &mut rx, &mut ry, &mut wx, &mut wy, &mut mask,
+        );
+        close_display(dpy);
+        if ok != 0 {
+            Some((rx, ry))
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns `(cursor_x, cursor_y, screen_w, screen_h)` in global coordinates.
+/// Uses a 32-bit ARGB visual with alpha=0 pixels so there is ZERO black flash!
+pub fn probe_exact_cursor() -> Option<(i32, i32, i32, i32)> {
+    unsafe {
+        let lib = libc::dlopen(b"libX11.so.6\0".as_ptr() as *const c_char, libc::RTLD_LAZY);
+        if lib.is_null() {
+            return None;
+        }
+        let open_display: XOpenDisplayFn = load_sym(lib, b"XOpenDisplay\0")?;
+        let close_display: XCloseDisplayFn = load_sym(lib, b"XCloseDisplay\0")?;
+        let default_screen: XDefaultScreenFn = load_sym(lib, b"XDefaultScreen\0")?;
+        let default_root: XDefaultRootWindowFn = load_sym(lib, b"XDefaultRootWindow\0")?;
+        let display_w: XDisplayWidthFn = load_sym(lib, b"XDisplayWidth\0")?;
+        let display_h: XDisplayHeightFn = load_sym(lib, b"XDisplayHeight\0")?;
+        let match_visual: XMatchVisualInfoFn = load_sym(lib, b"XMatchVisualInfo\0")?;
+        let intern_atom: XInternAtomFn = load_sym(lib, b"XInternAtom\0")?;
+        let change_prop: XChangePropertyFn = load_sym(lib, b"XChangeProperty\0")?;
+        let create_cmap: XCreateColormapFn = load_sym(lib, b"XCreateColormap\0")?;
+        let free_cmap: XFreeColormapFn = load_sym(lib, b"XFreeColormap\0")?;
+        let create_win: XCreateWindowFn = load_sym(lib, b"XCreateWindow\0")?;
+        let map_raised: XMapRaisedFn = load_sym(lib, b"XMapRaised\0")?;
+        let clear_win: XClearWindowFn = load_sym(lib, b"XClearWindow\0")?;
+        let unmap_win: XUnmapWindowFn = load_sym(lib, b"XUnmapWindow\0")?;
+        let destroy_win: XDestroyWindowFn = load_sym(lib, b"XDestroyWindow\0")?;
+        let sync: XSyncFn = load_sym(lib, b"XSync\0")?;
+        let query_ptr: XQueryPointerFn = load_sym(lib, b"XQueryPointer\0")?;
+
+        let dpy = open_display(ptr::null());
+        if dpy.is_null() {
+            return None;
+        }
+        let scr = default_screen(dpy);
+        let root = default_root(dpy);
+        let sw = display_w(dpy, scr).max(1);
+        let sh = display_h(dpy, scr).max(1);
+
+        let mut win: c_ulong = 0;
+        let mut cmap: c_ulong = 0;
+        if is_wayland() {
+            let mut vi: XVisualInfo = std::mem::zeroed();
+            if match_visual(dpy, scr, 32, TRUE_COLOR, &mut vi) != 0 && !vi.visual.is_null() {
+                cmap = create_cmap(dpy, root, vi.visual, 0);
+                let mut attrs: XSetWindowAttributes = std::mem::zeroed();
+                attrs.background_pixel = 0; // ARGB 0x00000000 = 100% transparent, ZERO black flash!
+                attrs.border_pixel = 0;
+                attrs.colormap = cmap;
+                attrs.override_redirect = 1;
+                // Keep probe completely clear of Ubuntu's left Dock (0..76) and GNOME top bar (0..38),
+                // AND mark as _NET_WM_WINDOW_TYPE_TOOLTIP so the dock stays still.
+                let px = 76.min(sw / 4);
+                let py = 38.min(sh / 4);
+                let pw = (sw - px).max(1) as c_uint;
+                let ph = (sh - py).max(1) as c_uint;
+                win = create_win(
+                    dpy,
+                    root,
+                    px,
+                    py,
+                    pw,
+                    ph,
+                    0,
+                    32,
+                    INPUT_OUTPUT,
+                    vi.visual,
+                    CW_BACK_PIXEL | CW_BORDER_PIXEL | CW_OVERRIDE_REDIRECT | CW_COLORMAP,
+                    &mut attrs,
+                );
+                if win != 0 {
+                    let wm_type = intern_atom(dpy, b"_NET_WM_WINDOW_TYPE\0".as_ptr() as *const c_char, 0);
+                    let tooltip_atom = intern_atom(dpy, b"_NET_WM_WINDOW_TYPE_TOOLTIP\0".as_ptr() as *const c_char, 0);
+                    let atom_type = intern_atom(dpy, b"ATOM\0".as_ptr() as *const c_char, 0);
+                    change_prop(
+                        dpy,
+                        win,
+                        wm_type,
+                        atom_type,
+                        32,
+                        0,
+                        &tooltip_atom as *const c_ulong as *const u8,
+                        1,
+                    );
+                    map_raised(dpy, win);
+                    clear_win(dpy, win);
+                    sync(dpy, 0);
+                    // Wait 36ms so Mutter composites the surface and delivers the REAL
+                    // wl_pointer::enter to XWayland (note: XWayland synthesizes a stale
+                    // local EnterNotify at 0ms, so we must wait for the compositor frame).
+                    std::thread::sleep(Duration::from_millis(36));
+                }
+            }
+        }
+
+        let (mut rw, mut cw) = (0 as c_ulong, 0 as c_ulong);
+        let (mut rx, mut ry, mut wx, mut wy) = (0, 0, 0, 0);
+        let mut mask: c_uint = 0;
+        let ok = query_ptr(
+            dpy, root, &mut rw, &mut cw, &mut rx, &mut ry, &mut wx, &mut wy, &mut mask,
+        );
+
+        if win != 0 {
+            unmap_win(dpy, win);
+            destroy_win(dpy, win);
+        }
+        if cmap != 0 {
+            free_cmap(dpy, cmap);
+        }
+        sync(dpy, 0);
+        close_display(dpy);
+
+        if ok != 0 {
+            Some((rx, ry, sw, sh))
+        } else {
+            None
+        }
+    }
+}
+}
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    };
+
+    pub fn query_pointer_fast() -> Option<(i32, i32)> {
+        let mut pt = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut pt) } != 0 {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+
+    pub fn probe_exact_cursor() -> Option<(i32, i32, i32, i32)> {
+        let (x, y) = query_pointer_fast()?;
+        let sw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
+        let sh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
+        Some((x, y, sw, sh))
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::ffi::{c_char, c_void};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    type CGEventCreateFn = unsafe extern "C" fn(*const c_void) -> *mut c_void;
+    type CGEventGetLocationFn = unsafe extern "C" fn(*mut c_void) -> CGPoint;
+    type CFReleaseFn = unsafe extern "C" fn(*mut c_void);
+    type CGMainDisplayIDFn = unsafe extern "C" fn() -> u32;
+    type CGDisplayPixelsWideFn = unsafe extern "C" fn(u32) -> usize;
+    type CGDisplayPixelsHighFn = unsafe extern "C" fn(u32) -> usize;
+
+    unsafe fn sym<T>(h: *mut c_void, name: &[u8]) -> Option<T> {
+        let p = libc::dlsym(h, name.as_ptr() as *const c_char);
+        if p.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute_copy(&p))
+        }
+    }
+
+    pub fn query_pointer_fast() -> Option<(i32, i32)> {
+        let (x, y, _, _) = probe_exact_cursor()?;
+        Some((x, y))
+    }
+
+    pub fn probe_exact_cursor() -> Option<(i32, i32, i32, i32)> {
+        unsafe {
+            let cg = libc::dlopen(
+                b"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics\0".as_ptr()
+                    as *const c_char,
+                libc::RTLD_LAZY,
+            );
+            if cg.is_null() {
+                return None;
+            }
+            let ev_create: CGEventCreateFn = sym(cg, b"CGEventCreate\0")?;
+            let ev_loc: CGEventGetLocationFn = sym(cg, b"CGEventGetLocation\0")?;
+            let cf_release: CFReleaseFn = sym(cg, b"CFRelease\0")?;
+            let main_id: CGMainDisplayIDFn = sym(cg, b"CGMainDisplayID\0")?;
+            let disp_w: CGDisplayPixelsWideFn = sym(cg, b"CGDisplayPixelsWide\0")?;
+            let disp_h: CGDisplayPixelsHighFn = sym(cg, b"CGDisplayPixelsHigh\0")?;
+
+            let ev = ev_create(std::ptr::null());
+            if ev.is_null() {
+                return None;
+            }
+            let pt = ev_loc(ev);
+            cf_release(ev);
+            let did = main_id();
+            let sw = (disp_w(did) as i32).max(1);
+            let sh = (disp_h(did) as i32).max(1);
+            Some((pt.x.round() as i32, pt.y.round() as i32, sw, sh))
+        }
+    }
+}
+
+pub use imp::{probe_exact_cursor, query_pointer_fast};

@@ -1,0 +1,233 @@
+//! Cross-platform toggleable TTS playback (Linux, Windows, macOS).
+//! Clicking once starts, clicking again stops; new playback kills previous.
+
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+
+use super::which;
+use crate::core::config::cache_dir;
+
+struct ActivePlayback {
+    child: Child,
+    key: String,
+}
+
+static PLAYER: OnceLock<Mutex<Option<ActivePlayback>>> = OnceLock::new();
+
+fn player_slot() -> &'static Mutex<Option<ActivePlayback>> {
+    PLAYER.get_or_init(|| Mutex::new(None))
+}
+
+/// Returns true if we stopped an active playback matching `same_key` (toggle-off).
+fn stop_current(same_key: Option<&str>) -> bool {
+    let mut guard = player_slot().lock().unwrap();
+    if let Some(mut active) = guard.take() {
+        let still_running = matches!(active.child.try_wait(), Ok(None));
+        let _ = active.child.kill();
+        let _ = active.child.wait();
+        if still_running {
+            if let Some(k) = same_key {
+                if active.key == k {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn spawn_audio_player(path: &std::path::Path, key: String) -> bool {
+    let child = {
+        #[cfg(target_os = "macos")]
+        {
+            Command::new("afplay")
+                .arg(path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if which("mpv") {
+                Command::new("mpv")
+                    .args(["--no-video", "--really-quiet"])
+                    .arg(path)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok()
+            } else if which("ffplay") {
+                Command::new("ffplay")
+                    .args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
+                    .arg(path)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok()
+            } else {
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    let p = path.to_string_lossy().replace('\'', "''");
+                    let ps = format!(
+                        "Add-Type -AssemblyName presentationCore; \
+                         $m = New-Object System.Windows.Media.MediaPlayer; \
+                         $m.Open([Uri]'{p}'); $m.Play(); \
+                         Start-Sleep -Milliseconds 300; \
+                         while ($m.Position -lt $m.NaturalDuration.TimeSpan) {{ Start-Sleep -Milliseconds 100 }}"
+                    );
+                    Command::new("powershell")
+                        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+                        .creation_flags(0x08000000)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .ok()
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    None
+                }
+            }
+        }
+    };
+
+    if let Some(c) = child {
+        let mut guard = player_slot().lock().unwrap();
+        *guard = Some(ActivePlayback { child: c, key });
+        return true;
+    }
+    false
+}
+
+fn spawn_offline_tts(clean: &str, key: String) {
+    let text: String = clean.chars().take(180).collect();
+    let child = {
+        #[cfg(target_os = "macos")]
+        {
+            Command::new("say")
+                .arg(&text)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let esc = text.replace('\'', "''");
+            let ps = format!(
+                "Add-Type -AssemblyName System.Speech; \
+                 (New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{esc}')"
+            );
+            Command::new("powershell")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+                .creation_flags(0x08000000)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if which("spd-say") {
+                Command::new("spd-say")
+                    .arg(&text)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok()
+            } else {
+                None
+            }
+        }
+    };
+
+    if let Some(c) = child {
+        let mut guard = player_slot().lock().unwrap();
+        *guard = Some(ActivePlayback { child: c, key });
+    }
+}
+
+pub fn stop_speaking() {
+    let _ = stop_current(None);
+}
+
+pub fn speak_start(http: reqwest::Client, text: String, lang: String, audio_url: Option<String>) {
+    speak_impl(http, text, lang, audio_url, false);
+}
+
+pub fn speak_toggle(http: reqwest::Client, text: String, lang: String, audio_url: Option<String>) {
+    speak_impl(http, text, lang, audio_url, true);
+}
+
+fn speak_impl(
+    http: reqwest::Client,
+    text: String,
+    lang: String,
+    audio_url: Option<String>,
+    toggle: bool,
+) {
+    let clean = text.trim().to_string();
+    if clean.is_empty() && audio_url.as_deref().unwrap_or("").is_empty() {
+        return;
+    }
+
+    let key = audio_url
+        .clone()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| format!("{lang}:{clean}"));
+
+    if stop_current(if toggle { Some(&key) } else { None }) && toggle {
+        return;
+    }
+
+    tauri::async_runtime::spawn(async move {
+        let tts_dir = cache_dir().join("tts");
+        let _ = std::fs::create_dir_all(&tts_dir);
+
+        let url = match audio_url.filter(|u| !u.is_empty()) {
+            Some(u) => u,
+            None => {
+                let short: String = clean.chars().take(180).collect();
+                let tl = if lang.starts_with("zh") {
+                    "zh-CN"
+                } else if lang.is_empty() || lang == "auto" {
+                    "en"
+                } else {
+                    lang.as_str()
+                };
+                let mut u =
+                    url::Url::parse("https://translate.googleapis.com/translate_tts").unwrap();
+                u.query_pairs_mut()
+                    .append_pair("ie", "UTF-8")
+                    .append_pair("client", "gtx")
+                    .append_pair("tl", tl)
+                    .append_pair("q", &short);
+                u.to_string()
+            }
+        };
+
+        let mut h: u64 = 14695981039346656037;
+        for b in url.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(1099598103934665603u64 | 1);
+        }
+        let target = tts_dir.join(format!("{h:016x}.mp3"));
+
+        if !target.exists() {
+            if let Ok(resp) = http.get(&url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes().await {
+                        let _ = std::fs::write(&target, &bytes);
+                    }
+                }
+            }
+        }
+        if target.exists() && spawn_audio_player(&target, key.clone()) {
+            return;
+        }
+        spawn_offline_tts(&clean, key);
+    });
+}
