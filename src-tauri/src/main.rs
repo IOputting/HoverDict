@@ -520,8 +520,14 @@ async fn copy_text(text: String) {
 }
 
 #[tauri::command]
-async fn speak_text(state: State<'_, AppState>, text: String, lang: String, audio_url: Option<String>) {
+async fn speak_text(
+    state: State<'_, AppState>,
+    text: String,
+    lang: String,
+    audio_url: Option<String>,
+) -> Result<(), String> {
     speak_toggle(state.engine.http.clone(), text, lang, audio_url);
+    Ok(())
 }
 
 #[tauri::command]
@@ -592,7 +598,7 @@ fn mark_internal_click(state: State<'_, AppState>, label: String) {
 }
 
 #[tauri::command]
-async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) {
+async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let txt = state
         .pending_pop_text
         .lock()
@@ -607,6 +613,7 @@ async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) {
     if !txt.is_empty() {
         query_in_mini(&app, &txt);
     }
+    Ok(())
 }
 
 #[tauri::command]
