@@ -20,19 +20,20 @@ fn player_slot() -> &'static Mutex<Option<ActivePlayback>> {
 }
 
 /// Returns true if we stopped an active playback matching `same_key` (toggle-off).
+/// Never blocks the caller waiting for child process termination.
 fn stop_current(same_key: Option<&str>) -> bool {
-    let mut guard = player_slot().lock().unwrap();
-    if let Some(mut active) = guard.take() {
+    let active_opt = {
+        let mut guard = player_slot().lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    if let Some(mut active) = active_opt {
         let still_running = matches!(active.child.try_wait(), Ok(None));
-        let _ = active.child.kill();
-        let _ = active.child.wait();
-        if still_running {
-            if let Some(k) = same_key {
-                if active.key == k {
-                    return true;
-                }
-            }
-        }
+        let matched = still_running && same_key.map(|k| active.key == k).unwrap_or(false);
+        std::thread::spawn(move || {
+            let _ = active.child.kill();
+            let _ = active.child.wait();
+        });
+        return matched;
     }
     false
 }
@@ -109,7 +110,7 @@ fn spawn_audio_player(path: &std::path::Path, key: String) -> bool {
     };
 
     if let Some(c) = child {
-        let mut guard = player_slot().lock().unwrap();
+        let mut guard = player_slot().lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(ActivePlayback { child: c, key });
         return true;
     }
@@ -160,7 +161,7 @@ fn spawn_offline_tts(clean: &str, key: String) {
     };
 
     if let Some(c) = child {
-        let mut guard = player_slot().lock().unwrap();
+        let mut guard = player_slot().lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(ActivePlayback { child: c, key });
     }
 }

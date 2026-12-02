@@ -224,36 +224,49 @@ fn save_window_geom(win: &tauri::WebviewWindow, state: &AppState, key: &str) {
         return;
     }
     if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) {
-        if size.width >= 320 && size.height >= 180 && size.height <= 900 {
+        if size.width >= 260 && size.height >= 180 && size.height <= 900 {
             let geom = [pos.x, pos.y, size.width as i32, size.height as i32];
-            if let Ok(mut cfg) = state.config.lock() {
+            let to_save = if let Ok(mut cfg) = state.config.try_lock() {
                 if cfg.window_geometry.get(key) != Some(&geom) {
                     cfg.window_geometry.insert(key.to_string(), geom);
-                    let _ = cfg.save();
+                    Some(cfg.clone())
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            if let Some(cfg_snap) = to_save {
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = cfg_snap.save();
+                });
             }
         }
     }
 }
 
 fn show_managed_window(app: &AppHandle, label: &str) {
-    if let Some(win) = app.get_webview_window(label) {
-        let state = app.state::<AppState>();
-        if label == "mini" {
-            if let Ok(cfg) = state.config.lock() {
-                restore_geometry(&win, &cfg, "mini");
+    let app_c = app.clone();
+    let lbl = label.to_string();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_c.get_webview_window(&lbl) {
+            let state = app_c.state::<AppState>();
+            if lbl == "mini" {
+                if let Ok(cfg) = state.config.try_lock() {
+                    restore_geometry(&win, &cfg, "mini");
+                }
+                if let Ok(mut t) = state.mini_shown_at.try_lock() {
+                    *t = Instant::now();
+                }
             }
-            if let Ok(mut t) = state.mini_shown_at.lock() {
-                *t = Instant::now();
-            }
+            let _ = win.show();
+            let _ = win.set_focus();
         }
-        let _ = win.show();
-        let _ = win.set_focus();
-    }
+    });
 }
 
 fn maybe_stop_tts(state: &AppState) {
-    if state.config.lock().map(|c| c.stop_tts_on_hide).unwrap_or(true) {
+    if state.config.try_lock().map(|c| c.stop_tts_on_hide).unwrap_or(true) {
         stop_speaking();
     }
 }
@@ -265,14 +278,17 @@ fn hide_mini(win: &tauri::WebviewWindow, state: &AppState) {
 }
 
 fn toggle_mini(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("mini") {
-        if win.is_visible().unwrap_or(false) {
-            let state = app.state::<AppState>();
-            hide_mini(&win, &state);
-        } else {
-            show_managed_window(app, "mini");
+    let app_c = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_c.get_webview_window("mini") {
+            if win.is_visible().unwrap_or(false) {
+                let state = app_c.state::<AppState>();
+                hide_mini(&win, &state);
+            } else {
+                show_managed_window(&app_c, "mini");
+            }
         }
-    }
+    });
 }
 
 fn query_in_mini(app: &AppHandle, text: &str) {
@@ -496,12 +512,15 @@ async fn start_translate(
 }
 
 #[tauri::command]
-fn copy_text(text: String) {
-    write_clipboard(&text);
+async fn copy_text(text: String) {
+    let _ = tokio::task::spawn_blocking(move || {
+        write_clipboard(&text);
+    })
+    .await;
 }
 
 #[tauri::command]
-fn speak_text(state: State<'_, AppState>, text: String, lang: String, audio_url: Option<String>) {
+async fn speak_text(state: State<'_, AppState>, text: String, lang: String, audio_url: Option<String>) {
     speak_toggle(state.engine.http.clone(), text, lang, audio_url);
 }
 
@@ -511,7 +530,7 @@ fn trigger_ocr(app: AppHandle) {
 }
 
 #[tauri::command]
-fn open_window(app: AppHandle, label: String, query: Option<String>) {
+async fn open_window(app: AppHandle, label: String, query: Option<String>) {
     if let Some(q) = query {
         query_in_mini(&app, &q);
     } else {
@@ -520,37 +539,44 @@ fn open_window(app: AppHandle, label: String, query: Option<String>) {
 }
 
 #[tauri::command]
-fn hide_window(app: AppHandle, label: String) {
-    if let Some(win) = app.get_webview_window(&label) {
-        let state = app.state::<AppState>();
-        if label == "mini" {
-            hide_mini(&win, &state);
-        } else {
-            if label == "hover" {
-                maybe_stop_tts(&state);
+async fn hide_window(app: AppHandle, label: String) {
+    let app_c = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_c.get_webview_window(&label) {
+            let state = app_c.state::<AppState>();
+            if label == "mini" {
+                hide_mini(&win, &state);
+            } else {
+                if label == "hover" {
+                    maybe_stop_tts(&state);
+                }
+                let _ = win.hide();
             }
-            let _ = win.hide();
         }
-    }
+    });
 }
 
 #[tauri::command]
-fn resize_mini_height(app: AppHandle, state: State<'_, AppState>, height: u32) {
+async fn resize_mini_height(app: AppHandle, height: u32) {
     let clamped = height.clamp(190, 660);
-    if let Some(win) = app.get_webview_window("mini") {
-        if let Ok(cur) = win.inner_size() {
-            #[cfg(target_os = "linux")]
-            let target_h = clamped;
-            #[cfg(not(target_os = "linux"))]
-            let target_h = (clamped as f64 * win.scale_factor().unwrap_or(1.0)).round() as u32;
-            if (cur.height as i32 - target_h as i32).abs() > 12 {
-                if let Ok(mut t) = state.mini_geom_at.lock() {
-                    *t = Instant::now();
+    let app_c = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_c.get_webview_window("mini") {
+            let state = app_c.state::<AppState>();
+            if let Ok(cur) = win.inner_size() {
+                #[cfg(target_os = "linux")]
+                let target_h = clamped;
+                #[cfg(not(target_os = "linux"))]
+                let target_h = (clamped as f64 * win.scale_factor().unwrap_or(1.0)).round() as u32;
+                if (cur.height as i32 - target_h as i32).abs() > 12 {
+                    if let Ok(mut t) = state.mini_geom_at.try_lock() {
+                        *t = Instant::now();
+                    }
+                    let _ = win.set_size(PhysicalSize::new(cur.width, target_h));
                 }
-                let _ = win.set_size(PhysicalSize::new(cur.width, target_h));
             }
         }
-    }
+    });
 }
 
 #[tauri::command]
@@ -560,17 +586,24 @@ fn set_mini_pinned(state: State<'_, AppState>, pinned: bool) {
 
 #[tauri::command]
 fn mark_internal_click(state: State<'_, AppState>, label: String) {
-    if let Ok(mut map) = state.internal_clicks.lock() {
+    if let Ok(mut map) = state.internal_clicks.try_lock() {
         map.insert(label, Instant::now());
     }
 }
 
 #[tauri::command]
-fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) {
-    let txt = state.pending_pop_text.lock().unwrap().clone();
-    if let Some(w) = app.get_webview_window("pop") {
-        let _ = w.hide();
-    }
+async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) {
+    let txt = state
+        .pending_pop_text
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let app_c = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = app_c.get_webview_window("pop") {
+            let _ = w.hide();
+        }
+    });
     if !txt.is_empty() {
         query_in_mini(&app, &txt);
     }
@@ -717,7 +750,7 @@ fn main() {
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
                     if label == "mini" {
                         let st = win.app_handle().state::<AppState>();
-                        if let Ok(mut t) = st.mini_geom_at.lock() {
+                        if let Ok(mut t) = st.mini_geom_at.try_lock() {
                             *t = Instant::now();
                         }
                         if let Some(wv) = win.app_handle().get_webview_window("mini") {
@@ -729,9 +762,21 @@ fn main() {
                     if label == "mini" {
                         let st = win.app_handle().state::<AppState>();
                         let pinned = st.mini_pinned.load(Ordering::SeqCst);
-                        let shown_age = st.mini_shown_at.lock().unwrap().elapsed();
-                        let geom_age = st.mini_geom_at.lock().unwrap().elapsed();
-                        let auto_hide = st.config.lock().unwrap().mini_auto_hide;
+                        let shown_age = st
+                            .mini_shown_at
+                            .try_lock()
+                            .map(|t| t.elapsed())
+                            .unwrap_or_default();
+                        let geom_age = st
+                            .mini_geom_at
+                            .try_lock()
+                            .map(|t| t.elapsed())
+                            .unwrap_or_default();
+                        let auto_hide = st
+                            .config
+                            .try_lock()
+                            .map(|c| c.mini_auto_hide)
+                            .unwrap_or(true);
                         if auto_hide
                             && !pinned
                             && shown_age > Duration::from_millis(320)
@@ -980,65 +1025,100 @@ fn main() {
                     InputAction::OutsideClick => {
                         tauri::async_runtime::spawn(async move {
                             tokio::time::sleep(Duration::from_millis(85)).await;
-                            let st = app_c.state::<AppState>();
-                            let now = Instant::now();
-                            let clicks = st.internal_clicks.lock().unwrap().clone();
+                            let ptr_pos = tokio::task::spawn_blocking(query_pointer_fast)
+                                .await
+                                .ok()
+                                .flatten();
+                            let app_m = app_c.clone();
+                            let _ = app_c.run_on_main_thread(move || {
+                                let st = app_m.state::<AppState>();
+                                let now = Instant::now();
+                                let clicks = st
+                                    .internal_clicks
+                                    .try_lock()
+                                    .map(|m| m.clone())
+                                    .unwrap_or_default();
 
-                            for label in ["pop", "hover"] {
-                                let recent = clicks
-                                    .get(label)
-                                    .map(|t| now.duration_since(*t) < Duration::from_millis(220))
-                                    .unwrap_or(false);
-                                if !recent {
-                                    if let Some(w) = app_c.get_webview_window(label) {
-                                        if w.is_visible().unwrap_or(false) {
-                                            if label == "hover" {
-                                                maybe_stop_tts(&st);
+                                for label in ["pop", "hover"] {
+                                    let recent = clicks
+                                        .get(label)
+                                        .map(|t| now.duration_since(*t) < Duration::from_millis(220))
+                                        .unwrap_or(false);
+                                    if !recent {
+                                        if let Some(w) = app_m.get_webview_window(label) {
+                                            if w.is_visible().unwrap_or(false) {
+                                                if label == "hover" {
+                                                    maybe_stop_tts(&st);
+                                                }
+                                                let _ = w.hide();
                                             }
-                                            let _ = w.hide();
                                         }
                                     }
                                 }
-                            }
 
-                            let mini_recent = clicks
-                                .get("mini")
-                                .map(|t| now.duration_since(*t) < Duration::from_millis(260))
-                                .unwrap_or(false);
-                            let mini_geom_recent = st.mini_geom_at.lock().unwrap().elapsed() < Duration::from_millis(450);
-                            let mini_pinned = st.mini_pinned.load(Ordering::SeqCst);
-                            let mini_age = st.mini_shown_at.lock().unwrap().elapsed();
-                            let auto_hide = st.config.lock().unwrap().mini_auto_hide;
-                            if auto_hide && !mini_pinned && !mini_recent && !mini_geom_recent && mini_age > Duration::from_millis(350) {
-                                if let Some(w) = app_c.get_webview_window("mini") {
-                                    // If mini is still focused (e.g. clicking inside, titlebar, or resize edge),
-                                    // NEVER close it! Clicking truly outside will unfocus mini.
-                                    if w.is_visible().unwrap_or(false) && !w.is_focused().unwrap_or(false) {
-                                        let inside_frame = match (w.outer_position(), w.outer_size(), query_pointer_fast()) {
-                                            (Ok(pos), Ok(sz), Some((cx, cy))) => {
-                                                cx >= pos.x - 16
-                                                    && cx <= pos.x + sz.width as i32 + 16
-                                                    && cy >= pos.y - 44
-                                                    && cy <= pos.y + sz.height as i32 + 16
+                                let mini_recent = clicks
+                                    .get("mini")
+                                    .map(|t| now.duration_since(*t) < Duration::from_millis(260))
+                                    .unwrap_or(false);
+                                let mini_geom_recent = st
+                                    .mini_geom_at
+                                    .try_lock()
+                                    .map(|t| t.elapsed() < Duration::from_millis(450))
+                                    .unwrap_or(true);
+                                let mini_pinned = st.mini_pinned.load(Ordering::SeqCst);
+                                let mini_age = st
+                                    .mini_shown_at
+                                    .try_lock()
+                                    .map(|t| t.elapsed())
+                                    .unwrap_or_default();
+                                let auto_hide = st
+                                    .config
+                                    .try_lock()
+                                    .map(|c| c.mini_auto_hide)
+                                    .unwrap_or(true);
+                                if auto_hide
+                                    && !mini_pinned
+                                    && !mini_recent
+                                    && !mini_geom_recent
+                                    && mini_age > Duration::from_millis(350)
+                                {
+                                    if let Some(w) = app_m.get_webview_window("mini") {
+                                        if w.is_visible().unwrap_or(false)
+                                            && !w.is_focused().unwrap_or(false)
+                                        {
+                                            let inside_frame = match (
+                                                w.outer_position(),
+                                                w.outer_size(),
+                                                ptr_pos,
+                                            ) {
+                                                (Ok(pos), Ok(sz), Some((cx, cy))) => {
+                                                    cx >= pos.x - 16
+                                                        && cx <= pos.x + sz.width as i32 + 16
+                                                        && cy >= pos.y - 44
+                                                        && cy <= pos.y + sz.height as i32 + 16
+                                                }
+                                                _ => false,
+                                            };
+                                            if !inside_frame {
+                                                hide_mini(&w, &st);
                                             }
-                                            _ => false,
-                                        };
-                                        if !inside_frame {
-                                            hide_mini(&w, &st);
                                         }
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    InputAction::Dismiss => {
+                        let app_m = app_c.clone();
+                        let _ = app_c.run_on_main_thread(move || {
+                            for label in ["pop", "hover"] {
+                                if let Some(w) = app_m.get_webview_window(label) {
+                                    if w.is_visible().unwrap_or(false) {
+                                        let _ = w.hide();
                                     }
                                 }
                             }
                         });
-                    }
-                    InputAction::Dismiss => {
-                        for label in ["pop", "hover"] {
-                            if let Some(w) = app_c.get_webview_window(label) {
-                                if w.is_visible().unwrap_or(false) {
-                                    let _ = w.hide();
-                                }
-                            }
-                        }
                     }
                 }
             });
