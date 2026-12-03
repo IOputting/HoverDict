@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -10,11 +9,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationTextPattern, UIA_TextPatternId,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, HWND};
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
-use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
-};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     VK_CONTROL, VK_INSERT, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
@@ -27,55 +23,6 @@ use super::TargetCtx;
 
 const UIA_TIMEOUT: Duration = Duration::from_millis(150);
 
-const KNOWN_TERMINALS: &[&str] = &[
-    "windowsterminal.exe",
-    "wt.exe",
-    "conhost.exe",
-    "openconsole.exe",
-    "cmd.exe",
-    "powershell.exe",
-    "pwsh.exe",
-    "wezterm-gui.exe",
-    "alacritty.exe",
-    "mintty.exe",
-    "kitty.exe",
-    "tabby.exe",
-    "hyper.exe",
-    "putty.exe",
-    "xshell.exe",
-    "mobaxterm.exe",
-];
-
-fn is_terminal_process(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    KNOWN_TERMINALS.iter().any(|&t| t == lower)
-}
-
-fn process_name_for_pid(pid: u32) -> String {
-    if pid == 0 {
-        return String::new();
-    }
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return String::new();
-        }
-        let mut buf = [0u16; 512];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
-        CloseHandle(handle);
-        if ok == 0 || len == 0 {
-            return String::new();
-        }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        Path::new(&full)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase()
-    }
-}
-
 pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
     let hwnd: HWND = unsafe { GetForegroundWindow() };
     let mut pid: u32 = 0;
@@ -87,7 +34,7 @@ pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
     TargetCtx {
         hwnd: hwnd as isize,
         pid,
-        process_name: process_name_for_pid(pid),
+        process_name: String::new(),
         cursor,
         captured_at: Instant::now(),
     }
@@ -238,17 +185,6 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
             // Focus moved away from the original window; do not send keys elsewhere.
             return None;
         }
-        if is_terminal_process(&c.process_name) {
-            return None;
-        }
-    } else if !fg.is_null() {
-        let mut pid = 0u32;
-        unsafe {
-            GetWindowThreadProcessId(fg, &mut pid);
-        }
-        if is_terminal_process(&process_name_for_pid(pid)) {
-            return None;
-        }
     }
 
     wait_modifiers_released(Duration::from_millis(300));
@@ -256,6 +192,8 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
     let prev_clip = read_clipboard();
     let seq_before = unsafe { GetClipboardSequenceNumber() };
 
+    // Ctrl+Insert copies in standard Win32 apps and terminals (including Git Bash / mintty)
+    // without ever sending Ctrl+C (SIGINT).
     send_ctrl_insert();
 
     let mut changed = false;

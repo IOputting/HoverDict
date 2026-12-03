@@ -11,6 +11,7 @@ pub const TRANSLATION_CACHE_CAP: usize = 256;
 pub const TTS_CACHE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 pub const TTS_CACHE_MAX_BYTES: u64 = 50 * 1024 * 1024;
 pub const TEMP_FILE_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+#[allow(dead_code)]
 pub const PIPEWIRE_FRAME_TTL: Duration = Duration::from_secs(30);
 pub const INTERNAL_CLICK_TTL: Duration = Duration::from_secs(10);
 pub const PENDING_SELECTION_TTL: Duration = Duration::from_secs(10);
