@@ -1,6 +1,7 @@
 src-tauri/target/
 src-tauri/gen/schemas/
 dist/
+video/
 *.tar.gz
 *.zip
 .DS_Store
