@@ -205,14 +205,16 @@ function mountMini() {
     const phEl = card.querySelector("[data-ph]");
     const bodyEl = card.querySelector("[data-body]");
     const partsEl = card.querySelector("[data-parts]");
+    const exchEl = card.querySelector("[data-exchanges]");
+    const exEl = card.querySelector("[data-examples]");
 
     if (r.error) {
       metaEl.textContent = `${r.timing_ms} ms`;
+      bodyEl.style.display = "block";
       bodyEl.innerHTML = `<span class="result-error">${esc(r.error)}</span>`;
       return;
     }
     metaEl.textContent = r.is_streaming ? "流式输出…" : (r.timing_ms === 0 ? "缓存" : `${r.timing_ms} ms`);
-    bodyEl.textContent = r.translated_text || "";
 
     if (r.phonetics && r.phonetics.length) {
       phEl.style.display = "flex";
@@ -226,7 +228,23 @@ function mountMini() {
     if (r.parts && r.parts.length) {
       partsEl.style.display = "flex";
       partsEl.innerHTML = r.parts.map((pt) =>
-        `<div>${pt.pos ? `<span class="part-pos">${esc(pt.pos)}</span>` : ""}${esc(pt.means.join("；"))}</div>`
+        `<div class="part-row">${pt.pos ? `<span class="part-pos">${esc(pt.pos)}</span>` : ""}<span>${esc(pt.means.join("；"))}</span></div>`
+      ).join("");
+      bodyEl.style.display = "none";
+    } else {
+      bodyEl.style.display = "block";
+      bodyEl.textContent = r.translated_text || "";
+    }
+    if (r.exchanges && r.exchanges.length) {
+      exchEl.style.display = "flex";
+      exchEl.innerHTML = r.exchanges.map((x) =>
+        `<span class="exchange-tag"><b>${esc(x.name)}</b> ${esc(x.value)}</span>`
+      ).join("");
+    }
+    if (r.examples && r.examples.length) {
+      exEl.style.display = "flex";
+      exEl.innerHTML = r.examples.slice(0, 3).map((ex) =>
+        `<div class="example-item"><div class="example-src">${esc(ex.source)}</div>${ex.target ? `<div class="example-tgt">${esc(ex.target)}</div>` : ""}</div>`
       ).join("");
     }
     scheduleFitWindow();
@@ -270,6 +288,8 @@ function mountMini() {
           <div class="phonetics-row" data-ph style="display:none;"></div>
           <div class="result-body" data-body><span class="muted">…</span></div>
           <div class="parts-list" data-parts style="display:none;"></div>
+          <div class="exchanges-row" data-exchanges style="display:none;"></div>
+          <div class="examples-list" data-examples style="display:none;"></div>
         `;
         card._data = null;
         card.addEventListener("click", (ev) => {
@@ -628,9 +648,27 @@ async function mountSettings() {
     } else if (tab === "services") {
       const scfg = cfg.services[selectedSvc] || {};
       const isBuiltin = !!scfg.builtin;
+      const isDeepL = selectedSvc === "deepl";
+      const svcIcon = (sid) => {
+        if (sid === "youdao") return "icons/Youdao.png";
+        if (sid === "google") return "icons/google_web.png";
+        if (sid === "bing" || sid === "bing_dict") return "icons/Bing.png";
+        if (sid === "deepl") return "icons/DeepL.png";
+        if (sid === "freedict" || sid === "mymemory") return "app-icon.png";
+        return "icons/CustomOpenAI.png";
+      };
+      const builtinDesc = {
+        youdao: "免费免配置词典与翻译，支持英美音标、多词性释义、词态变化与双语例句。",
+        google: "免费免配置多语种神经机器翻译。",
+        bing: "免费免配置微软必应翻译。",
+        bing_dict: "免费免配置必应词典，提供英美音标、多词性释义、词态变化与双语例句。",
+        freedict: "免费免配置英文权威词典 (dictionaryapi.dev)，提供英英多义项、真人发音与例句。",
+        mymemory: "免费免配置多语种翻译接口 (MyMemory)，适合作为句段补充对照。",
+        deepl: "非 OpenAI 标准 REST 接口：填入 DeepL Auth Key（:fx 免费 Key 自动走 api-free）或自建 DeepLX 接口地址即可使用。",
+      };
       const listHtml = cfg.service_order.map((sid) => {
         const s = cfg.services[sid] || {};
-        const ic = sid === "youdao" ? "icons/Youdao.png" : sid === "google" ? "icons/google_web.png" : sid === "bing" ? "icons/Bing.png" : "icons/CustomOpenAI.png";
+        const ic = svcIcon(sid);
         return `
           <button class="svc-item ${sid === selectedSvc ? "active" : ""}" data-sid="${esc(sid)}" draggable="true" title="拖动可调整翻译显示与取词优先级顺序">
             <span class="svc-grip">⋮⋮</span>
@@ -654,8 +692,12 @@ async function mountSettings() {
           <div class="svc-detail">
             <div style="font-weight:700;font-size:15px;">${esc(scfg.name || selectedSvc)}</div>
             <label class="check-row"><input type="checkbox" id="svc-en" ${scfg.enabled ? "checked" : ""} /> 启用此服务</label>
-            ${isBuiltin ? `<div class="muted">免配置服务，开箱即用。</div>` : `
-              <div class="form-row"><span class="form-label">名称</span><input class="text-input" id="svc-name" value="${esc(scfg.name)}" placeholder="DeepSeek / OpenAI / Ollama" /></div>
+            ${isDeepL ? `
+              <div class="muted">${builtinDesc.deepl}</div>
+              <div class="form-row"><span class="form-label">Auth Key</span><input class="text-input" type="password" id="svc-key" value="${esc(scfg.api_key)}" placeholder="DeepL Auth Key（使用自建 DeepLX 可留空）" /></div>
+              <div class="form-row"><span class="form-label">接口地址</span><input class="text-input" id="svc-ep" value="${esc(scfg.endpoint)}" placeholder="留空自动识别官方 Free/Pro，或填 DeepLX 地址" /></div>
+            ` : isBuiltin ? `<div class="muted">${builtinDesc[selectedSvc] || "免配置服务，开箱即用。"}</div>` : `
+              <div class="form-row"><span class="form-label">名称</span><input class="text-input" id="svc-name" value="${esc(scfg.name)}" placeholder="DeepSeek / OpenAI / Ollama / DeepLX" /></div>
               <div class="form-row"><span class="form-label">接口地址</span><input class="text-input" id="svc-ep" value="${esc(scfg.endpoint)}" placeholder="https://api.openai.com/v1/chat/completions" /></div>
               <div class="form-row"><span class="form-label">API Key</span><input class="text-input" type="password" id="svc-key" value="${esc(scfg.api_key)}" placeholder="本地模型可留空" /></div>
               <div class="form-row"><span class="form-label">模型</span><input class="text-input" id="svc-model" value="${esc(scfg.model)}" placeholder="gpt-4o-mini / deepseek-chat" /></div>
@@ -708,7 +750,10 @@ async function mountSettings() {
         };
       });
       document.getElementById("svc-en").onchange = (e) => { scfg.enabled = e.target.checked; render(); autoSave(true); };
-      if (!isBuiltin) {
+      if (isDeepL) {
+        document.getElementById("svc-key").oninput = (e) => { scfg.api_key = e.target.value; autoSave(false); };
+        document.getElementById("svc-ep").oninput = (e) => { scfg.endpoint = e.target.value; autoSave(false); };
+      } else if (!isBuiltin) {
         document.getElementById("svc-name").oninput = (e) => { scfg.name = e.target.value; autoSave(false); };
         document.getElementById("svc-ep").oninput = (e) => { scfg.endpoint = e.target.value; autoSave(false); };
         document.getElementById("svc-key").oninput = (e) => { scfg.api_key = e.target.value; autoSave(false); };

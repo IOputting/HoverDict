@@ -3,7 +3,15 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-pub const BUILTIN_SERVICES: [&str; 3] = ["youdao", "google", "bing"];
+pub const BUILTIN_SERVICES: [&str; 7] = [
+    "youdao",
+    "google",
+    "bing",
+    "bing_dict",
+    "freedict",
+    "mymemory",
+    "deepl",
+];
 
 pub fn config_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -134,6 +142,42 @@ pub fn default_services() -> HashMap<String, ServiceConfig> {
                 enabled: true,
                 builtin: true,
                 name: "Bing 翻译".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "bing_dict".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "Bing 词典".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "freedict".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "Free Dictionary".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "mymemory".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "MyMemory 翻译".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "deepl".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "DeepL 翻译".into(),
                 ..Default::default()
             },
         ),

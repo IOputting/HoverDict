@@ -413,6 +413,49 @@ html.transparent-mode, body.transparent-mode {
   color: var(--accent);
   margin-right: 5px;
 }
+.part-row {
+  line-height: 1.5;
+}
+.exchanges-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+.exchange-tag {
+  background: var(--surface-alt);
+  color: var(--muted);
+  border-radius: 5px;
+  padding: 2px 6px;
+  font-size: 11px;
+}
+.exchange-tag b {
+  color: var(--text);
+  font-weight: 600;
+  margin-right: 2px;
+}
+.examples-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 3px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+.example-item {
+  border-left: 2px solid var(--accent);
+  padding-left: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  user-select: text;
+}
+.example-src {
+  color: var(--text);
+}
+.example-tgt {
+  color: var(--muted);
+  margin-top: 1px;
+}
 
 /* Pop Button — crisp squircle badge with vector translate icon */
 .pop-wrap {

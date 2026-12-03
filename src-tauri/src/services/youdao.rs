@@ -1,7 +1,7 @@
 use regex::Regex;
 use serde_json::Value;
 
-use super::{empty_result, Phonetic, TranslationResult, WordPart};
+use super::{empty_result, ExampleSentence, Phonetic, TranslationResult, WordExchange, WordPart};
 
 pub async fn translate(
     http: &reqwest::Client,
@@ -98,6 +98,48 @@ pub async fn translate(
                         lines.push(s.to_string());
                     }
                 }
+            }
+        }
+        // Word forms / exchanges (e.g. 复数, 过去式, 过去分词, 现在分词, 比较级)
+        if let Some(wfs) = w.get("wfs").and_then(|v| v.as_array()) {
+            for item in wfs {
+                if let (Some(n), Some(v)) = (
+                    item.pointer("/wf/name").and_then(|x| x.as_str()),
+                    item.pointer("/wf/value").and_then(|x| x.as_str()),
+                ) {
+                    if !n.trim().is_empty() && !v.trim().is_empty() {
+                        res.exchanges.push(WordExchange {
+                            name: n.trim().to_string(),
+                            value: v.trim().to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Bilingual example sentences
+    let tag_re = Regex::new(r"<[^>]+>").unwrap();
+    if let Some(pairs) = data
+        .pointer("/blng_sents_part/sentence-pair")
+        .and_then(|v| v.as_array())
+    {
+        for pair in pairs.iter().take(3) {
+            let src = pair
+                .get("sentence")
+                .and_then(|v| v.as_str())
+                .map(|s| tag_re.replace_all(s, "").trim().to_string())
+                .unwrap_or_default();
+            let tgt = pair
+                .get("sentence-translation")
+                .and_then(|v| v.as_str())
+                .map(|s| tag_re.replace_all(s, "").trim().to_string())
+                .unwrap_or_default();
+            if !src.is_empty() {
+                res.examples.push(ExampleSentence {
+                    source: src,
+                    target: tgt,
+                });
             }
         }
     }

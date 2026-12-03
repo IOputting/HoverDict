@@ -1,5 +1,9 @@
 pub mod bing;
+pub mod bing_dict;
+pub mod deepl;
+pub mod freedict;
 pub mod google;
+pub mod mymemory;
 pub mod openai;
 pub mod youdao;
 
@@ -24,6 +28,18 @@ pub struct WordPart {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WordExchange {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExampleSentence {
+    pub source: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranslationResult {
     pub query_id: u64,
     pub service_id: String,
@@ -35,6 +51,10 @@ pub struct TranslationResult {
     pub target_lang: String,
     pub phonetics: Vec<Phonetic>,
     pub parts: Vec<WordPart>,
+    #[serde(default)]
+    pub exchanges: Vec<WordExchange>,
+    #[serde(default)]
+    pub examples: Vec<ExampleSentence>,
     pub is_streaming: bool,
     pub is_finished: bool,
     pub error: Option<String>,
@@ -66,7 +86,9 @@ pub fn resolve_service_icon(service_id: &str, cfg: &ServiceConfig) -> String {
     match service_id {
         "youdao" => "icons/Youdao.png".into(),
         "google" => "icons/google_web.png".into(),
-        "bing" => "icons/Bing.png".into(),
+        "bing" | "bing_dict" => "icons/Bing.png".into(),
+        "deepl" => "icons/DeepL.png".into(),
+        "freedict" | "mymemory" => "app-icon.png".into(),
         _ => {
             if !cfg.icon_url.is_empty() {
                 return cfg.icon_url.clone();
@@ -150,20 +172,28 @@ impl ServiceEngine {
             "youdao" => youdao::translate(&self.http, text, from_lang, to_lang).await,
             "google" => google::translate(&self.http, text, from_lang, to_lang).await,
             "bing" => bing::translate(&self.http, text, from_lang, to_lang).await,
+            "bing_dict" => bing_dict::translate(&self.http, text, from_lang, to_lang).await,
+            "freedict" => freedict::translate(&self.http, text, from_lang, to_lang).await,
+            "mymemory" => mymemory::translate(&self.http, text, from_lang, to_lang).await,
+            "deepl" => deepl::translate(&self.http, &scfg, text, from_lang, to_lang).await,
             _ => {
-                openai::translate_stream(
-                    &self.http,
-                    query_id,
-                    service_id,
-                    &name,
-                    &icon,
-                    &scfg,
-                    text,
-                    from_lang,
-                    to_lang,
-                    &on_stream,
-                )
-                .await
+                if scfg.endpoint.to_lowercase().contains("deepl") {
+                    deepl::translate(&self.http, &scfg, text, from_lang, to_lang).await
+                } else {
+                    openai::translate_stream(
+                        &self.http,
+                        query_id,
+                        service_id,
+                        &name,
+                        &icon,
+                        &scfg,
+                        text,
+                        from_lang,
+                        to_lang,
+                        &on_stream,
+                    )
+                    .await
+                }
             }
         };
 
@@ -201,6 +231,8 @@ pub fn empty_result(service_id: &str, text: &str, to_lang: &str) -> TranslationR
         target_lang: to_lang.to_string(),
         phonetics: Vec::new(),
         parts: Vec::new(),
+        exchanges: Vec::new(),
+        examples: Vec::new(),
         is_streaming: false,
         is_finished: true,
         error: None,

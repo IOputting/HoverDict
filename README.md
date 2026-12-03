@@ -87,10 +87,10 @@
 - **不打断录屏的离线 OCR 截图**：
   - 截图前自动隐藏翻译窗口；Windows 使用独立的多屏高 DPI 框选窗口（不拉起 `ms-screenclip:`），Linux GNOME Wayland 优先复用 PipeWire 静默帧进行框选，**录制屏幕时也可随时截图翻译且不污染剪贴板**。
   - **Windows / macOS 开箱即用**：直接调用系统原生 OCR（`Windows.Media.Ocr` / Apple Vision），无需额外安装 Tesseract（同时保留 Tesseract 作为可选回退）。
-- **多翻译引擎 & AI 流式输出**：
-  - 内置免配置服务：**有道词典**、**Google 翻译**、**Bing 翻译**。
-  - 支持添加任意 **OpenAI 兼容 AI 接口**（DeepSeek / OpenAI / Gemini / Ollama 等，支持 SSE 流式输出）。
-  - 服务列表支持**拖拽排序**，结果展示顺序与悬浮取词默认引擎严格按排序生效。
+- **多翻译引擎 & 详尽词典详情**：
+  - 内置免费免配置服务：**有道词典**、**Google 翻译**、**Bing 翻译**，并可选一键启用 **Bing 词典**、**Free Dictionary API**、**MyMemory 翻译**。
+  - 原生支持非 OpenAI 标准的 **DeepL**（官方 Free `:fx` / Pro Key 及自建 DeepLX），同时支持添加任意 **OpenAI 兼容 AI 接口**（DeepSeek / OpenAI / Gemini / Ollama 等，支持 SSE 流式输出）。
+  - 迷你翻译窗展示完整词典详情（音标发音、多词性多释义、词态变化、双语/英文例句），悬浮取词卡片则保持精简速览；服务列表支持**拖拽排序**。
 - **极简交互 & 隐私友好**：
   - 窄屏自适应迷你窗（最小支持 `280px` 宽），顶部语言胶囊点击可展开/收起语种切换，支持置顶锁定、开机自启、静默启动。
   - 设置页所有更改**自动保存并即时生效**，自动检测快捷键冲突。

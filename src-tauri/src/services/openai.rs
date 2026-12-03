@@ -108,6 +108,8 @@ where
                         target_lang: to_lang.to_string(),
                         phonetics: Vec::new(),
                         parts: Vec::new(),
+                        exchanges: Vec::new(),
+                        examples: Vec::new(),
                         is_streaming: true,
                         is_finished: false,
                         error: None,
