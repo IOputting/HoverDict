@@ -213,13 +213,12 @@ fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
     }
 }
 
-fn restore_geometry(win: &tauri::WebviewWindow, cfg: &AppConfig, key: &str) {
-    if let Some([x, y, w, h]) = cfg.window_geometry.get(key) {
-        let cw = (*w).clamp(280, 960) as u32;
-        let ch = (*h).clamp(190, 720) as u32;
-        let _ = win.set_size(PhysicalSize::new(cw, ch));
-        let _ = win.set_position(PhysicalPosition::new(*x, *y));
-    }
+fn apply_geometry(win: &tauri::WebviewWindow, geom: [i32; 4]) {
+    let [x, y, w, h] = geom;
+    let cw = w.clamp(240, 2560) as u32;
+    let ch = h.clamp(160, 2000) as u32;
+    let _ = win.set_position(PhysicalPosition::new(x, y));
+    let _ = win.set_size(PhysicalSize::new(cw, ch));
 }
 
 fn save_window_geom(win: &tauri::WebviewWindow, state: &AppState, key: &str) {
@@ -227,7 +226,7 @@ fn save_window_geom(win: &tauri::WebviewWindow, state: &AppState, key: &str) {
         return;
     }
     if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) {
-        if size.width >= 260 && size.height >= 180 && size.height <= 900 {
+        if size.width >= 240 && size.height >= 160 && size.width <= 3840 && size.height <= 2400 {
             let geom = [pos.x, pos.y, size.width as i32, size.height as i32];
             let to_save = if let Ok(mut cfg) = state.config.try_lock() {
                 if cfg.window_geometry.get(key) != Some(&geom) {
@@ -254,15 +253,28 @@ fn show_managed_window(app: &AppHandle, label: &str) {
     let _ = app.run_on_main_thread(move || {
         if let Some(win) = app_c.get_webview_window(&lbl) {
             let state = app_c.state::<AppState>();
-            if lbl == "mini" {
-                if let Ok(cfg) = state.config.try_lock() {
-                    restore_geometry(&win, &cfg, "mini");
-                }
+            let saved_mini = if lbl == "mini" {
                 if let Ok(mut t) = state.mini_shown_at.try_lock() {
                     *t = Instant::now();
                 }
+                if let Ok(mut t) = state.mini_geom_at.try_lock() {
+                    *t = Instant::now();
+                }
+                state
+                    .config
+                    .try_lock()
+                    .ok()
+                    .and_then(|cfg| cfg.window_geometry.get("mini").copied())
+            } else {
+                None
+            };
+            if let Some(geom) = saved_mini {
+                apply_geometry(&win, geom);
             }
             let _ = win.show();
+            if let Some(geom) = saved_mini {
+                apply_geometry(&win, geom);
+            }
             let _ = win.set_focus();
         }
     });
@@ -524,13 +536,12 @@ fn save_config(app: AppHandle, state: State<'_, AppState>, mut new_cfg: AppConfi
     }
 
     {
-        let old = state.config.lock().unwrap();
+        let old = state.config.lock().unwrap_or_else(|e| e.into_inner());
         if new_cfg.screencast_restore_token.is_empty() {
             new_cfg.screencast_restore_token = old.screencast_restore_token.clone();
         }
-        if new_cfg.window_geometry.is_empty() {
-            new_cfg.window_geometry = old.window_geometry.clone();
-        }
+        // Always preserve the latest live window geometry (settings UI never edits geometry)
+        new_cfg.window_geometry = old.window_geometry.clone();
     }
 
     let _ = new_cfg.save();

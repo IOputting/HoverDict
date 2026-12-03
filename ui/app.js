@@ -119,6 +119,15 @@ function mountMini() {
   let lastAutoWinAt = 0;
   let fitWinTimer = null;
 
+  // If the user already has a saved mini window geometry, respect their fixed size from the start.
+  invoke("get_config")
+    .then((c) => {
+      if (c && c.window_geometry && c.window_geometry.mini) {
+        userResizedWin = true;
+      }
+    })
+    .catch(() => {});
+
   function scheduleFitWindow() {
     if (userResizedWin || window.innerWidth >= 720) return;
     clearTimeout(fitWinTimer);
@@ -305,11 +314,10 @@ function mountMini() {
 
   listen("set-query", (e) => {
     manualHeight = false;
-    userResizedWin = false;
     srcEl.value = e.payload || "";
     requestAnimationFrame(() => {
       autoFitInput();
-      scheduleFitWindow();
+      if (!userResizedWin) scheduleFitWindow();
     });
     doTranslate();
   });
