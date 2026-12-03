@@ -152,7 +152,7 @@ pub struct AppConfig {
     pub hover_auto_speak: bool,
     pub hover_service: String, // "auto" or any service_id in `services`
     pub stop_tts_on_hide: bool,
-    pub hover_lookup_modifier: String, // "ctrl" | "alt" | "shift"
+    pub hover_lookup_modifier: String, // "ctrl" | "alt" | "shift" | "none"
     pub hover_lookup_delay_ms: u64,
     pub screencast_restore_token: String,
     pub mini_auto_hide: bool,

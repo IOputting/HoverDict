@@ -298,6 +298,24 @@ fn query_in_mini(app: &AppHandle, text: &str) {
 
 fn run_ocr_flow(app: AppHandle, silent: bool) {
     tauri::async_runtime::spawn(async move {
+        // Hide HoverDict windows first so they never block the area to capture.
+        let app_hide = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let st = app_hide.state::<AppState>();
+            for lbl in ["mini", "pop", "hover"] {
+                if let Some(w) = app_hide.get_webview_window(lbl) {
+                    if w.is_visible().unwrap_or(false) {
+                        if lbl == "mini" {
+                            hide_mini(&w, &st);
+                        } else {
+                            let _ = w.hide();
+                        }
+                    }
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(180)).await;
+
         let Some(path) = capture_interactive_area().await else {
             return;
         };
@@ -315,10 +333,8 @@ fn run_ocr_flow(app: AppHandle, silent: bool) {
             Ok(Ok(text)) if !text.trim().is_empty() => {
                 if silent {
                     write_clipboard(&text);
-                    send_notification(
-                        "HoverDict OCR",
-                        &format!("已复制识别文字\n{}", &text[..text.len().min(120)]),
-                    );
+                    let preview: String = text.chars().take(60).collect();
+                    send_notification("HoverDict OCR", &format!("已复制识别文字\n{preview}"));
                 } else {
                     query_in_mini(&app, &text);
                 }
@@ -869,15 +885,16 @@ fn main() {
                                 return;
                             }
                             let st = app_c.state::<AppState>();
+                            #[cfg(not(target_os = "windows"))]
                             {
                                 // Ignore unchanged stale PRIMARY (prevents popping on empty double-clicks!)
-                                let mut prev = st.last_primary_text.lock().unwrap();
+                                let mut prev = st.last_primary_text.lock().unwrap_or_else(|e| e.into_inner());
                                 if *prev == text {
                                     return;
                                 }
                                 *prev = text.clone();
                             }
-                            *st.pending_pop_text.lock().unwrap() = text;
+                            *st.pending_pop_text.lock().unwrap_or_else(|e| e.into_inner()) = text;
 
                             if let Ok(Some((x, y, sw, sh))) = pos_res {
                                 // Snug right next to the selected text!
@@ -890,13 +907,12 @@ fn main() {
                     InputAction::HoverTrigger => {
                         tauri::async_runtime::spawn(async move {
                             let st = app_c.state::<AppState>();
-                            let gen = st.hover_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                            // Immediately reset frontend hover state to cancel any stale hideTimer
-                            let _ = app_c.emit_to(
-                                "hover",
-                                "hover-state",
-                                serde_json::json!({"state": "focusing"}),
-                            );
+                            let is_none_mode = st
+                                .config
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .hover_lookup_modifier
+                                == "none";
 
                             let Some((x, y, sw, sh)) = tokio::task::spawn_blocking(probe_exact_cursor)
                                 .await
@@ -905,6 +921,42 @@ fn main() {
                             else {
                                 return;
                             };
+
+                            // In "none" (pure hover) mode, never trigger while hovering over HoverDict's own windows.
+                            if is_none_mode {
+                                let over_own = ["mini", "settings", "hover", "pop"].iter().any(|lbl| {
+                                    app_c
+                                        .get_webview_window(lbl)
+                                        .map(|w| {
+                                            if !w.is_visible().unwrap_or(false) {
+                                                return false;
+                                            }
+                                            match (w.outer_position(), w.outer_size()) {
+                                                (Ok(pos), Ok(sz)) => {
+                                                    x >= pos.x
+                                                        && x <= pos.x + sz.width as i32
+                                                        && y >= pos.y
+                                                        && y <= pos.y + sz.height as i32
+                                                }
+                                                _ => false,
+                                            }
+                                        })
+                                        .unwrap_or(false)
+                                });
+                                if over_own {
+                                    return;
+                                }
+                            }
+
+                            let gen = st.hover_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                            if !is_none_mode {
+                                // Immediately reset frontend hover state to cancel any stale hideTimer
+                                let _ = app_c.emit_to(
+                                    "hover",
+                                    "hover-state",
+                                    serde_json::json!({"state": "focusing"}),
+                                );
+                            }
 
                             let (hx, hy) = clamp_pos_for_app(&app_c, x + 12, y + 18, 320, 180, sw, sh);
 
@@ -928,12 +980,14 @@ fn main() {
                                 return;
                             }
 
-                            show_popup_at(&app_c, "hover", hx, hy);
-                            let _ = app_c.emit_to(
-                                "hover",
-                                "hover-state",
-                                serde_json::json!({"state": "focusing"}),
-                            );
+                            if !is_none_mode {
+                                show_popup_at(&app_c, "hover", hx, hy);
+                                let _ = app_c.emit_to(
+                                    "hover",
+                                    "hover-state",
+                                    serde_json::json!({"state": "focusing"}),
+                                );
+                            }
 
                             if crop_opt.is_none() && st.capturer.needs_wayland_auth() {
                                 if let Ok(mut c) = st.config.lock() {
@@ -964,14 +1018,19 @@ fn main() {
                             }
 
                             let Some(word) = word_opt.filter(|w| !w.trim().is_empty()) else {
-                                let _ = app_c.emit_to(
-                                    "hover",
-                                    "hover-state",
-                                    serde_json::json!({"state": "miss", "message": "未识别到单词"}),
-                                );
+                                if !is_none_mode {
+                                    let _ = app_c.emit_to(
+                                        "hover",
+                                        "hover-state",
+                                        serde_json::json!({"state": "miss", "message": "未识别到单词"}),
+                                    );
+                                }
                                 return;
                             };
 
+                            if is_none_mode {
+                                show_popup_at(&app_c, "hover", hx, hy);
+                            }
                             let _ = app_c.emit_to(
                                 "hover",
                                 "hover-state",

@@ -362,6 +362,8 @@ where
             let mut hover_since: Option<Instant> = None;
             let mut hover_contaminated = false;
             let mut hover_triggered = false;
+            let mut hover_none_armed = false;
+            let mut hover_none_moved: i32 = 0;
             let mut last_fire: HashMap<String, Instant> = HashMap::new();
 
             let ev_size = std::mem::size_of::<InputEvent>();
@@ -397,7 +399,18 @@ where
                 // 2) No other key or click has occurred since pressing it (!hover_contaminated)
                 // 3) Modifier held alone >= 260ms (completely avoids Ctrl+C / Ctrl+V / Ctrl+S!)
                 // 4) Mouse has been hovering stationary >= hover_delay_ms
-                if snap.enable_hover_lookup
+                if snap.enable_hover_lookup && snap.hover_modifier == "none" {
+                    if hover_none_armed
+                        && !btn_down
+                        && pressed.is_empty()
+                        && now.duration_since(last_mouse_move).as_millis() as u64
+                            >= snap.hover_delay_ms.max(250)
+                    {
+                        hover_none_armed = false;
+                        hover_none_moved = 0;
+                        on_event(InputAction::HoverTrigger);
+                    }
+                } else if snap.enable_hover_lookup
                     && hover_since.is_some()
                     && !hover_contaminated
                     && !hover_triggered
@@ -430,11 +443,17 @@ where
                             if ev.code == REL_X || ev.code == REL_Y {
                                 if ev.value.abs() > 1 {
                                     last_mouse_move = now;
+                                    hover_none_moved = hover_none_moved.saturating_add(ev.value.abs());
+                                    if hover_none_moved >= 8 {
+                                        hover_none_armed = true;
+                                    }
                                 }
                                 if btn_down {
                                     moved_px += ev.value.abs();
                                 }
                             } else if ev.code == REL_WHEEL && ev.value != 0 {
+                                hover_none_armed = false;
+                                hover_none_moved = 0;
                                 on_event(InputAction::Dismiss);
                             }
                             continue;
@@ -586,17 +605,22 @@ where
             let mut hover_since: Option<Instant> = None;
             let mut hover_contaminated = false;
             let mut hover_triggered = false;
+            let mut hover_none_armed = false;
+            let mut hover_none_anchor = (0i32, 0i32);
 
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(16));
                 let now = Instant::now();
-                let snap = cfg.lock().unwrap().clone();
+                let snap = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
                 let mut pt = POINT { x: 0, y: 0 };
                 unsafe { GetCursorPos(&mut pt) };
                 if (pt.x - prev_pos.0).abs() + (pt.y - prev_pos.1).abs() > 2 {
                     last_mouse_move = now;
                     prev_pos = (pt.x, pt.y);
+                    if (pt.x - hover_none_anchor.0).abs() + (pt.y - hover_none_anchor.1).abs() >= 8 {
+                        hover_none_armed = true;
+                    }
                 }
                 let lbtn = is_down(VK_LBUTTON as i32);
                 let rbtn = is_down(VK_RBUTTON as i32);
@@ -657,41 +681,58 @@ where
                     }
                 }
 
-                // Pure modifier hover (no other alphanumeric key pressed, avoids Ctrl+C/V/S)
+                // Pure modifier hover (or modifier="none" for pure stationary hover)
                 let any_other_key = (0x30..=0x5A).any(is_down)
                     || is_down(0x20)
                     || is_down(0x0D)
                     || is_down(0x09)
                     || esc;
-                let pure_hover = snap.enable_hover_lookup
-                    && !lbtn
-                    && !rbtn
-                    && mods.len() == 1
-                    && mods[0] == snap.hover_modifier;
-                if pure_hover {
-                    if any_other_key {
-                        hover_contaminated = true;
-                    }
-                    if hover_since.is_none() {
-                        hover_since = Some(now);
-                        hover_contaminated = any_other_key;
-                        hover_triggered = false;
-                    } else if !hover_contaminated && !hover_triggered {
-                        if now.duration_since(hover_since.unwrap()).as_millis() as u64 >= 260
-                            && now.duration_since(last_mouse_move).as_millis() as u64
-                                >= snap.hover_delay_ms.max(150)
-                        {
-                            hover_triggered = true;
-                            on_event(InputAction::HoverTrigger);
-                        }
-                    }
-                } else {
-                    if hover_triggered {
-                        on_event(InputAction::HoverRelease);
+                if snap.enable_hover_lookup && snap.hover_modifier == "none" {
+                    if lbtn || rbtn || !mods.is_empty() || any_other_key {
+                        hover_none_armed = false;
+                        hover_none_anchor = (pt.x, pt.y);
+                    } else if hover_none_armed
+                        && now.duration_since(last_mouse_move).as_millis() as u64
+                            >= snap.hover_delay_ms.max(250)
+                    {
+                        hover_none_armed = false;
+                        hover_none_anchor = (pt.x, pt.y);
+                        on_event(InputAction::HoverTrigger);
                     }
                     hover_since = None;
                     hover_contaminated = false;
                     hover_triggered = false;
+                } else {
+                    let pure_hover = snap.enable_hover_lookup
+                        && !lbtn
+                        && !rbtn
+                        && mods.len() == 1
+                        && mods[0] == snap.hover_modifier;
+                    if pure_hover {
+                        if any_other_key {
+                            hover_contaminated = true;
+                        }
+                        if hover_since.is_none() {
+                            hover_since = Some(now);
+                            hover_contaminated = any_other_key;
+                            hover_triggered = false;
+                        } else if !hover_contaminated && !hover_triggered {
+                            if now.duration_since(hover_since.unwrap()).as_millis() as u64 >= 260
+                                && now.duration_since(last_mouse_move).as_millis() as u64
+                                    >= snap.hover_delay_ms.max(150)
+                            {
+                                hover_triggered = true;
+                                on_event(InputAction::HoverTrigger);
+                            }
+                        }
+                    } else {
+                        if hover_triggered {
+                            on_event(InputAction::HoverRelease);
+                        }
+                        hover_since = None;
+                        hover_contaminated = false;
+                        hover_triggered = false;
+                    }
                 }
             }
         })
@@ -756,11 +797,13 @@ where
             let mut hover_since: Option<Instant> = None;
             let mut hover_contaminated = false;
             let mut hover_triggered = false;
+            let mut hover_none_armed = false;
+            let mut hover_none_anchor = (0i32, 0i32);
 
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(16));
                 let now = Instant::now();
-                let snap = cfg.lock().unwrap().clone();
+                let snap = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
                 let lbtn = btn_state(COMBINED, 0);
                 let rbtn = btn_state(COMBINED, 1);
@@ -769,6 +812,9 @@ where
                 if (cur.0 - prev_pos.0).abs() + (cur.1 - prev_pos.1).abs() > 2 {
                     last_mouse_move = now;
                     prev_pos = cur;
+                    if (cur.0 - hover_none_anchor.0).abs() + (cur.1 - hover_none_anchor.1).abs() >= 8 {
+                        hover_none_armed = true;
+                    }
                 }
 
                 if lbtn && !prev_lbtn {
@@ -827,35 +873,52 @@ where
                 }
 
                 let any_other_key = (0u16..=53).any(|kc| key_state(COMBINED, kc));
-                let pure_hover = snap.enable_hover_lookup
-                    && !lbtn
-                    && !rbtn
-                    && mods.len() == 1
-                    && mods[0] == snap.hover_modifier;
-                if pure_hover {
-                    if any_other_key {
-                        hover_contaminated = true;
-                    }
-                    if hover_since.is_none() {
-                        hover_since = Some(now);
-                        hover_contaminated = any_other_key;
-                        hover_triggered = false;
-                    } else if !hover_contaminated && !hover_triggered {
-                        if now.duration_since(hover_since.unwrap()).as_millis() as u64 >= 260
-                            && now.duration_since(last_mouse_move).as_millis() as u64
-                                >= snap.hover_delay_ms.max(150)
-                        {
-                            hover_triggered = true;
-                            on_event(InputAction::HoverTrigger);
-                        }
-                    }
-                } else {
-                    if hover_triggered {
-                        on_event(InputAction::HoverRelease);
+                if snap.enable_hover_lookup && snap.hover_modifier == "none" {
+                    if lbtn || rbtn || !mods.is_empty() || any_other_key {
+                        hover_none_armed = false;
+                        hover_none_anchor = cur;
+                    } else if hover_none_armed
+                        && now.duration_since(last_mouse_move).as_millis() as u64
+                            >= snap.hover_delay_ms.max(250)
+                    {
+                        hover_none_armed = false;
+                        hover_none_anchor = cur;
+                        on_event(InputAction::HoverTrigger);
                     }
                     hover_since = None;
                     hover_contaminated = false;
                     hover_triggered = false;
+                } else {
+                    let pure_hover = snap.enable_hover_lookup
+                        && !lbtn
+                        && !rbtn
+                        && mods.len() == 1
+                        && mods[0] == snap.hover_modifier;
+                    if pure_hover {
+                        if any_other_key {
+                            hover_contaminated = true;
+                        }
+                        if hover_since.is_none() {
+                            hover_since = Some(now);
+                            hover_contaminated = any_other_key;
+                            hover_triggered = false;
+                        } else if !hover_contaminated && !hover_triggered {
+                            if now.duration_since(hover_since.unwrap()).as_millis() as u64 >= 260
+                                && now.duration_since(last_mouse_move).as_millis() as u64
+                                    >= snap.hover_delay_ms.max(150)
+                            {
+                                hover_triggered = true;
+                                on_event(InputAction::HoverTrigger);
+                            }
+                        }
+                    } else {
+                        if hover_triggered {
+                            on_event(InputAction::HoverRelease);
+                        }
+                        hover_since = None;
+                        hover_contaminated = false;
+                        hover_triggered = false;
+                    }
                 }
             }
         })

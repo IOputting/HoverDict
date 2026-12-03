@@ -86,13 +86,21 @@ pub fn read_primary_selection() -> String {
 
     #[cfg(target_os = "windows")]
     {
-        // Send Ctrl+C via Win32 SendInput and read clipboard diff.
-        let prev = read_clipboard();
+        use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+        // Track Win32 clipboard sequence number so even re-selecting the exact same text
+        // reliably triggers the popup, and poll briefly for slower apps (Chrome/Electron/Office).
+        let seq_before = unsafe { GetClipboardSequenceNumber() };
         win_send_ctrl_c();
-        std::thread::sleep(std::time::Duration::from_millis(65));
-        let now = read_clipboard();
-        if !now.is_empty() && now != prev {
-            now
+        let mut changed = false;
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            if unsafe { GetClipboardSequenceNumber() } != seq_before {
+                changed = true;
+                break;
+            }
+        }
+        if changed {
+            read_clipboard()
         } else {
             String::new()
         }
@@ -200,7 +208,15 @@ fn win_read_clipboard() -> String {
     const CF_UNICODETEXT: u32 = 13;
 
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        if !opened {
             return String::new();
         }
         let handle = GetClipboardData(CF_UNICODETEXT);
@@ -235,7 +251,15 @@ fn win_write_clipboard(text: &str) -> bool {
     let bytes = wide.len() * std::mem::size_of::<u16>();
 
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        if !opened {
             return false;
         }
         EmptyClipboard();

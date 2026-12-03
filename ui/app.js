@@ -713,7 +713,7 @@ async function mountSettings() {
           </div>
         `).join("")}
         <label class="check-row"><input type="checkbox" id="hk-pop" ${cfg.enable_mouse_selection_popup ? "checked" : ""} /> 划词弹出「译」图标，点击翻译选中文字</label>
-        <label class="check-row"><input type="checkbox" id="hk-hov" ${cfg.enable_hover_lookup ? "checked" : ""} /> 鼠标悬停 + 按住修饰键，本地静默 OCR 极速取词</label>
+        <label class="check-row"><input type="checkbox" id="hk-hov" ${cfg.enable_hover_lookup ? "checked" : ""} /> 鼠标悬停本地静默 OCR 极速取词（可配合修饰键或直接悬停）</label>
         <label class="check-row"><input type="checkbox" id="hk-hov-spk" ${cfg.hover_auto_speak !== false ? "checked" : ""} /> 悬浮取词时自动朗读识别到的单词</label>
         <div class="form-row">
           <span class="form-label">悬浮取词触发键</span>
@@ -721,6 +721,7 @@ async function mountSettings() {
             <option value="ctrl" ${cfg.hover_lookup_modifier === "ctrl" ? "selected" : ""}>Ctrl</option>
             <option value="alt" ${cfg.hover_lookup_modifier === "alt" ? "selected" : ""}>Alt</option>
             <option value="shift" ${cfg.hover_lookup_modifier === "shift" ? "selected" : ""}>Shift</option>
+            <option value="none" ${cfg.hover_lookup_modifier === "none" ? "selected" : ""}>无（仅悬停即可触发）</option>
           </select>
         </div>
         <div class="form-row">

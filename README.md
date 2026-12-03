@@ -11,7 +11,7 @@
 
 - **极简轻量**：纯翻译专注设计，仅保留自适应迷你翻译窗与精简 3 栏设置页，常驻系统托盘，支持**置顶锁定**、**开机自启**与**静默启动**。
 - **贴边划词即译**：拖选文本或双击单词时，在光标旁立即弹出「译」图标，空白处双击不误弹。
-- **悬浮 OCR 取词**：鼠标静止悬停在屏幕任意单词上并**单独**按住修饰键（默认 `Ctrl`，可自定义悬停时长与触发键，不误触 `Ctrl+C` 等组合键），通过本地静默截屏 + 离线 OCR（Windows 原生 `Windows.Media.Ocr` / macOS 原生 Apple Vision / Linux Tesseract）极速识别并可自动朗读。
+- **悬浮 OCR 取词**：鼠标静止悬停在屏幕任意单词上（支持单独按住 `Ctrl`/`Alt`/`Shift`，或设为「无」仅悬停自动触发，可自定义悬停时长，不误触 `Ctrl+C` 等组合键），通过本地静默截屏 + 离线 OCR（Windows 原生 `Windows.Media.Ocr` / macOS 原生 Apple Vision / Linux Tesseract）极速识别并可自动朗读。
 - **多翻译引擎 & 拖拽排序**：
   - 开箱即用免配置服务：**有道词典**、**Google 翻译**、**Bing 翻译**。
   - 支持添加任意 **OpenAI 兼容 AI 接口**（DeepSeek / OpenAI / Gemini / Ollama 等，支持 SSE 流式输出与自动图标匹配）。
@@ -85,4 +85,4 @@ cargo build --release
 
 ## 📄 许可证
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源。
