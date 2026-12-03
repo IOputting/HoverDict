@@ -1,11 +1,32 @@
 use regex::Regex;
+use std::sync::LazyLock;
+use std::time::Duration;
 
 use super::{empty_result, ExampleSentence, Phonetic, TranslationResult, WordExchange, WordPart};
 
+static DEC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&#(\d+);").unwrap());
+static HEX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&#[xX]([0-9a-fA-F]+);").unwrap());
+static TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
+static WS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
+static PR_US_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"class="hd_prUS[^"]*">([^<]+)<"#).unwrap());
+static PR_UK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"class="hd_pr(?: [^"]*)?">([^<]+)<"#).unwrap());
+static POS_DEF_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)<li><span class="pos[^"]*">([^<]+)</span><span class="def[^"]*">(.*?)</span></li>"#)
+        .unwrap()
+});
+static IF_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?s)<div class="hd_if">(.*?)</div>"#).unwrap());
+static EX_ITEM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?s)<span>([^<]+)</span>\s*<a[^>]*>([^<]+)</a>"#).unwrap());
+static EX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)<div class="sen_en[^"]*">(.*?)</div>\s*<div class="sen_cn[^"]*">(.*?)</div>"#)
+        .unwrap()
+});
+
 fn decode_html_entities(s: &str) -> String {
-    let dec_re = Regex::new(r"&#(\d+);").unwrap();
-    let hex_re = Regex::new(r"&#[xX]([0-9a-fA-F]+);").unwrap();
-    let step1 = dec_re.replace_all(s, |caps: &regex::Captures| {
+    let step1 = DEC_RE.replace_all(s, |caps: &regex::Captures| {
         caps[1]
             .parse::<u32>()
             .ok()
@@ -13,7 +34,7 @@ fn decode_html_entities(s: &str) -> String {
             .map(|c| if c == '\u{00a0}' { ' '.to_string() } else { c.to_string() })
             .unwrap_or_default()
     });
-    let step2 = hex_re.replace_all(&step1, |caps: &regex::Captures| {
+    let step2 = HEX_RE.replace_all(&step1, |caps: &regex::Captures| {
         u32::from_str_radix(&caps[1], 16)
             .ok()
             .and_then(char::from_u32)
@@ -31,11 +52,9 @@ fn decode_html_entities(s: &str) -> String {
 }
 
 fn strip_html(s: &str) -> String {
-    let tag_re = Regex::new(r"<[^>]+>").unwrap();
-    let ws_re = Regex::new(r"\s+").unwrap();
-    let plain = tag_re.replace_all(s, "");
+    let plain = TAG_RE.replace_all(s, "");
     let unescaped = decode_html_entities(&plain);
-    ws_re.replace_all(&unescaped, " ").trim().to_string()
+    WS_RE.replace_all(&unescaped, " ").trim().to_string()
 }
 
 fn clean_phonetic_text(raw: &str) -> String {
@@ -61,6 +80,7 @@ pub async fn translate(
 
     let resp = match http
         .get("https://cn.bing.com/dict/search")
+        .timeout(Duration::from_secs(25))
         .query(&[("q", q)])
         .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
         .send()
@@ -85,9 +105,7 @@ pub async fn translate(
     };
 
     // 1. Phonetics (US / UK)
-    let pr_us_re = Regex::new(r#"class="hd_prUS[^"]*">([^<]+)<"#).unwrap();
-    let pr_uk_re = Regex::new(r#"class="hd_pr(?: [^"]*)?">([^<]+)<"#).unwrap();
-    if let Some(c) = pr_us_re.captures(&html) {
+    if let Some(c) = PR_US_RE.captures(&html) {
         let txt = clean_phonetic_text(&c[1]);
         if !txt.is_empty() {
             res.phonetics.push(Phonetic {
@@ -97,7 +115,7 @@ pub async fn translate(
             });
         }
     }
-    if let Some(c) = pr_uk_re.captures(&html) {
+    if let Some(c) = PR_UK_RE.captures(&html) {
         let txt = clean_phonetic_text(&c[1]);
         if !txt.is_empty() && !res.phonetics.iter().any(|p| p.text == txt) {
             res.phonetics.push(Phonetic {
@@ -109,11 +127,8 @@ pub async fn translate(
     }
 
     // 2. Parts of speech & definitions
-    let pos_def_re =
-        Regex::new(r#"(?s)<li><span class="pos[^"]*">([^<]+)</span><span class="def[^"]*">(.*?)</span></li>"#)
-            .unwrap();
     let mut lines: Vec<String> = Vec::new();
-    for cap in pos_def_re.captures_iter(&html).take(8) {
+    for cap in POS_DEF_RE.captures_iter(&html).take(8) {
         let pos = strip_html(&cap[1]);
         let def = strip_html(&cap[2]);
         if def.is_empty() {
@@ -133,10 +148,8 @@ pub async fn translate(
     }
 
     // 3. Word forms / exchanges (div class="hd_if")
-    let if_re = Regex::new(r#"(?s)<div class="hd_if">(.*?)</div>"#).unwrap();
-    let ex_item_re = Regex::new(r#"(?s)<span>([^<]+)</span>\s*<a[^>]*>([^<]+)</a>"#).unwrap();
-    if let Some(block) = if_re.captures(&html) {
-        for item in ex_item_re.captures_iter(&block[1]) {
+    if let Some(block) = IF_RE.captures(&html) {
+        for item in EX_ITEM_RE.captures_iter(&block[1]) {
             let name = strip_html(&item[1]).trim_end_matches(&['：', ':'][..]).to_string();
             let val = strip_html(&item[2]);
             if !name.is_empty() && !val.is_empty() {
@@ -146,11 +159,7 @@ pub async fn translate(
     }
 
     // 4. Bilingual examples (div class="se_li")
-    let ex_re = Regex::new(
-        r#"(?s)<div class="sen_en[^"]*">(.*?)</div>\s*<div class="sen_cn[^"]*">(.*?)</div>"#,
-    )
-    .unwrap();
-    for cap in ex_re.captures_iter(&html).take(3) {
+    for cap in EX_RE.captures_iter(&html).take(3) {
         let src = strip_html(&cap[1]);
         let tgt = strip_html(&cap[2]);
         if !src.is_empty() {

@@ -1,11 +1,17 @@
 use regex::Regex;
 use serde_json::Value;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::{empty_result, TranslationResult};
 
 const EDGE_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+
+static IG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"IG:"([A-Za-z0-9]+)""#).unwrap());
+static IID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"data-iid="([^"]+)""#).unwrap());
+static ABUSE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"params_AbusePreventionHelper\s*=\s*\[(\d+),\s*"([^"]+)",\s*(\d+)\]"#).unwrap()
+});
 
 #[derive(Clone)]
 struct BingCreds {
@@ -17,8 +23,24 @@ struct BingCreds {
     expires_at: Instant,
 }
 
-static CREDS: OnceLock<Arc<Mutex<Option<BingCreds>>>> = OnceLock::new();
+static CREDS: OnceLock<tokio::sync::Mutex<Option<BingCreds>>> = OnceLock::new();
 static SFX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+fn creds_mutex() -> &'static tokio::sync::Mutex<Option<BingCreds>> {
+    CREDS.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+/// Remove expired Bing credentials from memory (called periodically by janitor).
+pub async fn purge_expired_creds() {
+    if let Some(mtx) = CREDS.get() {
+        let mut guard = mtx.lock().await;
+        if let Some(ref c) = *guard {
+            if Instant::now() >= c.expires_at {
+                *guard = None;
+            }
+        }
+    }
+}
 
 fn bing_code(code: &str) -> &str {
     match code {
@@ -30,15 +52,11 @@ fn bing_code(code: &str) -> &str {
 }
 
 async fn fetch_creds(http: &reqwest::Client) -> Result<BingCreds, String> {
-    let ig_re = Regex::new(r#"IG:"([A-Za-z0-9]+)""#).unwrap();
-    let iid_re = Regex::new(r#"data-iid="([^"]+)""#).unwrap();
-    let abuse_re =
-        Regex::new(r#"params_AbusePreventionHelper\s*=\s*\[(\d+),\s*"([^"]+)",\s*(\d+)\]"#).unwrap();
-
     let mut last_err = String::new();
     for host in ["www.bing.com", "cn.bing.com"] {
         let resp = match http
             .get(format!("https://{host}/translator"))
+            .timeout(Duration::from_secs(20))
             .header("User-Agent", EDGE_UA)
             .send()
             .await
@@ -59,8 +77,8 @@ async fn fetch_creds(http: &reqwest::Client) -> Result<BingCreds, String> {
             .unwrap_or(host)
             .to_string();
         let html = resp.text().await.unwrap_or_default();
-        if let (Some(ig_c), Some(ab_c)) = (ig_re.captures(&html), abuse_re.captures(&html)) {
-            let iid = iid_re
+        if let (Some(ig_c), Some(ab_c)) = (IG_RE.captures(&html), ABUSE_RE.captures(&html)) {
+            let iid = IID_RE
                 .captures(&html)
                 .map(|c| c[1].to_string())
                 .unwrap_or_else(|| "translator.5028".into());
@@ -81,20 +99,17 @@ async fn fetch_creds(http: &reqwest::Client) -> Result<BingCreds, String> {
 }
 
 async fn get_creds(http: &reqwest::Client, force: bool) -> Result<BingCreds, String> {
-    let cell = CREDS.get_or_init(|| Arc::new(Mutex::new(None)));
+    let mtx = creds_mutex();
+    let mut guard = mtx.lock().await;
     if !force {
-        if let Ok(guard) = cell.lock() {
-            if let Some(ref c) = *guard {
-                if Instant::now() < c.expires_at {
-                    return Ok(c.clone());
-                }
+        if let Some(ref c) = *guard {
+            if Instant::now() < c.expires_at {
+                return Ok(c.clone());
             }
         }
     }
     let fresh = fetch_creds(http).await?;
-    if let Ok(mut guard) = cell.lock() {
-        *guard = Some(fresh.clone());
-    }
+    *guard = Some(fresh.clone());
     Ok(fresh)
 }
 
@@ -132,6 +147,7 @@ pub async fn translate(
 
         let resp = match http
             .post(&url)
+            .timeout(Duration::from_secs(25))
             .header("User-Agent", EDGE_UA)
             .header("Referer", format!("https://{}/translator", creds.host))
             .header("Origin", format!("https://{}", creds.host))

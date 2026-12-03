@@ -230,9 +230,10 @@ function mountMini() {
     const exEl = card.querySelector("[data-examples]");
 
     if (r.error) {
-      card.dataset.readyRank = "2";
+      const hasPartial = Boolean(r.translated_text && r.translated_text.trim());
+      card.dataset.readyRank = hasPartial ? "1" : "2";
       metaEl.textContent = `${r.timing_ms} ms`;
-      if (hideFailedServices) {
+      if (hideFailedServices && !hasPartial) {
         card.style.display = "none";
         // If every single card ended with an error, show the first one so the window isn't blank
         const allCards = Array.from(cardMap.values());
@@ -240,9 +241,15 @@ function mountMini() {
         if (!anyVisible && allCards.length) {
           allCards[0].style.display = "";
         }
+      } else {
+        card.style.display = "";
       }
       bodyEl.style.display = "block";
-      bodyEl.innerHTML = `<span class="result-error">${esc(r.error)}</span>`;
+      if (hasPartial) {
+        bodyEl.innerHTML = `${esc(r.translated_text)}<div class="result-error" style="margin-top:6px">流式传输中断：${esc(r.error)}</div>`;
+      } else {
+        bodyEl.innerHTML = `<span class="result-error">${esc(r.error)}</span>`;
+      }
       reorderResultCards();
       scheduleFitWindow();
       return;
@@ -297,6 +304,9 @@ function mountMini() {
         bypassCache,
       });
       currentQid = meta.query_id;
+      for (const qid of pendingResults.keys()) {
+        if (qid < currentQid) pendingResults.delete(qid);
+      }
       detectedLang = meta.detected_lang;
       badgeEl.textContent = `${meta.detected_label} → ${meta.target_label}`;
       badgeEl.style.display = "inline-block";

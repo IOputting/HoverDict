@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::time::Duration;
 
 use super::{empty_result, ExampleSentence, Phonetic, TranslationResult, WordPart};
 
@@ -19,7 +20,7 @@ pub async fn translate(
 
     let encoded: String = url::form_urlencoded::byte_serialize(word.as_bytes()).collect();
     let url = format!("https://api.dictionaryapi.dev/api/v2/entries/en/{encoded}");
-    let resp = match http.get(&url).send().await {
+    let resp = match http.get(&url).timeout(Duration::from_secs(25)).send().await {
         Ok(r) => r,
         Err(e) => {
             res.error = Some(e.to_string());

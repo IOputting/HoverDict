@@ -68,7 +68,69 @@ fn encode_png(gray: &GrayImage) -> Vec<u8> {
     buf.into_inner()
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Fast local adaptive binarization using an integral image (summed-area table).
+/// Produces crisp black text on white background even on low-contrast or textured
+/// backgrounds (e.g. white desktop icon labels over a photo wallpaper).
+fn binarize_crop_adaptive(rgb: &RgbImage, scale: u32) -> GrayImage {
+    let gray0 = imageops::grayscale(rgb);
+    let gray = if scale > 1 {
+        imageops::resize(
+            &gray0,
+            gray0.width() * scale,
+            gray0.height() * scale,
+            imageops::FilterType::Lanczos3,
+        )
+    } else {
+        gray0
+    };
+    let w = gray.width() as usize;
+    let h = gray.height() as usize;
+    if w == 0 || h == 0 {
+        return gray;
+    }
+
+    let total: u64 = gray.pixels().map(|p| p.0[0] as u64).sum();
+    let global_mean = total as f64 / (w * h) as f64;
+    let light_text = global_mean < 140.0;
+
+    // Build 1-padded integral image of size (w + 1) x (h + 1)
+    let stride = w + 1;
+    let mut sat = vec![0u64; stride * (h + 1)];
+    for y in 0..h {
+        let mut row_sum = 0u64;
+        for x in 0..w {
+            row_sum += gray.get_pixel(x as u32, y as u32).0[0] as u64;
+            sat[(y + 1) * stride + (x + 1)] = sat[y * stride + (x + 1)] + row_sum;
+        }
+    }
+
+    let radius = (8 * scale.max(1)) as isize;
+    let bias: i32 = 16;
+    let mut out = GrayImage::new(w as u32, h as u32);
+    for y in 0..h {
+        let y0 = (y as isize - radius).max(0) as usize;
+        let y1 = (y as isize + radius + 1).min(h as isize) as usize;
+        for x in 0..w {
+            let x0 = (x as isize - radius).max(0) as usize;
+            let x1 = (x as isize + radius + 1).min(w as isize) as usize;
+            let area = ((x1 - x0) * (y1 - y0)).max(1) as u64;
+            let sum = sat[y1 * stride + x1] + sat[y0 * stride + x0]
+                - sat[y0 * stride + x1]
+                - sat[y1 * stride + x0];
+            let local_mean = (sum / area) as i32;
+            let v = gray.get_pixel(x as u32, y as u32).0[0] as i32;
+            let is_ink = if light_text {
+                v > local_mean + bias
+            } else {
+                v < local_mean - bias
+            };
+            out.put_pixel(x as u32, y as u32, Luma([if is_ink { 0 } else { 255 }]));
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
 fn encode_rgb_png_scaled(rgb: &RgbImage, scale: u32) -> (Vec<u8>, u32, u32) {
     let resized = if scale > 1 {
         imageops::resize(
@@ -210,7 +272,81 @@ fn refine_word(b: &OcrBox, rel_x: i32) -> String {
     b.text.clone()
 }
 
+fn is_strong_hit(word: &str) -> bool {
+    if word.chars().any(is_cjk) {
+        return true;
+    }
+    word.chars().filter(|c| c.is_alphabetic()).count() >= 2
+}
+
+fn pick_better_hit(current: Option<String>, candidate: Option<String>) -> Option<String> {
+    match (current, candidate) {
+        (None, c) => c,
+        (a, None) => a,
+        (Some(a), Some(b)) => {
+            let a_strong = is_strong_hit(&a);
+            let b_strong = is_strong_hit(&b);
+            if b_strong && !a_strong {
+                Some(b)
+            } else if a_strong && !b_strong {
+                Some(a)
+            } else if b.chars().count() > a.chars().count() {
+                Some(b)
+            } else {
+                Some(a)
+            }
+        }
+    }
+}
+
+/// Merge tightly-touching horizontal Latin/alphanumeric OCR fragments on the same line
+/// (e.g. when an engine splits a single word at a low-contrast stroke), without merging
+/// distinct space-separated words or CJK phrases.
+fn merge_tight_fragments(boxes: &[OcrBox]) -> Vec<OcrBox> {
+    if boxes.len() <= 1 {
+        return boxes.to_vec();
+    }
+    let mut sorted = boxes.to_vec();
+    sorted.sort_by_key(|b| (b.y / 6, b.x));
+    let mut merged: Vec<OcrBox> = Vec::with_capacity(sorted.len());
+
+    for b in sorted {
+        let can_merge = if let Some(prev) = merged.last() {
+            let y_top = prev.y.max(b.y);
+            let y_bot = (prev.y + prev.h).min(b.y + b.h);
+            let overlap = (y_bot - y_top).max(0);
+            let min_h = prev.h.min(b.h).max(1);
+            let gap = b.x - (prev.x + prev.w);
+            let max_gap = (min_h / 3).max(2);
+            let both_latin = !prev.text.chars().any(is_cjk)
+                && !b.text.chars().any(is_cjk)
+                && prev.text.chars().all(|c| c.is_alphanumeric())
+                && b.text.chars().all(|c| c.is_alphanumeric());
+            both_latin && overlap * 2 >= min_h && gap >= -2 && gap <= max_gap
+        } else {
+            false
+        };
+
+        if can_merge {
+            if let Some(prev) = merged.last_mut() {
+                let right = (prev.x + prev.w).max(b.x + b.w);
+                let top = prev.y.min(b.y);
+                let bot = (prev.y + prev.h).max(b.y + b.h);
+                prev.text.push_str(&b.text);
+                prev.w = (right - prev.x).max(1);
+                prev.y = top;
+                prev.h = (bot - top).max(1);
+            }
+        } else {
+            merged.push(b);
+        }
+    }
+    merged
+}
+
 fn hit_test(boxes: &[OcrBox], rel_x: i32, rel_y: i32, tol: i32) -> Option<String> {
+    let boxes = merge_tight_fragments(boxes);
+
     let direct: Vec<&OcrBox> = boxes
         .iter()
         .filter(|b| {
@@ -228,6 +364,8 @@ fn hit_test(boxes: &[OcrBox], rel_x: i32, rel_y: i32, tol: i32) -> Option<String
         return Some(refine_word(best, rel_x));
     }
 
+    // Same-line fallback: only accept substantial words (CJK or >=2 Latin letters)
+    // so stray single-character OCR noise near the cursor is never returned as a false hit.
     let same_line: Vec<&OcrBox> = boxes
         .iter()
         .filter(|b| rel_y >= b.y - 10 && rel_y <= b.y + b.h + 10)
@@ -238,7 +376,10 @@ fn hit_test(boxes: &[OcrBox], rel_x: i32, rel_y: i32, tol: i32) -> Option<String
     {
         let dx = (rel_x - best.x).abs().min((rel_x - (best.x + best.w)).abs());
         if dx <= 28 {
-            return Some(refine_word(best, rel_x));
+            let word = refine_word(best, rel_x);
+            if is_strong_hit(&word) {
+                return Some(word);
+            }
         }
     }
     None
@@ -249,52 +390,59 @@ pub fn ocr_word_at_crop(crop: &RgbImage, rel_x: i32, rel_y: i32) -> Option<Strin
         return None;
     }
 
-    // Windows / macOS: feed clean RGB image (2x Lanczos3) directly to native OCR
-    // without Tesseract-style destructive grayscale/contrast stretching.
+    let mut best_hit: Option<String> = None;
+
+    // Pass 1: Windows / macOS native OCR on clean 2x RGB (fast path for normal UI text)
     #[cfg(target_os = "windows")]
     {
-        let native_scale = 2u32;
-        let (rgb_png, _, _) = encode_rgb_png_scaled(crop, native_scale);
-        if let Some(boxes) = run_windows_ocr_boxes(&rgb_png, native_scale as i32) {
+        if let Some(boxes) = run_windows_ocr_boxes_rgb(crop, 2) {
             if let Some(hit) = hit_test(&boxes, rel_x, rel_y, 8) {
-                return Some(hit);
+                if is_strong_hit(&hit) {
+                    return Some(hit);
+                }
+                best_hit = pick_better_hit(best_hit, Some(hit));
             }
         }
     }
 
     #[cfg(target_os = "macos")]
     {
-        let native_scale = 2u32;
-        let (rgb_png, rw, rh) = encode_rgb_png_scaled(crop, native_scale);
-        if let Some(boxes) = run_macos_ocr_boxes(&rgb_png, rw, rh, native_scale as i32) {
+        let (rgb_png, rw, rh) = encode_rgb_png_scaled(crop, 2);
+        if let Some(boxes) = run_macos_ocr_boxes(&rgb_png, rw, rh, 2) {
             if let Some(hit) = hit_test(&boxes, rel_x, rel_y, 8) {
-                return Some(hit);
+                if is_strong_hit(&hit) {
+                    return Some(hit);
+                }
+                best_hit = pick_better_hit(best_hit, Some(hit));
             }
         }
     }
 
-    let scale = if crop.width().min(crop.height()) < 180 { 3 } else { 2 };
-    let proc1 = preprocess_crop(crop, scale);
-    let png1 = encode_png(&proc1);
-
-    if let Some(tsv) = run_tesseract(&png1, "6", true) {
-        let boxes = parse_tsv(&tsv, scale as i32);
-        if let Some(hit) = hit_test(&boxes, rel_x, rel_y, 8) {
-            return Some(hit);
-        }
-    }
-    // Pass 2: tight single-line strip (--psm 7)
+    // Pass 2: Tight single-line strip around rel_y (raw + adaptive binarized fallback
+    // for low-contrast / textured backgrounds such as desktop icons over wallpapers)
     let sy1 = ((rel_y - 22).max(0) as u32).min(crop.height());
     let sy2 = ((rel_y + 22).max(0) as u32).min(crop.height());
     if sy2 > sy1 + 14 && sy1 < crop.height() {
         let strip = imageops::crop_imm(crop, 0, sy1, crop.width(), sy2 - sy1).to_image();
+        let strip_rel_y = rel_y - sy1 as i32;
 
         #[cfg(target_os = "windows")]
         {
-            let (rgb_png2, _, _) = encode_rgb_png_scaled(&strip, 2);
-            if let Some(boxes2) = run_windows_ocr_boxes(&rgb_png2, 2) {
-                if let Some(hit2) = hit_test(&boxes2, rel_x, rel_y - sy1 as i32, 10) {
-                    return Some(hit2);
+            if let Some(boxes2) = run_windows_ocr_boxes_rgb(&strip, 2) {
+                if let Some(hit2) = hit_test(&boxes2, rel_x, strip_rel_y, 10) {
+                    if is_strong_hit(&hit2) {
+                        return Some(hit2);
+                    }
+                    best_hit = pick_better_hit(best_hit, Some(hit2));
+                }
+            }
+            let bin_strip = binarize_crop_adaptive(&strip, 2);
+            if let Some(boxes_bin) = run_windows_ocr_boxes_gray(&bin_strip, 2) {
+                if let Some(hit_bin) = hit_test(&boxes_bin, rel_x, strip_rel_y, 10) {
+                    if is_strong_hit(&hit_bin) {
+                        return Some(hit_bin);
+                    }
+                    best_hit = pick_better_hit(best_hit, Some(hit_bin));
                 }
             }
         }
@@ -303,35 +451,81 @@ pub fn ocr_word_at_crop(crop: &RgbImage, rel_x: i32, rel_y: i32) -> Option<Strin
         {
             let (rgb_png2, rw2, rh2) = encode_rgb_png_scaled(&strip, 2);
             if let Some(boxes2) = run_macos_ocr_boxes(&rgb_png2, rw2, rh2, 2) {
-                if let Some(hit2) = hit_test(&boxes2, rel_x, rel_y - sy1 as i32, 10) {
-                    return Some(hit2);
+                if let Some(hit2) = hit_test(&boxes2, rel_x, strip_rel_y, 10) {
+                    if is_strong_hit(&hit2) {
+                        return Some(hit2);
+                    }
+                    best_hit = pick_better_hit(best_hit, Some(hit2));
+                }
+            }
+            let bin_strip = binarize_crop_adaptive(&strip, 2);
+            let bin_png = encode_png(&bin_strip);
+            if let Some(boxes_bin) =
+                run_macos_ocr_boxes(&bin_png, bin_strip.width(), bin_strip.height(), 2)
+            {
+                if let Some(hit_bin) = hit_test(&boxes_bin, rel_x, strip_rel_y, 10) {
+                    if is_strong_hit(&hit_bin) {
+                        return Some(hit_bin);
+                    }
+                    best_hit = pick_better_hit(best_hit, Some(hit_bin));
                 }
             }
         }
 
+        // Linux (and Tesseract fallback on Win/macOS if installed)
         let proc2 = preprocess_crop(&strip, 3);
         let png2 = encode_png(&proc2);
-
         if let Some(tsv2) = run_tesseract(&png2, "7", true) {
             let boxes2 = parse_tsv(&tsv2, 3);
-            if let Some(hit2) = hit_test(&boxes2, rel_x, rel_y - sy1 as i32, 10) {
-                return Some(hit2);
+            if let Some(hit2) = hit_test(&boxes2, rel_x, strip_rel_y, 10) {
+                if is_strong_hit(&hit2) {
+                    return Some(hit2);
+                }
+                best_hit = pick_better_hit(best_hit, Some(hit2));
+            }
+        }
+        let bin2 = binarize_crop_adaptive(&strip, 3);
+        let bin2_png = encode_png(&bin2);
+        if let Some(tsv_bin) = run_tesseract(&bin2_png, "7", true) {
+            let boxes_bin = parse_tsv(&tsv_bin, 3);
+            if let Some(hit_bin) = hit_test(&boxes_bin, rel_x, strip_rel_y, 10) {
+                if is_strong_hit(&hit_bin) {
+                    return Some(hit_bin);
+                }
+                best_hit = pick_better_hit(best_hit, Some(hit_bin));
             }
         }
     }
-    None
+
+    // Pass 3: Full-crop Tesseract fallback (primary full-crop path on Linux)
+    let scale = if crop.width().min(crop.height()) < 180 { 3 } else { 2 };
+    let proc1 = preprocess_crop(crop, scale);
+    let png1 = encode_png(&proc1);
+    if let Some(tsv) = run_tesseract(&png1, "6", true) {
+        let boxes = parse_tsv(&tsv, scale as i32);
+        if let Some(hit) = hit_test(&boxes, rel_x, rel_y, 8) {
+            if is_strong_hit(&hit) {
+                return Some(hit);
+            }
+            best_hit = pick_better_hit(best_hit, Some(hit));
+        }
+    }
+
+    best_hit
 }
 
 pub fn clean_ocr_text(raw: &str) -> String {
+    static CJK_SP_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"([\u{4e00}-\u{9fff}])\s+([\u{4e00}-\u{9fff}])").unwrap());
+
     let s = raw.replace("\r\n", "\n").trim().to_string();
     if s.is_empty() {
         return s;
     }
     // Remove stray spaces between CJK chars
-    let cjk_sp = Regex::new(r"([\u{4e00}-\u{9fff}])\s+([\u{4e00}-\u{9fff}])").unwrap();
     let mut cur = s;
     for _ in 0..3 {
-        let next = cjk_sp.replace_all(&cur, "$1$2").to_string();
+        let next = CJK_SP_RE.replace_all(&cur, "$1$2").to_string();
         if next == cur {
             break;
         }
@@ -341,134 +535,330 @@ pub fn clean_ocr_text(raw: &str) -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn winrt_path_string(path: &PathBuf) -> String {
-    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-    let s = abs.to_string_lossy().to_string();
-    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    stripped.replace('/', "\\").replace('\'', "''")
-}
+mod win_ocr {
+    use super::{OcrBox, PUNCT_STRIP};
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+    use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
+    use windows::Media::Ocr::{OcrEngine, OcrResult};
+    use windows::Storage::Streams::DataWriter;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
-#[cfg(target_os = "windows")]
-fn run_windows_ocr_raw(path: &PathBuf, words_mode: bool) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    struct CachedEngines {
+        primary: Option<OcrEngine>,
+        english: Option<OcrEngine>,
+    }
 
-    let path_str = winrt_path_string(path);
-    let output_snippet = if words_mode {
-        "$res.Lines | ForEach-Object { $_.Words } | ForEach-Object { \
-           $r = $_.BoundingRect; \
-           Write-Output (\"{0}`t{1}`t{2}`t{3}`t{4}\" -f ([int]$r.X), ([int]$r.Y), ([int]$r.Width), ([int]$r.Height), $_.Text) \
-         }"
-    } else {
-        "$res.Lines | ForEach-Object { Write-Output $_.Text }"
-    };
-    let ps = format!(
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-         Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
-         $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]; \
-         function Await($WinRtTask, $ResultType) {{ \
-           $asTask = $asTaskGeneric.MakeGenericMethod($ResultType); \
-           $netTask = $asTask.Invoke($null, @($WinRtTask)); \
-           $netTask.Wait(-1) | Out-Null; \
-           $netTask.Result \
-         }} \
-         $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]; \
-         $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]; \
-         $null = [Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType=WindowsRuntime]; \
-         $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('{path_str}')) ([Windows.Storage.StorageFile]); \
-         $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream]); \
-         try {{ \
-           $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder]); \
-           $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); \
-           $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); \
-           if ($null -eq $engine) {{ \
-             $langs = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages; \
-             if ($langs.Count -gt 0) {{ $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($langs[0]) }} \
-           }} \
-           if ($null -ne $engine) {{ \
-             $res = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult]); \
-             if ($res.Text -notmatch '[\\u4e00-\\u9fff]') {{ \
-               $enLang = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | Where-Object {{ $_.LanguageTag -like 'en*' }} | Select-Object -First 1; \
-               if ($null -ne $enLang -and $engine.RecognizerLanguage.LanguageTag -ne $enLang.LanguageTag) {{ \
-                 $enEng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($enLang); \
-                 if ($null -ne $enEng) {{ \
-                   $enRes = Await ($enEng.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult]); \
-                   if (-not [string]::IsNullOrWhiteSpace($enRes.Text)) {{ $res = $enRes }} \
-                 }} \
-               }} \
-             }} \
-             {output_snippet} \
-           }} \
-         }} finally {{ \
-           if ($null -ne $stream) {{ $stream.Dispose() }} \
-         }}"
-    );
-    let out = Command::new("powershell")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+    // OcrEngine is an agile WinRT object (safe to call from MTA threads).
+    unsafe impl Send for CachedEngines {}
+    unsafe impl Sync for CachedEngines {}
+
+    static ENGINES: OnceLock<CachedEngines> = OnceLock::new();
+
+    fn get_engines() -> &'static CachedEngines {
+        ENGINES.get_or_init(|| {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let primary = OcrEngine::TryCreateFromUserProfileLanguages().ok().or_else(|| {
+                let langs = OcrEngine::AvailableRecognizerLanguages().ok()?;
+                if langs.Size().unwrap_or(0) > 0 {
+                    let first = langs.GetAt(0).ok()?;
+                    OcrEngine::TryCreateFromLanguage(&first).ok()
+                } else {
+                    None
+                }
+            });
+
+            let primary_tag = primary
+                .as_ref()
+                .and_then(|e| e.RecognizerLanguage().ok())
+                .and_then(|l| l.LanguageTag().ok())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+
+            let english = if primary_tag.to_ascii_lowercase().starts_with("en") {
+                None
+            } else {
+                OcrEngine::AvailableRecognizerLanguages()
+                    .ok()
+                    .and_then(|langs| {
+                        let n = langs.Size().unwrap_or(0);
+                        for i in 0..n {
+                            if let Ok(lang) = langs.GetAt(i) {
+                                if let Ok(tag) = lang.LanguageTag() {
+                                    if tag.to_string().to_ascii_lowercase().starts_with("en") {
+                                        return OcrEngine::TryCreateFromLanguage(&lang).ok();
+                                    }
+                                }
+                            }
+                        }
+                        None
+                    })
+            };
+
+            CachedEngines { primary, english }
+        })
+    }
+
+    fn recognize_rgba(rgba: &image::RgbaImage) -> Option<OcrResult> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let engines = get_engines();
+        let primary = engines.primary.as_ref()?;
+
+        let (w, h) = rgba.dimensions();
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for px in rgba.pixels() {
+            bgra.push(px[2]);
+            bgra.push(px[1]);
+            bgra.push(px[0]);
+            bgra.push(px[3]);
+        }
+
+        let writer = DataWriter::new().ok()?;
+        writer.WriteBytes(&bgra).ok()?;
+        let ibuf = writer.DetachBuffer().ok()?;
+        let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+            &ibuf,
+            BitmapPixelFormat::Bgra8,
+            w as i32,
+            h as i32,
+            BitmapAlphaMode::Premultiplied,
+        )
         .ok()?;
-    if out.status.success() {
-        let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !txt.is_empty() {
-            return Some(txt);
+
+        let mut res = primary.RecognizeAsync(&bitmap).ok()?.join().ok()?;
+        let text = res.Text().map(|s| s.to_string()).unwrap_or_default();
+        let has_cjk = text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+        if !has_cjk {
+            if let Some(ref en_eng) = engines.english {
+                if let Ok(op) = en_eng.RecognizeAsync(&bitmap) {
+                    if let Ok(en_res) = op.join() {
+                        if let Ok(en_txt) = en_res.Text() {
+                            if !en_txt.to_string().trim().is_empty() {
+                                res = en_res;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(res)
+    }
+
+    pub fn ocr_file(path: &PathBuf) -> Option<String> {
+        let rgba = image::open(path).ok()?.to_rgba8();
+        let res = recognize_rgba(&rgba)?;
+        let lines = res.Lines().ok()?;
+        let mut out = Vec::new();
+        for i in 0..lines.Size().unwrap_or(0) {
+            if let Ok(line) = lines.GetAt(i) {
+                if let Ok(t) = line.Text() {
+                    let s = t.to_string();
+                    if !s.trim().is_empty() {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+        let joined = out.join("\n").trim().to_string();
+        if joined.is_empty() {
+            None
+        } else {
+            Some(joined)
         }
     }
-    None
+
+    fn extract_boxes(res: &OcrResult, scale: i32) -> Option<Vec<OcrBox>> {
+        let lines = res.Lines().ok()?;
+        let mut boxes = Vec::new();
+        for i in 0..lines.Size().unwrap_or(0) {
+            let Ok(line) = lines.GetAt(i) else { continue };
+            let Ok(words) = line.Words() else { continue };
+            for j in 0..words.Size().unwrap_or(0) {
+                let Ok(word) = words.GetAt(j) else { continue };
+                let Ok(rect) = word.BoundingRect() else {
+                    continue;
+                };
+                let Ok(raw_text) = word.Text() else { continue };
+                let text = raw_text.to_string();
+                let cleaned = text.trim().trim_matches(PUNCT_STRIP);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                let x = rect.X as i32;
+                let y = rect.Y as i32;
+                let w = rect.Width as i32;
+                let h = rect.Height as i32;
+                if w <= 0 || h <= 0 {
+                    continue;
+                }
+                let rw = (w / scale).max(1);
+                let rh = (h / scale).max(1);
+                if rh > 140 {
+                    continue;
+                }
+                boxes.push(OcrBox {
+                    text: cleaned.to_string(),
+                    x: x / scale,
+                    y: y / scale,
+                    w: rw,
+                    h: rh,
+                });
+            }
+        }
+        if boxes.is_empty() {
+            None
+        } else {
+            Some(boxes)
+        }
+    }
+
+    pub fn ocr_boxes_from_rgb(rgb: &image::RgbImage, scale: u32) -> Option<Vec<OcrBox>> {
+        let scaled = if scale > 1 {
+            image::imageops::resize(
+                rgb,
+                rgb.width() * scale,
+                rgb.height() * scale,
+                image::imageops::FilterType::Lanczos3,
+            )
+        } else {
+            rgb.clone()
+        };
+        let rgba = image::DynamicImage::ImageRgb8(scaled).to_rgba8();
+        let res = recognize_rgba(&rgba)?;
+        extract_boxes(&res, scale.max(1) as i32)
+    }
+
+    pub fn ocr_boxes_from_gray(gray: &image::GrayImage, scale: i32) -> Option<Vec<OcrBox>> {
+        let rgba = image::DynamicImage::ImageLuma8(gray.clone()).to_rgba8();
+        let res = recognize_rgba(&rgba)?;
+        extract_boxes(&res, scale.max(1))
+    }
 }
 
 #[cfg(target_os = "windows")]
 fn run_windows_ocr(path: &PathBuf) -> Option<String> {
-    run_windows_ocr_raw(path, false)
+    win_ocr::ocr_file(path)
 }
 
 #[cfg(target_os = "windows")]
-fn run_windows_ocr_boxes(png_bytes: &[u8], scale: i32) -> Option<Vec<OcrBox>> {
-    let tmp = std::env::temp_dir()
-        .join(format!("hd_winocr_{}.png", uuid::Uuid::new_v4().simple()));
-    std::fs::write(&tmp, png_bytes).ok()?;
-    let raw = run_windows_ocr_raw(&tmp, true);
-    let _ = std::fs::remove_file(&tmp);
-    let raw = raw?;
-    let mut boxes = Vec::new();
-    for line in raw.lines() {
-        let cols: Vec<&str> = line.splitn(5, '\t').collect();
-        if cols.len() < 5 {
-            continue;
+fn run_windows_ocr_boxes_rgb(rgb: &RgbImage, scale: u32) -> Option<Vec<OcrBox>> {
+    win_ocr::ocr_boxes_from_rgb(rgb, scale)
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_ocr_boxes_gray(gray: &GrayImage, scale: i32) -> Option<Vec<OcrBox>> {
+    win_ocr::ocr_boxes_from_gray(gray, scale)
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_OCR_HELPER_SRC: &str = r#"import Vision
+import AppKit
+import Foundation
+
+let args = CommandLine.arguments
+guard args.count >= 3 else { exit(1) }
+let mode = args[1]
+let path = args[2]
+guard let img = NSImage(contentsOfFile: path),
+      let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { exit(1) }
+
+let req = VNRecognizeTextRequest()
+req.recognitionLevel = .accurate
+req.usesLanguageCorrection = true
+req.recognitionLanguages = ["en-US", "zh-Hans"]
+try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])
+
+if mode == "text" {
+    let lines = (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+    print(lines.joined(separator: "\n"))
+} else if mode == "boxes" {
+    let W = args.count >= 4 ? (Double(args[3]) ?? Double(cg.width)) : Double(cg.width)
+    let H = args.count >= 5 ? (Double(args[4]) ?? Double(cg.height)) : Double(cg.height)
+    for obs in (req.results ?? []) {
+        guard let cand = obs.topCandidates(1).first else { continue }
+        let s = cand.string
+        var idx = s.startIndex
+        while idx < s.endIndex {
+            while idx < s.endIndex && s[idx].isWhitespace { idx = s.index(after: idx) }
+            if idx >= s.endIndex { break }
+            var end = idx
+            while end < s.endIndex && !s[end].isWhitespace { end = s.index(after: end) }
+            if let rect = try? cand.boundingBox(for: idx..<end)?.boundingBox {
+                let x = Int(rect.origin.x * W)
+                let y = Int((1.0 - rect.origin.y - rect.size.height) * H)
+                let w = Int(rect.size.width * W)
+                let h = Int(rect.size.height * H)
+                print("\(x)\t\(y)\t\(w)\t\(h)\t\(s[idx..<end])")
+            }
+            idx = end
         }
-        let text = cols[4].trim().trim_matches(PUNCT_STRIP);
-        if text.is_empty() {
-            continue;
-        }
-        let x: i32 = cols[0].parse().unwrap_or(0);
-        let y: i32 = cols[1].parse().unwrap_or(0);
-        let w: i32 = cols[2].parse().unwrap_or(0);
-        let h: i32 = cols[3].parse().unwrap_or(0);
-        if w <= 0 || h <= 0 {
-            continue;
-        }
-        let rw = (w / scale).max(1);
-        let rh = (h / scale).max(1);
-        if rh > 140 {
-            continue;
-        }
-        boxes.push(OcrBox {
-            text: text.to_string(),
-            x: x / scale,
-            y: y / scale,
-            w: rw,
-            h: rh,
-        });
     }
-    if boxes.is_empty() {
-        None
-    } else {
-        Some(boxes)
-    }
+}
+"#;
+
+#[cfg(target_os = "macos")]
+fn get_macos_ocr_helper() -> Option<&'static PathBuf> {
+    static HELPER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    HELPER
+        .get_or_init(|| {
+            let mut h: u64 = 14695981039346656037;
+            for b in MACOS_OCR_HELPER_SRC.as_bytes() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(1099511628211);
+            }
+            let dir = crate::core::config::cache_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let bin = dir.join(format!("ocr-helper-{h:016x}"));
+            if bin.is_file() {
+                return Some(bin);
+            }
+            let src = std::env::temp_dir()
+                .join(format!("hd_ocr_helper_{}.swift", uuid::Uuid::new_v4().simple()));
+            let tmp_bin = dir.join(format!("ocr-helper-{h:016x}.{}.tmp", uuid::Uuid::new_v4().simple()));
+            if std::fs::write(&src, MACOS_OCR_HELPER_SRC).is_err() {
+                return None;
+            }
+            let ok = Command::new("swiftc")
+                .args(["-O"])
+                .arg(&src)
+                .arg("-o")
+                .arg(&tmp_bin)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            let _ = std::fs::remove_file(&src);
+            if ok && tmp_bin.is_file() {
+                if std::fs::rename(&tmp_bin, &bin).is_ok() {
+                    return Some(bin);
+                }
+                let _ = std::fs::remove_file(&tmp_bin);
+            }
+            None
+        })
+        .as_ref()
 }
 
 #[cfg(target_os = "macos")]
 fn run_macos_ocr(path: &PathBuf) -> Option<String> {
+    if let Some(helper) = get_macos_ocr_helper() {
+        let out = Command::new(helper).arg("text").arg(path).output().ok()?;
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !txt.is_empty() {
+                return Some(txt);
+            }
+        }
+        return None;
+    }
+
+    // Fallback to `swift -e` if swiftc is unavailable
     let path_str = path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
     let swift_code = format!(
         "import Vision; import AppKit; \
@@ -500,38 +890,49 @@ fn run_macos_ocr_boxes(png_bytes: &[u8], img_w: u32, img_h: u32, scale: i32) -> 
     let tmp = std::env::temp_dir()
         .join(format!("hd_macocr_{}.png", uuid::Uuid::new_v4().simple()));
     std::fs::write(&tmp, png_bytes).ok()?;
-    let path_str = tmp.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
-    let swift_code = format!(
-        "import Vision; import AppKit; \
-         guard let img = NSImage(contentsOfFile: \"{path_str}\"), \
-               let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else {{ exit(1) }}; \
-         let W = Double({img_w}); let H = Double({img_h}); \
-         let req = VNRecognizeTextRequest(); \
-         req.recognitionLevel = .accurate; \
-         req.usesLanguageCorrection = true; \
-         req.recognitionLanguages = [\"en-US\", \"zh-Hans\"]; \
-         try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([req]); \
-         for obs in (req.results ?? []) {{ \
-           guard let cand = obs.topCandidates(1).first else {{ continue }}; \
-           let s = cand.string; \
-           var idx = s.startIndex; \
-           while idx < s.endIndex {{ \
-             while idx < s.endIndex && s[idx].isWhitespace {{ idx = s.index(after: idx) }}; \
-             if idx >= s.endIndex {{ break }}; \
-             var end = idx; \
-             while end < s.endIndex && !s[end].isWhitespace {{ end = s.index(after: end) }}; \
-             if let rect = try? cand.boundingBox(for: idx..<end)?.boundingBox {{ \
-               let x = Int(rect.origin.x * W); \
-               let y = Int((1.0 - rect.origin.y - rect.size.height) * H); \
-               let w = Int(rect.size.width * W); \
-               let h = Int(rect.size.height * H); \
-               print(\"\\(x)\\t\\(y)\\t\\(w)\\t\\(h)\\t\\(s[idx..<end])\") \
-             }}; \
-             idx = end \
-           }} \
-         }}"
-    );
-    let out = Command::new("swift").args(["-e", &swift_code]).output().ok();
+
+    let out = if let Some(helper) = get_macos_ocr_helper() {
+        Command::new(helper)
+            .args(["boxes"])
+            .arg(&tmp)
+            .arg(img_w.to_string())
+            .arg(img_h.to_string())
+            .output()
+            .ok()
+    } else {
+        let path_str = tmp.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        let swift_code = format!(
+            "import Vision; import AppKit; \
+             guard let img = NSImage(contentsOfFile: \"{path_str}\"), \
+                   let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else {{ exit(1) }}; \
+             let W = Double({img_w}); let H = Double({img_h}); \
+             let req = VNRecognizeTextRequest(); \
+             req.recognitionLevel = .accurate; \
+             req.usesLanguageCorrection = true; \
+             req.recognitionLanguages = [\"en-US\", \"zh-Hans\"]; \
+             try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([req]); \
+             for obs in (req.results ?? []) {{ \
+               guard let cand = obs.topCandidates(1).first else {{ continue }}; \
+               let s = cand.string; \
+               var idx = s.startIndex; \
+               while idx < s.endIndex {{ \
+                 while idx < s.endIndex && s[idx].isWhitespace {{ idx = s.index(after: idx) }}; \
+                 if idx >= s.endIndex {{ break }}; \
+                 var end = idx; \
+                 while end < s.endIndex && !s[end].isWhitespace {{ end = s.index(after: end) }}; \
+                 if let rect = try? cand.boundingBox(for: idx..<end)?.boundingBox {{ \
+                   let x = Int(rect.origin.x * W); \
+                   let y = Int((1.0 - rect.origin.y - rect.size.height) * H); \
+                   let w = Int(rect.size.width * W); \
+                   let h = Int(rect.size.height * H); \
+                   print(\"\\(x)\\t\\(y)\\t\\(w)\\t\\(h)\\t\\(s[idx..<end])\") \
+                 }}; \
+                 idx = end \
+               }} \
+             }}"
+        );
+        Command::new("swift").args(["-e", &swift_code]).output().ok()
+    };
     let _ = std::fs::remove_file(&tmp);
     let out = out?;
     if !out.status.success() {
@@ -839,5 +1240,63 @@ Add-Type -TypeDefinition $code -ReferencedAssemblies System.Windows.Forms, Syste
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strong_hit_rules() {
+        assert!(!is_strong_hit("e"));
+        assert!(!is_strong_hit("1"));
+        assert!(is_strong_hit("Internet"));
+        assert!(is_strong_hit("is"));
+        assert!(is_strong_hit("译"));
+    }
+
+    #[test]
+    fn same_line_fallback_rejects_single_latin_noise() {
+        let boxes = vec![OcrBox {
+            text: "e".into(),
+            x: 56,
+            y: 100,
+            w: 8,
+            h: 14,
+        }];
+        // Outside direct hit tolerance (tol=8), inside 28px same-line fallback
+        assert_eq!(hit_test(&boxes, 76, 106, 8), None);
+    }
+
+    #[test]
+    fn merge_tight_latin_fragments_preserves_word_spaces() {
+        let boxes = vec![
+            OcrBox {
+                text: "Inter".into(),
+                x: 10,
+                y: 20,
+                w: 30,
+                h: 14,
+            },
+            OcrBox {
+                text: "net".into(),
+                x: 42, // gap = 2px <= 14/3
+                y: 20,
+                w: 22,
+                h: 14,
+            },
+            OcrBox {
+                text: "Cafe".into(),
+                x: 76, // gap = 12px > 14/3 (real space)
+                y: 20,
+                w: 28,
+                h: 14,
+            },
+        ];
+        let merged = merge_tight_fragments(&boxes);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].text, "Internet");
+        assert_eq!(merged[1].text, "Cafe");
     }
 }

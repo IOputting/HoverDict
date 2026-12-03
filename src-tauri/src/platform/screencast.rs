@@ -13,15 +13,20 @@ mod imp {
     use std::os::unix::io::AsRawFd;
     use std::process::Command;
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
     use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
+    use crate::core::cache::PIPEWIRE_FRAME_TTL;
+    use crate::core::sync::LockExt;
     use crate::platform::{desktop_env, is_wayland, which};
 
 struct PwState {
     _dbus_conn: Option<zbus::Connection>,
     pipeline: Option<gst::Pipeline>,
     appsink: Option<gst_app::AppSink>,
-    last_frame: Option<RgbImage>,
+    last_frame: Option<(RgbImage, Instant)>,
+    last_used: Instant,
+    is_playing: bool,
     restore_token: String,
 }
 
@@ -38,6 +43,8 @@ impl SilentCapturer {
                 pipeline: None,
                 appsink: None,
                 last_frame: None,
+                last_used: Instant::now(),
+                is_playing: false,
                 restore_token,
             })),
         }
@@ -47,16 +54,16 @@ impl SilentCapturer {
         if !is_wayland() || matches!(desktop_env().as_str(), "sway" | "hyprland") {
             return false;
         }
-        let guard = self.state.lock().unwrap();
+        let guard = self.state.lock_safe();
         guard.appsink.is_none() && guard.restore_token.is_empty()
     }
 
     pub fn restore_token(&self) -> String {
-        self.state.lock().unwrap().restore_token.clone()
+        self.state.lock_safe().restore_token.clone()
     }
 
     pub fn clear_restore_token(&self) {
-        self.state.lock().unwrap().restore_token.clear();
+        self.state.lock_safe().restore_token.clear();
     }
 
     pub async fn start_portal_session(&self) -> Result<String, String> {
@@ -204,10 +211,10 @@ impl SilentCapturer {
             .dynamic_cast::<gst_app::AppSink>()
             .map_err(|_| "not appsink")?;
         pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|e| format!("gst play failed: {e}"))?;
+            .set_state(gst::State::Paused)
+            .map_err(|e| format!("gst pause failed: {e}"))?;
 
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock_safe();
         if let Some(old) = guard.pipeline.take() {
             let _ = old.set_state(gst::State::Null);
         }
@@ -216,6 +223,8 @@ impl SilentCapturer {
         guard._dbus_conn = Some(conn);
         guard.pipeline = Some(pipeline);
         guard.appsink = Some(appsink);
+        guard.is_playing = false;
+        guard.last_used = Instant::now();
         guard.restore_token = new_token.clone();
         Ok(new_token)
     }
@@ -254,7 +263,7 @@ impl SilentCapturer {
         // 2. GNOME / KDE Wayland via PipeWire ScreenCast
         if is_wayland() {
             let needs_start = {
-                let g = self.state.lock().unwrap();
+                let g = self.state.lock_safe();
                 g.appsink.is_none() && !g.restore_token.is_empty()
             };
             if needs_start {
@@ -276,7 +285,7 @@ impl SilentCapturer {
                     }
                 }
             }
-            let frame = self.grab_pipewire_frame()?;
+            let frame = self.grab_pipewire_frame_async().await?;
             let fw = frame.width() as i32;
             let fh = frame.height() as i32;
             let sx = if screen_w > 0 { fw as f32 / screen_w as f32 } else { 1.0 };
@@ -307,37 +316,96 @@ impl SilentCapturer {
         None
     }
 
-    fn grab_pipewire_frame(&self) -> Option<RgbImage> {
-        let appsink = self.state.lock().unwrap().appsink.clone()?;
-        // Pull latest frame and drain any queued older sample
-        let mut latest = appsink.try_pull_sample(gst::ClockTime::from_mseconds(450));
-        while let Some(newer) = appsink.try_pull_sample(gst::ClockTime::from_mseconds(5)) {
-            latest = Some(newer);
-        }
-
-        if let Some(sample) = latest {
-            let caps = sample.caps()?;
-            let info = gst_video::VideoInfo::from_caps(caps).ok()?;
-            let buf = sample.buffer()?;
-            let map = buf.map_readable().ok()?;
-            let w = info.width();
-            let h = info.height();
-            let stride = info.stride()[0] as usize;
-            let row_bytes = (w as usize) * 3;
-            let data = map.as_slice();
-            let mut rgb = Vec::with_capacity(row_bytes * h as usize);
-            for y in 0..(h as usize) {
-                let start = y * stride;
-                if start + row_bytes <= data.len() {
-                    rgb.extend_from_slice(&data[start..start + row_bytes]);
+    async fn grab_pipewire_frame_async(&self) -> Option<RgbImage> {
+        let state = self.state.clone();
+        let img = tokio::task::spawn_blocking(move || {
+            let (pipeline, appsink, was_playing) = {
+                let mut g = state.lock_safe();
+                g.last_used = Instant::now();
+                (g.pipeline.clone()?, g.appsink.clone()?, g.is_playing)
+            };
+            if !was_playing {
+                if pipeline.set_state(gst::State::Playing).is_ok() {
+                    state.lock_safe().is_playing = true;
                 }
             }
-            if let Some(img) = RgbImage::from_raw(w, h, rgb) {
-                self.state.lock().unwrap().last_frame = Some(img.clone());
-                return Some(img);
+
+            // Pull latest frame and drain any queued older sample
+            let mut latest = appsink.try_pull_sample(gst::ClockTime::from_mseconds(450));
+            while let Some(newer) = appsink.try_pull_sample(gst::ClockTime::from_mseconds(5)) {
+                latest = Some(newer);
+            }
+
+            if let Some(sample) = latest {
+                let caps = sample.caps()?;
+                let info = gst_video::VideoInfo::from_caps(caps).ok()?;
+                let buf = sample.buffer()?;
+                let map = buf.map_readable().ok()?;
+                let w = info.width();
+                let h = info.height();
+                let stride = info.stride()[0] as usize;
+                let row_bytes = (w as usize) * 3;
+                let data = map.as_slice();
+                let mut rgb = Vec::with_capacity(row_bytes * h as usize);
+                for y in 0..(h as usize) {
+                    let start = y * stride;
+                    if start + row_bytes <= data.len() {
+                        rgb.extend_from_slice(&data[start..start + row_bytes]);
+                    }
+                }
+                if let Some(img) = RgbImage::from_raw(w, h, rgb) {
+                    let mut g = state.lock_safe();
+                    g.last_frame = Some((img.clone(), Instant::now()));
+                    g.last_used = Instant::now();
+                    return Some(img);
+                }
+            }
+            let mut g = state.lock_safe();
+            if let Some((ref img, ts)) = g.last_frame {
+                if ts.elapsed() < PIPEWIRE_FRAME_TTL {
+                    return Some(img.clone());
+                }
+                g.last_frame = None;
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+
+        // Schedule automatic pause after idle period so PipeWire does not decode continuously
+        let state_idle = self.state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(PIPEWIRE_FRAME_TTL).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut g = state_idle.lock_safe();
+                if g.is_playing && g.last_used.elapsed() >= PIPEWIRE_FRAME_TTL {
+                    if let Some(ref p) = g.pipeline {
+                        let _ = p.set_state(gst::State::Paused);
+                    }
+                    g.is_playing = false;
+                    g.last_frame = None;
+                }
+            })
+            .await;
+        });
+
+        img
+    }
+
+    pub fn purge_stale_frame(&self) {
+        let mut g = self.state.lock_safe();
+        if let Some((_, ts)) = g.last_frame {
+            if ts.elapsed() >= PIPEWIRE_FRAME_TTL {
+                g.last_frame = None;
             }
         }
-        self.state.lock().unwrap().last_frame.clone()
+        if g.is_playing && g.last_used.elapsed() >= PIPEWIRE_FRAME_TTL {
+            if let Some(ref p) = g.pipeline {
+                let _ = p.set_state(gst::State::Paused);
+            }
+            g.is_playing = false;
+        }
     }
 
     /// Grab a full-screen frame from the active PipeWire ScreenCast stream (GNOME/KDE Wayland)
@@ -363,11 +431,11 @@ impl SilentCapturer {
                 return None;
             }
         }
-        self.grab_pipewire_frame()
+        self.grab_pipewire_frame_async().await
     }
 
     pub fn stop(&self) {
-        let mut g = self.state.lock().unwrap();
+        let mut g = self.state.lock_safe();
         if let Some(p) = g.pipeline.take() {
             let _ = p.set_state(gst::State::Null);
         }
@@ -491,6 +559,7 @@ mod imp {
             .ok()
             .flatten()
         }
+        pub fn purge_stale_frame(&self) {}
         pub fn stop(&self) {}
     }
 }
@@ -552,6 +621,7 @@ mod imp {
             .ok()
             .flatten()
         }
+        pub fn purge_stale_frame(&self) {}
         pub fn stop(&self) {}
     }
 }

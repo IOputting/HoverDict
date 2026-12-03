@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::time::Duration;
 
 use super::{empty_result, TranslationResult, WordPart};
 
@@ -18,6 +19,7 @@ pub async fn translate(
 
     let resp = match http
         .get("https://translate.googleapis.com/translate_a/single")
+        .timeout(Duration::from_secs(25))
         .query(&[
             ("client", "gtx"),
             ("sl", sl),
@@ -98,6 +100,7 @@ async fn translate_web_fallback(
     let mut res = empty_result("google", text, tl);
     let resp = match http
         .get("https://clients5.google.com/translate_a/t")
+        .timeout(Duration::from_secs(25))
         .query(&[
             ("client", "dict-chrome-ex"),
             ("sl", sl),

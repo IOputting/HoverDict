@@ -1,7 +1,13 @@
 use regex::Regex;
 use serde_json::Value;
+use std::sync::LazyLock;
+use std::time::Duration;
 
 use super::{empty_result, ExampleSentence, Phonetic, TranslationResult, WordExchange, WordPart};
+
+static POS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([a-zA-Z]+\.)\s*(.*)$").unwrap());
+static TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
 
 pub async fn translate(
     http: &reqwest::Client,
@@ -22,6 +28,7 @@ pub async fn translate(
 
     let resp = match http
         .get("https://dict.youdao.com/jsonapi_s")
+        .timeout(Duration::from_secs(25))
         .query(&[
             ("doctype", "json"),
             ("jsonversion", "4"),
@@ -59,7 +66,6 @@ pub async fn translate(
         }
     }
 
-    let pos_re = Regex::new(r"^([a-zA-Z]+\.)\s*(.*)$").unwrap();
     if let Some(w) = data.pointer("/ec/word/0") {
         if let Some(us) = w.get("usphone").and_then(|v| v.as_str()) {
             if !us.is_empty() {
@@ -83,7 +89,7 @@ pub async fn translate(
             for item in trs {
                 if let Some(raw) = item.pointer("/tr/0/l/i/0").and_then(|v| v.as_str()) {
                     let s = raw.trim();
-                    if let Some(caps) = pos_re.captures(s) {
+                    if let Some(caps) = POS_RE.captures(s) {
                         res.parts.push(WordPart {
                             pos: caps[1].to_string(),
                             means: vec![caps[2].to_string()],
@@ -119,7 +125,6 @@ pub async fn translate(
     }
 
     // Bilingual example sentences
-    let tag_re = Regex::new(r"<[^>]+>").unwrap();
     if let Some(pairs) = data
         .pointer("/blng_sents_part/sentence-pair")
         .and_then(|v| v.as_array())
@@ -128,12 +133,12 @@ pub async fn translate(
             let src = pair
                 .get("sentence")
                 .and_then(|v| v.as_str())
-                .map(|s| tag_re.replace_all(s, "").trim().to_string())
+                .map(|s| TAG_RE.replace_all(s, "").trim().to_string())
                 .unwrap_or_default();
             let tgt = pair
                 .get("sentence-translation")
                 .and_then(|v| v.as_str())
-                .map(|s| tag_re.replace_all(s, "").trim().to_string())
+                .map(|s| TAG_RE.replace_all(s, "").trim().to_string())
                 .unwrap_or_default();
             if !src.is_empty() {
                 res.examples.push(ExampleSentence {

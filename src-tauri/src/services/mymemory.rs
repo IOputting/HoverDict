@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::time::Duration;
 
 use super::{empty_result, TranslationResult};
 use crate::core::lang::detect_language;
@@ -35,6 +36,7 @@ pub async fn translate(
 
     let resp = match http
         .get("https://api.mymemory.translated.net/get")
+        .timeout(Duration::from_secs(25))
         .query(&[("q", text), ("langpair", pair.as_str())])
         .send()
         .await

@@ -1,7 +1,9 @@
 use serde_json::{json, Value};
+use std::time::Duration;
 
 use super::{empty_result, TranslationResult};
 use crate::core::config::ServiceConfig;
+use crate::core::text::truncate_chars;
 
 fn map_deepl_lang(code: &str, is_target: bool) -> &'static str {
     match code {
@@ -80,7 +82,7 @@ pub async fn translate(
     };
 
     // Keep req mutable-free
-    let resp = match req.send().await {
+    let resp = match req.timeout(Duration::from_secs(25)).send().await {
         Ok(r) => r,
         Err(e) => {
             res.error = Some(e.to_string());
@@ -90,7 +92,7 @@ pub async fn translate(
     if !resp.status().is_success() {
         let code = resp.status();
         let err_body = resp.text().await.unwrap_or_default();
-        let brief: String = err_body.chars().take(120).collect();
+        let brief = truncate_chars(&err_body, 120);
         res.error = Some(format!("HTTP {code}: {brief}"));
         return res;
     }

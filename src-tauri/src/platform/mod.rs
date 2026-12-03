@@ -4,6 +4,7 @@ pub mod hotkeys;
 pub mod ipc;
 pub mod ocr;
 pub mod screencast;
+pub mod selection;
 pub mod tts;
 
 use std::process::Command;

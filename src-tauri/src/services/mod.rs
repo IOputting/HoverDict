@@ -8,11 +8,12 @@ pub mod openai;
 pub mod youdao;
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
+use crate::core::cache::{TtlCache, TRANSLATION_CACHE_CAP, TRANSLATION_CACHE_TTL};
 use crate::core::config::{AppConfig, ServiceConfig};
+use crate::core::sync::LockExt;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Phonetic {
@@ -111,22 +112,53 @@ pub fn resolve_service_icon(service_id: &str, cfg: &ServiceConfig) -> String {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CacheKey {
+    service_id: String,
+    config_fingerprint: u64,
+    text: String,
+    from_lang: String,
+    to_lang: String,
+}
+
+fn service_config_fingerprint(scfg: &ServiceConfig) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    for part in [scfg.endpoint.trim(), scfg.model.trim(), scfg.api_key.trim()] {
+        for b in part.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(1099511628211);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(1099511628211);
+    }
+    h
+}
+
 pub struct ServiceEngine {
     pub http: reqwest::Client,
-    cache: Mutex<HashMap<(String, String, String, String), TranslationResult>>,
+    cache: Mutex<TtlCache<CacheKey, TranslationResult>>,
 }
 
 impl ServiceEngine {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(25))
+            .connect_timeout(std::time::Duration::from_secs(8))
+            .read_timeout(std::time::Duration::from_secs(20))
             .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .build()
             .expect("reqwest client");
         Self {
             http,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(TtlCache::new(TRANSLATION_CACHE_TTL, TRANSLATION_CACHE_CAP)),
         }
+    }
+
+    pub fn clear_cache(&self) {
+        self.cache.lock_safe().clear();
+    }
+
+    pub fn purge_expired_cache(&self) -> usize {
+        self.cache.lock_safe().purge_expired()
     }
 
     pub async fn translate_one<F>(
@@ -150,20 +182,19 @@ impl ServiceEngine {
             scfg.name.clone()
         };
         let icon = resolve_service_icon(service_id, &scfg);
-        let cache_key = (
-            service_id.to_string(),
-            text.to_string(),
-            from_lang.to_string(),
-            to_lang.to_string(),
-        );
+        let cache_key = CacheKey {
+            service_id: service_id.to_string(),
+            config_fingerprint: service_config_fingerprint(&scfg),
+            text: text.to_string(),
+            from_lang: from_lang.to_string(),
+            to_lang: to_lang.to_string(),
+        };
 
         if !bypass_cache {
-            if let Ok(map) = self.cache.lock() {
-                if let Some(mut hit) = map.get(&cache_key).cloned() {
-                    hit.query_id = query_id;
-                    hit.timing_ms = 0;
-                    return hit;
-                }
+            if let Some(mut hit) = self.cache.lock_safe().get(&cache_key) {
+                hit.query_id = query_id;
+                hit.timing_ms = 0;
+                return hit;
             }
         }
 
@@ -208,12 +239,7 @@ impl ServiceEngine {
         res.is_finished = true;
 
         if res.error.is_none() && (!res.translated_text.is_empty() || !res.parts.is_empty()) {
-            if let Ok(mut map) = self.cache.lock() {
-                if map.len() > 256 {
-                    map.clear();
-                }
-                map.insert(cache_key, res.clone());
-            }
+            self.cache.lock_safe().insert(cache_key, res.clone());
         }
         res
     }

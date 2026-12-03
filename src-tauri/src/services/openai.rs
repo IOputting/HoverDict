@@ -3,8 +3,67 @@ use serde_json::Value;
 
 use crate::core::config::ServiceConfig;
 use crate::core::lang::lang_label;
+use crate::core::text::truncate_chars;
 
 use super::{empty_result, TranslationResult};
+
+#[derive(Debug, PartialEq, Eq)]
+enum SseEvent {
+    Delta(String),
+    Done,
+}
+
+/// Byte-level SSE line buffer so multi-byte UTF-8 characters split across TCP
+/// chunks are never corrupted into `U+FFFD`.
+#[derive(Default)]
+struct SseLineParser {
+    buf: Vec<u8>,
+}
+
+impl SseLineParser {
+    fn feed(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
+        self.buf.extend_from_slice(bytes);
+        let mut events = Vec::new();
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = self.buf.drain(..=pos).collect();
+            let line_bytes = &raw_line[..pos];
+            let line = String::from_utf8_lossy(line_bytes).trim().to_string();
+            if let Some(ev) = Self::parse_line(&line) {
+                let is_done = ev == SseEvent::Done;
+                events.push(ev);
+                if is_done {
+                    break;
+                }
+            }
+        }
+        events
+    }
+
+    fn finish(&mut self) -> Vec<SseEvent> {
+        if self.buf.is_empty() {
+            return Vec::new();
+        }
+        let remaining = std::mem::take(&mut self.buf);
+        let line = String::from_utf8_lossy(&remaining).trim().to_string();
+        Self::parse_line(&line).into_iter().collect()
+    }
+
+    fn parse_line(line: &str) -> Option<SseEvent> {
+        let data_str = line.strip_prefix("data:")?.trim();
+        if data_str == "[DONE]" {
+            return Some(SseEvent::Done);
+        }
+        let obj = serde_json::from_str::<Value>(data_str).ok()?;
+        let delta = obj
+            .pointer("/choices/0/delta/content")
+            .and_then(|v| v.as_str())?;
+        if delta.is_empty() {
+            None
+        } else {
+            Some(SseEvent::Delta(delta.to_string()))
+        }
+    }
+}
 
 pub async fn translate_stream<F>(
     http: &reqwest::Client,
@@ -64,63 +123,100 @@ where
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        res.error = Some(format!("HTTP {status}: {}", &body[..body.len().min(200)]));
+        res.error = Some(format!("HTTP {status}: {}", truncate_chars(&body, 200)));
         return res;
     }
 
     let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
+    let mut parser = SseLineParser::default();
     let mut acc = String::new();
 
-    while let Some(chunk) = stream.next().await {
+    let emit_delta = |acc_text: &str| {
+        let partial = TranslationResult {
+            query_id,
+            service_id: service_id.to_string(),
+            service_name: service_name.to_string(),
+            icon: icon.to_string(),
+            original_text: text.to_string(),
+            translated_text: acc_text.to_string(),
+            detected_lang: "auto".into(),
+            target_lang: to_lang.to_string(),
+            phonetics: Vec::new(),
+            parts: Vec::new(),
+            exchanges: Vec::new(),
+            examples: Vec::new(),
+            is_streaming: true,
+            is_finished: false,
+            error: None,
+            timing_ms: 0,
+        };
+        on_stream(&partial);
+    };
+
+    'outer: while let Some(chunk) = stream.next().await {
         let bytes = match chunk {
             Ok(b) => b,
             Err(e) => {
+                if !acc.is_empty() {
+                    res.translated_text = acc.trim().to_string();
+                }
                 res.error = Some(e.to_string());
                 return res;
             }
         };
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim().to_string();
-            buf.drain(..=pos);
-            if !line.starts_with("data:") {
-                continue;
-            }
-            let data_str = line[5..].trim();
-            if data_str == "[DONE]" {
-                break;
-            }
-            if let Ok(obj) = serde_json::from_str::<Value>(data_str) {
-                if let Some(delta) = obj
-                    .pointer("/choices/0/delta/content")
-                    .and_then(|v| v.as_str())
-                {
-                    acc.push_str(delta);
-                    let partial = TranslationResult {
-                        query_id,
-                        service_id: service_id.to_string(),
-                        service_name: service_name.to_string(),
-                        icon: icon.to_string(),
-                        original_text: text.to_string(),
-                        translated_text: acc.clone(),
-                        detected_lang: "auto".into(),
-                        target_lang: to_lang.to_string(),
-                        phonetics: Vec::new(),
-                        parts: Vec::new(),
-                        exchanges: Vec::new(),
-                        examples: Vec::new(),
-                        is_streaming: true,
-                        is_finished: false,
-                        error: None,
-                        timing_ms: 0,
-                    };
-                    on_stream(&partial);
+        for ev in parser.feed(&bytes) {
+            match ev {
+                SseEvent::Done => break 'outer,
+                SseEvent::Delta(delta) => {
+                    acc.push_str(&delta);
+                    emit_delta(&acc);
                 }
             }
         }
     }
 
+    for ev in parser.finish() {
+        if let SseEvent::Delta(delta) = ev {
+            acc.push_str(&delta);
+            emit_delta(&acc);
+        }
+    }
+
     res.translated_text = acc.trim().to_string();
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_parser_handles_split_utf8_cjk_chunks() {
+        let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"你好世界\"}}]}\n\ndata: [DONE]\n";
+        let bytes = payload.as_bytes();
+        // Split right inside the 3-byte UTF-8 sequence of '好'
+        let split_idx = payload.find('好').unwrap() + 1;
+
+        let mut parser = SseLineParser::default();
+        let ev1 = parser.feed(&bytes[..split_idx]);
+        assert!(ev1.is_empty());
+
+        let ev2 = parser.feed(&bytes[split_idx..]);
+        assert_eq!(
+            ev2,
+            vec![SseEvent::Delta("你好世界".into()), SseEvent::Done]
+        );
+    }
+
+    #[test]
+    fn sse_parser_stops_at_done_marker() {
+        let payload = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"A\"}}]}\n",
+            "data: [DONE]\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"B\"}}]}\n"
+        );
+        let mut parser = SseLineParser::default();
+        let events = parser.feed(payload.as_bytes());
+        assert_eq!(events, vec![SseEvent::Delta("A".into()), SseEvent::Done]);
+    }
 }

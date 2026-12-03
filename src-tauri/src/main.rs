@@ -15,19 +15,43 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent};
 
+use crate::core::cache::{
+    purge_temp_files, purge_tts_disk_cache, INTERNAL_CLICK_TTL, JANITOR_INITIAL_DELAY,
+    JANITOR_INTERVAL, PENDING_SELECTION_TTL,
+};
 use crate::core::config::{AppConfig, ServiceConfig};
 use crate::core::lang::{detect_language, lang_label, resolve_target_language};
-use crate::platform::clipboard::{read_primary_selection, read_selection_or_clipboard, write_clipboard};
+use crate::core::sync::LockExt;
+use crate::platform::clipboard::write_clipboard;
 use crate::platform::cursor::{probe_exact_cursor, query_pointer_fast};
 use crate::platform::hotkeys::{
-    check_hotkey_conflicts, start_input_listener, sync_gnome_hotkeys, InputAction, ListenerConfig,
+    check_hotkey_conflicts, notify_listener_config_changed, start_input_listener,
+    sync_gnome_hotkeys, InputAction, ListenerConfig,
 };
 use crate::platform::ipc;
 use crate::platform::ocr::{capture_interactive_area, ocr_image_file, ocr_word_at_crop};
 use crate::platform::screencast::SilentCapturer;
+use crate::platform::selection::{self, TargetCtx};
 use crate::platform::tts::{speak_start, speak_toggle, stop_speaking};
 use crate::platform::{desktop_env, detect_system_dark_mode, send_notification, sync_autostart};
 use crate::services::{resolve_service_icon, ServiceEngine, TranslationResult};
+
+#[allow(dead_code)]
+enum PendingSelection {
+    None,
+    Ready { text: String, at: Instant },
+    Deferred { ctx: TargetCtx },
+}
+
+impl PendingSelection {
+    fn is_expired(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Ready { at, .. } => at.elapsed() >= PENDING_SELECTION_TTL,
+            Self::Deferred { ctx } => ctx.captured_at.elapsed() >= PENDING_SELECTION_TTL,
+        }
+    }
+}
 
 struct AppState {
     config: Mutex<AppConfig>,
@@ -36,12 +60,14 @@ struct AppState {
     listener_cfg: Arc<Mutex<ListenerConfig>>,
     query_seq: AtomicU64,
     hover_seq: AtomicU64,
+    geom_save_gen: AtomicU64,
     mini_pinned: AtomicBool,
     hover_card_hovered: AtomicBool,
     mini_shown_at: Mutex<Instant>,
     mini_geom_at: Mutex<Instant>,
     internal_clicks: Mutex<HashMap<String, Instant>>,
-    pending_pop_text: Mutex<String>,
+    pending_selection: Mutex<PendingSelection>,
+    #[allow(dead_code)]
     last_primary_text: Mutex<String>,
     snip_data_url: Mutex<String>,
     snip_tx: Mutex<Option<tokio::sync::oneshot::Sender<Option<[f64; 4]>>>>,
@@ -156,7 +182,28 @@ fn configure_popup_window(win: &tauri::WebviewWindow) {
             gtk_win.resize(36, 36);
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(hwnd) = win.hwnd() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW,
+            };
+            unsafe {
+                let raw = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+                let ex = GetWindowLongPtrW(raw, GWL_EXSTYLE);
+                SetWindowLongPtrW(
+                    raw,
+                    GWL_EXSTYLE,
+                    ex | (WS_EX_NOACTIVATE as isize) | (WS_EX_TOOLWINDOW as isize),
+                );
+            }
+        }
+        if win.label() == "pop" {
+            let _ = win.set_size(tauri::LogicalSize::new(36.0, 36.0));
+        }
+    }
+    #[cfg(target_os = "macos")]
     {
         if win.label() == "pop" {
             let _ = win.set_size(tauri::LogicalSize::new(36.0, 36.0));
@@ -221,27 +268,50 @@ fn apply_geometry(win: &tauri::WebviewWindow, geom: [i32; 4]) {
     let _ = win.set_size(PhysicalSize::new(cw, ch));
 }
 
-fn save_window_geom(win: &tauri::WebviewWindow, state: &AppState, key: &str) {
+fn save_window_geom(
+    app: &AppHandle,
+    win: &tauri::WebviewWindow,
+    state: &AppState,
+    key: &str,
+    immediate: bool,
+) {
     if !win.is_visible().unwrap_or(false) {
         return;
     }
     if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) {
         if size.width >= 240 && size.height >= 160 && size.width <= 3840 && size.height <= 2400 {
             let geom = [pos.x, pos.y, size.width as i32, size.height as i32];
-            let to_save = if let Ok(mut cfg) = state.config.try_lock() {
+            let changed = if let Ok(mut cfg) = state.config.try_lock() {
                 if cfg.window_geometry.get(key) != Some(&geom) {
                     cfg.window_geometry.insert(key.to_string(), geom);
-                    Some(cfg.clone())
+                    true
                 } else {
-                    None
+                    false
                 }
             } else {
-                None
+                false
             };
-            if let Some(cfg_snap) = to_save {
-                tauri::async_runtime::spawn_blocking(move || {
-                    let _ = cfg_snap.save();
-                });
+            if changed {
+                let gen = state.geom_save_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                if immediate {
+                    let cfg_snap = state.config.lock_safe().clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let _ = cfg_snap.save();
+                    });
+                } else {
+                    let app_c = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        let st = app_c.state::<AppState>();
+                        if st.geom_save_gen.load(Ordering::SeqCst) == gen {
+                            let cfg_snap = st.config.lock_safe().clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = cfg_snap.save();
+                            })
+                            .await;
+                        }
+                    });
+                }
             }
         }
     }
@@ -287,7 +357,7 @@ fn maybe_stop_tts(state: &AppState) {
 }
 
 fn hide_mini(win: &tauri::WebviewWindow, state: &AppState) {
-    save_window_geom(win, state, "mini");
+    save_window_geom(win.app_handle(), win, state, "mini", true);
     maybe_stop_tts(state);
     let _ = win.hide();
 }
@@ -484,12 +554,20 @@ fn handle_action(app: &AppHandle, action: &str, payload: Option<String>) {
         "toggle_mini" => toggle_mini(app),
         "show_mini" => show_managed_window(app, "mini"),
         "translate_selection" => {
-            let txt = read_selection_or_clipboard();
-            if txt.is_empty() {
-                show_managed_window(app, "mini");
-            } else {
-                query_in_mini(app, &txt);
-            }
+            let app_c = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let txt = tokio::task::spawn_blocking(|| {
+                    let ctx = selection::capture_target_ctx(None);
+                    selection::read_selection_or_clipboard(Some(&ctx))
+                })
+                .await
+                .unwrap_or_default();
+                if txt.is_empty() {
+                    show_managed_window(&app_c, "mini");
+                } else {
+                    query_in_mini(&app_c, &txt);
+                }
+            });
         }
         "ocr_translate" => run_ocr_flow(app.clone(), false),
         "ocr_silent" => run_ocr_flow(app.clone(), true),
@@ -512,7 +590,7 @@ fn handle_action(app: &AppHandle, action: &str, payload: Option<String>) {
 
 #[tauri::command]
 fn get_theme(state: State<'_, AppState>) -> ThemeInfo {
-    let cfg = state.config.lock().unwrap();
+    let cfg = state.config.lock_safe();
     ThemeInfo {
         dark: resolve_dark(&cfg),
         font_size: cfg.font_size,
@@ -521,22 +599,26 @@ fn get_theme(state: State<'_, AppState>) -> ThemeInfo {
 
 #[tauri::command]
 fn get_config(state: State<'_, AppState>) -> AppConfig {
-    state.config.lock().unwrap().clone()
+    state.config.lock_safe().clone()
 }
 
 #[tauri::command]
-fn save_config(app: AppHandle, state: State<'_, AppState>, mut new_cfg: AppConfig) -> SaveConfigResponse {
+async fn save_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut new_cfg: AppConfig,
+) -> Result<SaveConfigResponse, String> {
     new_cfg.normalize();
     let conflicts = check_hotkey_conflicts(&new_cfg.hotkeys);
     if !conflicts.is_empty() {
-        return SaveConfigResponse {
+        return Ok(SaveConfigResponse {
             ok: false,
             conflicts,
-        };
+        });
     }
 
     {
-        let old = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        let old = state.config.lock_safe();
         if new_cfg.screencast_restore_token.is_empty() {
             new_cfg.screencast_restore_token = old.screencast_restore_token.clone();
         }
@@ -544,31 +626,44 @@ fn save_config(app: AppHandle, state: State<'_, AppState>, mut new_cfg: AppConfi
         new_cfg.window_geometry = old.window_geometry.clone();
     }
 
-    let _ = new_cfg.save();
     let theme_info = ThemeInfo {
         dark: resolve_dark(&new_cfg),
         font_size: new_cfg.font_size,
     };
 
-    if let Ok(mut lc) = state.listener_cfg.lock() {
+    {
+        let mut lc = state.listener_cfg.lock_safe();
         lc.hotkeys = new_cfg.hotkeys.clone();
         lc.enable_mouse_selection = new_cfg.enable_mouse_selection_popup;
         lc.enable_hover_lookup = new_cfg.enable_hover_lookup;
         lc.hover_modifier = new_cfg.hover_lookup_modifier.clone();
         lc.hover_delay_ms = new_cfg.hover_lookup_delay_ms;
     }
+    notify_listener_config_changed();
 
-    if desktop_env() == "gnome" {
-        let _ = sync_gnome_hotkeys(&new_cfg.hotkeys, &state.exe_path);
-    }
-    sync_autostart(new_cfg.auto_start, &state.exe_path, new_cfg.start_hidden);
+    let cfg_to_persist = new_cfg.clone();
+    let exe_path = state.exe_path.clone();
+    *state.config.lock_safe() = new_cfg;
+    state.engine.clear_cache();
 
-    *state.config.lock().unwrap() = new_cfg;
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = cfg_to_persist.save();
+        if desktop_env() == "gnome" {
+            let _ = sync_gnome_hotkeys(&cfg_to_persist.hotkeys, &exe_path);
+        }
+        sync_autostart(
+            cfg_to_persist.auto_start,
+            &exe_path,
+            cfg_to_persist.start_hidden,
+        );
+    })
+    .await;
+
     let _ = app.emit("theme-changed", theme_info);
-    SaveConfigResponse {
+    Ok(SaveConfigResponse {
         ok: true,
         conflicts: Vec::new(),
-    }
+    })
 }
 
 #[tauri::command]
@@ -577,7 +672,7 @@ async fn test_service(
     service_id: String,
     scfg: ServiceConfig,
 ) -> Result<TranslationResult, String> {
-    let mut cfg = state.config.lock().unwrap().clone();
+    let mut cfg = state.config.lock_safe().clone();
     cfg.services.insert(service_id.clone(), scfg);
     let res = state
         .engine
@@ -607,7 +702,7 @@ async fn start_translate(
     };
     let resolved_to = resolve_target_language(&detected, &to_lang);
 
-    let cfg = state.config.lock().unwrap().clone();
+    let cfg = state.config.lock_safe().clone();
     let enabled_ids: Vec<String> = cfg
         .service_order
         .iter()
@@ -785,18 +880,42 @@ fn mark_internal_click(state: State<'_, AppState>, label: String) {
 
 #[tauri::command]
 async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let txt = state
-        .pending_pop_text
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let pending = std::mem::replace(
+        &mut *state.pending_selection.lock_safe(),
+        PendingSelection::None,
+    );
     let app_c = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(w) = app_c.get_webview_window("pop") {
             let _ = w.hide();
         }
     });
-    if !txt.is_empty() {
+
+    let txt = match pending {
+        PendingSelection::None => String::new(),
+        PendingSelection::Ready { text, at } => {
+            if at.elapsed() < PENDING_SELECTION_TTL {
+                text
+            } else {
+                String::new()
+            }
+        }
+        PendingSelection::Deferred { ctx } => {
+            if ctx.captured_at.elapsed() >= PENDING_SELECTION_TTL {
+                String::new()
+            } else {
+                // Allow the hidden popup to fully settle so the target app keeps focus
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                tokio::task::spawn_blocking(move || {
+                    selection::read_with_copy_fallback(Some(&ctx)).unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default()
+            }
+        }
+    };
+
+    if !txt.is_empty() && txt.len() <= 4000 {
         query_in_mini(&app, &txt);
     }
     Ok(())
@@ -810,7 +929,7 @@ async fn authorize_screencast(app: AppHandle, state: State<'_, AppState>) -> Res
     match state.capturer.start_portal_session().await {
         Ok(token) => {
             if !token.is_empty() {
-                let mut cfg = state.config.lock().unwrap();
+                let mut cfg = state.config.lock_safe();
                 cfg.screencast_restore_token = token;
                 let _ = cfg.save();
             }
@@ -898,12 +1017,13 @@ fn main() {
         listener_cfg: listener_cfg.clone(),
         query_seq: AtomicU64::new(0),
         hover_seq: AtomicU64::new(0),
+        geom_save_gen: AtomicU64::new(0),
         mini_pinned: AtomicBool::new(false),
         hover_card_hovered: AtomicBool::new(false),
         mini_shown_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
         mini_geom_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
         internal_clicks: Mutex::new(HashMap::new()),
-        pending_pop_text: Mutex::new(String::new()),
+        pending_selection: Mutex::new(PendingSelection::None),
         last_primary_text: Mutex::new(String::new()),
         snip_data_url: Mutex::new(String::new()),
         snip_tx: Mutex::new(None),
@@ -953,7 +1073,7 @@ fn main() {
                             *t = Instant::now();
                         }
                         if let Some(wv) = win.app_handle().get_webview_window("mini") {
-                            save_window_geom(&wv, &st, "mini");
+                            save_window_geom(win.app_handle(), &wv, &st, "mini", false);
                         }
                     }
                 }
@@ -1047,34 +1167,69 @@ fn main() {
                                     }
                                 }
                             }
-                            // Wait briefly so the target app finishes updating PRIMARY selection
-                            let delay = if is_multi_click { 24 } else { 38 };
-                            tokio::time::sleep(Duration::from_millis(delay)).await;
-
-                            // Probe cursor & read PRIMARY selection in parallel for instant popup!
-                            let (text_res, pos_res) = tokio::join!(
-                                tokio::task::spawn_blocking(read_primary_selection),
-                                tokio::task::spawn_blocking(probe_exact_cursor),
-                            );
-                            let text = text_res.unwrap_or_default();
-                            if text.is_empty() || text.len() > 4000 {
-                                return;
-                            }
                             let st = app_c.state::<AppState>();
-                            #[cfg(not(target_os = "windows"))]
+
+                            #[cfg(target_os = "linux")]
                             {
-                                // Ignore unchanged stale PRIMARY (prevents popping on empty double-clicks!)
-                                let mut prev = st.last_primary_text.lock().unwrap_or_else(|e| e.into_inner());
-                                if *prev == text {
+                                // Wait briefly so the target app finishes updating PRIMARY selection
+                                let delay = if is_multi_click { 24 } else { 38 };
+                                tokio::time::sleep(Duration::from_millis(delay)).await;
+
+                                // Probe cursor & read PRIMARY selection passively in parallel
+                                let (text_res, pos_res) = tokio::join!(
+                                    tokio::task::spawn_blocking(|| selection::read_passive(None)),
+                                    tokio::task::spawn_blocking(probe_exact_cursor),
+                                );
+                                let text = text_res.ok().flatten().unwrap_or_default();
+                                if text.is_empty() || text.len() > 4000 {
                                     return;
                                 }
-                                *prev = text.clone();
+                                // Ignore unchanged stale PRIMARY (prevents popping on empty double-clicks)
+                                {
+                                    let mut prev = st.last_primary_text.lock_safe();
+                                    if *prev == text {
+                                        return;
+                                    }
+                                    *prev = text.clone();
+                                }
+                                *st.pending_selection.lock_safe() = PendingSelection::Ready {
+                                    text,
+                                    at: Instant::now(),
+                                };
+                                if let Ok(Some((x, y, sw, sh))) = pos_res {
+                                    let (px, py) =
+                                        clamp_pos_for_app(&app_c, x + 4, y + 6, 36, 36, sw, sh);
+                                    show_popup_at(&app_c, "pop", px, py);
+                                    let _ = app_c.emit_to("pop", "pop-show", ());
+                                }
                             }
-                            *st.pending_pop_text.lock().unwrap_or_else(|e| e.into_inner()) = text;
 
-                            if let Ok(Some((x, y, sw, sh))) = pos_res {
-                                // Snug right next to the selected text!
-                                let (px, py) = clamp_pos_for_app(&app_c, x + 4, y + 6, 36, 36, sw, sh);
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                // Never send Ctrl+C / Cmd+C on drag/selection release!
+                                // Snapshot target window context & show 「译」 immediately;
+                                // actual text read (UIA / AX first, then copy fallback) runs on click.
+                                let delay = if is_multi_click { 16 } else { 20 };
+                                tokio::time::sleep(Duration::from_millis(delay)).await;
+
+                                let pos = tokio::task::spawn_blocking(probe_exact_cursor)
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                let Some((x, y, sw, sh)) = pos else {
+                                    return;
+                                };
+                                let ctx = tokio::task::spawn_blocking(move || {
+                                    selection::capture_target_ctx(Some((x, y)))
+                                })
+                                .await
+                                .unwrap_or_else(|_| TargetCtx::empty(Some((x, y))));
+
+                                *st.pending_selection.lock_safe() =
+                                    PendingSelection::Deferred { ctx };
+
+                                let (px, py) =
+                                    clamp_pos_for_app(&app_c, x + 4, y + 6, 36, 36, sw, sh);
                                 show_popup_at(&app_c, "pop", px, py);
                                 let _ = app_c.emit_to("pop", "pop-show", ());
                             }
@@ -1228,7 +1383,7 @@ fn main() {
                                 serde_json::json!({"state": "loading", "word": word}),
                             );
 
-                            let cfg = st.config.lock().unwrap().clone();
+                            let cfg = st.config.lock_safe().clone();
                             let detected = detect_language(&word);
                             let target = resolve_target_language(detected, "auto");
                             let svc_id = if cfg.hover_service != "auto"
@@ -1385,22 +1540,24 @@ fn main() {
                 }
             });
 
-            // Pre-warm initial PRIMARY snapshot + PipeWire ScreenCast silently in background
+            // Pre-warm initial PRIMARY snapshot (Linux only) + PipeWire ScreenCast silently in background
             let h_pw = handle.clone();
             tauri::async_runtime::spawn(async move {
-                if let Ok(init_sel) = tokio::task::spawn_blocking(read_primary_selection).await {
+                #[cfg(target_os = "linux")]
+                if let Ok(Some(init_sel)) =
+                    tokio::task::spawn_blocking(|| selection::read_passive(None)).await
+                {
                     if !init_sel.is_empty() {
-                        if let Ok(mut prev) = h_pw.state::<AppState>().last_primary_text.lock() {
-                            if prev.is_empty() {
-                                *prev = init_sel;
-                            }
+                        let mut prev = h_pw.state::<AppState>().last_primary_text.lock_safe();
+                        if prev.is_empty() {
+                            *prev = init_sel;
                         }
                     }
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let st = h_pw.state::<AppState>();
                 let has_tok = !st.capturer.restore_token().is_empty();
-                let enabled = st.config.lock().unwrap().enable_hover_lookup;
+                let enabled = st.config.lock_safe().enable_hover_lookup;
                 if enabled && has_tok && crate::platform::is_wayland() {
                     if let Ok(new_tok) = st.capturer.start_portal_session().await {
                         if !new_tok.is_empty() {
@@ -1412,6 +1569,36 @@ fn main() {
                             }
                         }
                     }
+                }
+            });
+
+            // Periodic cache & temp-file janitor (in-memory TTL caches + TTS/tmp disk cleanup)
+            let h_janitor = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(JANITOR_INITIAL_DELAY).await;
+                let mut ticker = tokio::time::interval(JANITOR_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    let st = h_janitor.state::<AppState>();
+                    st.engine.purge_expired_cache();
+                    crate::services::bing::purge_expired_creds().await;
+                    st.capturer.purge_stale_frame();
+                    {
+                        let mut clicks = st.internal_clicks.lock_safe();
+                        clicks.retain(|_, ts| ts.elapsed() < INTERNAL_CLICK_TTL);
+                    }
+                    {
+                        let mut pending = st.pending_selection.lock_safe();
+                        if pending.is_expired() {
+                            *pending = PendingSelection::None;
+                        }
+                    }
+                    let _ = tokio::task::spawn_blocking(|| {
+                        purge_tts_disk_cache();
+                        purge_temp_files();
+                    })
+                    .await;
                 }
             });
 

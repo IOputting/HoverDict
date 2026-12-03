@@ -13,8 +13,16 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 #[cfg(target_os = "linux")]
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+static LISTENER_CFG_VER: AtomicU64 = AtomicU64::new(1);
+
+/// Signal the input listener threads that `ListenerConfig` has been updated.
+pub fn notify_listener_config_changed() {
+    LISTENER_CFG_VER.fetch_add(1, Ordering::Release);
+}
 
 #[cfg(target_os = "linux")]
 use super::which;
@@ -607,11 +615,17 @@ where
             let mut hover_triggered = false;
             let mut hover_none_armed = true;
             let mut hover_none_anchor = (0i32, 0i32);
+            let mut snap = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut local_ver = LISTENER_CFG_VER.load(Ordering::Acquire);
 
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(16));
                 let now = Instant::now();
-                let snap = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let cur_ver = LISTENER_CFG_VER.load(Ordering::Acquire);
+                if cur_ver != local_ver {
+                    snap = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    local_ver = cur_ver;
+                }
 
                 let mut pt = POINT { x: 0, y: 0 };
                 unsafe { GetCursorPos(&mut pt) };
@@ -799,11 +813,17 @@ where
             let mut hover_triggered = false;
             let mut hover_none_armed = true;
             let mut hover_none_anchor = (0i32, 0i32);
+            let mut snap = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut local_ver = LISTENER_CFG_VER.load(Ordering::Acquire);
 
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(16));
                 let now = Instant::now();
-                let snap = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let cur_ver = LISTENER_CFG_VER.load(Ordering::Acquire);
+                if cur_ver != local_ver {
+                    snap = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    local_ver = cur_ver;
+                }
 
                 let lbtn = btn_state(COMBINED, 0);
                 let rbtn = btn_state(COMBINED, 1);

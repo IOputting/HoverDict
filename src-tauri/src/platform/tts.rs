@@ -178,6 +178,27 @@ pub fn speak_toggle(http: reqwest::Client, text: String, lang: String, audio_url
     speak_impl(http, text, lang, audio_url, true);
 }
 
+fn is_allowed_audio_url(raw: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw) else {
+        return false;
+    };
+    if u.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "dict.youdao.com"
+            | "translate.googleapis.com"
+            | "api.dictionaryapi.dev"
+            | "ssl.gstatic.com"
+    ) || h.ends_with(".dictionaryapi.dev")
+        || h.ends_with(".gstatic.com")
+}
+
 fn speak_impl(
     http: reqwest::Client,
     text: String,
@@ -186,13 +207,13 @@ fn speak_impl(
     toggle: bool,
 ) {
     let clean = text.trim().to_string();
-    if clean.is_empty() && audio_url.as_deref().unwrap_or("").is_empty() {
+    let audio_url = audio_url.filter(|u| !u.is_empty() && is_allowed_audio_url(u));
+    if clean.is_empty() && audio_url.is_none() {
         return;
     }
 
     let key = audio_url
         .clone()
-        .filter(|u| !u.is_empty())
         .unwrap_or_else(|| format!("{lang}:{clean}"));
 
     if stop_current(if toggle { Some(&key) } else { None }) && toggle {
@@ -233,10 +254,25 @@ fn speak_impl(
         let target = tts_dir.join(format!("{h:016x}.mp3"));
 
         if !target.exists() {
-            if let Ok(resp) = http.get(&url).send().await {
+            if let Ok(resp) = http
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(20))
+                .send()
+                .await
+            {
                 if resp.status().is_success() {
                     if let Ok(bytes) = resp.bytes().await {
-                        let _ = std::fs::write(&target, &bytes);
+                        if !bytes.is_empty() {
+                            let part = tts_dir.join(format!(
+                                "{h:016x}.{}.part",
+                                uuid::Uuid::new_v4().simple()
+                            ));
+                            if std::fs::write(&part, &bytes).is_ok() {
+                                if std::fs::rename(&part, &target).is_err() {
+                                    let _ = std::fs::remove_file(&part);
+                                }
+                            }
+                        }
                     }
                 }
             }
