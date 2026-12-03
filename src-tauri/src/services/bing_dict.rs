@@ -12,6 +12,7 @@ fn strip_html(s: &str) -> String {
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
+        .replace("&#160;", " ")
         .replace("&nbsp;", " ");
     ws_re.replace_all(&unescaped, " ").trim().to_string()
 }
@@ -57,7 +58,7 @@ pub async fn translate(
 
     // 1. Phonetics (US / UK)
     let pr_us_re = Regex::new(r#"class="hd_prUS[^"]*">([^<]+)<"#).unwrap();
-    let pr_uk_re = Regex::new(r#"class="hd_pr[^"]*">([^<]+)<"#).unwrap();
+    let pr_uk_re = Regex::new(r#"class="hd_pr(?: [^"]*)?">([^<]+)<"#).unwrap();
     if let Some(c) = pr_us_re.captures(&html) {
         let txt = strip_html(&c[1]).replace("美", "").trim().to_string();
         if !txt.is_empty() {

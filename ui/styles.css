@@ -684,6 +684,8 @@ html.transparent-mode, body.transparent-mode {
   border: 1px solid transparent;
   background: transparent;
   color: var(--text);
+  user-select: none;
+  touch-action: none;
   font-size: 13px;
   cursor: grab;
   text-align: left;

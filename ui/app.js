@@ -116,17 +116,22 @@ function mountMini() {
 
   let manualHeight = false;
   let userResizedWin = false;
+  let hideFailedServices = false;
   let lastAutoWinAt = 0;
   let fitWinTimer = null;
 
-  // If the user already has a saved mini window geometry, respect their fixed size from the start.
-  invoke("get_config")
-    .then((c) => {
-      if (c && c.window_geometry && c.window_geometry.mini) {
-        userResizedWin = true;
-      }
-    })
-    .catch(() => {});
+  const syncMiniPrefs = () =>
+    invoke("get_config")
+      .then((c) => {
+        if (!c) return;
+        if (c.window_geometry && c.window_geometry.mini) {
+          userResizedWin = true;
+        }
+        hideFailedServices = !!c.hide_failed_services;
+      })
+      .catch(() => {});
+  syncMiniPrefs();
+  listen("theme-changed", () => syncMiniPrefs());
 
   function scheduleFitWindow() {
     if (userResizedWin || window.innerWidth >= 720) return;
@@ -210,10 +215,21 @@ function mountMini() {
 
     if (r.error) {
       metaEl.textContent = `${r.timing_ms} ms`;
+      if (hideFailedServices) {
+        card.style.display = "none";
+        // If every single card ended with an error, show the first one so the window isn't blank
+        const allCards = Array.from(cardMap.values());
+        const anyVisible = allCards.some((c) => c.style.display !== "none");
+        if (!anyVisible && allCards.length) {
+          allCards[0].style.display = "";
+        }
+      }
       bodyEl.style.display = "block";
       bodyEl.innerHTML = `<span class="result-error">${esc(r.error)}</span>`;
+      scheduleFitWindow();
       return;
     }
+    card.style.display = "";
     metaEl.textContent = r.is_streaming ? "流式输出…" : (r.timing_ms === 0 ? "缓存" : `${r.timing_ms} ms`);
 
     if (r.phonetics && r.phonetics.length) {
@@ -638,6 +654,7 @@ async function mountSettings() {
         <label class="check-row"><input type="checkbox" id="s-autostart" ${cfg.auto_start ? "checked" : ""} /> 开机自动启动</label>
         <label class="check-row"><input type="checkbox" id="s-hidden" ${cfg.start_hidden ? "checked" : ""} /> 静默启动（启动时隐藏到系统托盘）</label>
         <label class="check-row"><input type="checkbox" id="s-stop-tts" ${cfg.stop_tts_on_hide !== false ? "checked" : ""} /> 窗口失焦或关闭时自动停止朗读</label>
+        <label class="check-row"><input type="checkbox" id="s-hide-failed" ${cfg.hide_failed_services ? "checked" : ""} /> 自动隐藏出错或未收录词条的翻译服务</label>
         <div class="muted">默认自动识别中英互译，支持在翻译窗口随时切换任意语种。</div>
       `;
       document.getElementById("s-theme").onchange = (e) => { cfg.theme = e.target.value; autoSave(true); };
@@ -645,6 +662,7 @@ async function mountSettings() {
       document.getElementById("s-autostart").onchange = (e) => { cfg.auto_start = e.target.checked; autoSave(true); };
       document.getElementById("s-hidden").onchange = (e) => { cfg.start_hidden = e.target.checked; autoSave(true); };
       document.getElementById("s-stop-tts").onchange = (e) => { cfg.stop_tts_on_hide = e.target.checked; autoSave(true); };
+      document.getElementById("s-hide-failed").onchange = (e) => { cfg.hide_failed_services = e.target.checked; autoSave(true); };
     } else if (tab === "services") {
       const scfg = cfg.services[selectedSvc] || {};
       const isBuiltin = !!scfg.builtin;
@@ -670,12 +688,12 @@ async function mountSettings() {
         const s = cfg.services[sid] || {};
         const ic = svcIcon(sid);
         return `
-          <button class="svc-item ${sid === selectedSvc ? "active" : ""}" data-sid="${esc(sid)}" draggable="true" title="拖动可调整翻译显示与取词优先级顺序">
+          <div class="svc-item ${sid === selectedSvc ? "active" : ""}" data-sid="${esc(sid)}" role="button" tabindex="0" title="按住上下拖动可调整翻译显示与取词优先级顺序">
             <span class="svc-grip">⋮⋮</span>
-            <img src="${ic}" />
+            <img src="${ic}" draggable="false" />
             <span>${esc(s.name || sid)}</span>
             <span class="svc-dot ${s.enabled ? "on" : ""}"></span>
-          </button>
+          </div>
         `;
       }).join("");
 
@@ -711,43 +729,75 @@ async function mountSettings() {
         </div>
       `;
 
+      // Cross-platform Pointer Events drag-and-drop reorder (reliable on WebView2 / WebKitGTK / WKWebView)
+      const listEl = pane.querySelector(".svc-list");
       let dragSid = null;
-      pane.querySelectorAll(".svc-item").forEach((b) => {
-        b.onclick = () => { selectedSvc = b.dataset.sid; render(); };
-        b.ondragstart = (ev) => {
-          dragSid = b.dataset.sid;
-          b.classList.add("dragging");
-          ev.dataTransfer.effectAllowed = "move";
-          ev.dataTransfer.setData("text/plain", dragSid);
-        };
-        b.ondragend = () => {
-          b.classList.remove("dragging");
+      let dragStartY = 0;
+      let isDragging = false;
+      let dropTargetSid = null;
+
+      pane.querySelectorAll(".svc-item").forEach((el) => {
+        el.addEventListener("pointerdown", (ev) => {
+          if (ev.button !== 0) return;
+          dragSid = el.dataset.sid;
+          dragStartY = ev.clientY;
+          isDragging = false;
+          dropTargetSid = null;
+          el.setPointerCapture(ev.pointerId);
+        });
+        el.addEventListener("pointermove", (ev) => {
+          if (!dragSid || el.dataset.sid !== dragSid) return;
+          if (!isDragging && Math.abs(ev.clientY - dragStartY) > 5) {
+            isDragging = true;
+            el.classList.add("dragging");
+          }
+          if (!isDragging) return;
+          const items = Array.from(listEl.querySelectorAll(".svc-item"));
+          items.forEach((x) => x.classList.remove("drag-over"));
+          let hit = null;
+          for (const item of items) {
+            const r = item.getBoundingClientRect();
+            if (ev.clientY >= r.top && ev.clientY <= r.bottom) {
+              hit = item;
+              break;
+            }
+          }
+          if (hit && hit.dataset.sid !== dragSid) {
+            hit.classList.add("drag-over");
+            dropTargetSid = hit.dataset.sid;
+          } else {
+            dropTargetSid = null;
+          }
+        });
+        const finishDrag = (ev) => {
+          if (!dragSid || el.dataset.sid !== dragSid) return;
+          try { el.releasePointerCapture(ev.pointerId); } catch {}
+          el.classList.remove("dragging");
           pane.querySelectorAll(".svc-item.drag-over").forEach((x) => x.classList.remove("drag-over"));
+          const src = dragSid;
+          const dst = dropTargetSid;
+          const wasDragging = isDragging;
           dragSid = null;
-        };
-        b.ondragover = (ev) => {
-          ev.preventDefault();
-          ev.dataTransfer.dropEffect = "move";
-          if (dragSid && b.dataset.sid !== dragSid) {
-            b.classList.add("drag-over");
-          }
-        };
-        b.ondragleave = () => b.classList.remove("drag-over");
-        b.ondrop = (ev) => {
-          ev.preventDefault();
-          b.classList.remove("drag-over");
-          const targetSid = b.dataset.sid;
-          if (!dragSid || dragSid === targetSid) return;
-          const from = cfg.service_order.indexOf(dragSid);
-          const to = cfg.service_order.indexOf(targetSid);
-          if (from >= 0 && to >= 0) {
-            cfg.service_order.splice(from, 1);
-            cfg.service_order.splice(to, 0, dragSid);
-            selectedSvc = dragSid;
+          dropTargetSid = null;
+          isDragging = false;
+
+          if (wasDragging && dst && src !== dst) {
+            const from = cfg.service_order.indexOf(src);
+            const to = cfg.service_order.indexOf(dst);
+            if (from >= 0 && to >= 0) {
+              cfg.service_order.splice(from, 1);
+              cfg.service_order.splice(to, 0, src);
+              selectedSvc = src;
+              render();
+              autoSave(true);
+            }
+          } else if (!wasDragging) {
+            selectedSvc = src;
             render();
-            autoSave(true);
           }
         };
+        el.addEventListener("pointerup", finishDrag);
+        el.addEventListener("pointercancel", finishDrag);
       });
       document.getElementById("svc-en").onchange = (e) => { scfg.enabled = e.target.checked; render(); autoSave(true); };
       if (isDeepL) {

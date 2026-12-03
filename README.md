@@ -60,6 +60,19 @@
 
 <table>
   <tr>
+    <td width="50%" align="center">
+      <b>详尽单词释义与双语例句</b><br/><br/>
+      <img src="docs/preview-word.png" alt="单词释义与双语例句" width="82%" />
+    </td>
+    <td width="50%" align="center">
+      <b>长段落精准翻译</b><br/><br/>
+      <img src="docs/preview-paragraph.png" alt="长段落翻译" width="82%" />
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
     <td width="33%" align="center">
       <b>外观设置</b><br/><br/>
       <img src="docs/settings-appearance.png" alt="外观设置" width="100%" />
