@@ -1548,7 +1548,8 @@ fn main() {
                     tokio::task::spawn_blocking(|| selection::read_passive(None)).await
                 {
                     if !init_sel.is_empty() {
-                        let mut prev = h_pw.state::<AppState>().last_primary_text.lock_safe();
+                        let st = h_pw.state::<AppState>();
+                        let mut prev = st.last_primary_text.lock_safe();
                         if prev.is_empty() {
                             *prev = init_sel;
                         }
