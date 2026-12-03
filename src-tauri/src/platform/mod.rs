@@ -159,6 +159,7 @@ pub fn send_notification(title: &str, body: &str) {
     }
 }
 
+#[allow(dead_code)]
 pub fn which(bin: &str) -> bool {
     #[cfg(target_os = "windows")]
     {

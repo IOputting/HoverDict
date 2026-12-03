@@ -37,6 +37,7 @@ struct AppState {
     query_seq: AtomicU64,
     hover_seq: AtomicU64,
     mini_pinned: AtomicBool,
+    hover_card_hovered: AtomicBool,
     mini_shown_at: Mutex<Instant>,
     mini_geom_at: Mutex<Instant>,
     internal_clicks: Mutex<HashMap<String, Instant>>,
@@ -570,6 +571,7 @@ async fn hide_window(app: AppHandle, label: String) {
                 hide_mini(&win, &state);
             } else {
                 if label == "hover" {
+                    state.hover_card_hovered.store(false, Ordering::SeqCst);
                     maybe_stop_tts(&state);
                 }
                 let _ = win.hide();
@@ -604,6 +606,11 @@ async fn resize_mini_height(app: AppHandle, height: u32) {
 #[tauri::command]
 fn set_mini_pinned(state: State<'_, AppState>, pinned: bool) {
     state.mini_pinned.store(pinned, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn set_hover_card_hovered(state: State<'_, AppState>, hovered: bool) {
+    state.hover_card_hovered.store(hovered, Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -729,6 +736,7 @@ fn main() {
         query_seq: AtomicU64::new(0),
         hover_seq: AtomicU64::new(0),
         mini_pinned: AtomicBool::new(false),
+        hover_card_hovered: AtomicBool::new(false),
         mini_shown_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
         mini_geom_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
         internal_clicks: Mutex::new(HashMap::new()),
@@ -752,6 +760,7 @@ fn main() {
             hide_window,
             resize_mini_height,
             set_mini_pinned,
+            set_hover_card_hovered,
             mark_internal_click,
             pop_button_clicked,
             authorize_screencast,
@@ -922,9 +931,15 @@ fn main() {
                                 return;
                             };
 
-                            // In "none" (pure hover) mode, never trigger while hovering over HoverDict's own windows.
+                            // In "none" (pure hover) mode:
+                            // 1) Never interrupt if the user is actively hovering inside the visible hover card.
+                            // 2) Never trigger while hovering over mini/settings windows.
+                            // 3) Hide any previous hover card before capturing so it never blocks the next word!
                             if is_none_mode {
-                                let over_own = ["mini", "settings", "hover", "pop"].iter().any(|lbl| {
+                                if st.hover_card_hovered.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                let over_own = ["mini", "settings"].iter().any(|lbl| {
                                     app_c
                                         .get_webview_window(lbl)
                                         .map(|w| {
@@ -946,6 +961,15 @@ fn main() {
                                 if over_own {
                                     return;
                                 }
+                                let app_hide = app_c.clone();
+                                let _ = app_c.run_on_main_thread(move || {
+                                    if let Some(hw) = app_hide.get_webview_window("hover") {
+                                        if hw.is_visible().unwrap_or(false) {
+                                            let _ = hw.hide();
+                                        }
+                                    }
+                                });
+                                tokio::time::sleep(Duration::from_millis(45)).await;
                             }
 
                             let gen = st.hover_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1114,6 +1138,7 @@ fn main() {
                                         if let Some(w) = app_m.get_webview_window(label) {
                                             if w.is_visible().unwrap_or(false) {
                                                 if label == "hover" {
+                                                    st.hover_card_hovered.store(false, Ordering::SeqCst);
                                                     maybe_stop_tts(&st);
                                                 }
                                                 let _ = w.hide();
@@ -1177,6 +1202,10 @@ fn main() {
                     InputAction::Dismiss => {
                         let app_m = app_c.clone();
                         let _ = app_c.run_on_main_thread(move || {
+                            app_m
+                                .state::<AppState>()
+                                .hover_card_hovered
+                                .store(false, Ordering::SeqCst);
                             for label in ["pop", "hover"] {
                                 if let Some(w) = app_m.get_webview_window(label) {
                                     if w.is_visible().unwrap_or(false) {

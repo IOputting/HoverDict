@@ -362,7 +362,7 @@ where
             let mut hover_since: Option<Instant> = None;
             let mut hover_contaminated = false;
             let mut hover_triggered = false;
-            let mut hover_none_armed = false;
+            let mut hover_none_armed = true;
             let mut hover_none_moved: i32 = 0;
             let mut last_fire: HashMap<String, Instant> = HashMap::new();
 
@@ -444,7 +444,7 @@ where
                                 if ev.value.abs() > 1 {
                                     last_mouse_move = now;
                                     hover_none_moved = hover_none_moved.saturating_add(ev.value.abs());
-                                    if hover_none_moved >= 8 {
+                                    if hover_none_moved >= 5 {
                                         hover_none_armed = true;
                                     }
                                 }
@@ -605,7 +605,7 @@ where
             let mut hover_since: Option<Instant> = None;
             let mut hover_contaminated = false;
             let mut hover_triggered = false;
-            let mut hover_none_armed = false;
+            let mut hover_none_armed = true;
             let mut hover_none_anchor = (0i32, 0i32);
 
             loop {
@@ -618,7 +618,7 @@ where
                 if (pt.x - prev_pos.0).abs() + (pt.y - prev_pos.1).abs() > 2 {
                     last_mouse_move = now;
                     prev_pos = (pt.x, pt.y);
-                    if (pt.x - hover_none_anchor.0).abs() + (pt.y - hover_none_anchor.1).abs() >= 8 {
+                    if (pt.x - hover_none_anchor.0).abs() + (pt.y - hover_none_anchor.1).abs() >= 5 {
                         hover_none_armed = true;
                     }
                 }
@@ -797,7 +797,7 @@ where
             let mut hover_since: Option<Instant> = None;
             let mut hover_contaminated = false;
             let mut hover_triggered = false;
-            let mut hover_none_armed = false;
+            let mut hover_none_armed = true;
             let mut hover_none_anchor = (0i32, 0i32);
 
             loop {
@@ -812,7 +812,7 @@ where
                 if (cur.0 - prev_pos.0).abs() + (cur.1 - prev_pos.1).abs() > 2 {
                     last_mouse_move = now;
                     prev_pos = cur;
-                    if (cur.0 - hover_none_anchor.0).abs() + (cur.1 - hover_none_anchor.1).abs() >= 8 {
+                    if (cur.0 - hover_none_anchor.0).abs() + (cur.1 - hover_none_anchor.1).abs() >= 5 {
                         hover_none_armed = true;
                     }
                 }

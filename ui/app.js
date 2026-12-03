@@ -405,9 +405,22 @@ function mountHover() {
   let hideTimer = null;
   let currentState = "";
 
-  root.onmouseenter = () => { hovered = true; clearTimeout(hideTimer); };
+  const setHovered = (v) => {
+    if (hovered === v) return;
+    hovered = v;
+    invoke("set_hover_card_hovered", { hovered: v }).catch(() => {});
+  };
+
+  root.onmouseover = (e) => {
+    if (e.target && e.target.closest && e.target.closest(".hover-card")) {
+      setHovered(true);
+      clearTimeout(hideTimer);
+    } else if (hovered) {
+      setHovered(false);
+    }
+  };
   root.onmouseleave = () => {
-    hovered = false;
+    setHovered(false);
     if (currentState === "focusing" || currentState === "loading" || currentState === "need_auth") return;
     hideTimer = setTimeout(() => invoke("hide_window", { label: "hover" }), 1100);
   };
@@ -532,7 +545,30 @@ async function mountSettings() {
   let cfg = await invoke("get_config");
   let tab = "appearance";
   let selectedSvc = cfg.service_order[0] || "youdao";
+  let saveTimer = null;
   const root = document.getElementById("app");
+
+  async function persistNow() {
+    const st = document.getElementById("save-status");
+    const res = await invoke("save_config", { newCfg: cfg });
+    if (!st) return;
+    if (!res.ok) {
+      st.style.color = "var(--danger)";
+      st.textContent = "快捷键冲突：" + res.conflicts.join("；");
+    } else {
+      st.style.color = "#22c55e";
+      st.textContent = "✓ 已自动保存并生效";
+    }
+  }
+
+  function autoSave(immediate = true) {
+    clearTimeout(saveTimer);
+    if (immediate) {
+      persistNow();
+    } else {
+      saveTimer = setTimeout(persistNow, 350);
+    }
+  }
 
   function render() {
     root.innerHTML = `
@@ -546,8 +582,7 @@ async function mountSettings() {
           <div class="settings-pane" id="pane"></div>
         </div>
         <div class="settings-footer">
-          <span class="muted" id="save-status"></span>
-          <button class="btn btn-primary" id="btn-save">保存设置</button>
+          <span class="muted" id="save-status">所有更改自动保存并即时生效</span>
         </div>
       </div>
     `;
@@ -576,11 +611,11 @@ async function mountSettings() {
         <label class="check-row"><input type="checkbox" id="s-stop-tts" ${cfg.stop_tts_on_hide !== false ? "checked" : ""} /> 窗口失焦或关闭时自动停止朗读</label>
         <div class="muted">默认自动识别中英互译，支持在翻译窗口随时切换任意语种。</div>
       `;
-      document.getElementById("s-theme").onchange = (e) => { cfg.theme = e.target.value; };
-      document.getElementById("s-font").onchange = (e) => { cfg.font_size = Number(e.target.value) || 14; };
-      document.getElementById("s-autostart").onchange = (e) => { cfg.auto_start = e.target.checked; };
-      document.getElementById("s-hidden").onchange = (e) => { cfg.start_hidden = e.target.checked; };
-      document.getElementById("s-stop-tts").onchange = (e) => { cfg.stop_tts_on_hide = e.target.checked; };
+      document.getElementById("s-theme").onchange = (e) => { cfg.theme = e.target.value; autoSave(true); };
+      document.getElementById("s-font").onchange = (e) => { cfg.font_size = Number(e.target.value) || 14; autoSave(true); };
+      document.getElementById("s-autostart").onchange = (e) => { cfg.auto_start = e.target.checked; autoSave(true); };
+      document.getElementById("s-hidden").onchange = (e) => { cfg.start_hidden = e.target.checked; autoSave(true); };
+      document.getElementById("s-stop-tts").onchange = (e) => { cfg.stop_tts_on_hide = e.target.checked; autoSave(true); };
     } else if (tab === "services") {
       const scfg = cfg.services[selectedSvc] || {};
       const isBuiltin = !!scfg.builtin;
@@ -659,20 +694,22 @@ async function mountSettings() {
             cfg.service_order.splice(to, 0, dragSid);
             selectedSvc = dragSid;
             render();
+            autoSave(true);
           }
         };
       });
-      document.getElementById("svc-en").onchange = (e) => { scfg.enabled = e.target.checked; render(); };
+      document.getElementById("svc-en").onchange = (e) => { scfg.enabled = e.target.checked; render(); autoSave(true); };
       if (!isBuiltin) {
-        document.getElementById("svc-name").oninput = (e) => { scfg.name = e.target.value; };
-        document.getElementById("svc-ep").oninput = (e) => { scfg.endpoint = e.target.value; };
-        document.getElementById("svc-key").oninput = (e) => { scfg.api_key = e.target.value; };
-        document.getElementById("svc-model").oninput = (e) => { scfg.model = e.target.value; };
+        document.getElementById("svc-name").oninput = (e) => { scfg.name = e.target.value; autoSave(false); };
+        document.getElementById("svc-ep").oninput = (e) => { scfg.endpoint = e.target.value; autoSave(false); };
+        document.getElementById("svc-key").oninput = (e) => { scfg.api_key = e.target.value; autoSave(false); };
+        document.getElementById("svc-model").oninput = (e) => { scfg.model = e.target.value; autoSave(false); };
         document.getElementById("svc-del").onclick = () => {
           delete cfg.services[selectedSvc];
           cfg.service_order = cfg.service_order.filter((x) => x !== selectedSvc);
           selectedSvc = cfg.service_order[0] || "youdao";
           render();
+          autoSave(true);
         };
       }
       document.getElementById("svc-add").onclick = () => {
@@ -681,6 +718,7 @@ async function mountSettings() {
         cfg.service_order.push(sid);
         selectedSvc = sid;
         render();
+        autoSave(true);
       };
       const move = (d) => {
         const i = cfg.service_order.indexOf(selectedSvc);
@@ -688,6 +726,7 @@ async function mountSettings() {
         if (i >= 0 && j >= 0 && j < cfg.service_order.length) {
           [cfg.service_order[i], cfg.service_order[j]] = [cfg.service_order[j], cfg.service_order[i]];
           render();
+          autoSave(true);
         }
       };
       document.getElementById("svc-up").onclick = () => move(-1);
@@ -738,33 +777,22 @@ async function mountSettings() {
           <span class="form-label">鼠标悬停时长 (ms)</span>
           <input id="hk-delay" type="number" min="150" max="3000" step="50" value="${cfg.hover_lookup_delay_ms || 350}" class="text-input" />
         </div>
-        <div class="muted">仅单独按住触发键且鼠标静止满该时长才触发（不会误触 Ctrl+C 等组合键）。保存设置时自动检测冲突并同步系统快捷键，立即生效。</div>
+        <div class="muted">选择修饰键时仅单独按住且鼠标静止满该时长才触发（不误触 Ctrl+C 等组合键）；选择「无」则鼠标静止悬停即可自动取词。所有更改自动保存并即时生效。</div>
       `;
       pane.querySelectorAll("input[data-hk]").forEach((el) => {
-        el.oninput = () => { cfg.hotkeys[el.dataset.hk] = el.value.trim(); };
+        el.oninput = () => { cfg.hotkeys[el.dataset.hk] = el.value.trim(); autoSave(false); };
       });
-      document.getElementById("hk-pop").onchange = (e) => { cfg.enable_mouse_selection_popup = e.target.checked; };
-      document.getElementById("hk-hov").onchange = (e) => { cfg.enable_hover_lookup = e.target.checked; };
-      document.getElementById("hk-hov-spk").onchange = (e) => { cfg.hover_auto_speak = e.target.checked; };
-      document.getElementById("hk-mod").onchange = (e) => { cfg.hover_lookup_modifier = e.target.value; };
-      document.getElementById("hk-svc").onchange = (e) => { cfg.hover_service = e.target.value; };
+      document.getElementById("hk-pop").onchange = (e) => { cfg.enable_mouse_selection_popup = e.target.checked; autoSave(true); };
+      document.getElementById("hk-hov").onchange = (e) => { cfg.enable_hover_lookup = e.target.checked; autoSave(true); };
+      document.getElementById("hk-hov-spk").onchange = (e) => { cfg.hover_auto_speak = e.target.checked; autoSave(true); };
+      document.getElementById("hk-mod").onchange = (e) => { cfg.hover_lookup_modifier = e.target.value; autoSave(true); };
+      document.getElementById("hk-svc").onchange = (e) => { cfg.hover_service = e.target.value; autoSave(true); };
       document.getElementById("hk-delay").onchange = (e) => {
         const v = Number(e.target.value) || 350;
         cfg.hover_lookup_delay_ms = Math.max(150, Math.min(3000, v));
+        autoSave(true);
       };
     }
-
-    document.getElementById("btn-save").onclick = async () => {
-      const st = document.getElementById("save-status");
-      const res = await invoke("save_config", { newCfg: cfg });
-      if (!res.ok) {
-        st.style.color = "var(--danger)";
-        st.textContent = "快捷键冲突：" + res.conflicts.join("；");
-      } else {
-        st.style.color = "#22c55e";
-        st.textContent = "已保存并立即生效";
-      }
-    };
   }
   render();
 }
