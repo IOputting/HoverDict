@@ -709,28 +709,131 @@ pub async fn capture_interactive_area() -> Option<PathBuf> {
 
     #[cfg(target_os = "windows")]
     {
-        // Trigger native Windows Snipping overlay (ms-screenclip:) and wait for clipboard image.
-        let out = std::env::temp_dir()
-            .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
+        // Self-contained DPI-aware multi-monitor WinForms overlay capturer:
+        // avoids launching `ms-screenclip:` (which hijacks & terminates Windows screen recording!)
+        // and never touches or clears the user's clipboard.
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let out = std::env::temp_dir().join(format!("hd_ocr_{id}.png"));
+        let script_path = std::env::temp_dir().join(format!("hd_snip_{id}.ps1"));
         let out_str = out.to_string_lossy().replace('\'', "''");
-        let ps = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             [System.Windows.Forms.Clipboard]::Clear(); \
-             Start-Process 'ms-screenclip:'; \
-             for ($i = 0; $i -lt 300; $i++) {{ \
-               Start-Sleep -Milliseconds 150; \
-               $img = [System.Windows.Forms.Clipboard]::GetImage(); \
-               if ($img -ne $null) {{ $img.Save('{out_str}', [System.Drawing.Imaging.ImageFormat]::Png); break }} \
-             }}"
+        let ps_script = format!(
+            r#"Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$code = @'
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+public class HdSnipForm : Form {{
+    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    private Bitmap _bmp;
+    private Point _start;
+    private Rectangle _sel;
+    private bool _dragging;
+    private string _outPath;
+
+    public static void Run(string outPath) {{
+        try {{ SetProcessDpiAwarenessContext(new IntPtr(-4)); }} catch {{}}
+        Rectangle vs = SystemInformation.VirtualScreen;
+        using (Bitmap bmp = new Bitmap(vs.Width, vs.Height, PixelFormat.Format32bppArgb)) {{
+            using (Graphics g = Graphics.FromImage(bmp)) {{
+                g.CopyFromScreen(vs.Left, vs.Top, 0, 0, vs.Size, CopyPixelOperation.SourceCopy);
+            }}
+            using (var f = new HdSnipForm(bmp, vs, outPath)) {{
+                Application.Run(f);
+            }}
+        }}
+    }}
+
+    public HdSnipForm(Bitmap bmp, Rectangle vs, string outPath) {{
+        _bmp = bmp;
+        _outPath = outPath;
+        this.FormBorderStyle = FormBorderStyle.None;
+        this.StartPosition = FormStartPosition.Manual;
+        this.Bounds = vs;
+        this.TopMost = true;
+        this.ShowInTaskbar = false;
+        this.DoubleBuffered = true;
+        this.Cursor = Cursors.Cross;
+        this.KeyPreview = true;
+    }}
+
+    protected override void OnKeyDown(KeyEventArgs e) {{
+        if (e.KeyCode == Keys.Escape) this.Close();
+    }}
+
+    protected override void OnMouseDown(MouseEventArgs e) {{
+        if (e.Button == MouseButtons.Right) {{ this.Close(); return; }}
+        if (e.Button == MouseButtons.Left) {{
+            _dragging = true;
+            _start = e.Location;
+            _sel = new Rectangle(e.Location, Size.Empty);
+        }}
+    }}
+
+    protected override void OnMouseMove(MouseEventArgs e) {{
+        if (!_dragging) return;
+        int x = Math.Min(_start.X, e.X);
+        int y = Math.Min(_start.Y, e.Y);
+        int w = Math.Abs(e.X - _start.X);
+        int h = Math.Abs(e.Y - _start.Y);
+        _sel = new Rectangle(x, y, w, h);
+        this.Invalidate();
+    }}
+
+    protected override void OnMouseUp(MouseEventArgs e) {{
+        if (!_dragging || e.Button != MouseButtons.Left) return;
+        _dragging = false;
+        Rectangle clip = Rectangle.Intersect(_sel, new Rectangle(0, 0, _bmp.Width, _bmp.Height));
+        if (clip.Width >= 8 && clip.Height >= 8) {{
+            using (Bitmap crop = _bmp.Clone(clip, _bmp.PixelFormat)) {{
+                crop.Save(_outPath, ImageFormat.Png);
+            }}
+        }}
+        this.Close();
+    }}
+
+    protected override void OnPaint(PaintEventArgs e) {{
+        e.Graphics.DrawImageUnscaled(_bmp, 0, 0);
+        using (var dim = new SolidBrush(Color.FromArgb(90, 0, 0, 0))) {{
+            e.Graphics.FillRectangle(dim, this.ClientRectangle);
+        }}
+        if (_sel.Width > 0 && _sel.Height > 0) {{
+            e.Graphics.DrawImage(_bmp, _sel, _sel, GraphicsUnit.Pixel);
+            using (var pen = new Pen(Color.FromArgb(255, 59, 130, 246), 2f)) {{
+                e.Graphics.DrawRectangle(pen, _sel);
+            }}
+        }}
+    }}
+}}
+'@
+Add-Type -TypeDefinition $code -ReferencedAssemblies System.Windows.Forms, System.Drawing
+[HdSnipForm]::Run('{out_str}')
+"#
         );
+        if std::fs::write(&script_path, ps_script).is_err() {
+            return None;
+        }
+        let sp = script_path.clone();
         let _ = tokio::task::spawn_blocking(move || {
             use std::os::windows::process::CommandExt;
             Command::new("powershell")
-                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+                .args([
+                    "-STA",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                ])
+                .arg(&sp)
                 .creation_flags(0x08000000)
                 .status()
         })
         .await;
+        let _ = std::fs::remove_file(&script_path);
         if out.exists() {
             Some(out)
         } else {
