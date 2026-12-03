@@ -632,6 +632,8 @@ html.transparent-mode, body.transparent-mode {
 }
 .text-input {
   flex: 1;
+  min-width: 0;
+  width: 0;
   background: var(--surface);
   color: var(--text);
   border: 1px solid var(--border);
@@ -657,20 +659,24 @@ html.transparent-mode, body.transparent-mode {
   gap: 12px;
   flex: 1;
   min-height: 0;
+  min-width: 0;
 }
 .svc-list-col {
-  width: 185px;
+  width: 175px;
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 .svc-list {
   flex: 1;
+  position: relative;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 4px;
   overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -689,16 +695,18 @@ html.transparent-mode, body.transparent-mode {
   font-size: 13px;
   cursor: grab;
   text-align: left;
-  transition: border-color 0.12s, background 0.12s, opacity 0.12s;
+  position: relative;
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), background 0.12s, box-shadow 0.12s, border-color 0.12s;
 }
 .svc-item:active {
   cursor: grabbing;
 }
 .svc-item.dragging {
-  opacity: 0.45;
-}
-.svc-item.drag-over {
-  border-top: 2px solid var(--accent);
+  z-index: 20;
+  background: var(--surface);
+  border-color: var(--accent);
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.16);
+  transition: none;
 }
 .svc-grip {
   color: var(--muted);
@@ -732,9 +740,20 @@ html.transparent-mode, body.transparent-mode {
 }
 .svc-detail {
   flex: 1;
+  min-width: 0;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.svc-detail .form-row {
+  min-width: 0;
+  gap: 8px;
+}
+.svc-detail .form-label {
+  min-width: 64px;
+  width: 64px;
+  flex-shrink: 0;
 }
 .settings-footer {
   display: flex;

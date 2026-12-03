@@ -2,19 +2,47 @@ use regex::Regex;
 
 use super::{empty_result, ExampleSentence, Phonetic, TranslationResult, WordExchange, WordPart};
 
-fn strip_html(s: &str) -> String {
-    let tag_re = Regex::new(r"<[^>]+>").unwrap();
-    let ws_re = Regex::new(r"\s+").unwrap();
-    let plain = tag_re.replace_all(s, "");
-    let unescaped = plain
+fn decode_html_entities(s: &str) -> String {
+    let dec_re = Regex::new(r"&#(\d+);").unwrap();
+    let hex_re = Regex::new(r"&#[xX]([0-9a-fA-F]+);").unwrap();
+    let step1 = dec_re.replace_all(s, |caps: &regex::Captures| {
+        caps[1]
+            .parse::<u32>()
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| if c == '\u{00a0}' { ' '.to_string() } else { c.to_string() })
+            .unwrap_or_default()
+    });
+    let step2 = hex_re.replace_all(&step1, |caps: &regex::Captures| {
+        u32::from_str_radix(&caps[1], 16)
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| if c == '\u{00a0}' { ' '.to_string() } else { c.to_string() })
+            .unwrap_or_default()
+    });
+    step2
         .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
-        .replace("&#160;", " ")
-        .replace("&nbsp;", " ");
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn strip_html(s: &str) -> String {
+    let tag_re = Regex::new(r"<[^>]+>").unwrap();
+    let ws_re = Regex::new(r"\s+").unwrap();
+    let plain = tag_re.replace_all(s, "");
+    let unescaped = decode_html_entities(&plain);
     ws_re.replace_all(&unescaped, " ").trim().to_string()
+}
+
+fn clean_phonetic_text(raw: &str) -> String {
+    let s = strip_html(raw);
+    s.trim_start_matches(&['美', '英', '国', '：', ':', ' '][..])
+        .trim()
+        .to_string()
 }
 
 /// Bing Dictionary (https://cn.bing.com/dict/search) — free, no API key required.
@@ -60,7 +88,7 @@ pub async fn translate(
     let pr_us_re = Regex::new(r#"class="hd_prUS[^"]*">([^<]+)<"#).unwrap();
     let pr_uk_re = Regex::new(r#"class="hd_pr(?: [^"]*)?">([^<]+)<"#).unwrap();
     if let Some(c) = pr_us_re.captures(&html) {
-        let txt = strip_html(&c[1]).replace("美", "").trim().to_string();
+        let txt = clean_phonetic_text(&c[1]);
         if !txt.is_empty() {
             res.phonetics.push(Phonetic {
                 text: txt,
@@ -70,8 +98,8 @@ pub async fn translate(
         }
     }
     if let Some(c) = pr_uk_re.captures(&html) {
-        let txt = strip_html(&c[1]).replace("英", "").trim().to_string();
-        if !txt.is_empty() {
+        let txt = clean_phonetic_text(&c[1]);
+        if !txt.is_empty() && !res.phonetics.iter().any(|p| p.text == txt) {
             res.phonetics.push(Phonetic {
                 text: txt,
                 accent: "UK".into(),

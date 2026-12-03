@@ -117,6 +117,7 @@ function mountMini() {
   let manualHeight = false;
   let userResizedWin = false;
   let hideFailedServices = false;
+  let prioritizeReadyResults = false;
   let lastAutoWinAt = 0;
   let fitWinTimer = null;
 
@@ -128,6 +129,7 @@ function mountMini() {
           userResizedWin = true;
         }
         hideFailedServices = !!c.hide_failed_services;
+        prioritizeReadyResults = !!c.prioritize_ready_results;
       })
       .catch(() => {});
   syncMiniPrefs();
@@ -201,6 +203,20 @@ function mountMini() {
   const cardMap = new Map();
   const pendingResults = new Map();
 
+  function reorderResultCards() {
+    if (!prioritizeReadyResults) return;
+    const cards = Array.from(resultsEl.children);
+    cards.sort((a, b) => {
+      const ra = Number(a.dataset.readyRank ?? 1);
+      const rb = Number(b.dataset.readyRank ?? 1);
+      if (ra !== rb) return ra - rb;
+      return Number(a.dataset.orderIdx ?? 0) - Number(b.dataset.orderIdx ?? 0);
+    });
+    for (const c of cards) {
+      resultsEl.appendChild(c);
+    }
+  }
+
   function applyResultToCard(r) {
     if (r.query_id !== currentQid) return;
     const card = cardMap.get(r.service_id);
@@ -214,6 +230,7 @@ function mountMini() {
     const exEl = card.querySelector("[data-examples]");
 
     if (r.error) {
+      card.dataset.readyRank = "2";
       metaEl.textContent = `${r.timing_ms} ms`;
       if (hideFailedServices) {
         card.style.display = "none";
@@ -226,9 +243,11 @@ function mountMini() {
       }
       bodyEl.style.display = "block";
       bodyEl.innerHTML = `<span class="result-error">${esc(r.error)}</span>`;
+      reorderResultCards();
       scheduleFitWindow();
       return;
     }
+    card.dataset.readyRank = "0";
     card.style.display = "";
     metaEl.textContent = r.is_streaming ? "流式输出…" : (r.timing_ms === 0 ? "缓存" : `${r.timing_ms} ms`);
 
@@ -263,6 +282,7 @@ function mountMini() {
         `<div class="example-item"><div class="example-src">${esc(ex.source)}</div>${ex.target ? `<div class="example-tgt">${esc(ex.target)}</div>` : ""}</div>`
       ).join("");
     }
+    reorderResultCards();
     scheduleFitWindow();
   }
 
@@ -287,9 +307,11 @@ function mountMini() {
         resultsEl.innerHTML = `<div class="muted" style="padding:12px;">没有启用的翻译服务，请在设置中启用。</div>`;
         return;
       }
-      for (const svc of meta.services) {
+      meta.services.forEach((svc, idx) => {
         const card = document.createElement("div");
         card.className = "card result-card";
+        card.dataset.orderIdx = String(idx);
+        card.dataset.readyRank = "1";
         card.innerHTML = `
           <div class="result-head">
             <img src="${esc(svc.icon)}" onerror="this.src='icons/CustomOpenAI.png'" />
@@ -326,7 +348,7 @@ function mountMini() {
         });
         resultsEl.appendChild(card);
         cardMap.set(svc.service_id, card);
-      }
+      });
 
       const buffered = pendingResults.get(currentQid);
       if (buffered) {
@@ -655,6 +677,7 @@ async function mountSettings() {
         <label class="check-row"><input type="checkbox" id="s-hidden" ${cfg.start_hidden ? "checked" : ""} /> 静默启动（启动时隐藏到系统托盘）</label>
         <label class="check-row"><input type="checkbox" id="s-stop-tts" ${cfg.stop_tts_on_hide !== false ? "checked" : ""} /> 窗口失焦或关闭时自动停止朗读</label>
         <label class="check-row"><input type="checkbox" id="s-hide-failed" ${cfg.hide_failed_services ? "checked" : ""} /> 自动隐藏出错或未收录词条的翻译服务</label>
+        <label class="check-row"><input type="checkbox" id="s-prio-ready" ${cfg.prioritize_ready_results ? "checked" : ""} /> 优先展示先返回的结果（按默认优先级动态顶序）</label>
         <div class="muted">默认自动识别中英互译，支持在翻译窗口随时切换任意语种。</div>
       `;
       document.getElementById("s-theme").onchange = (e) => { cfg.theme = e.target.value; autoSave(true); };
@@ -663,6 +686,7 @@ async function mountSettings() {
       document.getElementById("s-hidden").onchange = (e) => { cfg.start_hidden = e.target.checked; autoSave(true); };
       document.getElementById("s-stop-tts").onchange = (e) => { cfg.stop_tts_on_hide = e.target.checked; autoSave(true); };
       document.getElementById("s-hide-failed").onchange = (e) => { cfg.hide_failed_services = e.target.checked; autoSave(true); };
+      document.getElementById("s-prio-ready").onchange = (e) => { cfg.prioritize_ready_results = e.target.checked; autoSave(true); };
     } else if (tab === "services") {
       const scfg = cfg.services[selectedSvc] || {};
       const isBuiltin = !!scfg.builtin;
@@ -729,68 +753,95 @@ async function mountSettings() {
         </div>
       `;
 
-      // Cross-platform Pointer Events drag-and-drop reorder (reliable on WebView2 / WebKitGTK / WKWebView)
+      // Smooth live-displace Pointer Events drag-and-drop reorder (FLIPS siblings in real time!)
       const listEl = pane.querySelector(".svc-list");
+      let dragEl = null;
       let dragSid = null;
-      let dragStartY = 0;
+      let anchorY = 0;
       let isDragging = false;
-      let dropTargetSid = null;
+      let orderChanged = false;
 
       pane.querySelectorAll(".svc-item").forEach((el) => {
         el.addEventListener("pointerdown", (ev) => {
           if (ev.button !== 0) return;
+          dragEl = el;
           dragSid = el.dataset.sid;
-          dragStartY = ev.clientY;
+          anchorY = ev.clientY;
           isDragging = false;
-          dropTargetSid = null;
+          orderChanged = false;
           el.setPointerCapture(ev.pointerId);
         });
         el.addEventListener("pointermove", (ev) => {
-          if (!dragSid || el.dataset.sid !== dragSid) return;
-          if (!isDragging && Math.abs(ev.clientY - dragStartY) > 5) {
+          if (dragEl !== el) return;
+          const dy = ev.clientY - anchorY;
+          if (!isDragging && Math.abs(dy) > 4) {
             isDragging = true;
             el.classList.add("dragging");
           }
           if (!isDragging) return;
-          const items = Array.from(listEl.querySelectorAll(".svc-item"));
-          items.forEach((x) => x.classList.remove("drag-over"));
-          let hit = null;
-          for (const item of items) {
-            const r = item.getBoundingClientRect();
-            if (ev.clientY >= r.top && ev.clientY <= r.bottom) {
-              hit = item;
-              break;
+          el.style.transform = `translateY(${dy}px)`;
+
+          const rect = el.getBoundingClientRect();
+          const midY = rect.top + rect.height / 2;
+
+          // Live displace: swap with previous or next sibling as soon as midpoint crosses
+          const prev = el.previousElementSibling;
+          if (prev) {
+            const pr = prev.getBoundingClientRect();
+            if (midY < pr.top + pr.height / 2) {
+              const beforeTop = el.offsetTop;
+              listEl.insertBefore(el, prev);
+              const shift = el.offsetTop - beforeTop;
+              anchorY += shift;
+              el.style.transform = `translateY(${ev.clientY - anchorY}px)`;
+              // Animate displaced sibling smoothly into place
+              prev.style.transition = "none";
+              prev.style.transform = `translateY(${shift}px)`;
+              requestAnimationFrame(() => {
+                prev.style.transition = "";
+                prev.style.transform = "";
+              });
+              orderChanged = true;
+              return;
             }
           }
-          if (hit && hit.dataset.sid !== dragSid) {
-            hit.classList.add("drag-over");
-            dropTargetSid = hit.dataset.sid;
-          } else {
-            dropTargetSid = null;
+          const next = el.nextElementSibling;
+          if (next) {
+            const nr = next.getBoundingClientRect();
+            if (midY > nr.top + nr.height / 2) {
+              const beforeTop = el.offsetTop;
+              listEl.insertBefore(next, el);
+              const shift = el.offsetTop - beforeTop;
+              anchorY += shift;
+              el.style.transform = `translateY(${ev.clientY - anchorY}px)`;
+              next.style.transition = "none";
+              next.style.transform = `translateY(${shift}px)`;
+              requestAnimationFrame(() => {
+                next.style.transition = "";
+                next.style.transform = "";
+              });
+              orderChanged = true;
+            }
           }
         });
         const finishDrag = (ev) => {
-          if (!dragSid || el.dataset.sid !== dragSid) return;
+          if (dragEl !== el) return;
           try { el.releasePointerCapture(ev.pointerId); } catch {}
           el.classList.remove("dragging");
-          pane.querySelectorAll(".svc-item.drag-over").forEach((x) => x.classList.remove("drag-over"));
+          el.style.transform = "";
           const src = dragSid;
-          const dst = dropTargetSid;
           const wasDragging = isDragging;
+          const changed = orderChanged;
+          dragEl = null;
           dragSid = null;
-          dropTargetSid = null;
           isDragging = false;
+          orderChanged = false;
 
-          if (wasDragging && dst && src !== dst) {
-            const from = cfg.service_order.indexOf(src);
-            const to = cfg.service_order.indexOf(dst);
-            if (from >= 0 && to >= 0) {
-              cfg.service_order.splice(from, 1);
-              cfg.service_order.splice(to, 0, src);
-              selectedSvc = src;
-              render();
-              autoSave(true);
-            }
+          if (wasDragging && changed) {
+            cfg.service_order = Array.from(listEl.querySelectorAll(".svc-item")).map((x) => x.dataset.sid);
+            selectedSvc = src;
+            render();
+            autoSave(true);
           } else if (!wasDragging) {
             selectedSvc = src;
             render();
