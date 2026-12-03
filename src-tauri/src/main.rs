@@ -43,6 +43,8 @@ struct AppState {
     internal_clicks: Mutex<HashMap<String, Instant>>,
     pending_pop_text: Mutex<String>,
     last_primary_text: Mutex<String>,
+    snip_data_url: Mutex<String>,
+    snip_tx: Mutex<Option<tokio::sync::oneshot::Sender<Option<[f64; 4]>>>>,
     exe_path: String,
 }
 
@@ -297,6 +299,111 @@ fn query_in_mini(app: &AppHandle, text: &str) {
     let _ = app.emit_to("mini", "set-query", text.to_string());
 }
 
+#[cfg(target_os = "linux")]
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// On GNOME/KDE Wayland, reuse the active PipeWire ScreenCast frame + a self-drawn Tauri
+/// fullscreen `#snip` overlay so OCR capture never invokes GNOME's Screenshot UI and never
+/// interrupts an active screen recording.
+/// Returns `None` if PipeWire is unavailable (caller falls back to `capture_interactive_area`),
+/// `Some(None)` if user cancelled, or `Some(Some(path))` on successful selection.
+#[cfg(target_os = "linux")]
+async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<std::path::PathBuf>> {
+    let st = app.state::<AppState>();
+    let frame = st.capturer.grab_full_frame().await?;
+    let png_bytes = tokio::task::spawn_blocking({
+        let f = frame.clone();
+        move || {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            let _ = image::DynamicImage::ImageRgb8(f).write_to(&mut buf, image::ImageFormat::Png);
+            buf.into_inner()
+        }
+    })
+    .await
+    .ok()?;
+    if png_bytes.is_empty() {
+        return None;
+    }
+    let data_url = format!("data:image/png;base64,{}", encode_base64(&png_bytes));
+    *st.snip_data_url.lock().unwrap_or_else(|e| e.into_inner()) = data_url;
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    *st.snip_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+
+    let app_w = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(old) = app_w.get_webview_window("snip") {
+            let _ = old.destroy();
+        }
+        let _ = tauri::WebviewWindowBuilder::new(
+            &app_w,
+            "snip",
+            tauri::WebviewUrl::App("index.html#snip".into()),
+        )
+        .title("HoverDict Snip")
+        .decorations(false)
+        .fullscreen(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .focused(true)
+        .build();
+    });
+
+    let rect = match tokio::time::timeout(Duration::from_secs(60), rx).await {
+        Ok(Ok(r)) => r,
+        _ => {
+            let app_c = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let Some(w) = app_c.get_webview_window("snip") {
+                    let _ = w.destroy();
+                }
+            });
+            None
+        }
+    };
+    *st.snip_data_url.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+
+    let Some([x0, y0, x1, y1]) = rect else {
+        return Some(None);
+    };
+    let fw = frame.width();
+    let fh = frame.height();
+    let px0 = ((x0.clamp(0.0, 1.0) * fw as f64).round() as u32).min(fw.saturating_sub(1));
+    let py0 = ((y0.clamp(0.0, 1.0) * fh as f64).round() as u32).min(fh.saturating_sub(1));
+    let px1 = ((x1.clamp(0.0, 1.0) * fw as f64).round() as u32).min(fw);
+    let py1 = ((y1.clamp(0.0, 1.0) * fh as f64).round() as u32).min(fh);
+    if px1 <= px0 + 6 || py1 <= py0 + 6 {
+        return Some(None);
+    }
+    let out = std::env::temp_dir().join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
+    let out_c = out.clone();
+    let ok = tokio::task::spawn_blocking(move || {
+        let crop = image::imageops::crop_imm(&frame, px0, py0, px1 - px0, py1 - py0).to_image();
+        crop.save(&out_c).is_ok()
+    })
+    .await
+    .unwrap_or(false);
+    if ok && out.exists() {
+        Some(Some(out))
+    } else {
+        Some(None)
+    }
+}
+
 fn run_ocr_flow(app: AppHandle, silent: bool) {
     tauri::async_runtime::spawn(async move {
         // Hide HoverDict windows first so they never block the area to capture.
@@ -317,7 +424,20 @@ fn run_ocr_flow(app: AppHandle, silent: bool) {
         });
         tokio::time::sleep(Duration::from_millis(180)).await;
 
-        let Some(path) = capture_interactive_area().await else {
+        let path_opt = {
+            #[cfg(target_os = "linux")]
+            {
+                match capture_via_pipewire_snip(&app).await {
+                    Some(res) => res,
+                    None => capture_interactive_area().await,
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                capture_interactive_area().await
+            }
+        };
+        let Some(path) = path_opt else {
             return;
         };
         let res = tokio::task::spawn_blocking({
@@ -614,6 +734,38 @@ fn set_hover_card_hovered(state: State<'_, AppState>, hovered: bool) {
 }
 
 #[tauri::command]
+fn get_snip_image(state: State<'_, AppState>) -> String {
+    state
+        .snip_data_url
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+#[tauri::command]
+async fn finish_snip(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    rect: Option<[f64; 4]>,
+) -> Result<(), String> {
+    if let Some(tx) = state
+        .snip_tx
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let _ = tx.send(rect);
+    }
+    let app_c = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = app_c.get_webview_window("snip") {
+            let _ = w.destroy();
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
 fn mark_internal_click(state: State<'_, AppState>, label: String) {
     if let Ok(mut map) = state.internal_clicks.try_lock() {
         map.insert(label, Instant::now());
@@ -742,6 +894,8 @@ fn main() {
         internal_clicks: Mutex::new(HashMap::new()),
         pending_pop_text: Mutex::new(String::new()),
         last_primary_text: Mutex::new(String::new()),
+        snip_data_url: Mutex::new(String::new()),
+        snip_tx: Mutex::new(None),
         exe_path,
     };
 
@@ -761,6 +915,8 @@ fn main() {
             resize_mini_height,
             set_mini_pinned,
             set_hover_card_hovered,
+            get_snip_image,
+            finish_snip,
             mark_internal_click,
             pop_button_clicked,
             authorize_screencast,

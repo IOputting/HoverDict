@@ -340,6 +340,32 @@ impl SilentCapturer {
         self.state.lock().unwrap().last_frame.clone()
     }
 
+    /// Grab a full-screen frame from the active PipeWire ScreenCast stream (GNOME/KDE Wayland)
+    /// without invoking `org.freedesktop.portal.Screenshot` (avoids disrupting screen recording).
+    pub async fn grab_full_frame(&self) -> Option<RgbImage> {
+        if !is_wayland() || matches!(desktop_env().as_str(), "sway" | "hyprland") {
+            return None;
+        }
+        let needs_start = {
+            let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.appsink.is_none() && !g.restore_token.is_empty()
+        };
+        if needs_start {
+            if let Ok(new_tok) = self.start_portal_session().await {
+                if !new_tok.is_empty() {
+                    let mut cfg = crate::core::config::AppConfig::load();
+                    if cfg.screencast_restore_token != new_tok {
+                        cfg.screencast_restore_token = new_tok;
+                        let _ = cfg.save();
+                    }
+                }
+            } else {
+                return None;
+            }
+        }
+        self.grab_pipewire_frame()
+    }
+
     pub fn stop(&self) {
         let mut g = self.state.lock().unwrap();
         if let Some(p) = g.pipeline.take() {

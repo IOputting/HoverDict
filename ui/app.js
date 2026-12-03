@@ -59,6 +59,7 @@ async function boot() {
   if (ROUTE === "pop") return mountPop();
   if (ROUTE === "hover") return mountHover();
   if (ROUTE === "settings") return mountSettings();
+  if (ROUTE === "snip") return mountSnip();
   return mountMini();
 }
 
@@ -795,6 +796,97 @@ async function mountSettings() {
     }
   }
   render();
+}
+
+// ---------------- 5. Fullscreen PipeWire Snip Overlay (Linux Wayland) ----------------
+async function mountSnip() {
+  const dataUrl = await invoke("get_snip_image");
+  if (!dataUrl) {
+    invoke("finish_snip", { rect: null });
+    return;
+  }
+  document.documentElement.style.cssText = "margin:0;padding:0;overflow:hidden;width:100vw;height:100vh;";
+  document.body.style.cssText = "margin:0;padding:0;overflow:hidden;width:100vw;height:100vh;cursor:crosshair;user-select:none;";
+  const root = document.getElementById("app");
+  root.style.cssText = "width:100vw;height:100vh;margin:0;padding:0;overflow:hidden;";
+  root.innerHTML = `<canvas id="snip-cv" style="display:block;width:100vw;height:100vh;cursor:crosshair;"></canvas>`;
+
+  const cv = document.getElementById("snip-cv");
+  const ctx = cv.getContext("2d");
+  const img = new Image();
+  let dragging = false;
+  let sx = 0, sy = 0, cx = 0, cy = 0;
+
+  function draw() {
+    const w = cv.width, h = cv.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+    ctx.fillStyle = "rgba(0, 0, 0, 0.35)";
+    ctx.fillRect(0, 0, w, h);
+    if (dragging) {
+      const rx = Math.min(sx, cx), ry = Math.min(sy, cy);
+      const rw = Math.abs(cx - sx), rh = Math.abs(cy - sy);
+      if (rw > 2 && rh > 2) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(rx, ry, rw, rh);
+        ctx.clip();
+        ctx.drawImage(img, 0, 0, w, h);
+        ctx.restore();
+        ctx.strokeStyle = "#3b82f6";
+        ctx.lineWidth = 2 * (window.devicePixelRatio || 1);
+        ctx.strokeRect(rx, ry, rw, rh);
+      }
+    }
+  }
+
+  img.onload = () => {
+    const dpr = window.devicePixelRatio || 1;
+    cv.width = Math.round(window.innerWidth * dpr);
+    cv.height = Math.round(window.innerHeight * dpr);
+    draw();
+  };
+  img.src = dataUrl;
+
+  const toCanvas = (e) => {
+    const r = cv.getBoundingClientRect();
+    return [(e.clientX - r.left) * (cv.width / r.width), (e.clientY - r.top) * (cv.height / r.height)];
+  };
+
+  cv.addEventListener("mousedown", (e) => {
+    if (e.button === 2) { invoke("finish_snip", { rect: null }); return; }
+    if (e.button !== 0) return;
+    dragging = true;
+    [sx, sy] = toCanvas(e);
+    [cx, cy] = [sx, sy];
+    draw();
+  });
+  cv.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    [cx, cy] = toCanvas(e);
+    draw();
+  });
+  cv.addEventListener("mouseup", (e) => {
+    if (!dragging || e.button !== 0) return;
+    dragging = false;
+    [cx, cy] = toCanvas(e);
+    const x0 = Math.min(sx, cx) / cv.width;
+    const y0 = Math.min(sy, cy) / cv.height;
+    const x1 = Math.max(sx, cx) / cv.width;
+    const y1 = Math.max(sy, cy) / cv.height;
+    if (Math.abs(cx - sx) >= 8 && Math.abs(cy - sy) >= 8) {
+      invoke("finish_snip", { rect: [x0, y0, x1, y1] });
+    } else {
+      invoke("finish_snip", { rect: null });
+    }
+  });
+  cv.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    invoke("finish_snip", { rect: null });
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") invoke("finish_snip", { rect: null });
+  });
 }
 
 boot();
