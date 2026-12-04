@@ -597,9 +597,6 @@ mod imp {
         pub fn needs_wayland_auth(&self) -> bool {
             false
         }
-        pub fn restore_token(&self) -> String {
-            String::new()
-        }
         pub async fn start_portal_session(&self) -> Result<String, String> {
             Ok(String::new())
         }
@@ -707,9 +704,6 @@ mod imp {
         }
         pub fn needs_wayland_auth(&self) -> bool {
             false
-        }
-        pub fn restore_token(&self) -> String {
-            String::new()
         }
         pub async fn start_portal_session(&self) -> Result<String, String> {
             Ok(String::new())

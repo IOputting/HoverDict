@@ -9,18 +9,12 @@ pub mod tts;
 
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
 pub fn is_wayland() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let st = std::env::var("XDG_SESSION_TYPE")
-            .unwrap_or_default()
-            .to_lowercase();
-        st == "wayland" || (st.is_empty() && std::env::var_os("WAYLAND_DISPLAY").is_some())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
+    let st = std::env::var("XDG_SESSION_TYPE")
+        .unwrap_or_default()
+        .to_lowercase();
+    st == "wayland" || (st.is_empty() && std::env::var_os("WAYLAND_DISPLAY").is_some())
 }
 
 pub fn desktop_env() -> String {
