@@ -202,6 +202,8 @@ pub struct AppConfig {
     pub mini_auto_hide: bool,
     pub hide_failed_services: bool,
     pub prioritize_ready_results: bool,
+    pub proxy_mode: String, // "system" | "custom" | "none"
+    pub proxy_url: String,
     pub hotkeys: HashMap<String, String>,
     pub service_order: Vec<String>,
     pub services: HashMap<String, ServiceConfig>,
@@ -226,6 +228,8 @@ impl Default for AppConfig {
             mini_auto_hide: true,
             hide_failed_services: false,
             prioritize_ready_results: false,
+            proxy_mode: "system".into(),
+            proxy_url: String::new(),
             hotkeys: default_hotkeys(),
             service_order: BUILTIN_SERVICES.iter().map(|s| s.to_string()).collect(),
             services: default_services(),
@@ -295,6 +299,10 @@ impl AppConfig {
         if self.hover_service != "auto" && !self.services.contains_key(&self.hover_service) {
             self.hover_service = "auto".into();
         }
+        if !matches!(self.proxy_mode.as_str(), "system" | "custom" | "none") {
+            self.proxy_mode = "system".into();
+        }
+        self.proxy_url = self.proxy_url.trim().to_string();
     }
 
     pub fn save(&self) -> std::io::Result<()> {

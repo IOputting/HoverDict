@@ -16,18 +16,92 @@ mod imp {
     use std::time::Instant;
     use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
-    use crate::core::cache::PIPEWIRE_FRAME_TTL;
+    use crate::core::cache::PIPEWIRE_IDLE_TIMEOUT;
     use crate::core::sync::LockExt;
     use crate::platform::{desktop_env, is_wayland, which};
 
+struct PwStream {
+    pipeline: gst::Pipeline,
+    appsink: gst_app::AppSink,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: i32,
+    mon_h: i32,
+    last_frame: Option<RgbImage>,
+}
+
 struct PwState {
     _dbus_conn: Option<zbus::Connection>,
-    pipeline: Option<gst::Pipeline>,
-    appsink: Option<gst_app::AppSink>,
-    last_frame: Option<(RgbImage, Instant)>,
+    streams: Vec<PwStream>,
     last_used: Instant,
-    is_playing: bool,
     restore_token: String,
+}
+
+fn sample_to_rgb(sample: &gst::Sample) -> Option<RgbImage> {
+    let caps = sample.caps()?;
+    let info = gst_video::VideoInfo::from_caps(caps).ok()?;
+    let buf = sample.buffer()?;
+    let map = buf.map_readable().ok()?;
+    let w = info.width() as usize;
+    let h = info.height() as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let stride = info.stride()[0] as usize;
+    let data = map.as_slice();
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    match info.format() {
+        gst_video::VideoFormat::Rgb => {
+            let row_bytes = w * 3;
+            for y in 0..h {
+                let start = y * stride;
+                if start + row_bytes <= data.len() {
+                    rgb.extend_from_slice(&data[start..start + row_bytes]);
+                }
+            }
+        }
+        gst_video::VideoFormat::Bgr => {
+            let row_bytes = w * 3;
+            for y in 0..h {
+                let start = y * stride;
+                if start + row_bytes <= data.len() {
+                    for px in data[start..start + row_bytes].chunks_exact(3) {
+                        rgb.push(px[2]);
+                        rgb.push(px[1]);
+                        rgb.push(px[0]);
+                    }
+                }
+            }
+        }
+        gst_video::VideoFormat::Bgrx | gst_video::VideoFormat::Bgra => {
+            let row_bytes = w * 4;
+            for y in 0..h {
+                let start = y * stride;
+                if start + row_bytes <= data.len() {
+                    for px in data[start..start + row_bytes].chunks_exact(4) {
+                        rgb.push(px[2]);
+                        rgb.push(px[1]);
+                        rgb.push(px[0]);
+                    }
+                }
+            }
+        }
+        gst_video::VideoFormat::Rgbx | gst_video::VideoFormat::Rgba => {
+            let row_bytes = w * 4;
+            for y in 0..h {
+                let start = y * stride;
+                if start + row_bytes <= data.len() {
+                    for px in data[start..start + row_bytes].chunks_exact(4) {
+                        rgb.push(px[0]);
+                        rgb.push(px[1]);
+                        rgb.push(px[2]);
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    RgbImage::from_raw(w as u32, h as u32, rgb)
 }
 
 pub struct SilentCapturer {
@@ -40,11 +114,8 @@ impl SilentCapturer {
         Self {
             state: Arc::new(Mutex::new(PwState {
                 _dbus_conn: None,
-                pipeline: None,
-                appsink: None,
-                last_frame: None,
+                streams: Vec::new(),
                 last_used: Instant::now(),
-                is_playing: false,
                 restore_token,
             })),
         }
@@ -55,7 +126,7 @@ impl SilentCapturer {
             return false;
         }
         let guard = self.state.lock_safe();
-        guard.appsink.is_none() && guard.restore_token.is_empty()
+        guard.streams.is_empty() && guard.restore_token.is_empty()
     }
 
     pub fn restore_token(&self) -> String {
@@ -136,12 +207,12 @@ impl SilentCapturer {
             .ok_or("missing session_handle")?;
         let sess_path = zbus::zvariant::ObjectPath::try_from(sess_str.as_str()).map_err(|e| e.to_string())?;
 
-        // 2. SelectSources (monitor, cursor hidden, persist_mode=2)
+        // 2. SelectSources (monitors, multiple allowed for multi-display, cursor hidden, persist_mode=2)
         let t2 = format!("ed_ss_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let mut opts2: HashMap<&str, Value<'_>> = HashMap::new();
         opts2.insert("handle_token", Value::from(t2.as_str()));
         opts2.insert("types", Value::from(1u32));
-        opts2.insert("multiple", Value::from(false));
+        opts2.insert("multiple", Value::from(true));
         opts2.insert("cursor_mode", Value::from(1u32));
         opts2.insert("persist_mode", Value::from(2u32));
         if !token_in.is_empty() {
@@ -173,15 +244,17 @@ impl SilentCapturer {
             .map(|s| s.to_string())
             .unwrap_or_else(|| token_in.clone());
 
-        // Extract first stream PipeWire node_id
+        // Extract all PipeWire streams with their monitor geometry (position & size)
         let streams_val = r3.get("streams").ok_or("no streams in Start response")?;
         let owned_streams = streams_val
             .try_clone()
             .map_err(|e| format!("streams clone: {e}"))?;
-        let streams: Vec<(u32, HashMap<String, OwnedValue>)> = owned_streams
+        let raw_streams: Vec<(u32, HashMap<String, OwnedValue>)> = owned_streams
             .try_into()
             .map_err(|e| format!("streams decode: {e}"))?;
-        let node_id = streams.first().ok_or("empty streams")?.0;
+        if raw_streams.is_empty() {
+            return Err("empty streams".into());
+        }
 
         // 4. OpenPipeWireRemote
         let empty: HashMap<&str, Value<'_>> = HashMap::new();
@@ -189,41 +262,77 @@ impl SilentCapturer {
             .call("OpenPipeWireRemote", &(&sess_path, empty))
             .await
             .map_err(|e| e.to_string())?;
-        // Dup fd so GStreamer owns its own copy cleanly
-        let dup_fd = unsafe { libc::dup(pw_fd.as_raw_fd()) };
-        if dup_fd < 0 {
-            return Err("dup fd failed".into());
-        }
 
-        // 5. Build GStreamer pipeline
-        let pipe_desc = format!(
-            "pipewiresrc fd={dup_fd} path={node_id} do-timestamp=true keepalive-time=1000 ! \
-             videoconvert ! video/x-raw,format=RGB ! \
-             appsink name=sink max-buffers=1 drop=true sync=false"
-        );
-        let elem = gst::parse::launch(&pipe_desc).map_err(|e| e.to_string())?;
-        let pipeline = elem
-            .dynamic_cast::<gst::Pipeline>()
-            .map_err(|_| "not a pipeline")?;
-        let appsink = pipeline
-            .by_name("sink")
-            .ok_or("no appsink")?
-            .dynamic_cast::<gst_app::AppSink>()
-            .map_err(|_| "not appsink")?;
-        pipeline
-            .set_state(gst::State::Paused)
-            .map_err(|e| format!("gst pause failed: {e}"))?;
+        // 5. Build a lightweight GStreamer pipeline per stream (no videoconvert in hot path).
+        // The session auto-closes after PIPEWIRE_IDLE_TIMEOUT (10s) so GNOME never keeps
+        // screen sharing active in the background.
+        let mut built_streams = Vec::with_capacity(raw_streams.len());
+        for (node_id, props) in raw_streams {
+            let dup_fd = unsafe { libc::dup(pw_fd.as_raw_fd()) };
+            if dup_fd < 0 {
+                continue;
+            }
+            let (mon_x, mon_y) = props
+                .get("position")
+                .and_then(|v| v.try_clone().ok())
+                .and_then(|v| <(i32, i32)>::try_from(v).ok())
+                .unwrap_or((0, 0));
+            let (mon_w, mon_h) = props
+                .get("size")
+                .and_then(|v| v.try_clone().ok())
+                .and_then(|v| <(i32, i32)>::try_from(v).ok())
+                .unwrap_or((0, 0));
+
+            let direct_desc = format!(
+                "pipewiresrc fd={dup_fd} path={node_id} do-timestamp=true ! \
+                 video/x-raw,format={{BGRx,BGRA,RGBx,RGBA,RGB,BGR}} ! \
+                 appsink name=sink max-buffers=1 drop=true sync=false"
+            );
+            let fallback_desc = format!(
+                "pipewiresrc fd={dup_fd} path={node_id} do-timestamp=true ! \
+                 videoconvert ! video/x-raw,format=RGB ! \
+                 appsink name=sink max-buffers=1 drop=true sync=false"
+            );
+            let Ok(elem) = gst::parse::launch(&direct_desc)
+                .or_else(|_| gst::parse::launch(&fallback_desc))
+            else {
+                unsafe { libc::close(dup_fd) };
+                continue;
+            };
+            let Ok(pipeline) = elem.dynamic_cast::<gst::Pipeline>() else {
+                continue;
+            };
+            let Some(appsink) = pipeline
+                .by_name("sink")
+                .and_then(|s| s.dynamic_cast::<gst_app::AppSink>().ok())
+            else {
+                continue;
+            };
+            if pipeline.set_state(gst::State::Playing).is_err() {
+                let _ = pipeline.set_state(gst::State::Null);
+                continue;
+            }
+            built_streams.push(PwStream {
+                pipeline,
+                appsink,
+                mon_x,
+                mon_y,
+                mon_w,
+                mon_h,
+                last_frame: None,
+            });
+        }
+        if built_streams.is_empty() {
+            return Err("failed to start any PipeWire stream".into());
+        }
 
         let mut guard = self.state.lock_safe();
-        if let Some(old) = guard.pipeline.take() {
-            let _ = old.set_state(gst::State::Null);
+        for old in guard.streams.drain(..) {
+            let _ = old.pipeline.set_state(gst::State::Null);
         }
-        // CRITICAL: keep `conn` alive inside PwState! Dropping the D-Bus connection
-        // causes xdg-desktop-portal to immediately terminate the ScreenCast session.
+        // CRITICAL: keep `conn` alive inside PwState while active!
         guard._dbus_conn = Some(conn);
-        guard.pipeline = Some(pipeline);
-        guard.appsink = Some(appsink);
-        guard.is_playing = false;
+        guard.streams = built_streams;
         guard.last_used = Instant::now();
         guard.restore_token = new_token.clone();
         Ok(new_token)
@@ -260,43 +369,32 @@ impl SilentCapturer {
             }
         }
 
-        // 2. GNOME / KDE Wayland via PipeWire ScreenCast
+        // 2. GNOME / KDE Wayland via on-demand PipeWire ScreenCast (multi-monitor aware)
         if is_wayland() {
-            let needs_start = {
-                let g = self.state.lock_safe();
-                g.appsink.is_none() && !g.restore_token.is_empty()
-            };
-            if needs_start {
-                match self.start_portal_session().await {
-                    Ok(new_tok) => {
-                        // Persist rotated restore_token immediately so future launches never re-prompt
-                        if !new_tok.is_empty() {
-                            let mut cfg = crate::core::config::AppConfig::load();
-                            if cfg.screencast_restore_token != new_tok {
-                                cfg.screencast_restore_token = new_tok;
-                                let _ = cfg.save();
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("[HoverDict] PipeWire auto-restore failed: {e}");
-                        self.clear_restore_token();
-                        return None;
-                    }
-                }
-            }
-            let frame = self.grab_pipewire_frame_async().await?;
+            self.ensure_session_started().await?;
+            let cx = rx + rw / 2;
+            let cy = ry + rh / 2;
+            let (frame, mx, my, mw, mh) = self.grab_stream_for_point(cx, cy, screen_w, screen_h).await?;
             let fw = frame.width() as i32;
             let fh = frame.height() as i32;
-            let sx = if screen_w > 0 { fw as f32 / screen_w as f32 } else { 1.0 };
-            let sy = if screen_h > 0 { fh as f32 / screen_h as f32 } else { 1.0 };
-            let x1 = ((rx as f32 * sx).round() as i32).clamp(0, fw - 1);
-            let y1 = ((ry as f32 * sy).round() as i32).clamp(0, fh - 1);
-            let x2 = (((rx + rw) as f32 * sx).round() as i32).clamp(x1 + 1, fw);
-            let y2 = (((ry + rh) as f32 * sy).round() as i32).clamp(y1 + 1, fh);
-            let crop = image::imageops::crop_imm(&frame, x1 as u32, y1 as u32, (x2 - x1) as u32, (y2 - y1) as u32).to_image();
-            let actual_lx = (x1 as f32 / sx).round() as i32;
-            let actual_ly = (y1 as f32 / sy).round() as i32;
+            let sx = if mw > 0 { fw as f32 / mw as f32 } else { 1.0 };
+            let sy = if mh > 0 { fh as f32 / mh as f32 } else { 1.0 };
+            let rel_rx = rx - mx;
+            let rel_ry = ry - my;
+            let x1 = ((rel_rx as f32 * sx).round() as i32).clamp(0, fw - 1);
+            let y1 = ((rel_ry as f32 * sy).round() as i32).clamp(0, fh - 1);
+            let x2 = (((rel_rx + rw) as f32 * sx).round() as i32).clamp(x1 + 1, fw);
+            let y2 = (((rel_ry + rh) as f32 * sy).round() as i32).clamp(y1 + 1, fh);
+            let crop = image::imageops::crop_imm(
+                &frame,
+                x1 as u32,
+                y1 as u32,
+                (x2 - x1) as u32,
+                (y2 - y1) as u32,
+            )
+            .to_image();
+            let actual_lx = mx + (x1 as f32 / sx).round() as i32;
+            let actual_ly = my + (y1 as f32 / sy).round() as i32;
             return Some((crop, actual_lx, actual_ly, sx, sy));
         }
 
@@ -316,130 +414,162 @@ impl SilentCapturer {
         None
     }
 
-    async fn grab_pipewire_frame_async(&self) -> Option<RgbImage> {
-        let state = self.state.clone();
-        let img = tokio::task::spawn_blocking(move || {
-            let (pipeline, appsink, was_playing) = {
-                let mut g = state.lock_safe();
-                g.last_used = Instant::now();
-                (g.pipeline.clone()?, g.appsink.clone()?, g.is_playing)
-            };
-            if !was_playing {
-                if pipeline.set_state(gst::State::Playing).is_ok() {
-                    state.lock_safe().is_playing = true;
+    async fn ensure_session_started(&self) -> Option<()> {
+        let needs_start = {
+            let g = self.state.lock_safe();
+            g.streams.is_empty() && !g.restore_token.is_empty()
+        };
+        if needs_start {
+            match self.start_portal_session().await {
+                Ok(new_tok) => {
+                    if !new_tok.is_empty() {
+                        let mut cfg = crate::core::config::AppConfig::load();
+                        if cfg.screencast_restore_token != new_tok {
+                            cfg.screencast_restore_token = new_tok;
+                            let _ = cfg.save();
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[HoverDict] PipeWire auto-restore failed: {e}");
+                    self.clear_restore_token();
+                    return None;
                 }
             }
+        }
+        Some(())
+    }
 
-            // Pull latest frame and drain any queued older sample
-            let mut latest = appsink.try_pull_sample(gst::ClockTime::from_mseconds(450));
-            while let Some(newer) = appsink.try_pull_sample(gst::ClockTime::from_mseconds(5)) {
-                latest = Some(newer);
+    fn schedule_idle_stop(&self) {
+        let state_idle = self.state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(PIPEWIRE_IDLE_TIMEOUT).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut g = state_idle.lock_safe();
+                if !g.streams.is_empty() && g.last_used.elapsed() >= PIPEWIRE_IDLE_TIMEOUT {
+                    for s in g.streams.drain(..) {
+                        let _ = s.pipeline.set_state(gst::State::Null);
+                    }
+                    g._dbus_conn = None;
+                }
+            })
+            .await;
+        });
+    }
+
+    async fn grab_stream_for_point(
+        &self,
+        cx: i32,
+        cy: i32,
+        screen_w: i32,
+        screen_h: i32,
+    ) -> Option<(RgbImage, i32, i32, i32, i32)> {
+        let state = self.state.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let (idx, appsink, has_cached, mx, my, mw, mh) = {
+                let mut g = state.lock_safe();
+                if g.streams.is_empty() {
+                    return None;
+                }
+                g.last_used = Instant::now();
+                let picked_idx = g
+                    .streams
+                    .iter()
+                    .position(|s| {
+                        s.mon_w > 0
+                            && s.mon_h > 0
+                            && cx >= s.mon_x
+                            && cx < s.mon_x + s.mon_w
+                            && cy >= s.mon_y
+                            && cy < s.mon_y + s.mon_h
+                    })
+                    .unwrap_or(0);
+                let s = &g.streams[picked_idx];
+                let eff_w = if s.mon_w > 0 { s.mon_w } else { screen_w };
+                let eff_h = if s.mon_h > 0 { s.mon_h } else { screen_h };
+                (
+                    picked_idx,
+                    s.appsink.clone(),
+                    s.last_frame.is_some(),
+                    s.mon_x,
+                    s.mon_y,
+                    eff_w,
+                    eff_h,
+                )
+            };
+
+            let initial_wait = if has_cached {
+                gst::ClockTime::from_mseconds(40)
+            } else {
+                gst::ClockTime::from_mseconds(800)
+            };
+            let mut latest = appsink.try_pull_sample(initial_wait);
+            for _ in 0..3 {
+                match appsink.try_pull_sample(gst::ClockTime::from_mseconds(5)) {
+                    Some(newer) => latest = Some(newer),
+                    None => break,
+                }
             }
 
             if let Some(sample) = latest {
-                let caps = sample.caps()?;
-                let info = gst_video::VideoInfo::from_caps(caps).ok()?;
-                let buf = sample.buffer()?;
-                let map = buf.map_readable().ok()?;
-                let w = info.width();
-                let h = info.height();
-                let stride = info.stride()[0] as usize;
-                let row_bytes = (w as usize) * 3;
-                let data = map.as_slice();
-                let mut rgb = Vec::with_capacity(row_bytes * h as usize);
-                for y in 0..(h as usize) {
-                    let start = y * stride;
-                    if start + row_bytes <= data.len() {
-                        rgb.extend_from_slice(&data[start..start + row_bytes]);
-                    }
-                }
-                if let Some(img) = RgbImage::from_raw(w, h, rgb) {
+                if let Some(img) = sample_to_rgb(&sample) {
                     let mut g = state.lock_safe();
-                    g.last_frame = Some((img.clone(), Instant::now()));
                     g.last_used = Instant::now();
-                    return Some(img);
+                    if let Some(s) = g.streams.get_mut(idx) {
+                        s.last_frame = Some(img.clone());
+                    }
+                    let out_w = if mw > 0 { mw } else { img.width() as i32 };
+                    let out_h = if mh > 0 { mh } else { img.height() as i32 };
+                    return Some((img, mx, my, out_w, out_h));
                 }
             }
-            let mut g = state.lock_safe();
-            if let Some((ref img, ts)) = g.last_frame {
-                if ts.elapsed() < PIPEWIRE_FRAME_TTL {
-                    return Some(img.clone());
-                }
-                g.last_frame = None;
-            }
-            None
+            let g = state.lock_safe();
+            let img = g.streams.get(idx).and_then(|s| s.last_frame.clone())?;
+            let out_w = if mw > 0 { mw } else { img.width() as i32 };
+            let out_h = if mh > 0 { mh } else { img.height() as i32 };
+            Some((img, mx, my, out_w, out_h))
         })
         .await
         .ok()
         .flatten();
 
-        // Schedule automatic pause after idle period so PipeWire does not decode continuously
-        let state_idle = self.state.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(PIPEWIRE_FRAME_TTL).await;
-            let _ = tokio::task::spawn_blocking(move || {
-                let mut g = state_idle.lock_safe();
-                if g.is_playing && g.last_used.elapsed() >= PIPEWIRE_FRAME_TTL {
-                    if let Some(ref p) = g.pipeline {
-                        let _ = p.set_state(gst::State::Paused);
-                    }
-                    g.is_playing = false;
-                    g.last_frame = None;
-                }
-            })
-            .await;
-        });
-
-        img
+        if res.is_some() {
+            self.schedule_idle_stop();
+        }
+        res
     }
 
     pub fn purge_stale_frame(&self) {
         let mut g = self.state.lock_safe();
-        if let Some((_, ts)) = g.last_frame {
-            if ts.elapsed() >= PIPEWIRE_FRAME_TTL {
-                g.last_frame = None;
+        if !g.streams.is_empty() && g.last_used.elapsed() >= PIPEWIRE_IDLE_TIMEOUT {
+            for s in g.streams.drain(..) {
+                let _ = s.pipeline.set_state(gst::State::Null);
             }
-        }
-        if g.is_playing && g.last_used.elapsed() >= PIPEWIRE_FRAME_TTL {
-            if let Some(ref p) = g.pipeline {
-                let _ = p.set_state(gst::State::Paused);
-            }
-            g.is_playing = false;
+            g._dbus_conn = None;
         }
     }
 
-    /// Grab a full-screen frame from the active PipeWire ScreenCast stream (GNOME/KDE Wayland)
-    /// without invoking `org.freedesktop.portal.Screenshot` (avoids disrupting screen recording).
-    pub async fn grab_full_frame(&self) -> Option<RgbImage> {
+    /// Grab a full-screen frame from the monitor containing `(cx, cy)` via on-demand PipeWire
+    /// ScreenCast, returning `(frame, mon_x, mon_y, mon_w, mon_h)`.
+    pub async fn grab_full_frame_at(
+        &self,
+        cx: i32,
+        cy: i32,
+        screen_w: i32,
+        screen_h: i32,
+    ) -> Option<(RgbImage, i32, i32, i32, i32)> {
         if !is_wayland() || matches!(desktop_env().as_str(), "sway" | "hyprland") {
             return None;
         }
-        let needs_start = {
-            let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            g.appsink.is_none() && !g.restore_token.is_empty()
-        };
-        if needs_start {
-            if let Ok(new_tok) = self.start_portal_session().await {
-                if !new_tok.is_empty() {
-                    let mut cfg = crate::core::config::AppConfig::load();
-                    if cfg.screencast_restore_token != new_tok {
-                        cfg.screencast_restore_token = new_tok;
-                        let _ = cfg.save();
-                    }
-                }
-            } else {
-                return None;
-            }
-        }
-        self.grab_pipewire_frame_async().await
+        self.ensure_session_started().await?;
+        self.grab_stream_for_point(cx, cy, screen_w, screen_h).await
     }
 
     pub fn stop(&self) {
         let mut g = self.state.lock_safe();
-        if let Some(p) = g.pipeline.take() {
-            let _ = p.set_state(gst::State::Null);
+        for s in g.streams.drain(..) {
+            let _ = s.pipeline.set_state(gst::State::Null);
         }
-        g.appsink = None;
         g._dbus_conn = None;
     }
 }
@@ -590,13 +720,31 @@ mod imp {
             y: i32,
             w: i32,
             h: i32,
-            _sw: i32,
-            _sh: i32,
+            sw: i32,
+            sh: i32,
         ) -> Option<(RgbImage, i32, i32, f32, f32)> {
-            let ax = x;
-            let ay = y;
-            let aw = w.max(1);
-            let ah = h.max(1);
+            // When the cursor is on the main display (0..sw, 0..sh), clamp the capture rect
+            // to display bounds so `screencapture -R` never clips silently and skews `sx`/`sy`.
+            let cx = x + w / 2;
+            let cy = y + h / 2;
+            let mut ax = x;
+            let mut ay = y;
+            let mut x2 = x + w.max(1);
+            let mut y2 = y + h.max(1);
+            if cx >= 0 && ax < 0 {
+                ax = 0;
+            }
+            if cy >= 0 && ay < 0 {
+                ay = 0;
+            }
+            if sw > 0 && cx < sw && x2 > sw {
+                x2 = sw;
+            }
+            if sh > 0 && cy < sh && y2 > sh {
+                y2 = sh;
+            }
+            let aw = (x2 - ax).max(1);
+            let ah = (y2 - ay).max(1);
 
             tokio::task::spawn_blocking(move || {
                 let tmp = std::env::temp_dir()

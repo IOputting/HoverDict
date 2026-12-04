@@ -89,10 +89,28 @@ struct OcrBox {
     h: i32,
 }
 
-fn preprocess_crop(rgb: &RgbImage, scale: u32) -> GrayImage {
+fn preprocess_crop_around(rgb: &RgbImage, scale: u32, focus_x: i32, focus_y: i32) -> GrayImage {
     let mut gray = imageops::grayscale(rgb);
-    let total: u64 = gray.pixels().map(|p| p.0[0] as u64).sum();
-    let mean = total as f64 / (gray.width() as f64 * gray.height() as f64).max(1.0);
+    let w = gray.width() as i32;
+    let h = gray.height() as i32;
+    if w == 0 || h == 0 {
+        return gray;
+    }
+    // Determine dark-vs-light polarity from the local neighborhood around the cursor
+    // so a dark sidebar or light toolbar elsewhere in the crop never flips inversion.
+    let x0 = (focus_x - 75).clamp(0, w - 1) as u32;
+    let x1 = (focus_x + 75).clamp(0, w - 1) as u32;
+    let y0 = (focus_y - 18).clamp(0, h - 1) as u32;
+    let y1 = (focus_y + 18).clamp(0, h - 1) as u32;
+    let mut local_sum: u64 = 0;
+    let mut local_cnt: u64 = 0;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            local_sum += gray.get_pixel(x, y).0[0] as u64;
+            local_cnt += 1;
+        }
+    }
+    let mean = local_sum as f64 / local_cnt.max(1) as f64;
     if mean < 128.0 {
         imageops::invert(&mut gray);
     }
@@ -119,6 +137,10 @@ fn preprocess_crop(rgb: &RgbImage, scale: u32) -> GrayImage {
     } else {
         gray
     }
+}
+
+fn preprocess_crop(rgb: &RgbImage, scale: u32) -> GrayImage {
+    preprocess_crop_around(rgb, scale, (rgb.width() / 2) as i32, (rgb.height() / 2) as i32)
 }
 
 fn encode_png(gray: &GrayImage) -> Vec<u8> {
@@ -356,7 +378,7 @@ fn run_tesseract_lang(png_bytes: &[u8], lang: &str, psm: &str, tsv: bool) -> Opt
     if !tesseract_available() {
         return None;
     }
-    let mut args = vec!["stdin", "stdout", "-l", lang, "--psm", psm];
+    let mut args = vec!["stdin", "stdout", "-l", lang, "--psm", psm, "--dpi", "300"];
     if tsv {
         args.push("tsv");
     }
@@ -386,7 +408,7 @@ fn run_tesseract(png_bytes: &[u8], psm: &str, tsv: bool) -> Option<String> {
     run_tesseract_lang(png_bytes, tesseract_default_lang(), psm, tsv)
 }
 
-fn parse_tsv(tsv: &str, scale: i32, pad: i32) -> Vec<OcrBox> {
+fn parse_tsv(tsv: &str, scale: i32, pad: i32, min_conf: f32) -> Vec<OcrBox> {
     let mut boxes = Vec::new();
     for line in tsv.lines().skip(1) {
         let cols: Vec<&str> = line.split('\t').collect();
@@ -394,7 +416,7 @@ fn parse_tsv(tsv: &str, scale: i32, pad: i32) -> Vec<OcrBox> {
             continue;
         }
         let conf: f32 = cols[10].parse().unwrap_or(-1.0);
-        if conf < 20.0 {
+        if conf < min_conf {
             continue;
         }
         let text = clean_word_token(cols[11]);
@@ -653,6 +675,11 @@ fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOcrHints) -> 
         let len = g.rep.chars().count().min(24) as i32;
         sc += len * 4;
         sc += score_ocr_text(&g.rep);
+        // Valid CJK hits (often 1-2 chars) must not lose to longer ASCII hallucinations
+        // from pure-`eng` passes (e.g. `eng` misreading Chinese strokes as "Rina" or "AS").
+        if g.has_direct && g.rep.chars().any(is_cjk) {
+            sc += 50;
+        }
         if looks_garbled_latin(&g.rep) {
             sc -= 60;
         }
@@ -799,7 +826,47 @@ fn hit_test_candidate(
         let dy = (b.y + b.h / 2 - rel_y) as i64;
         dx * dx + dy * dy
     }) {
-        let word = clean_word_token(&refine_word(best, rel_x));
+        let mut word = clean_word_token(&refine_word(best, rel_x));
+        // Tesseract `chi_sim` emits one CJK character per TSV box. When the cursor lands on
+        // a single CJK char, pair it with its immediate same-line CJK neighbor (if tightly
+        // adjacent) so hovering over Chinese words yields a 2-char word instead of 1 char.
+        if word.chars().count() == 1 && word.chars().all(is_cjk) {
+            let max_gap = best.h.max(12);
+            let same_row = |other: &OcrBox| {
+                let y_top = best.y.max(other.y);
+                let y_bot = (best.y + best.h).min(other.y + other.h);
+                (y_bot - y_top) * 2 >= best.h.min(other.h).max(1)
+            };
+            let right_nb = boxes
+                .iter()
+                .filter(|o| {
+                    o.x > best.x
+                        && o.x - (best.x + best.w) <= max_gap
+                        && same_row(o)
+                        && o.text.chars().any(is_cjk)
+                })
+                .min_by_key(|o| o.x);
+            let left_nb = boxes
+                .iter()
+                .filter(|o| {
+                    o.x < best.x
+                        && best.x - (o.x + o.w) <= max_gap
+                        && same_row(o)
+                        && o.text.chars().any(is_cjk)
+                })
+                .max_by_key(|o| o.x);
+            if let Some(r) = right_nb {
+                let r_ch: String = r.text.chars().filter(|&c| is_cjk(c)).take(1).collect();
+                if !r_ch.is_empty() {
+                    word.push_str(&r_ch);
+                }
+            } else if let Some(l) = left_nb {
+                let l_ch: String = l.text.chars().rev().filter(|&c| is_cjk(c)).take(1).collect();
+                if !l_ch.is_empty() {
+                    word = format!("{l_ch}{word}");
+                }
+            }
+        }
         if !word.is_empty() {
             return Some(HitCandidate {
                 word,
@@ -878,9 +945,13 @@ pub fn ocr_word_at_crop_with_hints(
 
     let mut candidates: Vec<HitCandidate> = Vec::new();
 
+    // Scale vertical strip & hit-test tolerances for Retina / 2x HiDPI crops
+    let dpi_mult: i32 = if crop.width() >= 640 { 2 } else { 1 };
+    let strip_half_h = 22 * dpi_mult;
+
     // Tight single-line strip around rel_y
-    let sy1 = ((rel_y - 22).max(0) as u32).min(crop.height());
-    let sy2 = ((rel_y + 22).max(0) as u32).min(crop.height());
+    let sy1 = ((rel_y - strip_half_h).max(0) as u32).min(crop.height());
+    let sy2 = ((rel_y + strip_half_h).max(0) as u32).min(crop.height());
     let strip_opt = if sy2 > sy1 + 14 && sy1 < crop.height() {
         let strip = imageops::crop_imm(crop, 0, sy1, crop.width(), sy2 - sy1).to_image();
         Some((strip, rel_y - sy1 as i32))
@@ -1020,17 +1091,21 @@ pub fn ocr_word_at_crop_with_hints(
     // macOS Vision OCR (parallel passes + consensus voting)
     #[cfg(target_os = "macos")]
     {
+        let mac_scale: u32 = if dpi_mult >= 2 { 1 } else { 2 };
+        let mac_scale_i = mac_scale as i32;
+        let full_tol = 8 * dpi_mult;
+        let strip_tol = 10 * dpi_mult;
         std::thread::scope(|s| {
             let h_full = s.spawn(|| {
-                let (rgb_png, rw, rh) = encode_rgb_png_scaled(crop, 2);
-                run_macos_ocr_boxes(&rgb_png, rw, rh, 2)
-                    .and_then(|b| hit_test_candidate(&b, rel_x, rel_y, 8, 18))
+                let (rgb_png, rw, rh) = encode_rgb_png_scaled(crop, mac_scale);
+                run_macos_ocr_boxes(&rgb_png, rw, rh, mac_scale_i)
+                    .and_then(|b| hit_test_candidate(&b, rel_x, rel_y, full_tol, 18))
             });
             let h_strip = s.spawn(|| {
                 let (strip, sry) = strip_opt.as_ref()?;
-                let (rgb_png2, rw2, rh2) = encode_rgb_png_scaled(strip, 2);
-                run_macos_ocr_boxes(&rgb_png2, rw2, rh2, 2)
-                    .and_then(|b| hit_test_candidate(&b, rel_x, *sry, 10, 18))
+                let (rgb_png2, rw2, rh2) = encode_rgb_png_scaled(strip, mac_scale);
+                run_macos_ocr_boxes(&rgb_png2, rw2, rh2, mac_scale_i)
+                    .and_then(|b| hit_test_candidate(&b, rel_x, *sry, strip_tol, 18))
             });
             for h in [h_full, h_strip] {
                 if let Ok(Some(c)) = h.join() {
@@ -1046,16 +1121,16 @@ pub fn ocr_word_at_crop_with_hints(
         if let Some((ref strip, sry)) = strip_opt {
             std::thread::scope(|s| {
                 let h_wm = s.spawn(|| {
-                    let white_mask = extract_white_text_mask(strip, 2);
+                    let white_mask = extract_white_text_mask(strip, mac_scale);
                     let wm_png = encode_png(&white_mask);
-                    run_macos_ocr_boxes(&wm_png, white_mask.width(), white_mask.height(), 2)
-                        .and_then(|b| hit_test_candidate(&b, rel_x, sry, 10, 20))
+                    run_macos_ocr_boxes(&wm_png, white_mask.width(), white_mask.height(), mac_scale_i)
+                        .and_then(|b| hit_test_candidate(&b, rel_x, sry, strip_tol, 20))
                 });
                 let h_bin = s.spawn(|| {
-                    let bin_strip = binarize_crop_adaptive(strip, 2);
+                    let bin_strip = binarize_crop_adaptive(strip, mac_scale);
                     let bin_png = encode_png(&bin_strip);
-                    run_macos_ocr_boxes(&bin_png, bin_strip.width(), bin_strip.height(), 2)
-                        .and_then(|b| hit_test_candidate(&b, rel_x, sry, 10, 14))
+                    run_macos_ocr_boxes(&bin_png, bin_strip.width(), bin_strip.height(), mac_scale_i)
+                        .and_then(|b| hit_test_candidate(&b, rel_x, sry, strip_tol, 14))
                 });
                 for h in [h_wm, h_bin] {
                     if let Ok(Some(c)) = h.join() {
@@ -1072,60 +1147,126 @@ pub fn ocr_word_at_crop_with_hints(
 
     // Tesseract path (primary on Linux; cached-availability fallback on Windows/macOS so
     // systems without tesseract never spawn failed processes or waste PNG encoding).
-    // Always add a white border (pad=12) and run both pure `eng` (prevents `chi_sim+eng`
-    // from gluing adjacent English words or splitting them into fragments) and default lang.
+    // Always add a white border (pad=12), use local-polarity preprocessing around the cursor,
+    // and combine a tight single-line band (--psm 7) with medium-strip (--psm 6), adaptive
+    // binarization, and sparse-text full-crop (--psm 11) passes.
     if tesseract_available() && (candidates.is_empty() || cfg!(target_os = "linux")) {
         const PAD: u32 = 12;
         let def_lang = tesseract_default_lang();
+        let tess_tol = 10 * dpi_mult;
+        let full_tol = 8 * dpi_mult;
+
+        // Focused narrow single-line band around the cursor so adjacent lines above/below
+        // don't bleed into Tesseract `--psm 7` (single text line mode).
+        let tight_opt = {
+            let tx1 = ((rel_x - 160 * dpi_mult).max(0) as u32).min(crop.width());
+            let tx2 = ((rel_x + 160 * dpi_mult).max(0) as u32).min(crop.width());
+            let ty1 = ((rel_y - 18 * dpi_mult).max(0) as u32).min(crop.height());
+            let ty2 = ((rel_y + 18 * dpi_mult).max(0) as u32).min(crop.height());
+            if tx2 > tx1 + 20 && ty2 > ty1 + 10 {
+                let sub = imageops::crop_imm(crop, tx1, ty1, tx2 - tx1, ty2 - ty1).to_image();
+                Some((sub, rel_x - tx1 as i32, rel_y - ty1 as i32))
+            } else {
+                None
+            }
+        };
+
+        let tess_scale: u32 = if dpi_mult >= 2 { 2 } else { 3 };
+        let tess_scale_i = tess_scale as i32;
+
+        // Phase 1: fast tight single-line (--psm 7) + medium strip (--psm 6) in parallel.
+        // Pure-`eng` passes require higher confidence (>= 45) so they never hallucinate
+        // low-confidence ASCII words over Chinese text; `chi_sim+eng` gets priority weight.
         std::thread::scope(|s| {
+            let h_tight_eng = s.spawn(|| {
+                let (sub, rx, ry) = tight_opt.as_ref()?;
+                let proc_img = pad_white(&preprocess_crop_around(sub, tess_scale, *rx, *ry), PAD);
+                let png = encode_png(&proc_img);
+                let tsv = run_tesseract_lang(&png, "eng", "7", true)?;
+                let boxes = parse_tsv(&tsv, tess_scale_i, PAD as i32, 45.0);
+                hit_test_candidate(&boxes, *rx, *ry, tess_tol, 20)
+            });
+            let h_tight_def = s.spawn(|| {
+                if def_lang == "eng" {
+                    return None;
+                }
+                let (sub, rx, ry) = tight_opt.as_ref()?;
+                let proc_img = pad_white(&preprocess_crop_around(sub, tess_scale, *rx, *ry), PAD);
+                let png = encode_png(&proc_img);
+                let tsv = run_tesseract_lang(&png, def_lang, "7", true)?;
+                let boxes = parse_tsv(&tsv, tess_scale_i, PAD as i32, 15.0);
+                hit_test_candidate(&boxes, *rx, *ry, tess_tol, 24)
+            });
             let h_strip_eng = s.spawn(|| {
                 let (strip, sry) = strip_opt.as_ref()?;
-                let proc2 = pad_white(&preprocess_crop(strip, 3), PAD);
+                let proc2 = pad_white(&preprocess_crop_around(strip, tess_scale, rel_x, *sry), PAD);
                 let png2 = encode_png(&proc2);
-                let tsv2 = run_tesseract_lang(&png2, "eng", "7", true)?;
-                let boxes2 = parse_tsv(&tsv2, 3, PAD as i32);
-                hit_test_candidate(&boxes2, rel_x, *sry, 10, 22)
+                let tsv2 = run_tesseract_lang(&png2, "eng", "6", true)?;
+                let boxes2 = parse_tsv(&tsv2, tess_scale_i, PAD as i32, 45.0);
+                hit_test_candidate(&boxes2, rel_x, *sry, tess_tol, 18)
             });
             let h_strip_def = s.spawn(|| {
                 if def_lang == "eng" {
                     return None;
                 }
                 let (strip, sry) = strip_opt.as_ref()?;
-                let proc2 = pad_white(&preprocess_crop(strip, 3), PAD);
+                let proc2 = pad_white(&preprocess_crop_around(strip, tess_scale, rel_x, *sry), PAD);
                 let png2 = encode_png(&proc2);
-                let tsv2 = run_tesseract_lang(&png2, def_lang, "7", true)?;
-                let boxes2 = parse_tsv(&tsv2, 3, PAD as i32);
-                hit_test_candidate(&boxes2, rel_x, *sry, 10, 18)
+                let tsv2 = run_tesseract_lang(&png2, def_lang, "6", true)?;
+                let boxes2 = parse_tsv(&tsv2, tess_scale_i, PAD as i32, 15.0);
+                hit_test_candidate(&boxes2, rel_x, *sry, tess_tol, 22)
+            });
+
+            for h in [h_tight_eng, h_tight_def, h_strip_eng, h_strip_def] {
+                if let Ok(Some(c)) = h.join() {
+                    candidates.push(c);
+                }
+            }
+        });
+
+        if let Some(early) = has_consensus_early_return(&candidates) {
+            return select_best_candidate(&candidates, hints).or(Some(early));
+        }
+
+        // Phase 2: adaptive binarization + white-text mask + sparse full-crop (--psm 11)
+        std::thread::scope(|s| {
+            let h_bin = s.spawn(|| {
+                let (strip, sry) = strip_opt.as_ref()?;
+                let bin = pad_white(&binarize_crop_adaptive(strip, tess_scale), PAD);
+                let bin_png = encode_png(&bin);
+                let tsv_bin = run_tesseract_lang(&bin_png, def_lang, "6", true)?;
+                let boxes_bin = parse_tsv(&tsv_bin, tess_scale_i, PAD as i32, 15.0);
+                hit_test_candidate(&boxes_bin, rel_x, *sry, tess_tol, 20)
             });
             let h_wm = s.spawn(|| {
                 let (strip, sry) = strip_opt.as_ref()?;
-                let wm2 = pad_white(&extract_white_text_mask(strip, 3), PAD);
+                let wm2 = pad_white(&extract_white_text_mask(strip, tess_scale), PAD);
                 let wm2_png = encode_png(&wm2);
-                let tsv_wm = run_tesseract_lang(&wm2_png, def_lang, "7", true)?;
-                let boxes_wm = parse_tsv(&tsv_wm, 3, PAD as i32);
-                hit_test_candidate(&boxes_wm, rel_x, *sry, 10, 16)
+                let tsv_wm = run_tesseract_lang(&wm2_png, def_lang, "6", true)?;
+                let boxes_wm = parse_tsv(&tsv_wm, tess_scale_i, PAD as i32, 15.0);
+                hit_test_candidate(&boxes_wm, rel_x, *sry, tess_tol, 18)
             });
             let h_full_eng = s.spawn(|| {
-                let scale = if crop.width().min(crop.height()) < 180 { 3 } else { 2 };
-                let proc1 = pad_white(&preprocess_crop(crop, scale), PAD);
+                let scale = if dpi_mult >= 2 { 1 } else { 2 };
+                let proc1 = pad_white(&preprocess_crop_around(crop, scale, rel_x, rel_y), PAD);
                 let png1 = encode_png(&proc1);
-                let tsv = run_tesseract_lang(&png1, "eng", "6", true)?;
-                let boxes = parse_tsv(&tsv, scale as i32, PAD as i32);
-                hit_test_candidate(&boxes, rel_x, rel_y, 8, 20)
+                let tsv = run_tesseract_lang(&png1, "eng", "11", true)?;
+                let boxes = parse_tsv(&tsv, scale as i32, PAD as i32, 45.0);
+                hit_test_candidate(&boxes, rel_x, rel_y, full_tol, 16)
             });
             let h_full_def = s.spawn(|| {
                 if def_lang == "eng" {
                     return None;
                 }
-                let scale = if crop.width().min(crop.height()) < 180 { 3 } else { 2 };
-                let proc1 = pad_white(&preprocess_crop(crop, scale), PAD);
+                let scale = if dpi_mult >= 2 { 1 } else { 2 };
+                let proc1 = pad_white(&preprocess_crop_around(crop, scale, rel_x, rel_y), PAD);
                 let png1 = encode_png(&proc1);
-                let tsv = run_tesseract_lang(&png1, def_lang, "6", true)?;
-                let boxes = parse_tsv(&tsv, scale as i32, PAD as i32);
-                hit_test_candidate(&boxes, rel_x, rel_y, 8, 16)
+                let tsv = run_tesseract_lang(&png1, def_lang, "11", true)?;
+                let boxes = parse_tsv(&tsv, scale as i32, PAD as i32, 15.0);
+                hit_test_candidate(&boxes, rel_x, rel_y, full_tol, 20)
             });
 
-            for h in [h_strip_eng, h_strip_def, h_wm, h_full_eng, h_full_def] {
+            for h in [h_bin, h_wm, h_full_eng, h_full_def] {
                 if let Ok(Some(c)) = h.join() {
                     candidates.push(c);
                 }

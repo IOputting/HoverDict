@@ -592,18 +592,11 @@ where
                                 btn_down = false;
                                 let elapsed = now.duration_since(down_at).as_secs_f32();
                                 if snap.enable_mouse_selection {
-                                    if moved_px >= 8 && (0.04..=10.0).contains(&elapsed) {
-                                        click_count = 0;
-                                        on_event(InputAction::SelectionGesture {
-                                            is_multi_click: false,
-                                            started_on_text: false,
-                                        });
-                                    } else if moved_px < 10 && elapsed < 0.45 {
-                                        if now.duration_since(last_click_at).as_secs_f32() <= 0.45 {
-                                            click_count = click_count.saturating_add(1);
-                                        } else {
-                                            click_count = 1;
-                                        }
+                                    let is_quick_click = moved_px < 14 && elapsed < 0.45;
+                                    let within_dbl =
+                                        now.duration_since(last_click_at).as_secs_f32() <= 0.48;
+                                    if is_quick_click && within_dbl {
+                                        click_count = click_count.saturating_add(1);
                                         last_click_at = now;
                                         if click_count >= 2 {
                                             on_event(InputAction::SelectionGesture {
@@ -611,6 +604,15 @@ where
                                                 started_on_text: false,
                                             });
                                         }
+                                    } else if moved_px >= 6 && (0.02..=30.0).contains(&elapsed) {
+                                        click_count = 0;
+                                        on_event(InputAction::SelectionGesture {
+                                            is_multi_click: false,
+                                            started_on_text: false,
+                                        });
+                                    } else if is_quick_click {
+                                        click_count = 1;
+                                        last_click_at = now;
                                     }
                                 }
                             }

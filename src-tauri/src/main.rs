@@ -5,7 +5,7 @@ mod platform;
 mod services;
 
 #[cfg(target_os = "linux")]
-use gtk::prelude::GtkWindowExt;
+use gtk::prelude::{GtkWindowExt, WidgetExt};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -129,41 +129,54 @@ fn clamp_pos_for_app(app: &AppHandle, x: i32, y: i32, w: i32, h: i32, sw: i32, s
         let use_monitor_clamp = !monitors.is_empty();
 
         if use_monitor_clamp {
+            let mon_bounds = |m: &tauri::Monitor| -> (i32, i32, i32, i32, i32, i32) {
+                let p = m.position();
+                let s = m.size();
+                #[cfg(target_os = "macos")]
+                {
+                    // On macOS, probe_exact_cursor() returns CoreGraphics logical points,
+                    // whereas Tauri Monitor::position/size are in physical pixels.
+                    let sf = m.scale_factor().max(0.5);
+                    let mx = (p.x as f64 / sf).round() as i32;
+                    let my = (p.y as f64 / sf).round() as i32;
+                    let mw = (s.width as f64 / sf).round() as i32;
+                    let mh = (s.height as f64 / sf).round() as i32;
+                    (mx, my, mw, mh, w, h)
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    (p.x, p.y, s.width as i32, s.height as i32, w, h)
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let scale = m.scale_factor();
+                    let pw = (w as f64 * scale).round() as i32;
+                    let ph = (h as f64 * scale).round() as i32;
+                    (p.x, p.y, s.width as i32, s.height as i32, pw, ph)
+                }
+            };
             let picked = monitors
                 .iter()
                 .find(|m| {
-                    let p = m.position();
-                    let s = m.size();
-                    x >= p.x && x < p.x + s.width as i32 && y >= p.y && y < p.y + s.height as i32
+                    let (mx, my, mw, mh, _, _) = mon_bounds(m);
+                    x >= mx && x < mx + mw && y >= my && y < my + mh
                 })
                 .or_else(|| {
                     monitors.iter().min_by_key(|m| {
-                        let p = m.position();
-                        let s = m.size();
-                        let cx = p.x + (s.width as i32) / 2;
-                        let cy = p.y + (s.height as i32) / 2;
+                        let (mx, my, mw, mh, _, _) = mon_bounds(m);
+                        let cx = mx + mw / 2;
+                        let cy = my + mh / 2;
                         let dx = (x - cx) as i64;
                         let dy = (y - cy) as i64;
                         dx * dx + dy * dy
                     })
                 });
             if let Some(m) = picked {
-                let p = m.position();
-                let s = m.size();
-                #[cfg(target_os = "linux")]
-                let (pw, ph) = (w, h);
-                #[cfg(not(target_os = "linux"))]
-                let (pw, ph) = {
-                    let scale = m.scale_factor();
-                    (
-                        (w as f64 * scale).round() as i32,
-                        (h as f64 * scale).round() as i32,
-                    )
-                };
-                let min_x = p.x + 8;
-                let max_x = (p.x + s.width as i32 - pw - 8).max(min_x);
-                let min_y = p.y + 8;
-                let max_y = (p.y + s.height as i32 - ph - 8).max(min_y);
+                let (mx, my, mw, mh, pw, ph) = mon_bounds(m);
+                let min_x = mx + 8;
+                let max_x = (mx + mw - pw - 8).max(min_x);
+                let min_y = my + 8;
+                let max_y = (my + mh - ph - 8).max(min_y);
                 return (x.clamp(min_x, max_x), y.clamp(min_y, max_y));
             }
         }
@@ -187,6 +200,8 @@ fn configure_popup_window(win: &tauri::WebviewWindow) {
         gtk_win.set_keep_above(true);
         gtk_win.set_type_hint(gdk::WindowTypeHint::Tooltip);
         if win.label() == "pop" {
+            gtk_win.set_size_request(36, 36);
+            gtk_win.set_default_size(36, 36);
             gtk_win.resize(36, 36);
         }
     }
@@ -220,6 +235,11 @@ fn configure_popup_window(win: &tauri::WebviewWindow) {
 }
 
 fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
+    // Guard newly shown pop/hover windows against an in-flight OutsideClick from the
+    // mouse-down of a fast drag or double-click that wakes up ~85ms later.
+    if let Ok(mut clicks) = app.state::<AppState>().internal_clicks.try_lock() {
+        clicks.insert(label.to_string(), Instant::now());
+    }
     let app_c = app.clone();
     let lbl = label.to_string();
     let _ = app.run_on_main_thread(move || {
@@ -228,6 +248,9 @@ fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
             if lbl == "pop" {
                 let _ = win.set_size(PhysicalSize::new(36, 36));
             }
+            #[cfg(target_os = "macos")]
+            let _ = win.set_position(tauri::LogicalPosition::new(px as f64, py as f64));
+            #[cfg(not(target_os = "macos"))]
             let _ = win.set_position(PhysicalPosition::new(px, py));
             #[cfg(not(target_os = "linux"))]
             if lbl == "pop" {
@@ -236,6 +259,9 @@ fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
                 let _ = win.set_size(tauri::LogicalSize::new(320.0, 180.0));
             }
             let _ = win.show();
+            #[cfg(target_os = "macos")]
+            let _ = win.set_position(tauri::LogicalPosition::new(px as f64, py as f64));
+            #[cfg(not(target_os = "macos"))]
             let _ = win.set_position(PhysicalPosition::new(px, py));
             #[cfg(target_os = "linux")]
             if let Ok(gtk_win) = win.gtk_window() {
@@ -243,6 +269,7 @@ fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
                 let lx = (px as f64 / sf).round() as i32;
                 let ly = (py as f64 / sf).round() as i32;
                 if lbl == "pop" {
+                    gtk_win.set_size_request(36, 36);
                     gtk_win.resize(36, 36);
                 }
                 gtk_win.move_(lx, ly);
@@ -405,7 +432,6 @@ fn query_in_mini(app: &AppHandle, text: &str) {
 }
 
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
 fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
@@ -422,41 +448,44 @@ fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
-/// On GNOME/KDE Wayland, reuse the active PipeWire ScreenCast frame + a self-drawn Tauri
-/// fullscreen `#snip` overlay so OCR capture never invokes GNOME's Screenshot UI and never
-/// interrupts an active screen recording.
+/// On GNOME/KDE Wayland, grab the live monitor frame via on-demand PipeWire ScreenCast
+/// + a self-drawn Tauri fullscreen `#snip` overlay on the active monitor so OCR capture
+/// starts immediately on mouse-up without pressing Enter and never leaves files behind.
 /// Returns `None` if PipeWire is unavailable (caller falls back to `capture_interactive_area`),
 /// `Some(None)` if user cancelled, or `Some(Some(path))` on successful selection.
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
 async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<std::path::PathBuf>> {
     let st = app.state::<AppState>();
-    let frame = st.capturer.grab_full_frame().await?;
-    let png_bytes = tokio::task::spawn_blocking({
+    let (cx, cy, sw, sh) = tokio::task::spawn_blocking(probe_exact_cursor)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or((0, 0, 0, 0));
+    let (frame, mon_x, mon_y, mon_w, mon_h) = st
+        .capturer
+        .grab_full_frame_at(cx, cy, sw, sh)
+        .await?;
+    let jpeg_bytes = tokio::task::spawn_blocking({
         let f = frame.clone();
         move || {
-            // Downscale the preview image to <= 1600px on the long edge so base64 IPC
-            // stays compact (~200-400KB) and never freezes WebKitGTK; final crop still
-            // uses the original full-resolution `frame`.
-            let preview = if f.width() > 1600 || f.height() > 1600 {
-                let ratio = 1600.0 / f.width().max(f.height()) as f32;
-                let pw = ((f.width() as f32 * ratio).round() as u32).max(1);
-                let ph = ((f.height() as f32 * ratio).round() as u32).max(1);
-                image::imageops::resize(&f, pw, ph, image::imageops::FilterType::Triangle)
-            } else {
-                f
-            };
+            // Encode at FULL native screen resolution using high-quality JPEG (q=92):
+            // 100% pixel-sharp (no blurry downscale), ~25ms encode, compact ~300KB payload.
+            // Final OCR crop still uses the lossless full-resolution `frame`.
             let mut buf = std::io::Cursor::new(Vec::new());
-            let _ = image::DynamicImage::ImageRgb8(preview).write_to(&mut buf, image::ImageFormat::Png);
-            buf.into_inner()
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 92);
+            if enc.encode_image(&f).is_ok() {
+                buf.into_inner()
+            } else {
+                Vec::new()
+            }
         }
     })
     .await
     .ok()?;
-    if png_bytes.is_empty() {
+    if jpeg_bytes.is_empty() {
         return None;
     }
-    let data_url = format!("data:image/png;base64,{}", encode_base64(&png_bytes));
+    let data_url = format!("data:image/jpeg;base64,{}", encode_base64(&jpeg_bytes));
     *st.snip_data_url.lock().unwrap_or_else(|e| e.into_inner()) = data_url;
 
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -467,18 +496,40 @@ async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<std::path::
         if let Some(old) = app_w.get_webview_window("snip") {
             let _ = old.destroy();
         }
+        // Build hidden on the active monitor's exact coordinates so the window appears
+        // right after `img.onload` paints the full-res screenshot (zero flash, multi-monitor safe).
         let _ = tauri::WebviewWindowBuilder::new(
             &app_w,
             "snip",
             tauri::WebviewUrl::App("index.html#snip".into()),
         )
         .title("HoverDict Snip")
+        .position(mon_x as f64, mon_y as f64)
+        .inner_size(mon_w.max(320) as f64, mon_h.max(200) as f64)
         .decorations(false)
         .fullscreen(true)
         .always_on_top(true)
         .skip_taskbar(true)
         .focused(true)
+        .visible(false)
         .build();
+    });
+
+    // Safety fallback: ensure the snip window always becomes visible within 250ms even if
+    // WebKitGTK delays `img.onload` on a hidden window.
+    let app_fb = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let app_fb2 = app_fb.clone();
+        let _ = app_fb.run_on_main_thread(move || {
+            if let Some(w) = app_fb2.get_webview_window("snip") {
+                if !w.is_visible().unwrap_or(false) {
+                    let _ = w.set_fullscreen(true);
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
+        });
     });
 
     let rect = match tokio::time::timeout(Duration::from_secs(60), rx).await {
@@ -556,7 +607,12 @@ fn run_ocr_flow(app: AppHandle, silent: bool) {
             let _ = tx_hid.send(hid_any);
         });
         if rx_hid.await.unwrap_or(false) {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            tokio::time::sleep(Duration::from_millis(160)).await;
+        } else {
+            // Even when no HoverDict window was visible (e.g. triggered from system tray menu),
+            // wait briefly so the tray popup menu finishes dismissing before PipeWire grabs a frame.
+            #[cfg(target_os = "linux")]
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
         // On Linux Wayland: if PipeWire ScreenCast is already authorized (remembered once
@@ -601,9 +657,9 @@ fn run_ocr_flow(app: AppHandle, silent: bool) {
         })
         .await;
 
-        if path.starts_with(std::env::temp_dir()) {
-            let _ = std::fs::remove_file(&path);
-        }
+        // Always remove the temporary / portal screenshot image after OCR completes
+        // so OCR captures never accumulate in /tmp or ~/Pictures/Screenshots.
+        let _ = std::fs::remove_file(&path);
 
         match res {
             Ok(Ok(text)) if !text.trim().is_empty() => {
@@ -747,8 +803,15 @@ async fn save_config(
     }
     notify_listener_config_changed();
 
+    let proxy_changed = {
+        let old = state.config.lock_safe();
+        old.proxy_mode != new_cfg.proxy_mode || old.proxy_url != new_cfg.proxy_url
+    };
     let cfg_to_persist = new_cfg.clone();
     let exe_path = state.exe_path.clone();
+    if proxy_changed {
+        state.engine.update_proxy(&new_cfg.proxy_mode, &new_cfg.proxy_url);
+    }
     *state.config.lock_safe() = new_cfg;
     state.engine.clear_cache();
 
@@ -875,7 +938,7 @@ async fn speak_text(
     lang: String,
     audio_url: Option<String>,
 ) -> Result<(), String> {
-    speak_toggle(state.engine.http.clone(), text, lang, audio_url);
+    speak_toggle(state.engine.http_client(), text, lang, audio_url);
     Ok(())
 }
 
@@ -955,6 +1018,19 @@ async fn get_snip_image(state: State<'_, AppState>) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn show_snip_window(app: AppHandle) -> Result<(), String> {
+    let app_c = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = app_c.get_webview_window("snip") {
+            let _ = w.set_fullscreen(true);
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
 async fn finish_snip(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1028,6 +1104,8 @@ async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) -> Resul
     };
 
     if !txt.is_empty() {
+        // Allow re-selecting the same word again after explicitly translating it
+        state.last_primary_text.lock_safe().clear();
         let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
         query_in_mini(&app, &query);
     }
@@ -1125,8 +1203,8 @@ fn main() {
 
     let state = AppState {
         capturer: Arc::new(SilentCapturer::new(cfg.screencast_restore_token.clone())),
+        engine: Arc::new(ServiceEngine::new(&cfg.proxy_mode, &cfg.proxy_url)),
         config: Mutex::new(cfg),
-        engine: Arc::new(ServiceEngine::new()),
         listener_cfg: listener_cfg.clone(),
         query_seq: AtomicU64::new(0),
         hover_seq: AtomicU64::new(0),
@@ -1161,6 +1239,7 @@ fn main() {
             set_mini_pinned,
             set_hover_card_hovered,
             get_snip_image,
+            show_snip_window,
             finish_snip,
             mark_internal_click,
             pop_button_clicked,
@@ -1309,7 +1388,9 @@ fn main() {
                         tauri::async_runtime::spawn(async move {
                             for own in ["mini", "settings"] {
                                 if let Some(w) = app_c.get_webview_window(own) {
-                                    if w.is_focused().unwrap_or(false) {
+                                    if w.is_visible().unwrap_or(false)
+                                        && w.is_focused().unwrap_or(false)
+                                    {
                                         return;
                                     }
                                 }
@@ -1322,32 +1403,40 @@ fn main() {
                             #[cfg(target_os = "linux")]
                             {
                                 // Wait briefly so the target app finishes updating PRIMARY selection
-                                let delay = if is_multi_click { 30 } else { 45 };
+                                // (only runs AFTER mouse-up so dragging is never interrupted).
+                                let delay = if is_multi_click { 35 } else { 50 };
                                 tokio::time::sleep(Duration::from_millis(delay)).await;
 
-                                // Probe cursor & read PRIMARY selection passively in parallel
+                                let prev_text = st.last_primary_text.lock_safe().clone();
+
+                                // Probe cursor & read PRIMARY selection once in parallel
                                 let (text_res, pos_res) = tokio::join!(
                                     tokio::task::spawn_blocking(|| selection::read_passive(None)),
                                     tokio::task::spawn_blocking(probe_exact_cursor),
                                 );
                                 let mut text = text_res.ok().flatten().unwrap_or_default();
-                                // Wayland clients sometimes publish PRIMARY slightly after mouse-up; retry once.
-                                if text.is_empty() {
-                                    tokio::time::sleep(Duration::from_millis(55)).await;
-                                    text = tokio::task::spawn_blocking(|| selection::read_passive(None))
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                        .unwrap_or_default();
+                                // Single lightweight retry if the app hadn't published PRIMARY yet
+                                if text.is_empty() || (!prev_text.is_empty() && text == prev_text) {
+                                    tokio::time::sleep(Duration::from_millis(65)).await;
+                                    if let Ok(Some(next_txt)) =
+                                        tokio::task::spawn_blocking(|| selection::read_passive(None))
+                                            .await
+                                    {
+                                        if !next_txt.is_empty() {
+                                            text = next_txt;
+                                        }
+                                    }
                                 }
                                 if text.is_empty() {
                                     return;
                                 }
                                 let text = truncate_chars(&text, MAX_SELECTION_CHARS);
-                                // Ignore unchanged stale PRIMARY on plain drags (allow double-clicks to re-trigger)
+                                // Require PRIMARY selection to actually have changed so double-clicking
+                                // or dragging on blank space / icons / buttons never pops up 「译」
+                                // for a stale previous selection.
                                 {
                                     let mut prev = st.last_primary_text.lock_safe();
-                                    if !is_multi_click && *prev == text {
+                                    if *prev == text {
                                         return;
                                     }
                                     *prev = text.clone();
@@ -1421,7 +1510,7 @@ fn main() {
                                         text,
                                         at: Instant::now(),
                                     };
-                                } else if started_on_text || likely_text {
+                                } else if started_on_text || (likely_text && !(cfg!(target_os = "macos") && is_multi_click)) {
                                     *st.pending_selection.lock_safe() =
                                         PendingSelection::Deferred { ctx };
                                 } else {
@@ -1473,10 +1562,18 @@ fn main() {
                                             }
                                             match (w.outer_position(), w.outer_size()) {
                                                 (Ok(pos), Ok(sz)) => {
-                                                    x >= pos.x
-                                                        && x <= pos.x + sz.width as i32
-                                                        && y >= pos.y
-                                                        && y <= pos.y + sz.height as i32
+                                                    #[cfg(target_os = "macos")]
+                                                    let sf = w.scale_factor().unwrap_or(1.0).max(0.5);
+                                                    #[cfg(not(target_os = "macos"))]
+                                                    let sf = 1.0f64;
+                                                    let wx = (pos.x as f64 / sf).round() as i32;
+                                                    let wy = (pos.y as f64 / sf).round() as i32;
+                                                    let ww = (sz.width as f64 / sf).round() as i32;
+                                                    let wh = (sz.height as f64 / sf).round() as i32;
+                                                    x >= wx
+                                                        && x <= wx + ww
+                                                        && y >= wy
+                                                        && y <= wy + wh
                                                 }
                                                 _ => false,
                                             }
@@ -1486,6 +1583,12 @@ fn main() {
                                 if over_own {
                                     return;
                                 }
+                            }
+
+                            // Always hide any currently visible hover card BEFORE capturing
+                            // (in both modifier mode and pure-hover mode) so a previous card
+                            // never covers the next word under the cursor!
+                            {
                                 let (tx_vis, rx_vis) = tokio::sync::oneshot::channel::<bool>();
                                 let app_hide = app_c.clone();
                                 let _ = app_c.run_on_main_thread(move || {
@@ -1735,7 +1838,7 @@ fn main() {
                                     .find(|p| !p.audio_url.is_empty())
                                     .map(|p| p.audio_url.clone());
                                 speak_start(
-                                    st.engine.http.clone(),
+                                    st.engine.http_client(),
                                     word.clone(),
                                     detected.to_string(),
                                     audio_url,
@@ -1822,10 +1925,18 @@ fn main() {
                                                 ptr_pos,
                                             ) {
                                                 (Ok(pos), Ok(sz), Some((cx, cy))) => {
-                                                    cx >= pos.x - 16
-                                                        && cx <= pos.x + sz.width as i32 + 16
-                                                        && cy >= pos.y - 44
-                                                        && cy <= pos.y + sz.height as i32 + 16
+                                                    #[cfg(target_os = "macos")]
+                                                    let sf = w.scale_factor().unwrap_or(1.0).max(0.5);
+                                                    #[cfg(not(target_os = "macos"))]
+                                                    let sf = 1.0f64;
+                                                    let wx = (pos.x as f64 / sf).round() as i32;
+                                                    let wy = (pos.y as f64 / sf).round() as i32;
+                                                    let ww = (sz.width as f64 / sf).round() as i32;
+                                                    let wh = (sz.height as f64 / sf).round() as i32;
+                                                    cx >= wx - 16
+                                                        && cx <= wx + ww + 16
+                                                        && cy >= wy - 44
+                                                        && cy <= wy + wh + 16
                                                 }
                                                 _ => false,
                                             };
@@ -1894,7 +2005,7 @@ fn main() {
                 // so the very first hover lookup after launch is fast instead of waiting on cold TLS.
                 {
                     let st = h_pw.state::<AppState>();
-                    let http = st.engine.http.clone();
+                    let http = st.engine.http_client();
                     let cfg_snap = st.config.lock_safe().clone();
                     let mut warm_urls: Vec<&'static str> = Vec::new();
                     let primary_svc = if cfg_snap.hover_service != "auto" {
@@ -1935,24 +2046,11 @@ fn main() {
                         });
                     }
                 }
-                // Pre-warm OCR engines & Windows snip DLL immediately (0ms delay) on a blocking thread
-                // so fresh-install OCR hotkeys are ready as fast as possible without racing.
+                // Pre-warm OCR engines immediately on a blocking thread so fresh-install
+                // OCR hotkeys are ready without delay. PipeWire ScreenCast is started
+                // lazily on-demand (and auto-stopped after 10s idle) so GNOME never shows
+                // a persistent screen-sharing indicator in the background.
                 let _ = tokio::task::spawn_blocking(crate::platform::ocr::prewarm_ocr).await;
-                let st = h_pw.state::<AppState>();
-                let has_tok = !st.capturer.restore_token().is_empty();
-                let enabled = st.config.lock_safe().enable_hover_lookup;
-                if enabled && has_tok && crate::platform::is_wayland() {
-                    if let Ok(new_tok) = st.capturer.start_portal_session().await {
-                        if !new_tok.is_empty() {
-                            if let Ok(mut c) = st.config.lock() {
-                                if c.screencast_restore_token != new_tok {
-                                    c.screencast_restore_token = new_tok;
-                                    let _ = c.save();
-                                }
-                            }
-                        }
-                    }
-                }
             });
 
             // Periodic cache & temp-file janitor (in-memory TTL caches + TTS/tmp disk cleanup)

@@ -214,8 +214,16 @@ pub fn read_passive(_ctx: Option<&TargetCtx>) -> Option<String> {
 pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
     if let Some(c) = ctx {
         if c.pid != 0 {
-            let cur = frontmost_pid();
-            if cur != 0 && cur != c.pid {
+            let mut matched = false;
+            for _ in 0..6 {
+                let cur = frontmost_pid();
+                if cur == 0 || cur == c.pid {
+                    matched = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if !matched {
                 return None;
             }
         }

@@ -178,6 +178,13 @@ pub fn probe_exact_cursor() -> Option<(i32, i32, i32, i32)> {
         let sw = display_w(dpy, scr).max(1);
         let sh = display_h(dpy, scr).max(1);
 
+        let (mut rw, mut cw) = (0 as c_ulong, 0 as c_ulong);
+        let (mut init_x, mut init_y, mut wx, mut wy) = (0, 0, 0, 0);
+        let mut mask: c_uint = 0;
+        let _ = query_ptr(
+            dpy, root, &mut rw, &mut cw, &mut init_x, &mut init_y, &mut wx, &mut wy, &mut mask,
+        );
+
         let mut win: c_ulong = 0;
         let mut cmap: c_ulong = 0;
         if is_wayland() {
@@ -190,7 +197,7 @@ pub fn probe_exact_cursor() -> Option<(i32, i32, i32, i32)> {
                 attrs.colormap = cmap;
                 attrs.override_redirect = 1;
                 // Keep probe completely clear of Ubuntu's left Dock (0..76) and GNOME top bar (0..38),
-                // AND mark as _NET_WM_WINDOW_TYPE_TOOLTIP so the dock stays still.
+                // AND mark as _NET_WM_WINDOW_TYPE_TOOLTIP so the dock never jumps/dodges.
                 let px = 76.min(sw / 4);
                 let py = 38.min(sh / 4);
                 let pw = (sw - px).max(1) as c_uint;
@@ -226,17 +233,27 @@ pub fn probe_exact_cursor() -> Option<(i32, i32, i32, i32)> {
                     map_raised(dpy, win);
                     clear_win(dpy, win);
                     sync(dpy, 0);
-                    // Wait 36ms so Mutter composites the surface and delivers the REAL
-                    // wl_pointer::enter to XWayland (note: XWayland synthesizes a stale
-                    // local EnterNotify at 0ms, so we must wait for the compositor frame).
-                    std::thread::sleep(Duration::from_millis(36));
+                    // Wait for Mutter to composite the transparent surface and deliver the real
+                    // wl_pointer::enter to XWayland. Return early as soon as coordinates update
+                    // (typically ~16ms), or wait up to 64ms when the compositor is busy.
+                    std::thread::sleep(Duration::from_millis(16));
+                    let mut waited = 16u64;
+                    while waited < 64 {
+                        let (mut qx, mut qy) = (0, 0);
+                        let qok = query_ptr(
+                            dpy, root, &mut rw, &mut cw, &mut qx, &mut qy, &mut wx, &mut wy, &mut mask,
+                        );
+                        if qok != 0 && (qx != init_x || qy != init_y) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(6));
+                        waited += 6;
+                    }
                 }
             }
         }
 
-        let (mut rw, mut cw) = (0 as c_ulong, 0 as c_ulong);
-        let (mut rx, mut ry, mut wx, mut wy) = (0, 0, 0, 0);
-        let mut mask: c_uint = 0;
+        let (mut rx, mut ry) = (0, 0);
         let ok = query_ptr(
             dpy, root, &mut rw, &mut cw, &mut rx, &mut ry, &mut wx, &mut wy, &mut mask,
         );
