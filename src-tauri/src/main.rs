@@ -1239,7 +1239,7 @@ fn main() {
                             #[cfg(not(target_os = "linux"))]
                             {
                                 // Never send Ctrl+C / Cmd+C on drag/selection release!
-                                let delay = if is_multi_click { 30 } else { 28 };
+                                let delay = if is_multi_click { 35 } else { 38 };
                                 tokio::time::sleep(Duration::from_millis(delay)).await;
 
                                 if st.ocr_capturing.load(Ordering::SeqCst) {
@@ -1258,19 +1258,21 @@ fn main() {
                                 let Some((x, y, sw, sh)) = pos else {
                                     return;
                                 };
-                                let ctx = tokio::task::spawn_blocking(move || {
-                                    selection::capture_target_ctx(Some((x, y)))
+                                let (ctx, likely_text) = tokio::task::spawn_blocking(move || {
+                                    (
+                                        selection::capture_target_ctx(Some((x, y))),
+                                        selection::is_likely_text_surface(x, y),
+                                    )
                                 })
                                 .await
-                                .unwrap_or_else(|_| TargetCtx::empty(Some((x, y))));
+                                .unwrap_or_else(|_| (TargetCtx::empty(Some((x, y))), false));
 
-                                // Only show 「译」 when text is genuinely selected:
-                                // 1) Passive UIA/AX read returns text (if mouse-down was NOT on an
-                                //    I-beam cursor, require the text to be newly changed so stale
-                                //    selections in another control never fire on file drags), OR
-                                // 2) Mouse-down started directly on an I-beam text cursor (covers
-                                //    Git Bash / Electron / browsers without UIA TextPattern, while
-                                //    blocking file drags dropped onto a text area and screenshot drags).
+                                // Show 「译」 when:
+                                // 1) Passive UIA/AX read returns selected text (allow re-selecting the
+                                //    same word on double-click or when cursor was on text), OR
+                                // 2) Cursor hit I-beam during the drag OR the target is a known text
+                                //    surface (browsers, VS Code/Electron, terminals, PDF readers, chat),
+                                //    while Desktop/Explorer/Taskbar and window drags are excluded.
                                 let ctx_probe = ctx.clone();
                                 let passive_txt = tokio::task::spawn_blocking(move || {
                                     selection::read_passive(Some(&ctx_probe))
@@ -1282,7 +1284,7 @@ fn main() {
                                 if let Some(raw_text) = passive_txt.filter(|t| !t.is_empty()) {
                                     let text = truncate_chars(&raw_text, MAX_SELECTION_CHARS);
                                     let mut prev = st.last_primary_text.lock_safe();
-                                    if !started_on_text && *prev == text {
+                                    if !started_on_text && !is_multi_click && !likely_text && *prev == text {
                                         return;
                                     }
                                     *prev = text.clone();
@@ -1291,7 +1293,7 @@ fn main() {
                                         text,
                                         at: Instant::now(),
                                     };
-                                } else if started_on_text {
+                                } else if started_on_text || likely_text {
                                     *st.pending_selection.lock_safe() =
                                         PendingSelection::Deferred { ctx };
                                 } else {
@@ -1479,6 +1481,14 @@ fn main() {
                                         "hover-state",
                                         serde_json::json!({"state": "miss", "message": "未识别到单词"}),
                                     );
+                                } else {
+                                    // Ensure no stale "loading" card from a superseded hover stays visible
+                                    let app_h = app_c.clone();
+                                    let _ = app_c.run_on_main_thread(move || {
+                                        if let Some(hw) = app_h.get_webview_window("hover") {
+                                            let _ = hw.hide();
+                                        }
+                                    });
                                 }
                                 return;
                             };
@@ -1513,10 +1523,80 @@ fn main() {
                                     .unwrap_or_else(|| "youdao".into())
                             };
 
-                            let res = st
-                                .engine
-                                .translate_one(gen, &svc_id, &cfg, &word, "auto", &target, false, |_| {})
-                                .await;
+                            let mut res = match tokio::time::timeout(
+                                Duration::from_secs(8),
+                                st.engine.translate_one(
+                                    gen,
+                                    &svc_id,
+                                    &cfg,
+                                    &word,
+                                    "auto",
+                                    &target,
+                                    false,
+                                    |_| {},
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(r) => r,
+                                Err(_) => {
+                                    let mut r = crate::services::empty_result(&svc_id, &word, &target);
+                                    r.query_id = gen;
+                                    r.error = Some("查询超时，请重试".into());
+                                    r
+                                }
+                            };
+
+                            // If the primary service timed out or failed on cold start, fall back
+                            // once to another enabled service so hover lookup stays responsive.
+                            if (res.error.is_some()
+                                || (res.translated_text.is_empty() && res.parts.is_empty()))
+                                && st.hover_seq.load(Ordering::SeqCst) == gen
+                            {
+                                let fallback_id = cfg
+                                    .service_order
+                                    .iter()
+                                    .find(|id| {
+                                        **id != svc_id
+                                            && cfg
+                                                .services
+                                                .get(*id)
+                                                .map(|s| s.enabled)
+                                                .unwrap_or(false)
+                                    })
+                                    .cloned()
+                                    .or_else(|| {
+                                        if svc_id == "youdao" {
+                                            Some("bing_dict".into())
+                                        } else {
+                                            Some("youdao".into())
+                                        }
+                                    });
+                                if let Some(fb_id) = fallback_id {
+                                    if let Ok(fb_res) = tokio::time::timeout(
+                                        Duration::from_secs(6),
+                                        st.engine.translate_one(
+                                            gen,
+                                            &fb_id,
+                                            &cfg,
+                                            &word,
+                                            "auto",
+                                            &target,
+                                            false,
+                                            |_| {},
+                                        ),
+                                    )
+                                    .await
+                                    {
+                                        if fb_res.error.is_none()
+                                            && (!fb_res.translated_text.is_empty()
+                                                || !fb_res.parts.is_empty())
+                                        {
+                                            res = fb_res;
+                                        }
+                                    }
+                                }
+                            }
                             if st.hover_seq.load(Ordering::SeqCst) != gen {
                                 return;
                             }

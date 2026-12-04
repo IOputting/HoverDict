@@ -599,12 +599,14 @@ pub fn start_input_listener<F>(cfg: Arc<Mutex<ListenerConfig>>, on_event: F)
 where
     F: Fn(InputAction) + Send + 'static,
 {
-    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RBUTTON,
         VK_RWIN, VK_SHIFT,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetForegroundWindow, GetWindowRect,
+    };
 
     let is_down = |vk: i32| -> bool { (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0 };
 
@@ -616,6 +618,8 @@ where
             let mut prev_esc = false;
             let mut down_pos = (0i32, 0i32);
             let mut down_on_text = false;
+            let mut down_fg_hwnd: isize = 0;
+            let mut down_fg_rect = (0i32, 0i32, 0i32, 0i32);
             let mut last_click_up = Instant::now() - std::time::Duration::from_secs(10);
             let mut last_mouse_move = Instant::now() - std::time::Duration::from_secs(10);
             let mut prev_pos = (0i32, 0i32);
@@ -653,15 +657,51 @@ where
                 if lbtn && !prev_lbtn {
                     down_pos = (pt.x, pt.y);
                     down_on_text = crate::platform::selection::is_text_cursor();
+                    let fg = unsafe { GetForegroundWindow() };
+                    down_fg_hwnd = fg as isize;
+                    let mut rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    if !fg.is_null() && unsafe { GetWindowRect(fg, &mut rc) } != 0 {
+                        down_fg_rect = (rc.left, rc.top, rc.right, rc.bottom);
+                    } else {
+                        down_fg_rect = (0, 0, 0, 0);
+                    }
                     on_event(InputAction::OutsideClick);
+                } else if lbtn && prev_lbtn {
+                    // Track I-beam cursor during drag too (covers drags starting on a margin or link)
+                    if !down_on_text && crate::platform::selection::is_text_cursor() {
+                        down_on_text = true;
+                    }
                 } else if !lbtn && prev_lbtn && snap.enable_mouse_selection {
                     let dist = (pt.x - down_pos.0).abs() + (pt.y - down_pos.1).abs();
                     let is_dbl = now.duration_since(last_click_up).as_millis() < 420;
                     last_click_up = now;
-                    if dist >= 10 || is_dbl {
+                    // Suppress drags that moved or resized the foreground window (titlebar / border drag)
+                    let mut window_moved = false;
+                    let fg = unsafe { GetForegroundWindow() };
+                    if down_fg_hwnd != 0 && (fg as isize) == down_fg_hwnd {
+                        let mut rc = RECT {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        };
+                        if unsafe { GetWindowRect(fg, &mut rc) } != 0 {
+                            let cur_rect = (rc.left, rc.top, rc.right, rc.bottom);
+                            if cur_rect != down_fg_rect {
+                                window_moved = true;
+                            }
+                        }
+                    }
+                    let on_text = down_on_text || crate::platform::selection::is_text_cursor();
+                    if !window_moved && (dist >= 6 || is_dbl) {
                         on_event(InputAction::SelectionGesture {
-                            is_multi_click: is_dbl && dist < 10,
-                            started_on_text: down_on_text,
+                            is_multi_click: is_dbl && dist < 6,
+                            started_on_text: on_text,
                         });
                     }
                 }

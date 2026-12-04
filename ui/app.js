@@ -570,6 +570,21 @@ function mountHover() {
           </div>
         </div>
       `;
+      // Safety guard: never stay stuck on "正在查询释义…" forever if an event is superseded or times out
+      hideTimer = setTimeout(() => {
+        if (currentState === "loading") {
+          currentState = "miss";
+          root.innerHTML = `
+            <div class="hover-wrap">
+              <div class="hover-card">
+                <div class="hover-head"><span class="hover-word">${esc(p.word)}</span></div>
+                <div class="muted">查询超时，请重试</div>
+              </div>
+            </div>
+          `;
+          hideTimer = setTimeout(() => invoke("hide_window", { label: "hover" }), 1400);
+        }
+      }, 12000);
       return;
     }
 

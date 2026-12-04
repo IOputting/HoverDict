@@ -1059,7 +1059,7 @@ pub fn clean_ocr_text(raw: &str) -> String {
     static CJK_SP_RE: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r"([\u{4e00}-\u{9fff}])\s+([\u{4e00}-\u{9fff}])").unwrap());
 
-    let s = raw.replace("\r\n", "\n").trim().to_string();
+    let s = crate::core::text::sanitize_extracted_text(&raw.replace("\r\n", "\n"));
     if s.is_empty() {
         return s;
     }
@@ -1083,18 +1083,30 @@ fn score_ocr_text(text: &str) -> i32 {
     if trimmed.is_empty() {
         return i32::MIN / 4;
     }
+    let cjk_count = trimmed.chars().filter(|&c| is_cjk(c)).count();
+    let ascii_alpha_count = trimmed.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    // When a predominantly English paragraph has a handful of stray CJK characters
+    // (e.g. zh-Hans OCR misreading underlined blue links as "阡", "旦", "飞"), penalize them
+    // instead of rewarding them as valid Chinese.
+    let stray_cjk_in_english =
+        ascii_alpha_count >= 20 && cjk_count > 0 && cjk_count * 10 < ascii_alpha_count;
+
     let mut score: i32 = 0;
     for ch in trimmed.chars() {
         if is_cjk(ch) {
-            score += 4;
+            score += if stray_cjk_in_english { -12 } else { 4 };
         } else if ch.is_ascii_alphabetic() {
             score += 2;
-        } else if ch.is_ascii_digit() || ch.is_whitespace() {
+        } else if ch.is_ascii_digit() {
             score += 1;
+        } else if ch.is_whitespace() {
+            // Do NOT reward whitespace: zh-Hans OCR frequently splits English words
+            // ("di rectory", "ca n", "m ust") and must not earn extra points for stray spaces.
+            score += 0;
         } else if matches!(
             ch,
             '.' | ',' | '!' | '?' | ';' | ':' | '-' | '\'' | '"' | '(' | ')' | '/' | '，' | '。'
-                | '！' | '？' | '：' | '；' | '（' | '）' | '、'
+                | '！' | '？' | '：' | '；' | '（' | '）' | '、' | '•' | '·'
         ) {
             score += 0;
         } else if ('\u{00c0}'..='\u{024f}').contains(&ch) {
@@ -1102,21 +1114,44 @@ fn score_ocr_text(text: &str) -> i32 {
             // OCR engine misreading CJK strokes as garbled Latin.
             score -= 6;
         } else {
-            score -= 3;
+            score -= 4;
         }
     }
-    // Penalize mixed digit/letter/symbol soup tokens like "U4Älffi)JIl"
-    for tok in trimmed.split_whitespace() {
+
+    // Penalize mixed digit/letter/symbol soup tokens and classic zh-Hans English OCR artifacts
+    // (e.g. "tO", "dO", "Of", "nOt", "t0", "0f", stray single-letter fragments "m", "n", "h").
+    for raw_tok in trimmed.split_whitespace() {
+        let tok = raw_tok.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '"' | '\'' | '(' | ')' | '[' | ']'));
+        if tok.is_empty() {
+            continue;
+        }
         let has_alpha = tok.chars().any(|c| c.is_ascii_alphabetic());
         let has_digit = tok.chars().any(|c| c.is_ascii_digit());
         let has_weird = tok
             .chars()
-            .any(|c| ('\u{00c0}'..='\u{024f}').contains(&c) || matches!(c, '|' | ')' | '(' | ']' | '['));
+            .any(|c| ('\u{00c0}'..='\u{024f}').contains(&c) || matches!(c, '|' | ')' | '(' | ']' | '[' | '_' | '℃' | '《' | '》'));
         if has_alpha && has_weird {
-            score -= 8;
+            score -= 10;
         }
-        if has_alpha && has_digit && tok.len() >= 5 {
-            score -= 3;
+        if has_alpha && has_digit && tok.len() >= 2 {
+            score -= if tok.len() <= 3 { 10 } else { 4 };
+        }
+        if tok.is_ascii() {
+            let b = tok.as_bytes();
+            // Stray single ASCII letter fragment (not 'a', 'A', 'I')
+            if b.len() == 1 && b[0].is_ascii_alphabetic() && !matches!(b[0], b'a' | b'A' | b'I') {
+                score -= 12;
+            }
+            // Lowercase immediately followed by uppercase (e.g. "tO", "dO", "itO", "nOt")
+            if b.windows(2)
+                .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+            {
+                score -= 10;
+            }
+            // Classic zh-Hans mis-capitalized "Of" in the middle of a sentence
+            if tok == "Of" {
+                score -= 6;
+            }
         }
     }
     score
@@ -1280,7 +1315,11 @@ mod win_ocr {
 
         let cjk_count = best_text.chars().filter(|&c| is_cjk(c)).count();
         let latin_count = best_text.chars().filter(|c| c.is_ascii_alphabetic()).count();
-        if cjk_count == 0 || latin_count >= cjk_count || looks_garbled_latin(&best_text) {
+        if try_all_langs
+            || cjk_count == 0
+            || latin_count >= cjk_count
+            || looks_garbled_latin(&best_text)
+        {
             if let Some(ref en_eng) = engines.english {
                 if let Ok(op) = en_eng.RecognizeAsync(&bitmap) {
                     if let Ok(en_res) = op.join() {
@@ -1327,7 +1366,7 @@ mod win_ocr {
             let nw = ((w as f32 * ratio).round() as u32).max(1);
             let nh = ((h as f32 * ratio).round() as u32).max(1);
             rgb = image::imageops::resize(&rgb, nw, nh, image::imageops::FilterType::Lanczos3);
-        } else if w < 400 || h < 120 {
+        } else if w * 2 <= max_dim && h * 2 <= max_dim && (w < 1400 || h < 600) {
             let scale = 2u32;
             rgb = image::imageops::resize(
                 &rgb,
@@ -2244,5 +2283,16 @@ mod tests {
         ];
         let hit = hit_test_below_icon(&boxes, 210, 16);
         assert_eq!(hit.map(|c| c.word), Some("Antigravity".into()));
+    }
+
+    #[test]
+    fn ocr_score_prefers_clean_english_over_zh_garbled_english() {
+        let en = "• The file cannot require authentication. The directory where you upload your HTML file\n\
+                  must be available to non-logged-in users. You can test this by trying to visit your file in an\n\
+                  incognito window in your browser.";
+        let zh = "· The file cannot req uire authentication. The di rectory where you upload your HTML file\n\
+                  m ust be available tO non-logged-in users. You ca n test th is by trying tO visit your file in an\n\
+                  i ncogn itO window in your browser. 阡 he 《 Q 旦 g 旦旦 tO see.";
+        assert!(score_ocr_text(en) > score_ocr_text(zh));
     }
 }

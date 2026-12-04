@@ -8,6 +8,7 @@
 
 use std::time::Instant;
 
+use crate::core::text::sanitize_extracted_text;
 use crate::platform::clipboard::read_clipboard;
 
 #[cfg(target_os = "linux")]
@@ -136,6 +137,21 @@ pub fn is_desktop_point(x: i32, y: i32) -> bool {
     }
 }
 
+/// Returns true when screen coordinates (x, y) are over a known text-bearing surface
+/// (browsers, editors, terminals, PDF viewers) while excluding Desktop/Explorer/Taskbar.
+#[allow(dead_code)]
+pub fn is_likely_text_surface(x: i32, y: i32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_likely_text_surface(x, y)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (x, y);
+        false
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TargetCtx {
     #[allow(dead_code)]
@@ -206,18 +222,22 @@ pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
 
 /// Passively read the currently selected text without sending any synthetic keystrokes.
 pub fn read_passive(ctx: Option<&TargetCtx>) -> Option<String> {
-    #[cfg(target_os = "windows")]
-    {
-        windows::read_passive(ctx)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::read_passive(ctx)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        linux::read_passive(ctx)
-    }
+    let raw = {
+        #[cfg(target_os = "windows")]
+        {
+            windows::read_passive(ctx)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos::read_passive(ctx)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::read_passive(ctx)
+        }
+    };
+    raw.map(|s| sanitize_extracted_text(&s))
+        .filter(|s| !s.is_empty())
 }
 
 /// Read selected text when the user explicitly confirms (clicking 「译」 or pressing hotkey).
@@ -228,18 +248,22 @@ pub fn read_with_copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
             return Some(txt);
         }
     }
-    #[cfg(target_os = "windows")]
-    {
-        windows::copy_fallback(ctx)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::copy_fallback(ctx)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        None
-    }
+    let raw = {
+        #[cfg(target_os = "windows")]
+        {
+            windows::copy_fallback(ctx)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos::copy_fallback(ctx)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            None
+        }
+    };
+    raw.map(|s| sanitize_extracted_text(&s))
+        .filter(|s| !s.is_empty())
 }
 
 /// Used by the explicit "translate_selection" hotkey: passive read -> copy fallback -> clipboard.
@@ -249,7 +273,7 @@ pub fn read_selection_or_clipboard(ctx: Option<&TargetCtx>) -> String {
             return txt;
         }
     }
-    read_clipboard()
+    sanitize_extracted_text(&read_clipboard())
 }
 
 #[cfg(test)]
