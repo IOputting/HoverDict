@@ -237,10 +237,13 @@ fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
             let _ = win.set_position(PhysicalPosition::new(px, py));
             #[cfg(target_os = "linux")]
             if let Ok(gtk_win) = win.gtk_window() {
+                let sf = win.scale_factor().unwrap_or(1.0).max(0.5);
+                let lx = (px as f64 / sf).round() as i32;
+                let ly = (py as f64 / sf).round() as i32;
                 if lbl == "pop" {
                     gtk_win.resize(36, 36);
                 }
-                gtk_win.move_(px, py);
+                gtk_win.move_(lx, ly);
             }
         }
     });
@@ -257,7 +260,10 @@ fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
                     if win.is_visible().unwrap_or(false) {
                         let _ = win.set_position(PhysicalPosition::new(px, py));
                         if let Ok(gtk_win) = win.gtk_window() {
-                            gtk_win.move_(px, py);
+                            let sf = win.scale_factor().unwrap_or(1.0).max(0.5);
+                            let lx = (px as f64 / sf).round() as i32;
+                            let ly = (py as f64 / sf).round() as i32;
+                            gtk_win.move_(lx, ly);
                         }
                     }
                 }
@@ -372,8 +378,17 @@ fn toggle_mini(app: &AppHandle) {
     let app_c = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(win) = app_c.get_webview_window("mini") {
+            let state = app_c.state::<AppState>();
             if win.is_visible().unwrap_or(false) {
-                let state = app_c.state::<AppState>();
+                // Guard against GNOME custom-keybinding + evdev double-firing within a few ms
+                let shown_age = state
+                    .mini_shown_at
+                    .try_lock()
+                    .map(|t| t.elapsed())
+                    .unwrap_or_default();
+                if shown_age < Duration::from_millis(450) {
+                    return;
+                }
                 hide_mini(&win, &state);
             } else {
                 show_managed_window(&app_c, "mini");
@@ -910,6 +925,12 @@ fn mark_internal_click(state: State<'_, AppState>, label: String) {
 
 #[tauri::command]
 async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    {
+        let now = Instant::now();
+        let mut clicks = state.internal_clicks.lock_safe();
+        clicks.insert("pop".into(), now);
+        clicks.insert("mini".into(), now);
+    }
     let pending = std::mem::replace(
         &mut *state.pending_selection.lock_safe(),
         PendingSelection::None,
@@ -1142,8 +1163,8 @@ fn main() {
                             .unwrap_or(true);
                         if auto_hide
                             && !pinned
-                            && shown_age > Duration::from_millis(320)
-                            && geom_age > Duration::from_millis(450)
+                            && shown_age > Duration::from_millis(650)
+                            && geom_age > Duration::from_millis(650)
                         {
                             if let Some(wv) = win.app_handle().get_webview_window("mini") {
                                 hide_mini(&wv, &st);
@@ -1711,7 +1732,7 @@ fn main() {
                                     && !mini_pinned
                                     && !mini_recent
                                     && !mini_geom_recent
-                                    && mini_age > Duration::from_millis(350)
+                                    && mini_age > Duration::from_millis(650)
                                 {
                                     if let Some(w) = app_m.get_webview_window("mini") {
                                         if w.is_visible().unwrap_or(false)

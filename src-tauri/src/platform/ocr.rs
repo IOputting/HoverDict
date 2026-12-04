@@ -211,6 +211,7 @@ fn extract_white_text_mask(rgb: &RgbImage, scale: u32) -> GrayImage {
 /// Fast local adaptive binarization using an integral image (summed-area table).
 /// Produces crisp black text on white background even on low-contrast or textured
 /// backgrounds (e.g. white desktop icon labels over a photo wallpaper).
+#[allow(dead_code)]
 fn binarize_crop_adaptive(rgb: &RgbImage, scale: u32) -> GrayImage {
     let gray0 = imageops::grayscale(rgb);
     let gray = if scale > 1 {
@@ -288,6 +289,21 @@ fn encode_rgb_png_scaled(rgb: &RgbImage, scale: u32) -> (Vec<u8>, u32, u32) {
     (buf.into_inner(), w, h)
 }
 
+/// Add a crisp white border around a grayscale image before passing it to Tesseract.
+/// Tesseract accuracy degrades sharply when glyphs touch image edges.
+fn pad_white(gray: &GrayImage, pad: u32) -> GrayImage {
+    if pad == 0 {
+        return gray.clone();
+    }
+    let mut out = GrayImage::from_pixel(
+        gray.width() + pad * 2,
+        gray.height() + pad * 2,
+        Luma([255]),
+    );
+    imageops::overlay(&mut out, gray, pad as i64, pad as i64);
+    out
+}
+
 fn tesseract_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {
@@ -305,11 +321,42 @@ fn tesseract_available() -> bool {
     })
 }
 
-fn run_tesseract(png_bytes: &[u8], psm: &str, tsv: bool) -> Option<String> {
+fn tesseract_default_lang() -> &'static str {
+    static LANG: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    *LANG.get_or_init(|| {
+        let mut cmd = Command::new("tesseract");
+        cmd.arg("--list-langs")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        if let Ok(out) = cmd.output() {
+            let txt = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let has_chi = txt.lines().any(|l| l.trim() == "chi_sim");
+            let has_eng = txt.lines().any(|l| l.trim() == "eng");
+            if has_chi && has_eng {
+                return "chi_sim+eng";
+            } else if has_chi {
+                return "chi_sim";
+            }
+        }
+        "eng"
+    })
+}
+
+fn run_tesseract_lang(png_bytes: &[u8], lang: &str, psm: &str, tsv: bool) -> Option<String> {
     if !tesseract_available() {
         return None;
     }
-    let mut args = vec!["stdin", "stdout", "-l", "chi_sim+eng", "--psm", psm];
+    let mut args = vec!["stdin", "stdout", "-l", lang, "--psm", psm];
     if tsv {
         args.push("tsv");
     }
@@ -335,7 +382,11 @@ fn run_tesseract(png_bytes: &[u8], psm: &str, tsv: bool) -> Option<String> {
     }
 }
 
-fn parse_tsv(tsv: &str, scale: i32) -> Vec<OcrBox> {
+fn run_tesseract(png_bytes: &[u8], psm: &str, tsv: bool) -> Option<String> {
+    run_tesseract_lang(png_bytes, tesseract_default_lang(), psm, tsv)
+}
+
+fn parse_tsv(tsv: &str, scale: i32, pad: i32) -> Vec<OcrBox> {
     let mut boxes = Vec::new();
     for line in tsv.lines().skip(1) {
         let cols: Vec<&str> = line.split('\t').collect();
@@ -343,15 +394,15 @@ fn parse_tsv(tsv: &str, scale: i32) -> Vec<OcrBox> {
             continue;
         }
         let conf: f32 = cols[10].parse().unwrap_or(-1.0);
-        if conf < 15.0 {
+        if conf < 20.0 {
             continue;
         }
         let text = clean_word_token(cols[11]);
         if text.is_empty() {
             continue;
         }
-        let left: i32 = cols[6].parse().unwrap_or(0);
-        let top: i32 = cols[7].parse().unwrap_or(0);
+        let left: i32 = (cols[6].parse::<i32>().unwrap_or(0) - pad).max(0);
+        let top: i32 = (cols[7].parse::<i32>().unwrap_or(0) - pad).max(0);
         let width: i32 = cols[8].parse().unwrap_or(0);
         let height: i32 = cols[9].parse().unwrap_or(0);
         if width <= 0 || height <= 0 {
@@ -1020,43 +1071,61 @@ pub fn ocr_word_at_crop_with_hints(
     }
 
     // Tesseract path (primary on Linux; cached-availability fallback on Windows/macOS so
-    // systems without tesseract never spawn failed processes or waste PNG encoding)
+    // systems without tesseract never spawn failed processes or waste PNG encoding).
+    // Always add a white border (pad=12) and run both pure `eng` (prevents `chi_sim+eng`
+    // from gluing adjacent English words or splitting them into fragments) and default lang.
     if tesseract_available() && (candidates.is_empty() || cfg!(target_os = "linux")) {
+        const PAD: u32 = 12;
+        let def_lang = tesseract_default_lang();
         std::thread::scope(|s| {
-            let h_strip = s.spawn(|| {
+            let h_strip_eng = s.spawn(|| {
                 let (strip, sry) = strip_opt.as_ref()?;
-                let proc2 = preprocess_crop(strip, 3);
+                let proc2 = pad_white(&preprocess_crop(strip, 3), PAD);
                 let png2 = encode_png(&proc2);
-                let tsv2 = run_tesseract(&png2, "7", true)?;
-                let boxes2 = parse_tsv(&tsv2, 3);
-                hit_test_candidate(&boxes2, rel_x, *sry, 10, 16)
+                let tsv2 = run_tesseract_lang(&png2, "eng", "7", true)?;
+                let boxes2 = parse_tsv(&tsv2, 3, PAD as i32);
+                hit_test_candidate(&boxes2, rel_x, *sry, 10, 22)
+            });
+            let h_strip_def = s.spawn(|| {
+                if def_lang == "eng" {
+                    return None;
+                }
+                let (strip, sry) = strip_opt.as_ref()?;
+                let proc2 = pad_white(&preprocess_crop(strip, 3), PAD);
+                let png2 = encode_png(&proc2);
+                let tsv2 = run_tesseract_lang(&png2, def_lang, "7", true)?;
+                let boxes2 = parse_tsv(&tsv2, 3, PAD as i32);
+                hit_test_candidate(&boxes2, rel_x, *sry, 10, 18)
             });
             let h_wm = s.spawn(|| {
                 let (strip, sry) = strip_opt.as_ref()?;
-                let wm2 = extract_white_text_mask(strip, 3);
+                let wm2 = pad_white(&extract_white_text_mask(strip, 3), PAD);
                 let wm2_png = encode_png(&wm2);
-                let tsv_wm = run_tesseract(&wm2_png, "7", true)?;
-                let boxes_wm = parse_tsv(&tsv_wm, 3);
-                hit_test_candidate(&boxes_wm, rel_x, *sry, 10, 18)
+                let tsv_wm = run_tesseract_lang(&wm2_png, def_lang, "7", true)?;
+                let boxes_wm = parse_tsv(&tsv_wm, 3, PAD as i32);
+                hit_test_candidate(&boxes_wm, rel_x, *sry, 10, 16)
             });
-            let h_bin = s.spawn(|| {
-                let (strip, sry) = strip_opt.as_ref()?;
-                let bin2 = binarize_crop_adaptive(strip, 3);
-                let bin2_png = encode_png(&bin2);
-                let tsv_bin = run_tesseract(&bin2_png, "7", true)?;
-                let boxes_bin = parse_tsv(&tsv_bin, 3);
-                hit_test_candidate(&boxes_bin, rel_x, *sry, 10, 14)
-            });
-            let h_full = s.spawn(|| {
+            let h_full_eng = s.spawn(|| {
                 let scale = if crop.width().min(crop.height()) < 180 { 3 } else { 2 };
-                let proc1 = preprocess_crop(crop, scale);
+                let proc1 = pad_white(&preprocess_crop(crop, scale), PAD);
                 let png1 = encode_png(&proc1);
-                let tsv = run_tesseract(&png1, "6", true)?;
-                let boxes = parse_tsv(&tsv, scale as i32);
+                let tsv = run_tesseract_lang(&png1, "eng", "6", true)?;
+                let boxes = parse_tsv(&tsv, scale as i32, PAD as i32);
+                hit_test_candidate(&boxes, rel_x, rel_y, 8, 20)
+            });
+            let h_full_def = s.spawn(|| {
+                if def_lang == "eng" {
+                    return None;
+                }
+                let scale = if crop.width().min(crop.height()) < 180 { 3 } else { 2 };
+                let proc1 = pad_white(&preprocess_crop(crop, scale), PAD);
+                let png1 = encode_png(&proc1);
+                let tsv = run_tesseract_lang(&png1, def_lang, "6", true)?;
+                let boxes = parse_tsv(&tsv, scale as i32, PAD as i32);
                 hit_test_candidate(&boxes, rel_x, rel_y, 8, 16)
             });
 
-            for h in [h_strip, h_wm, h_bin, h_full] {
+            for h in [h_strip_eng, h_strip_def, h_wm, h_full_eng, h_full_def] {
                 if let Ok(Some(c)) = h.join() {
                     candidates.push(c);
                 }
@@ -1799,7 +1868,7 @@ pub fn ocr_image_file(path: &PathBuf) -> Result<String, String> {
     } else {
         1
     };
-    let gray = preprocess_crop(&img, scale);
+    let gray = pad_white(&preprocess_crop(&img, scale), 12);
     let raw = run_tesseract(&encode_png(&gray), "6", false)
         .ok_or_else(|| "Tesseract OCR 失败，请确认已安装 tesseract-ocr".to_string())?;
     Ok(clean_ocr_text(&raw))
@@ -2195,6 +2264,45 @@ pub async fn capture_interactive_area() -> Option<PathBuf> {
             }
         }
 
+        // Try native area screenshot tools if installed (instant interactive region selection)
+        if which("gnome-screenshot") {
+            let out = std::env::temp_dir()
+                .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
+            let out_c = out.clone();
+            let ok = tokio::task::spawn_blocking(move || {
+                Command::new("gnome-screenshot")
+                    .args(["-a", "-f"])
+                    .arg(&out_c)
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+            if ok && out.exists() {
+                return Some(out);
+            }
+        }
+
+        if which("spectacle") {
+            let out = std::env::temp_dir()
+                .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
+            let out_c = out.clone();
+            let ok = tokio::task::spawn_blocking(move || {
+                Command::new("spectacle")
+                    .args(["-b", "-n", "-r", "-o"])
+                    .arg(&out_c)
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+            if ok && out.exists() {
+                return Some(out);
+            }
+        }
+
         // XDG Desktop Portal Screenshot (Ubuntu GNOME Wayland, KDE, X11)
         let conn = zbus::Connection::session().await.ok()?;
         let sender = conn
@@ -2238,10 +2346,13 @@ pub async fn capture_interactive_area() -> Option<PathBuf> {
         if code != 0 {
             return None;
         }
-        let uri = results
-            .get("uri")
-            .and_then(|v| v.downcast_ref::<zbus::zvariant::Str>().ok())?;
-        let parsed = url::Url::parse(uri.as_str()).ok()?;
+        let uri_str = results.get("uri").and_then(|v| {
+            v.downcast_ref::<zbus::zvariant::Str>()
+                .ok()
+                .map(|s| s.as_str().to_string())
+                .or_else(|| String::try_from(v.try_clone().ok()?).ok())
+        })?;
+        let parsed = url::Url::parse(&uri_str).ok()?;
         parsed.to_file_path().ok()
     }
 

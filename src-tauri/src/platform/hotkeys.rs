@@ -318,12 +318,21 @@ pub fn sync_gnome_hotkeys(hotkeys: &HashMap<String, String>, bin_path: &str) -> 
         let path = format!("{base_path}/hoverdict-{action}/");
         let item_schema = format!("{schema}.custom-keybinding:{path}");
         let accel = to_gnome_accel(spec);
-        let cmd = format!("\"{bin_path}\" --ctl {action}");
-        let name = format!("HoverDict: {action}");
+        let raw_cmd = if bin_path.contains(' ') {
+            format!("\"{bin_path}\" --ctl {action}")
+        } else {
+            format!("{bin_path} --ctl {action}")
+        };
+        // Wrap values as single-quoted GVariant strings so gsettings never fails with
+        // "expected end of input" when the command contains spaces or quotes.
+        let gv_str = |s: &str| format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"));
+        let cmd_gv = gv_str(&raw_cmd);
+        let name_gv = gv_str(&format!("HoverDict: {action}"));
+        let accel_gv = gv_str(&accel);
 
-        let _ = Command::new("gsettings").args(["set", &item_schema, "name", &name]).status();
-        let _ = Command::new("gsettings").args(["set", &item_schema, "command", &cmd]).status();
-        let _ = Command::new("gsettings").args(["set", &item_schema, "binding", &accel]).status();
+        let _ = Command::new("gsettings").args(["set", &item_schema, "name", &name_gv]).status();
+        let _ = Command::new("gsettings").args(["set", &item_schema, "command", &cmd_gv]).status();
+        let _ = Command::new("gsettings").args(["set", &item_schema, "binding", &accel_gv]).status();
         kept.push(path);
         count += 1;
     }
