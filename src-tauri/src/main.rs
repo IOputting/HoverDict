@@ -506,12 +506,15 @@ fn run_ocr_flow(app: AppHandle, silent: bool) {
 
     tauri::async_runtime::spawn(async move {
         // Hide HoverDict windows first so they never block the area to capture.
+        let (tx_hid, rx_hid) = tokio::sync::oneshot::channel::<bool>();
         let app_hide = app.clone();
         let _ = app.run_on_main_thread(move || {
             let st = app_hide.state::<AppState>();
+            let mut hid_any = false;
             for lbl in ["mini", "pop", "hover"] {
                 if let Some(w) = app_hide.get_webview_window(lbl) {
                     if w.is_visible().unwrap_or(false) {
+                        hid_any = true;
                         if lbl == "mini" {
                             hide_mini(&w, &st);
                         } else {
@@ -520,8 +523,11 @@ fn run_ocr_flow(app: AppHandle, silent: bool) {
                     }
                 }
             }
+            let _ = tx_hid.send(hid_any);
         });
-        tokio::time::sleep(Duration::from_millis(180)).await;
+        if rx_hid.await.unwrap_or(false) {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
 
         let path_opt = {
             #[cfg(target_os = "linux")]

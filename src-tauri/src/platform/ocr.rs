@@ -1938,6 +1938,23 @@ public class HdSnipForm : Form {
 }
 "#;
 
+/// Non-blocking check for an already-compiled cached snip DLL.
+/// Never blocks on background compilation so fresh-install hotkeys respond immediately.
+#[cfg(target_os = "windows")]
+fn get_windows_snip_dll_if_ready() -> Option<PathBuf> {
+    let mut h: u64 = 14695981039346656037;
+    for b in WIN_SNIP_CS.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    let dll = crate::core::config::cache_dir().join(format!("hd-snip-{h:016x}.dll"));
+    if dll.is_file() && std::fs::File::open(&dll).is_ok() {
+        Some(dll)
+    } else {
+        None
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn get_windows_snip_dll() -> Option<PathBuf> {
     use std::os::windows::process::CommandExt;
@@ -2142,16 +2159,21 @@ pub async fn capture_interactive_area() -> Option<PathBuf> {
         let script_path = std::env::temp_dir().join(format!("hd_snip_{id}.ps1"));
         let out_str = out.to_string_lossy().replace('\'', "''");
 
-        let dll_opt = tokio::task::spawn_blocking(get_windows_snip_dll)
-            .await
-            .ok()
-            .flatten();
+        // Non-blocking check for precompiled DLL: if still compiling on fresh install or
+        // locked by antivirus, immediately fall back to in-memory compilation (~100ms) so
+        // first-launch OCR hotkeys never hang or fail silently.
+        let dll_opt = get_windows_snip_dll_if_ready();
 
         let ps_script = if let Some(dll) = dll_opt {
             let dll_str = dll.to_string_lossy().replace('\'', "''");
             format!(
                 "Add-Type -AssemblyName System.Windows.Forms, System.Drawing\n\
-                 Add-Type -Path '{dll_str}'\n\
+                 try {{\n\
+                     Add-Type -Path '{dll_str}'\n\
+                 }} catch {{\n\
+                     $code = @'\n{WIN_SNIP_CS}\n'@\n\
+                     Add-Type -TypeDefinition $code -ReferencedAssemblies System.Windows.Forms, System.Drawing\n\
+                 }}\n\
                  [HdSnipForm]::Run('{out_str}')\n"
             )
         } else {
