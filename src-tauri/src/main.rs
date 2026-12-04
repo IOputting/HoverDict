@@ -30,7 +30,9 @@ use crate::platform::hotkeys::{
     sync_gnome_hotkeys, InputAction, ListenerConfig,
 };
 use crate::platform::ipc;
-use crate::platform::ocr::{capture_interactive_area, ocr_image_file, ocr_word_at_crop};
+use crate::platform::ocr::{
+    capture_interactive_area, ocr_image_file, ocr_word_at_crop_with_hints, HoverOcrHints,
+};
 use crate::platform::screencast::SilentCapturer;
 use crate::platform::selection::{self, TargetCtx};
 use crate::platform::tts::{speak_start, speak_toggle, stop_speaking};
@@ -1354,15 +1356,21 @@ fn main() {
                                 if over_own {
                                     return;
                                 }
+                                let (tx_vis, rx_vis) = tokio::sync::oneshot::channel::<bool>();
                                 let app_hide = app_c.clone();
                                 let _ = app_c.run_on_main_thread(move || {
+                                    let mut vis = false;
                                     if let Some(hw) = app_hide.get_webview_window("hover") {
                                         if hw.is_visible().unwrap_or(false) {
+                                            vis = true;
                                             let _ = hw.hide();
                                         }
                                     }
+                                    let _ = tx_vis.send(vis);
                                 });
-                                tokio::time::sleep(Duration::from_millis(45)).await;
+                                if rx_vis.await.unwrap_or(false) {
+                                    tokio::time::sleep(Duration::from_millis(75)).await;
+                                }
                             }
 
                             let gen = st.hover_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1377,58 +1385,87 @@ fn main() {
 
                             let (hx, hy) = clamp_pos_for_app(&app_c, x + 12, y + 18, 320, 180, sw, sh);
 
-                            if st.capturer.needs_wayland_auth() {
-                                show_popup_at(&app_c, "hover", hx, hy);
-                                let _ = app_c.emit_to(
-                                    "hover",
-                                    "hover-state",
-                                    serde_json::json!({"state": "need_auth"}),
-                                );
-                                return;
-                            }
-
-                            // Capture BEFORE showing the hover card on all platforms so the
-                            // card never overlaps descenders (e.g. 'g'/'p'/'y') under the cursor!
-                            let crop_opt = st
-                                .capturer
-                                .capture_region(x - 210, y - 60, 420, 120, sw, sh)
-                                .await;
+                            // On Windows, probe OS UI Automation first for native UI labels
+                            // (desktop icons, Explorer items, taskbar/menu/buttons).
+                            // Single-word labels return immediately with 100% accuracy and zero OCR latency;
+                            // multi-word labels provide context words to correct minor OCR errors.
+                            let (uia_res, is_desktop) = tokio::task::spawn_blocking(move || {
+                                (
+                                    selection::read_hover_uia(x, y),
+                                    selection::is_desktop_point(x, y),
+                                )
+                            })
+                            .await
+                            .unwrap_or_default();
                             if st.hover_seq.load(Ordering::SeqCst) != gen {
                                 return;
                             }
 
-                            if !is_none_mode {
-                                show_popup_at(&app_c, "hover", hx, hy);
-                                let _ = app_c.emit_to(
-                                    "hover",
-                                    "hover-state",
-                                    serde_json::json!({"state": "focusing"}),
-                                );
-                            }
-
-                            if crop_opt.is_none() && st.capturer.needs_wayland_auth() {
-                                if let Ok(mut c) = st.config.lock() {
-                                    c.screencast_restore_token.clear();
-                                    let _ = c.save();
+                            let used_uia_direct = uia_res.direct_word.is_some();
+                            let word_opt = if let Some(direct_word) = uia_res.direct_word {
+                                Some(direct_word)
+                            } else {
+                                if st.capturer.needs_wayland_auth() {
+                                    show_popup_at(&app_c, "hover", hx, hy);
+                                    let _ = app_c.emit_to(
+                                        "hover",
+                                        "hover-state",
+                                        serde_json::json!({"state": "need_auth"}),
+                                    );
+                                    return;
                                 }
-                                let _ = app_c.emit_to(
-                                    "hover",
-                                    "hover-state",
-                                    serde_json::json!({"state": "need_auth"}),
-                                );
-                                return;
-                            }
 
-                            let word_opt = match crop_opt {
-                                Some((crop, ax, ay, sx, sy)) => {
-                                    let rx = ((x - ax) as f32 * sx).round() as i32;
-                                    let ry = ((y - ay) as f32 * sy).round() as i32;
-                                    tokio::task::spawn_blocking(move || ocr_word_at_crop(&crop, rx, ry))
+                                // Capture BEFORE showing the hover card on all platforms so the
+                                // card never overlaps descenders (e.g. 'g'/'p'/'y') under the cursor!
+                                // Extend downward slightly (90px below cursor) so icon labels below
+                                // the cursor graphic are included.
+                                let crop_opt = st
+                                    .capturer
+                                    .capture_region(x - 210, y - 60, 420, 150, sw, sh)
+                                    .await;
+                                if st.hover_seq.load(Ordering::SeqCst) != gen {
+                                    return;
+                                }
+
+                                if !is_none_mode {
+                                    show_popup_at(&app_c, "hover", hx, hy);
+                                    let _ = app_c.emit_to(
+                                        "hover",
+                                        "hover-state",
+                                        serde_json::json!({"state": "focusing"}),
+                                    );
+                                }
+
+                                if crop_opt.is_none() && st.capturer.needs_wayland_auth() {
+                                    if let Ok(mut c) = st.config.lock() {
+                                        c.screencast_restore_token.clear();
+                                        let _ = c.save();
+                                    }
+                                    let _ = app_c.emit_to(
+                                        "hover",
+                                        "hover-state",
+                                        serde_json::json!({"state": "need_auth"}),
+                                    );
+                                    return;
+                                }
+
+                                let hints = HoverOcrHints {
+                                    is_desktop,
+                                    uia_words: uia_res.context_words,
+                                };
+                                match crop_opt {
+                                    Some((crop, ax, ay, sx, sy)) => {
+                                        let rx = ((x - ax) as f32 * sx).round() as i32;
+                                        let ry = ((y - ay) as f32 * sy).round() as i32;
+                                        tokio::task::spawn_blocking(move || {
+                                            ocr_word_at_crop_with_hints(&crop, rx, ry, &hints)
+                                        })
                                         .await
                                         .ok()
                                         .flatten()
+                                    }
+                                    None => None,
                                 }
-                                None => None,
                             };
                             if st.hover_seq.load(Ordering::SeqCst) != gen {
                                 return;
@@ -1436,6 +1473,7 @@ fn main() {
 
                             let Some(word) = word_opt.filter(|w| !w.trim().is_empty()) else {
                                 if !is_none_mode {
+                                    show_popup_at(&app_c, "hover", hx, hy);
                                     let _ = app_c.emit_to(
                                         "hover",
                                         "hover-state",
@@ -1445,7 +1483,7 @@ fn main() {
                                 return;
                             };
 
-                            if is_none_mode {
+                            if is_none_mode || used_uia_direct {
                                 show_popup_at(&app_c, "hover", hx, hy);
                             }
                             let _ = app_c.emit_to(

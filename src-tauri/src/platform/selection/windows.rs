@@ -7,22 +7,25 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationTextPattern, UIA_TextPatternId,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
+    UIA_ButtonControlTypeId, UIA_DataItemControlTypeId, UIA_HyperlinkControlTypeId,
+    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TextControlTypeId, UIA_TextPatternId, UIA_TreeItemControlTypeId,
 };
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{HWND, POINT as SysPoint};
 use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     VK_CONTROL, VK_INSERT, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetCursorInfo, GetForegroundWindow, GetWindowThreadProcessId, LoadCursorW,
-    CURSORINFO, CURSOR_SHOWING, IDC_IBEAM,
+    GetAncestor, GetClassNameW, GetCursorInfo, GetForegroundWindow, GetWindowThreadProcessId,
+    LoadCursorW, WindowFromPoint, CURSORINFO, CURSOR_SHOWING, GA_ROOT, IDC_IBEAM,
 };
 
 use crate::platform::clipboard::{read_clipboard, write_clipboard_private};
 
-use super::TargetCtx;
+use super::{HoverUiaResult, TargetCtx};
 
 const UIA_TIMEOUT: Duration = Duration::from_millis(150);
 
@@ -80,9 +83,49 @@ pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
     }
 }
 
-struct UiaRequest {
-    cursor: Option<(i32, i32)>,
-    reply: mpsc::SyncSender<Option<String>>,
+/// Returns true when the screen point (x, y) is over the Windows Desktop wallpaper or desktop icon list.
+pub fn is_desktop_point(x: i32, y: i32) -> bool {
+    unsafe {
+        let hwnd = WindowFromPoint(SysPoint { x, y });
+        if hwnd.is_null() {
+            return false;
+        }
+        let check_cls = |h: HWND| -> Option<String> {
+            if h.is_null() {
+                return None;
+            }
+            let mut buf = [0u16; 128];
+            let len = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32);
+            if len <= 0 {
+                return None;
+            }
+            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        };
+        if let Some(cls) = check_cls(hwnd) {
+            if matches!(cls.as_str(), "Progman" | "WorkerW") {
+                return true;
+            }
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        if let Some(root_cls) = check_cls(root) {
+            if matches!(root_cls.as_str(), "Progman" | "WorkerW") {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+enum UiaRequest {
+    Selection {
+        cursor: Option<(i32, i32)>,
+        reply: mpsc::SyncSender<Option<String>>,
+    },
+    HoverElement {
+        x: i32,
+        y: i32,
+        reply: mpsc::SyncSender<HoverUiaResult>,
+    },
 }
 
 static UIA_WORKER: OnceLock<mpsc::Sender<UiaRequest>> = OnceLock::new();
@@ -99,14 +142,73 @@ fn uia_worker() -> &'static mpsc::Sender<UiaRequest> {
                 let uia: Option<IUIAutomation> =
                     unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
                 while let Ok(req) = rx.recv() {
-                    let result = uia
-                        .as_ref()
-                        .and_then(|u| query_uia_selection(u, req.cursor));
-                    let _ = req.reply.try_send(result);
+                    match req {
+                        UiaRequest::Selection { cursor, reply } => {
+                            let result = uia
+                                .as_ref()
+                                .and_then(|u| query_uia_selection(u, cursor));
+                            let _ = reply.try_send(result);
+                        }
+                        UiaRequest::HoverElement { x, y, reply } => {
+                            let result = uia
+                                .as_ref()
+                                .map(|u| query_uia_hover(u, x, y))
+                                .unwrap_or_default();
+                            let _ = reply.try_send(result);
+                        }
+                    }
                 }
             });
         tx
     })
+}
+
+fn is_hover_label_control(elem: &IUIAutomationElement) -> bool {
+    let Ok(ct) = (unsafe { elem.CurrentControlType() }) else {
+        return false;
+    };
+    matches!(
+        ct,
+        UIA_ListItemControlTypeId
+            | UIA_ButtonControlTypeId
+            | UIA_MenuItemControlTypeId
+            | UIA_TabItemControlTypeId
+            | UIA_TreeItemControlTypeId
+            | UIA_HyperlinkControlTypeId
+            | UIA_TextControlTypeId
+            | UIA_DataItemControlTypeId
+    )
+}
+
+fn query_uia_hover(uia: &IUIAutomation, x: i32, y: i32) -> HoverUiaResult {
+    let Ok(elem) = (unsafe { uia.ElementFromPoint(POINT { x, y }) }) else {
+        return HoverUiaResult::default();
+    };
+    if !is_hover_label_control(&elem) {
+        return HoverUiaResult::default();
+    }
+    let Ok(name_bstr) = (unsafe { elem.CurrentName() }) else {
+        return HoverUiaResult::default();
+    };
+    let name = name_bstr.to_string();
+    super::parse_uia_hover_name(&name)
+}
+
+pub fn read_hover_uia(x: i32, y: i32) -> HoverUiaResult {
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    if uia_worker()
+        .send(UiaRequest::HoverElement {
+            x,
+            y,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        return HoverUiaResult::default();
+    }
+    reply_rx
+        .recv_timeout(Duration::from_millis(120))
+        .unwrap_or_default()
 }
 
 fn query_uia_selection(uia: &IUIAutomation, cursor: Option<(i32, i32)>) -> Option<String> {
@@ -159,7 +261,7 @@ pub fn read_passive(ctx: Option<&TargetCtx>) -> Option<String> {
     let cursor = ctx.and_then(|c| c.cursor);
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     if uia_worker()
-        .send(UiaRequest {
+        .send(UiaRequest::Selection {
             cursor,
             reply: reply_tx,
         })

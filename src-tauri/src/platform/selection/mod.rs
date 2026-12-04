@@ -17,6 +17,123 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HoverUiaResult {
+    /// When the hovered UI element has a concise single-word label (e.g. a desktop icon
+    /// named "convert", "Internet", or "Antigravity"), return it directly without OCR.
+    pub direct_word: Option<String>,
+    /// Candidate words extracted from the element's accessible Name (used to fuzzy-correct
+    /// minor 1-2 char OCR errors on multi-word labels).
+    pub context_words: Vec<String>,
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x4E00..=0x9FFF).contains(&cp)
+        || (0x3040..=0x30FF).contains(&cp)
+        || (0xAC00..=0xD7AF).contains(&cp)
+}
+
+/// Parse an accessibility element's Name into either a direct single-word hit or
+/// a list of context candidate words for OCR correction.
+pub fn parse_uia_hover_name(raw: &str) -> HoverUiaResult {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 120 {
+        return HoverUiaResult::default();
+    }
+
+    let is_sep = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | '/'
+                    | '\\'
+                    | '_'
+                    | '-'
+                    | ':'
+                    | ';'
+                    | ','
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '|'
+                    | '—'
+                    | '–'
+                    | '·'
+                    | '•'
+                    | '"'
+                    | '\''
+                    | '“'
+                    | '”'
+                    | '‘'
+                    | '’'
+                    | '!'
+                    | '?'
+            )
+    };
+
+    let mut words: Vec<String> = Vec::new();
+    for seg in trimmed.split(is_sep) {
+        let s = seg.trim();
+        if s.is_empty() || s.chars().count() > 40 {
+            continue;
+        }
+        let valid = s.chars().any(is_cjk_char)
+            || s.chars().filter(|c| c.is_alphabetic()).count() >= 2;
+        if valid && !words.iter().any(|w| w.eq_ignore_ascii_case(s)) {
+            words.push(s.to_string());
+        }
+    }
+
+    if words.is_empty() {
+        return HoverUiaResult::default();
+    }
+
+    // Direct hit only when the entire label is a single clean word (no spaces or compound separators)
+    // and not a long CJK sentence.
+    let single_clean = words.len() == 1
+        && !trimmed.chars().any(|c| c.is_whitespace())
+        && (!words[0].chars().any(is_cjk_char) || words[0].chars().count() <= 6);
+
+    HoverUiaResult {
+        direct_word: if single_clean {
+            Some(words[0].clone())
+        } else {
+            None
+        },
+        context_words: words,
+    }
+}
+
+/// Read the accessible label of the UI element under screen coordinates (x, y).
+pub fn read_hover_uia(x: i32, y: i32) -> HoverUiaResult {
+    #[cfg(target_os = "windows")]
+    {
+        windows::read_hover_uia(x, y)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (x, y);
+        HoverUiaResult::default()
+    }
+}
+
+/// Returns true when screen coordinates (x, y) are over the desktop wallpaper / desktop icon list.
+pub fn is_desktop_point(x: i32, y: i32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_desktop_point(x, y)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (x, y);
+        false
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TargetCtx {
     #[allow(dead_code)]
@@ -131,4 +248,35 @@ pub fn read_selection_or_clipboard(ctx: Option<&TargetCtx>) -> String {
         }
     }
     read_clipboard()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_uia_hover_single_word_desktop_icons() {
+        let r = parse_uia_hover_name("convert");
+        assert_eq!(r.direct_word.as_deref(), Some("convert"));
+        assert_eq!(r.context_words, vec!["convert"]);
+
+        let r2 = parse_uia_hover_name("Antigravity");
+        assert_eq!(r2.direct_word.as_deref(), Some("Antigravity"));
+
+        let r3 = parse_uia_hover_name("回收站");
+        assert_eq!(r3.direct_word.as_deref(), Some("回收站"));
+    }
+
+    #[test]
+    fn parse_uia_hover_multi_word_returns_context_only() {
+        let r = parse_uia_hover_name("Antigravity - Agentic Desktop Application");
+        assert_eq!(r.direct_word, None);
+        assert_eq!(
+            r.context_words,
+            vec!["Antigravity", "Agentic", "Desktop", "Application"]
+        );
+
+        let long_doc = "a ".repeat(80);
+        assert_eq!(parse_uia_hover_name(&long_doc), HoverUiaResult::default());
+    }
 }
