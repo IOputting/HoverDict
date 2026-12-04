@@ -16,8 +16,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_INSERT, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorInfo, GetForegroundWindow, GetWindowThreadProcessId, LoadCursorW, CURSORINFO,
-    CURSOR_SHOWING, IDC_IBEAM,
+    GetClassNameW, GetCursorInfo, GetForegroundWindow, GetWindowThreadProcessId, LoadCursorW,
+    CURSORINFO, CURSOR_SHOWING, IDC_IBEAM,
 };
 
 use crate::platform::clipboard::{read_clipboard, write_clipboard_private};
@@ -36,6 +36,30 @@ pub fn is_text_cursor() -> bool {
         }
         let ibeam = LoadCursorW(std::ptr::null_mut(), IDC_IBEAM);
         !ibeam.is_null() && ci.hCursor == ibeam
+    }
+}
+
+/// Returns true when the foreground window is Desktop, Taskbar, or a screenshot overlay.
+pub fn is_non_text_foreground() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32);
+        if len <= 0 {
+            return false;
+        }
+        let cls = String::from_utf16_lossy(&buf[..len as usize]);
+        matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "NotifyIconOverflowWindow"
+        )
     }
 }
 
@@ -213,7 +237,7 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
     send_ctrl_insert();
 
     let mut changed = false;
-    for _ in 0..14 {
+    for _ in 0..24 {
         std::thread::sleep(Duration::from_millis(15));
         if unsafe { GetClipboardSequenceNumber() } != seq_before {
             changed = true;

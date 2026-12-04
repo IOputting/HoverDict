@@ -947,6 +947,10 @@ mod win_ocr {
         extract_boxes(&res, scale.max(1) as i32)
     }
 
+    pub fn prewarm() {
+        let _ = get_engines();
+    }
+
     pub fn ocr_boxes_from_gray(gray: &image::GrayImage, scale: i32) -> Option<Vec<OcrBox>> {
         let rgba = image::DynamicImage::ImageLuma8(gray.clone()).to_rgba8();
         let res = recognize_rgba(&rgba, false)?;
@@ -1214,6 +1218,166 @@ pub fn ocr_image_file(path: &PathBuf) -> Result<String, String> {
 }
 
 /// Interactive area screenshot (Linux XDG Portal / grim+slurp / scrot, macOS screencapture, Windows Snipping).
+#[cfg(target_os = "windows")]
+const WIN_SNIP_CS: &str = r#"using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+public class HdSnipForm : Form {
+    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    private Bitmap _bmp;
+    private Point _start;
+    private Rectangle _sel;
+    private bool _dragging;
+    private string _outPath;
+
+    public static void Run(string outPath) {
+        try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {}
+        Rectangle vs = SystemInformation.VirtualScreen;
+        using (Bitmap bmp = new Bitmap(vs.Width, vs.Height, PixelFormat.Format32bppArgb)) {
+            using (Graphics g = Graphics.FromImage(bmp)) {
+                g.CopyFromScreen(vs.Left, vs.Top, 0, 0, vs.Size, CopyPixelOperation.SourceCopy);
+            }
+            using (var f = new HdSnipForm(bmp, vs, outPath)) {
+                Application.Run(f);
+            }
+        }
+    }
+
+    public HdSnipForm(Bitmap bmp, Rectangle vs, string outPath) {
+        _bmp = bmp;
+        _outPath = outPath;
+        this.FormBorderStyle = FormBorderStyle.None;
+        this.StartPosition = FormStartPosition.Manual;
+        this.Bounds = vs;
+        this.TopMost = true;
+        this.ShowInTaskbar = false;
+        this.DoubleBuffered = true;
+        this.Cursor = Cursors.Cross;
+        this.KeyPreview = true;
+        this.Shown += (s, e) => { this.Activate(); this.Focus(); };
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e) {
+        if (e.KeyCode == Keys.Escape) this.Close();
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e) {
+        if (e.Button == MouseButtons.Right) { this.Close(); return; }
+        if (e.Button == MouseButtons.Left) {
+            _dragging = true;
+            this.Capture = true;
+            _start = e.Location;
+            _sel = new Rectangle(e.Location, Size.Empty);
+        }
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e) {
+        if (!_dragging) return;
+        int x = Math.Min(_start.X, e.X);
+        int y = Math.Min(_start.Y, e.Y);
+        int w = Math.Abs(e.X - _start.X);
+        int h = Math.Abs(e.Y - _start.Y);
+        _sel = new Rectangle(x, y, w, h);
+        this.Invalidate();
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e) {
+        if (!_dragging || e.Button != MouseButtons.Left) return;
+        _dragging = false;
+        Rectangle clip = Rectangle.Intersect(_sel, new Rectangle(0, 0, _bmp.Width, _bmp.Height));
+        if (clip.Width >= 8 && clip.Height >= 8) {
+            using (Bitmap crop = _bmp.Clone(clip, _bmp.PixelFormat)) {
+                crop.Save(_outPath, ImageFormat.Png);
+            }
+        }
+        this.Close();
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        e.Graphics.DrawImageUnscaled(_bmp, 0, 0);
+        using (var dim = new SolidBrush(Color.FromArgb(90, 0, 0, 0))) {
+            e.Graphics.FillRectangle(dim, this.ClientRectangle);
+        }
+        if (_sel.Width > 0 && _sel.Height > 0) {
+            e.Graphics.DrawImage(_bmp, _sel, _sel, GraphicsUnit.Pixel);
+            using (var pen = new Pen(Color.FromArgb(255, 59, 130, 246), 2f)) {
+                e.Graphics.DrawRectangle(pen, _sel);
+            }
+        }
+    }
+}
+"#;
+
+#[cfg(target_os = "windows")]
+fn get_windows_snip_dll() -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    let mut h: u64 = 14695981039346656037;
+    for b in WIN_SNIP_CS.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    let dir = crate::core::config::cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let dll = dir.join(format!("hd-snip-{h:016x}.dll"));
+    if dll.is_file() {
+        return Some(dll);
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let tmp_dll = dir.join(format!("hd-snip-{h:016x}.{id}.tmp.dll"));
+    let script_path = std::env::temp_dir().join(format!("hd_snip_build_{id}.ps1"));
+    let tmp_str = tmp_dll.to_string_lossy().replace('\'', "''");
+    let build_ps = format!(
+        "Add-Type -AssemblyName System.Windows.Forms, System.Drawing\n\
+         $code = @'\n{WIN_SNIP_CS}\n'@\n\
+         Add-Type -TypeDefinition $code -ReferencedAssemblies System.Windows.Forms, System.Drawing -OutputAssembly '{tmp_str}'\n"
+    );
+    if std::fs::write(&script_path, build_ps).is_err() {
+        return None;
+    }
+    let ok = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(&script_path)
+        .creation_flags(0x08000000)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let _ = std::fs::remove_file(&script_path);
+    if ok && tmp_dll.is_file() {
+        if std::fs::rename(&tmp_dll, &dll).is_ok() {
+            return Some(dll);
+        }
+        let _ = std::fs::remove_file(&tmp_dll);
+        if dll.is_file() {
+            return Some(dll);
+        }
+    }
+    None
+}
+
+/// Pre-warm platform OCR engines and snip helpers in the background at startup
+/// so the very first screenshot OCR or hover lookup on a fresh install is instant.
+pub fn prewarm_ocr() {
+    #[cfg(target_os = "windows")]
+    {
+        win_ocr::prewarm();
+        let _ = get_windows_snip_dll();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = get_macos_ocr_helper();
+    }
+}
+
 pub async fn capture_interactive_area() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
@@ -1329,104 +1493,27 @@ pub async fn capture_interactive_area() -> Option<PathBuf> {
         let out = std::env::temp_dir().join(format!("hd_ocr_{id}.png"));
         let script_path = std::env::temp_dir().join(format!("hd_snip_{id}.ps1"));
         let out_str = out.to_string_lossy().replace('\'', "''");
-        let ps_script = format!(
-            r#"Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-$code = @'
-using System;
-using System.Drawing;
-using System.Drawing.Imaging;
-using System.Runtime.InteropServices;
-using System.Windows.Forms;
 
-public class HdSnipForm : Form {{
-    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-    private Bitmap _bmp;
-    private Point _start;
-    private Rectangle _sel;
-    private bool _dragging;
-    private string _outPath;
+        let dll_opt = tokio::task::spawn_blocking(get_windows_snip_dll)
+            .await
+            .ok()
+            .flatten();
 
-    public static void Run(string outPath) {{
-        try {{ SetProcessDpiAwarenessContext(new IntPtr(-4)); }} catch {{}}
-        Rectangle vs = SystemInformation.VirtualScreen;
-        using (Bitmap bmp = new Bitmap(vs.Width, vs.Height, PixelFormat.Format32bppArgb)) {{
-            using (Graphics g = Graphics.FromImage(bmp)) {{
-                g.CopyFromScreen(vs.Left, vs.Top, 0, 0, vs.Size, CopyPixelOperation.SourceCopy);
-            }}
-            using (var f = new HdSnipForm(bmp, vs, outPath)) {{
-                Application.Run(f);
-            }}
-        }}
-    }}
-
-    public HdSnipForm(Bitmap bmp, Rectangle vs, string outPath) {{
-        _bmp = bmp;
-        _outPath = outPath;
-        this.FormBorderStyle = FormBorderStyle.None;
-        this.StartPosition = FormStartPosition.Manual;
-        this.Bounds = vs;
-        this.TopMost = true;
-        this.ShowInTaskbar = false;
-        this.DoubleBuffered = true;
-        this.Cursor = Cursors.Cross;
-        this.KeyPreview = true;
-        this.Shown += (s, e) => {{ this.Activate(); this.Focus(); }};
-    }}
-
-    protected override void OnKeyDown(KeyEventArgs e) {{
-        if (e.KeyCode == Keys.Escape) this.Close();
-    }}
-
-    protected override void OnMouseDown(MouseEventArgs e) {{
-        if (e.Button == MouseButtons.Right) {{ this.Close(); return; }}
-        if (e.Button == MouseButtons.Left) {{
-            _dragging = true;
-            this.Capture = true;
-            _start = e.Location;
-            _sel = new Rectangle(e.Location, Size.Empty);
-        }}
-    }}
-
-    protected override void OnMouseMove(MouseEventArgs e) {{
-        if (!_dragging) return;
-        int x = Math.Min(_start.X, e.X);
-        int y = Math.Min(_start.Y, e.Y);
-        int w = Math.Abs(e.X - _start.X);
-        int h = Math.Abs(e.Y - _start.Y);
-        _sel = new Rectangle(x, y, w, h);
-        this.Invalidate();
-    }}
-
-    protected override void OnMouseUp(MouseEventArgs e) {{
-        if (!_dragging || e.Button != MouseButtons.Left) return;
-        _dragging = false;
-        Rectangle clip = Rectangle.Intersect(_sel, new Rectangle(0, 0, _bmp.Width, _bmp.Height));
-        if (clip.Width >= 8 && clip.Height >= 8) {{
-            using (Bitmap crop = _bmp.Clone(clip, _bmp.PixelFormat)) {{
-                crop.Save(_outPath, ImageFormat.Png);
-            }}
-        }}
-        this.Close();
-    }}
-
-    protected override void OnPaint(PaintEventArgs e) {{
-        e.Graphics.DrawImageUnscaled(_bmp, 0, 0);
-        using (var dim = new SolidBrush(Color.FromArgb(90, 0, 0, 0))) {{
-            e.Graphics.FillRectangle(dim, this.ClientRectangle);
-        }}
-        if (_sel.Width > 0 && _sel.Height > 0) {{
-            e.Graphics.DrawImage(_bmp, _sel, _sel, GraphicsUnit.Pixel);
-            using (var pen = new Pen(Color.FromArgb(255, 59, 130, 246), 2f)) {{
-                e.Graphics.DrawRectangle(pen, _sel);
-            }}
-        }}
-    }}
-}}
-'@
-Add-Type -TypeDefinition $code -ReferencedAssemblies System.Windows.Forms, System.Drawing
-[HdSnipForm]::Run('{out_str}')
-"#
-        );
+        let ps_script = if let Some(dll) = dll_opt {
+            let dll_str = dll.to_string_lossy().replace('\'', "''");
+            format!(
+                "Add-Type -AssemblyName System.Windows.Forms, System.Drawing\n\
+                 Add-Type -Path '{dll_str}'\n\
+                 [HdSnipForm]::Run('{out_str}')\n"
+            )
+        } else {
+            format!(
+                "Add-Type -AssemblyName System.Windows.Forms, System.Drawing\n\
+                 $code = @'\n{WIN_SNIP_CS}\n'@\n\
+                 Add-Type -TypeDefinition $code -ReferencedAssemblies System.Windows.Forms, System.Drawing\n\
+                 [HdSnipForm]::Run('{out_str}')\n"
+            )
+        };
         if std::fs::write(&script_path, ps_script).is_err() {
             return None;
         }

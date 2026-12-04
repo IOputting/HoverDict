@@ -22,6 +22,7 @@ use crate::core::cache::{
 use crate::core::config::{AppConfig, ServiceConfig};
 use crate::core::lang::{detect_language, lang_label, resolve_target_language};
 use crate::core::sync::LockExt;
+use crate::core::text::truncate_chars;
 use crate::platform::clipboard::write_clipboard;
 use crate::platform::cursor::{probe_exact_cursor, query_pointer_fast};
 use crate::platform::hotkeys::{
@@ -35,6 +36,8 @@ use crate::platform::selection::{self, TargetCtx};
 use crate::platform::tts::{speak_start, speak_toggle, stop_speaking};
 use crate::platform::{desktop_env, detect_system_dark_mode, send_notification, sync_autostart};
 use crate::services::{resolve_service_icon, ServiceEngine, TranslationResult};
+
+const MAX_SELECTION_CHARS: usize = 8000;
 
 #[allow(dead_code)]
 enum PendingSelection {
@@ -63,6 +66,7 @@ struct AppState {
     geom_save_gen: AtomicU64,
     mini_pinned: AtomicBool,
     hover_card_hovered: AtomicBool,
+    ocr_capturing: AtomicBool,
     mini_shown_at: Mutex<Instant>,
     mini_geom_at: Mutex<Instant>,
     internal_clicks: Mutex<HashMap<String, Instant>>,
@@ -488,6 +492,11 @@ async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<std::path::
 
 fn run_ocr_flow(app: AppHandle, silent: bool) {
     tauri::async_runtime::spawn(async move {
+        // Suppress selection/hover popups while the interactive screenshot overlay is active
+        app.state::<AppState>()
+            .ocr_capturing
+            .store(true, Ordering::SeqCst);
+
         // Hide HoverDict windows first so they never block the area to capture.
         let app_hide = app.clone();
         let _ = app.run_on_main_thread(move || {
@@ -519,6 +528,17 @@ fn run_ocr_flow(app: AppHandle, silent: bool) {
                 capture_interactive_area().await
             }
         };
+
+        // Keep ocr_capturing active briefly so the mouse-up from finishing the snip drag is ignored
+        let app_clear = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            app_clear
+                .state::<AppState>()
+                .ocr_capturing
+                .store(false, Ordering::SeqCst);
+        });
+
         let Some(path) = path_opt else {
             return;
         };
@@ -915,8 +935,9 @@ async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) -> Resul
         }
     };
 
-    if !txt.is_empty() && txt.len() <= 4000 {
-        query_in_mini(&app, &txt);
+    if !txt.is_empty() {
+        let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
+        query_in_mini(&app, &query);
     }
     Ok(())
 }
@@ -1020,6 +1041,7 @@ fn main() {
         geom_save_gen: AtomicU64::new(0),
         mini_pinned: AtomicBool::new(false),
         hover_card_hovered: AtomicBool::new(false),
+        ocr_capturing: AtomicBool::new(false),
         mini_shown_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
         mini_geom_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
         internal_clicks: Mutex::new(HashMap::new()),
@@ -1172,6 +1194,9 @@ fn main() {
                                 }
                             }
                             let st = app_c.state::<AppState>();
+                            if st.ocr_capturing.load(Ordering::SeqCst) {
+                                return;
+                            }
 
                             #[cfg(target_os = "linux")]
                             {
@@ -1185,9 +1210,10 @@ fn main() {
                                     tokio::task::spawn_blocking(probe_exact_cursor),
                                 );
                                 let text = text_res.ok().flatten().unwrap_or_default();
-                                if text.is_empty() || text.len() > 4000 {
+                                if text.is_empty() {
                                     return;
                                 }
+                                let text = truncate_chars(&text, MAX_SELECTION_CHARS);
                                 // Ignore unchanged stale PRIMARY (prevents popping on empty double-clicks)
                                 {
                                     let mut prev = st.last_primary_text.lock_safe();
@@ -1214,10 +1240,19 @@ fn main() {
                                 let delay = if is_multi_click { 30 } else { 28 };
                                 tokio::time::sleep(Duration::from_millis(delay)).await;
 
-                                let pos = tokio::task::spawn_blocking(probe_exact_cursor)
-                                    .await
-                                    .ok()
-                                    .flatten();
+                                if st.ocr_capturing.load(Ordering::SeqCst) {
+                                    return;
+                                }
+
+                                let (pos, non_text_fg) = tokio::task::spawn_blocking(|| {
+                                    (probe_exact_cursor(), selection::is_non_text_foreground())
+                                })
+                                .await
+                                .unwrap_or((None, false));
+
+                                if non_text_fg {
+                                    return;
+                                }
                                 let Some((x, y, sw, sh)) = pos else {
                                     return;
                                 };
@@ -1227,27 +1262,34 @@ fn main() {
                                 .await
                                 .unwrap_or_else(|_| TargetCtx::empty(Some((x, y))));
 
-                                // Only show 「译」 when text is genuinely selected (passive UIA/AX)
-                                // or when the drag/double-click occurred over an I-beam text cursor
-                                // (e.g. Git Bash / Electron without UIA TextPattern). Dragging folders,
-                                // windows, scrollbars, or double-clicking empty space will NOT pop up.
+                                // Only show 「译」 when text is genuinely selected:
+                                // 1) Passive UIA/AX read returns text (if mouse-down was NOT on an
+                                //    I-beam cursor, require the text to be newly changed so stale
+                                //    selections in another control never fire on file drags), OR
+                                // 2) Mouse-down started directly on an I-beam text cursor (covers
+                                //    Git Bash / Electron / browsers without UIA TextPattern, while
+                                //    blocking file drags dropped onto a text area and screenshot drags).
                                 let ctx_probe = ctx.clone();
-                                let (passive_txt, up_is_ibeam) = tokio::task::spawn_blocking(move || {
-                                    let txt = selection::read_passive(Some(&ctx_probe));
-                                    let ibeam = selection::is_text_cursor();
-                                    (txt, ibeam)
+                                let passive_txt = tokio::task::spawn_blocking(move || {
+                                    selection::read_passive(Some(&ctx_probe))
                                 })
                                 .await
-                                .unwrap_or((None, false));
+                                .ok()
+                                .flatten();
 
-                                if let Some(text) =
-                                    passive_txt.filter(|t| !t.is_empty() && t.len() <= 4000)
-                                {
+                                if let Some(raw_text) = passive_txt.filter(|t| !t.is_empty()) {
+                                    let text = truncate_chars(&raw_text, MAX_SELECTION_CHARS);
+                                    let mut prev = st.last_primary_text.lock_safe();
+                                    if !started_on_text && *prev == text {
+                                        return;
+                                    }
+                                    *prev = text.clone();
+                                    drop(prev);
                                     *st.pending_selection.lock_safe() = PendingSelection::Ready {
                                         text,
                                         at: Instant::now(),
                                     };
-                                } else if started_on_text || up_is_ibeam {
+                                } else if started_on_text {
                                     *st.pending_selection.lock_safe() =
                                         PendingSelection::Deferred { ctx };
                                 } else {
@@ -1264,6 +1306,9 @@ fn main() {
                     InputAction::HoverTrigger => {
                         tauri::async_runtime::spawn(async move {
                             let st = app_c.state::<AppState>();
+                            if st.ocr_capturing.load(Ordering::SeqCst) {
+                                return;
+                            }
                             let is_none_mode = st
                                 .config
                                 .lock()
@@ -1582,6 +1627,7 @@ fn main() {
                     }
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
+                let _ = tokio::task::spawn_blocking(crate::platform::ocr::prewarm_ocr).await;
                 let st = h_pw.state::<AppState>();
                 let has_tok = !st.capturer.restore_token().is_empty();
                 let enabled = st.config.lock_safe().enable_hover_lookup;

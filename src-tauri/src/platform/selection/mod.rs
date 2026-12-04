@@ -55,6 +55,20 @@ pub fn is_text_cursor() -> bool {
     }
 }
 
+/// Returns true when the foreground window is a known non-text system surface
+/// (e.g. Windows Desktop, Taskbar, or system screen-clipping overlay).
+#[allow(dead_code)]
+pub fn is_non_text_foreground() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_non_text_foreground()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Snapshot the currently focused external window/process context before showing the 「译」 popup.
 pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
     #[cfg(target_os = "windows")]
