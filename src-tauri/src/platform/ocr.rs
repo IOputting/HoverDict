@@ -1820,11 +1820,15 @@ using System.Windows.Forms;
 
 public class HdSnipForm : Form {
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
     private Bitmap _bmp;
+    private Rectangle _vs;
     private Point _start;
     private Rectangle _sel;
     private bool _dragging;
     private string _outPath;
+    private Timer _safetyTimer;
 
     public static void Run(string outPath) {
         try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {}
@@ -1841,7 +1845,9 @@ public class HdSnipForm : Form {
 
     public HdSnipForm(Bitmap bmp, Rectangle vs, string outPath) {
         _bmp = bmp;
+        _vs = vs;
         _outPath = outPath;
+        this.AutoScaleMode = AutoScaleMode.None;
         this.FormBorderStyle = FormBorderStyle.None;
         this.StartPosition = FormStartPosition.Manual;
         this.Bounds = vs;
@@ -1850,7 +1856,34 @@ public class HdSnipForm : Form {
         this.DoubleBuffered = true;
         this.Cursor = Cursors.Cross;
         this.KeyPreview = true;
-        this.Shown += (s, e) => { this.Activate(); this.Focus(); };
+        _safetyTimer = new Timer();
+        _safetyTimer.Interval = 60000;
+        _safetyTimer.Tick += (s, e) => { _safetyTimer.Stop(); this.Close(); };
+        _safetyTimer.Start();
+        this.Shown += (s, e) => {
+            SetWindowPos(this.Handle, new IntPtr(-1), _vs.Left, _vs.Top, _vs.Width, _vs.Height, 0x0040);
+            this.BringToFront();
+            this.Activate();
+            SetForegroundWindow(this.Handle);
+            this.Focus();
+        };
+    }
+
+    protected override void Dispose(bool disposing) {
+        if (disposing && _safetyTimer != null) {
+            _safetyTimer.Stop();
+            _safetyTimer.Dispose();
+            _safetyTimer = null;
+        }
+        base.Dispose(disposing);
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData) {
+        if ((keyData & Keys.KeyCode) == Keys.Escape) {
+            this.Close();
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
     }
 
     protected override void OnKeyDown(KeyEventArgs e) {
@@ -1880,6 +1913,7 @@ public class HdSnipForm : Form {
     protected override void OnMouseUp(MouseEventArgs e) {
         if (!_dragging || e.Button != MouseButtons.Left) return;
         _dragging = false;
+        this.Capture = false;
         Rectangle clip = Rectangle.Intersect(_sel, new Rectangle(0, 0, _bmp.Width, _bmp.Height));
         if (clip.Width >= 8 && clip.Height >= 8) {
             using (Bitmap crop = _bmp.Clone(clip, _bmp.PixelFormat)) {
@@ -2134,7 +2168,39 @@ pub async fn capture_interactive_area() -> Option<PathBuf> {
         let sp = script_path.clone();
         let _ = tokio::task::spawn_blocking(move || {
             use std::os::windows::process::CommandExt;
-            Command::new("powershell")
+            use std::time::{Duration, Instant};
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+            };
+            use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+
+            // Wait briefly for shortcut modifier keys (e.g. Ctrl+Alt+S) to be released so
+            // held Alt never puts WinForms into menu mode or interferes with focus.
+            let mod_deadline = Instant::now() + Duration::from_millis(400);
+            let mods = [
+                VK_CONTROL as i32,
+                VK_MENU as i32,
+                VK_SHIFT as i32,
+                VK_LWIN as i32,
+                VK_RWIN as i32,
+            ];
+            while Instant::now() < mod_deadline {
+                let any_down = mods
+                    .iter()
+                    .any(|&vk| (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0);
+                if !any_down {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+
+            // Allow the child PowerShell WinForms overlay to take foreground focus even
+            // when triggered via a global hotkey while HoverDict is in the background.
+            unsafe {
+                AllowSetForegroundWindow(u32::MAX);
+            }
+
+            let Ok(mut child) = Command::new("powershell")
                 .args([
                     "-STA",
                     "-NoProfile",
@@ -2146,7 +2212,25 @@ pub async fn capture_interactive_area() -> Option<PathBuf> {
                 ])
                 .arg(&sp)
                 .creation_flags(0x08000000)
-                .status()
+                .spawn()
+            else {
+                return;
+            };
+            let hard_deadline = Instant::now() + Duration::from_secs(65);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => {
+                        if Instant::now() >= hard_deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                    Err(_) => break,
+                }
+            }
         })
         .await;
         let _ = std::fs::remove_file(&script_path);

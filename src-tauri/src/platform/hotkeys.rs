@@ -880,8 +880,6 @@ where
             let mut last_mouse_move = Instant::now() - std::time::Duration::from_secs(10);
             let mut prev_pos = (0i32, 0i32);
             let mut last_fire: HashMap<String, Instant> = HashMap::new();
-            let mut active_hotkeys: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
             let mut hover_since: Option<Instant> = None;
             let mut hover_contaminated = false;
             let mut hover_triggered = false;
