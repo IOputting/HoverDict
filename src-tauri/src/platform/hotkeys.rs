@@ -82,7 +82,10 @@ struct InputEvent {
 #[derive(Debug, Clone)]
 pub enum InputAction {
     Hotkey(String),
-    SelectionGesture { is_multi_click: bool },
+    SelectionGesture {
+        is_multi_click: bool,
+        started_on_text: bool,
+    },
     HoverTrigger,
     HoverRelease,
     OutsideClick,
@@ -483,7 +486,10 @@ where
                                 if snap.enable_mouse_selection {
                                     if moved_px >= 16 && (0.06..=8.0).contains(&elapsed) {
                                         click_count = 0;
-                                        on_event(InputAction::SelectionGesture { is_multi_click: false });
+                                        on_event(InputAction::SelectionGesture {
+                                            is_multi_click: false,
+                                            started_on_text: false,
+                                        });
                                     } else if moved_px < 10 && elapsed < 0.35 {
                                         if now.duration_since(last_click_at).as_secs_f32() <= 0.42 {
                                             click_count = click_count.saturating_add(1);
@@ -492,7 +498,10 @@ where
                                         }
                                         last_click_at = now;
                                         if click_count >= 2 {
-                                            on_event(InputAction::SelectionGesture { is_multi_click: true });
+                                            on_event(InputAction::SelectionGesture {
+                                                is_multi_click: true,
+                                                started_on_text: false,
+                                            });
                                         }
                                     }
                                 }
@@ -606,6 +615,7 @@ where
             let mut prev_rbtn = false;
             let mut prev_esc = false;
             let mut down_pos = (0i32, 0i32);
+            let mut down_on_text = false;
             let mut last_click_up = Instant::now() - std::time::Duration::from_secs(10);
             let mut last_mouse_move = Instant::now() - std::time::Duration::from_secs(10);
             let mut prev_pos = (0i32, 0i32);
@@ -642,6 +652,7 @@ where
 
                 if lbtn && !prev_lbtn {
                     down_pos = (pt.x, pt.y);
+                    down_on_text = crate::platform::selection::is_text_cursor();
                     on_event(InputAction::OutsideClick);
                 } else if !lbtn && prev_lbtn && snap.enable_mouse_selection {
                     let dist = (pt.x - down_pos.0).abs() + (pt.y - down_pos.1).abs();
@@ -650,6 +661,7 @@ where
                     if dist >= 10 || is_dbl {
                         on_event(InputAction::SelectionGesture {
                             is_multi_click: is_dbl && dist < 10,
+                            started_on_text: down_on_text,
                         });
                     }
                 }
@@ -847,6 +859,7 @@ where
                     if dist >= 10 || is_dbl {
                         on_event(InputAction::SelectionGesture {
                             is_multi_click: is_dbl && dist < 10,
+                            started_on_text: false,
                         });
                     }
                 }

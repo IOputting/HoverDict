@@ -1158,7 +1158,11 @@ fn main() {
                 let app_c = h_ev.clone();
                 match ev {
                     InputAction::Hotkey(act) => handle_action(&app_c, &act, None),
-                    InputAction::SelectionGesture { is_multi_click } => {
+                    InputAction::SelectionGesture {
+                        is_multi_click,
+                        #[allow(unused_variables)]
+                        started_on_text,
+                    } => {
                         tauri::async_runtime::spawn(async move {
                             for own in ["mini", "settings"] {
                                 if let Some(w) = app_c.get_webview_window(own) {
@@ -1207,7 +1211,7 @@ fn main() {
                             #[cfg(not(target_os = "linux"))]
                             {
                                 // Never send Ctrl+C / Cmd+C on drag/selection release!
-                                let delay = if is_multi_click { 30 } else { 20 };
+                                let delay = if is_multi_click { 30 } else { 28 };
                                 tokio::time::sleep(Duration::from_millis(delay)).await;
 
                                 let pos = tokio::task::spawn_blocking(probe_exact_cursor)
@@ -1223,34 +1227,31 @@ fn main() {
                                 .await
                                 .unwrap_or_else(|_| TargetCtx::empty(Some((x, y))));
 
-                                if is_multi_click {
-                                    // Double-click without dragging: only pop up if text was
-                                    // actually selected (passive UIA/AX) or cursor is an I-beam
-                                    // text cursor (e.g. Git Bash / Electron without UIA).
-                                    let ctx_probe = ctx.clone();
-                                    let (passive_txt, is_ibeam) = tokio::task::spawn_blocking(move || {
-                                        let txt = selection::read_passive(Some(&ctx_probe));
-                                        let ibeam = selection::is_text_cursor();
-                                        (txt, ibeam)
-                                    })
-                                    .await
-                                    .unwrap_or((None, false));
+                                // Only show 「译」 when text is genuinely selected (passive UIA/AX)
+                                // or when the drag/double-click occurred over an I-beam text cursor
+                                // (e.g. Git Bash / Electron without UIA TextPattern). Dragging folders,
+                                // windows, scrollbars, or double-clicking empty space will NOT pop up.
+                                let ctx_probe = ctx.clone();
+                                let (passive_txt, up_is_ibeam) = tokio::task::spawn_blocking(move || {
+                                    let txt = selection::read_passive(Some(&ctx_probe));
+                                    let ibeam = selection::is_text_cursor();
+                                    (txt, ibeam)
+                                })
+                                .await
+                                .unwrap_or((None, false));
 
-                                    if let Some(text) = passive_txt.filter(|t| !t.is_empty() && t.len() <= 4000) {
-                                        *st.pending_selection.lock_safe() = PendingSelection::Ready {
-                                            text,
-                                            at: Instant::now(),
-                                        };
-                                    } else if is_ibeam {
-                                        *st.pending_selection.lock_safe() =
-                                            PendingSelection::Deferred { ctx };
-                                    } else {
-                                        return;
-                                    }
-                                } else {
-                                    // Drag selection: always show 「译」; actual read runs on click.
+                                if let Some(text) =
+                                    passive_txt.filter(|t| !t.is_empty() && t.len() <= 4000)
+                                {
+                                    *st.pending_selection.lock_safe() = PendingSelection::Ready {
+                                        text,
+                                        at: Instant::now(),
+                                    };
+                                } else if started_on_text || up_is_ibeam {
                                     *st.pending_selection.lock_safe() =
                                         PendingSelection::Deferred { ctx };
+                                } else {
+                                    return;
                                 }
 
                                 let (px, py) =
