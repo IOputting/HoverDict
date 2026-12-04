@@ -222,7 +222,7 @@ pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
 
 /// Passively read the currently selected text without sending any synthetic keystrokes.
 pub fn read_passive(ctx: Option<&TargetCtx>) -> Option<String> {
-    let raw = {
+    let raw: Option<String> = {
         #[cfg(target_os = "windows")]
         {
             windows::read_passive(ctx)
@@ -248,7 +248,7 @@ pub fn read_with_copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
             return Some(txt);
         }
     }
-    let raw = {
+    let raw: Option<String> = {
         #[cfg(target_os = "windows")]
         {
             windows::copy_fallback(ctx)

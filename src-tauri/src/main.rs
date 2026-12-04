@@ -1744,6 +1744,51 @@ fn main() {
                         }
                     }
                 }
+                // Pre-warm DNS + TLS + HTTP/2 connection pool for primary hover/dict services
+                // so the very first hover lookup after launch is fast instead of waiting on cold TLS.
+                {
+                    let st = h_pw.state::<AppState>();
+                    let http = st.engine.http.clone();
+                    let cfg_snap = st.config.lock_safe().clone();
+                    let mut warm_urls: Vec<&'static str> = Vec::new();
+                    let primary_svc = if cfg_snap.hover_service != "auto" {
+                        cfg_snap.hover_service.clone()
+                    } else {
+                        cfg_snap
+                            .service_order
+                            .iter()
+                            .find(|id| {
+                                cfg_snap
+                                    .services
+                                    .get(*id)
+                                    .map(|s| s.enabled)
+                                    .unwrap_or(false)
+                            })
+                            .cloned()
+                            .unwrap_or_else(|| "youdao".into())
+                    };
+                    for svc in [primary_svc.as_str(), "bing_dict", "youdao"] {
+                        let url = match svc {
+                            "bing_dict" | "bing" => "https://cn.bing.com/dict/search",
+                            "youdao" => "https://dict.youdao.com/",
+                            "google" => "https://translate.googleapis.com/",
+                            _ => continue,
+                        };
+                        if !warm_urls.contains(&url) {
+                            warm_urls.push(url);
+                        }
+                    }
+                    for url in warm_urls.into_iter().take(2) {
+                        let c = http.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = c
+                                .head(url)
+                                .timeout(Duration::from_secs(4))
+                                .send()
+                                .await;
+                        });
+                    }
+                }
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let _ = tokio::task::spawn_blocking(crate::platform::ocr::prewarm_ocr).await;
                 let st = h_pw.state::<AppState>();
