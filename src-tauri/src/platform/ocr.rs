@@ -810,14 +810,9 @@ fn hit_test_below_icon(boxes: &[OcrBox], rel_x: i32, weight: i32) -> Option<HitC
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn hit_test(boxes: &[OcrBox], rel_x: i32, rel_y: i32, tol: i32) -> Option<String> {
     hit_test_candidate(boxes, rel_x, rel_y, tol, 10).map(|c| c.word)
-}
-
-#[allow(dead_code)]
-pub fn ocr_word_at_crop(crop: &RgbImage, rel_x: i32, rel_y: i32) -> Option<String> {
-    ocr_word_at_crop_with_hints(crop, rel_x, rel_y, &HoverOcrHints::default())
 }
 
 pub fn ocr_word_at_crop_with_hints(
@@ -1810,232 +1805,351 @@ pub fn ocr_image_file(path: &PathBuf) -> Result<String, String> {
     Ok(clean_ocr_text(&raw))
 }
 
-/// Interactive area screenshot (Linux XDG Portal / grim+slurp / scrot, macOS screencapture, Windows Snipping).
+/// Native Win32 fullscreen interactive screenshot overlay (zero external PowerShell / .NET DLLs,
+/// ~15ms instant launch, no antivirus lock or fresh-install race, never touches clipboard).
 #[cfg(target_os = "windows")]
-const WIN_SNIP_CS: &str = r#"using System;
-using System.Drawing;
-using System.Drawing.Imaging;
-using System.Runtime.InteropServices;
-using System.Windows.Forms;
+mod win_snip {
+    use image::RgbImage;
+    use std::path::PathBuf;
+    use std::sync::Once;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, DeleteDC,
+        DeleteObject, EndPaint, GetDC, GetDIBits, InvalidateRect, LineTo, MoveToEx, ReleaseDC,
+        SelectObject, SetDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+        HDC, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN,
+        VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage,
+        RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, TranslateMessage, GWLP_USERDATA, HWND_TOPMOST, IDC_CROSS, MSG,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SWP_SHOWWINDOW, SW_SHOW, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSEXW,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    };
 
-public class HdSnipForm : Form {
-    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
-    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-    private Bitmap _bmp;
-    private Rectangle _vs;
-    private Point _start;
-    private Rectangle _sel;
-    private bool _dragging;
-    private string _outPath;
-    private Timer _safetyTimer;
+    const CLASS_NAME: &[u16] = &[
+        b'H' as u16, b'o' as u16, b'v' as u16, b'e' as u16, b'r' as u16, b'D' as u16, b'i' as u16,
+        b'c' as u16, b't' as u16, b'S' as u16, b'n' as u16, b'i' as u16, b'p' as u16, 0,
+    ];
 
-    public static void Run(string outPath) {
-        try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {}
-        Rectangle vs = SystemInformation.VirtualScreen;
-        using (Bitmap bmp = new Bitmap(vs.Width, vs.Height, PixelFormat.Format32bppArgb)) {
-            using (Graphics g = Graphics.FromImage(bmp)) {
-                g.CopyFromScreen(vs.Left, vs.Top, 0, 0, vs.Size, CopyPixelOperation.SourceCopy);
+    struct SnipState {
+        vw: i32,
+        vh: i32,
+        orig_dc: HDC,
+        dim_dc: HDC,
+        back_dc: HDC,
+        dragging: bool,
+        start_x: i32,
+        start_y: i32,
+        cur_x: i32,
+        cur_y: i32,
+        selected: Option<(i32, i32, i32, i32)>,
+    }
+
+    unsafe extern "system" fn snip_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SnipState;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let st = &mut *ptr;
+
+        match msg {
+            WM_ERASEBKGND => 1,
+            WM_KEYDOWN => {
+                if wparam == VK_ESCAPE as usize {
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            using (var f = new HdSnipForm(bmp, vs, outPath)) {
-                Application.Run(f);
+            WM_RBUTTONDOWN | WM_TIMER => {
+                DestroyWindow(hwnd);
+                0
             }
-        }
-    }
-
-    public HdSnipForm(Bitmap bmp, Rectangle vs, string outPath) {
-        _bmp = bmp;
-        _vs = vs;
-        _outPath = outPath;
-        this.AutoScaleMode = AutoScaleMode.None;
-        this.FormBorderStyle = FormBorderStyle.None;
-        this.StartPosition = FormStartPosition.Manual;
-        this.Bounds = vs;
-        this.TopMost = true;
-        this.ShowInTaskbar = false;
-        this.DoubleBuffered = true;
-        this.Cursor = Cursors.Cross;
-        this.KeyPreview = true;
-        _safetyTimer = new Timer();
-        _safetyTimer.Interval = 60000;
-        _safetyTimer.Tick += (s, e) => { _safetyTimer.Stop(); this.Close(); };
-        _safetyTimer.Start();
-        this.Shown += (s, e) => {
-            SetWindowPos(this.Handle, new IntPtr(-1), _vs.Left, _vs.Top, _vs.Width, _vs.Height, 0x0040);
-            this.BringToFront();
-            this.Activate();
-            SetForegroundWindow(this.Handle);
-            this.Focus();
-        };
-    }
-
-    protected override void Dispose(bool disposing) {
-        if (disposing && _safetyTimer != null) {
-            _safetyTimer.Stop();
-            _safetyTimer.Dispose();
-            _safetyTimer = null;
-        }
-        base.Dispose(disposing);
-    }
-
-    protected override bool ProcessCmdKey(ref Message msg, Keys keyData) {
-        if ((keyData & Keys.KeyCode) == Keys.Escape) {
-            this.Close();
-            return true;
-        }
-        return base.ProcessCmdKey(ref msg, keyData);
-    }
-
-    protected override void OnKeyDown(KeyEventArgs e) {
-        if (e.KeyCode == Keys.Escape) this.Close();
-    }
-
-    protected override void OnMouseDown(MouseEventArgs e) {
-        if (e.Button == MouseButtons.Right) { this.Close(); return; }
-        if (e.Button == MouseButtons.Left) {
-            _dragging = true;
-            this.Capture = true;
-            _start = e.Location;
-            _sel = new Rectangle(e.Location, Size.Empty);
-        }
-    }
-
-    protected override void OnMouseMove(MouseEventArgs e) {
-        if (!_dragging) return;
-        int x = Math.Min(_start.X, e.X);
-        int y = Math.Min(_start.Y, e.Y);
-        int w = Math.Abs(e.X - _start.X);
-        int h = Math.Abs(e.Y - _start.Y);
-        _sel = new Rectangle(x, y, w, h);
-        this.Invalidate();
-    }
-
-    protected override void OnMouseUp(MouseEventArgs e) {
-        if (!_dragging || e.Button != MouseButtons.Left) return;
-        _dragging = false;
-        this.Capture = false;
-        Rectangle clip = Rectangle.Intersect(_sel, new Rectangle(0, 0, _bmp.Width, _bmp.Height));
-        if (clip.Width >= 8 && clip.Height >= 8) {
-            using (Bitmap crop = _bmp.Clone(clip, _bmp.PixelFormat)) {
-                crop.Save(_outPath, ImageFormat.Png);
+            WM_LBUTTONDOWN => {
+                let x = (lparam as u32 & 0xFFFF) as i16 as i32;
+                let y = ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32;
+                st.dragging = true;
+                st.start_x = x;
+                st.start_y = y;
+                st.cur_x = x;
+                st.cur_y = y;
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
             }
+            WM_MOUSEMOVE => {
+                if st.dragging {
+                    st.cur_x = (lparam as u32 & 0xFFFF) as i16 as i32;
+                    st.cur_y = ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                0
+            }
+            WM_LBUTTONUP => {
+                if st.dragging {
+                    st.dragging = false;
+                    ReleaseCapture();
+                    let x0 = st.start_x.min(st.cur_x).clamp(0, st.vw);
+                    let y0 = st.start_y.min(st.cur_y).clamp(0, st.vh);
+                    let x1 = st.start_x.max(st.cur_x).clamp(0, st.vw);
+                    let y1 = st.start_y.max(st.cur_y).clamp(0, st.vh);
+                    if x1 - x0 >= 8 && y1 - y0 >= 8 {
+                        st.selected = Some((x0, y0, x1, y1));
+                    }
+                    DestroyWindow(hwnd);
+                }
+                0
+            }
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                BitBlt(st.back_dc, 0, 0, st.vw, st.vh, st.dim_dc, 0, 0, SRCCOPY);
+                if st.dragging {
+                    let x0 = st.start_x.min(st.cur_x).clamp(0, st.vw);
+                    let y0 = st.start_y.min(st.cur_y).clamp(0, st.vh);
+                    let x1 = st.start_x.max(st.cur_x).clamp(0, st.vw);
+                    let y1 = st.start_y.max(st.cur_y).clamp(0, st.vh);
+                    let w = x1 - x0;
+                    let h = y1 - y0;
+                    if w > 0 && h > 0 {
+                        BitBlt(st.back_dc, x0, y0, w, h, st.orig_dc, x0, y0, SRCCOPY);
+                        // Blue selection border (#3B82F6 -> BGR 0x00F6823B)
+                        let pen = CreatePen(PS_SOLID, 2, 0x00F6_823B);
+                        if !pen.is_null() {
+                            let old_pen = SelectObject(st.back_dc, pen as _);
+                            MoveToEx(st.back_dc, x0, y0, std::ptr::null_mut());
+                            LineTo(st.back_dc, x1, y0);
+                            LineTo(st.back_dc, x1, y1);
+                            LineTo(st.back_dc, x0, y1);
+                            LineTo(st.back_dc, x0, y0);
+                            SelectObject(st.back_dc, old_pen);
+                            DeleteObject(pen as _);
+                        }
+                    }
+                }
+                BitBlt(hdc, 0, 0, st.vw, st.vh, st.back_dc, 0, 0, SRCCOPY);
+                EndPaint(hwnd, &ps);
+                0
+            }
+            WM_DESTROY => {
+                KillTimer(hwnd, 1);
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
-        this.Close();
     }
 
-    protected override void OnPaint(PaintEventArgs e) {
-        e.Graphics.DrawImageUnscaled(_bmp, 0, 0);
-        using (var dim = new SolidBrush(Color.FromArgb(90, 0, 0, 0))) {
-            e.Graphics.FillRectangle(dim, this.ClientRectangle);
-        }
-        if (_sel.Width > 0 && _sel.Height > 0) {
-            e.Graphics.DrawImage(_bmp, _sel, _sel, GraphicsUnit.Pixel);
-            using (var pen = new Pen(Color.FromArgb(255, 59, 130, 246), 2f)) {
-                e.Graphics.DrawRectangle(pen, _sel);
+    fn wait_modifiers_released() {
+        let deadline = Instant::now() + Duration::from_millis(350);
+        let mods = [
+            VK_CONTROL as i32,
+            VK_MENU as i32,
+            VK_SHIFT as i32,
+            VK_LWIN as i32,
+            VK_RWIN as i32,
+        ];
+        while Instant::now() < deadline {
+            let any_down = mods
+                .iter()
+                .any(|&vk| (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0);
+            if !any_down {
+                return;
             }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    }
+
+    pub fn capture_area() -> Option<PathBuf> {
+        wait_modifiers_released();
+
+        unsafe {
+            static REG: Once = Once::new();
+            REG.call_once(|| {
+                let mut wc: WNDCLASSEXW = std::mem::zeroed();
+                wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+                wc.lpfnWndProc = Some(snip_wnd_proc);
+                wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_CROSS);
+                wc.lpszClassName = CLASS_NAME.as_ptr();
+                RegisterClassExW(&wc);
+            });
+
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+
+            let hdc_screen = GetDC(std::ptr::null_mut());
+            if hdc_screen.is_null() {
+                return None;
+            }
+
+            let orig_dc = CreateCompatibleDC(hdc_screen);
+            let dim_dc = CreateCompatibleDC(hdc_screen);
+            let back_dc = CreateCompatibleDC(hdc_screen);
+            let orig_bmp: HBITMAP = CreateCompatibleBitmap(hdc_screen, vw, vh);
+            let dim_bmp: HBITMAP = CreateCompatibleBitmap(hdc_screen, vw, vh);
+            let back_bmp: HBITMAP = CreateCompatibleBitmap(hdc_screen, vw, vh);
+
+            if orig_dc.is_null()
+                || dim_dc.is_null()
+                || back_dc.is_null()
+                || orig_bmp.is_null()
+                || dim_bmp.is_null()
+                || back_bmp.is_null()
+            {
+                if !orig_bmp.is_null() { DeleteObject(orig_bmp as _); }
+                if !dim_bmp.is_null() { DeleteObject(dim_bmp as _); }
+                if !back_bmp.is_null() { DeleteObject(back_bmp as _); }
+                if !orig_dc.is_null() { DeleteDC(orig_dc); }
+                if !dim_dc.is_null() { DeleteDC(dim_dc); }
+                if !back_dc.is_null() { DeleteDC(back_dc); }
+                ReleaseDC(std::ptr::null_mut(), hdc_screen);
+                return None;
+            }
+
+            let old_orig = SelectObject(orig_dc, orig_bmp as _);
+            let old_dim = SelectObject(dim_dc, dim_bmp as _);
+            let old_back = SelectObject(back_dc, back_bmp as _);
+
+            BitBlt(orig_dc, 0, 0, vw, vh, hdc_screen, vx, vy, SRCCOPY);
+
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = vw;
+            bmi.bmiHeader.biHeight = -vh; // top-down DIB
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            let pixel_bytes = (vw as usize) * (vh as usize) * 4;
+            let mut orig_bgra = vec![0u8; pixel_bytes];
+            let got = GetDIBits(
+                orig_dc,
+                orig_bmp,
+                0,
+                vh as u32,
+                orig_bgra.as_mut_ptr() as *mut _,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+
+            let mut dim_bgra = orig_bgra.clone();
+            for px in dim_bgra.chunks_exact_mut(4) {
+                px[0] = ((px[0] as u16 * 165) >> 8) as u8;
+                px[1] = ((px[1] as u16 * 165) >> 8) as u8;
+                px[2] = ((px[2] as u16 * 165) >> 8) as u8;
+            }
+            SetDIBits(
+                dim_dc,
+                dim_bmp,
+                0,
+                vh as u32,
+                dim_bgra.as_ptr() as *const _,
+                &bmi,
+                DIB_RGB_COLORS,
+            );
+
+            let mut state = SnipState {
+                vw,
+                vh,
+                orig_dc,
+                dim_dc,
+                back_dc,
+                dragging: false,
+                start_x: 0,
+                start_y: 0,
+                cur_x: 0,
+                cur_y: 0,
+                selected: None,
+            };
+
+            if got != 0 {
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                    CLASS_NAME.as_ptr(),
+                    std::ptr::null(),
+                    WS_POPUP | WS_VISIBLE,
+                    vx,
+                    vy,
+                    vw,
+                    vh,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                );
+                if !hwnd.is_null() {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut state as *mut SnipState) as isize);
+                    ShowWindow(hwnd, SW_SHOW);
+                    SetWindowPos(hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_SHOWWINDOW);
+                    SetForegroundWindow(hwnd);
+                    SetFocus(hwnd);
+                    SetTimer(hwnd, 1, 60_000, None);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+
+                    let mut msg: MSG = std::mem::zeroed();
+                    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+            }
+
+            SelectObject(orig_dc, old_orig);
+            SelectObject(dim_dc, old_dim);
+            SelectObject(back_dc, old_back);
+            DeleteObject(orig_bmp as _);
+            DeleteObject(dim_bmp as _);
+            DeleteObject(back_bmp as _);
+            DeleteDC(orig_dc);
+            DeleteDC(dim_dc);
+            DeleteDC(back_dc);
+            ReleaseDC(std::ptr::null_mut(), hdc_screen);
+
+            let (x0, y0, x1, y1) = state.selected?;
+            let cw = (x1 - x0) as u32;
+            let ch = (y1 - y0) as u32;
+            let mut rgb = Vec::with_capacity((cw as usize) * (ch as usize) * 3);
+            let stride = (vw as usize) * 4;
+            for y in y0..y1 {
+                let row = (y as usize) * stride;
+                for x in x0..x1 {
+                    let off = row + (x as usize) * 4;
+                    rgb.push(orig_bgra[off + 2]);
+                    rgb.push(orig_bgra[off + 1]);
+                    rgb.push(orig_bgra[off]);
+                }
+            }
+            let img = RgbImage::from_raw(cw, ch, rgb)?;
+            let out = std::env::temp_dir()
+                .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
+            img.save(&out).ok()?;
+            Some(out)
         }
     }
 }
-"#;
 
-/// Non-blocking check for an already-compiled cached snip DLL.
-/// Never blocks on background compilation so fresh-install hotkeys respond immediately.
-#[cfg(target_os = "windows")]
-fn get_windows_snip_dll_if_ready() -> Option<PathBuf> {
-    let mut h: u64 = 14695981039346656037;
-    for b in WIN_SNIP_CS.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(1099511628211);
-    }
-    let dll = crate::core::config::cache_dir().join(format!("hd-snip-{h:016x}.dll"));
-    if dll.is_file() && std::fs::File::open(&dll).is_ok() {
-        Some(dll)
-    } else {
-        None
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn get_windows_snip_dll() -> Option<PathBuf> {
-    use std::os::windows::process::CommandExt;
-    use std::sync::{Mutex, OnceLock};
-
-    static SNIP_DLL_CACHE: OnceLock<PathBuf> = OnceLock::new();
-    static SNIP_DLL_LOCK: Mutex<()> = Mutex::new(());
-
-    if let Some(cached) = SNIP_DLL_CACHE.get() {
-        if cached.is_file() {
-            return Some(cached.clone());
-        }
-    }
-
-    let _guard = SNIP_DLL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(cached) = SNIP_DLL_CACHE.get() {
-        if cached.is_file() {
-            return Some(cached.clone());
-        }
-    }
-
-    let mut h: u64 = 14695981039346656037;
-    for b in WIN_SNIP_CS.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(1099511628211);
-    }
-    let dir = crate::core::config::cache_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let dll = dir.join(format!("hd-snip-{h:016x}.dll"));
-    if dll.is_file() {
-        let _ = SNIP_DLL_CACHE.set(dll.clone());
-        return Some(dll);
-    }
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    let tmp_dll = dir.join(format!("hd-snip-{h:016x}.{id}.tmp.dll"));
-    let script_path = std::env::temp_dir().join(format!("hd_snip_build_{id}.ps1"));
-    let tmp_str = tmp_dll.to_string_lossy().replace('\'', "''");
-    let build_ps = format!(
-        "Add-Type -AssemblyName System.Windows.Forms, System.Drawing\n\
-         $code = @'\n{WIN_SNIP_CS}\n'@\n\
-         Add-Type -TypeDefinition $code -ReferencedAssemblies System.Windows.Forms, System.Drawing -OutputAssembly '{tmp_str}'\n"
-    );
-    if std::fs::write(&script_path, build_ps).is_err() {
-        return None;
-    }
-    let ok = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-        ])
-        .arg(&script_path)
-        .creation_flags(0x08000000)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    let _ = std::fs::remove_file(&script_path);
-    if ok && tmp_dll.is_file() {
-        if std::fs::rename(&tmp_dll, &dll).is_ok() {
-            let _ = SNIP_DLL_CACHE.set(dll.clone());
-            return Some(dll);
-        }
-        let _ = std::fs::remove_file(&tmp_dll);
-        if dll.is_file() {
-            let _ = SNIP_DLL_CACHE.set(dll.clone());
-            return Some(dll);
-        }
-    }
-    None
-}
-
-/// Pre-warm platform OCR engines and snip helpers in the background at startup
+/// Pre-warm platform OCR engines in the background at startup
 /// so the very first screenshot OCR or hover lookup on a fresh install is instant.
 pub fn prewarm_ocr() {
     #[cfg(target_os = "windows")]
     {
         win_ocr::prewarm();
-        let _ = get_windows_snip_dll();
     }
     #[cfg(target_os = "macos")]
     {
@@ -2151,116 +2265,10 @@ pub async fn capture_interactive_area() -> Option<PathBuf> {
 
     #[cfg(target_os = "windows")]
     {
-        // Self-contained DPI-aware multi-monitor WinForms overlay capturer:
-        // avoids launching `ms-screenclip:` (which hijacks & terminates Windows screen recording!)
-        // and never touches or clears the user's clipboard.
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        let out = std::env::temp_dir().join(format!("hd_ocr_{id}.png"));
-        let script_path = std::env::temp_dir().join(format!("hd_snip_{id}.ps1"));
-        let out_str = out.to_string_lossy().replace('\'', "''");
-
-        // Non-blocking check for precompiled DLL: if still compiling on fresh install or
-        // locked by antivirus, immediately fall back to in-memory compilation (~100ms) so
-        // first-launch OCR hotkeys never hang or fail silently.
-        let dll_opt = get_windows_snip_dll_if_ready();
-
-        let ps_script = if let Some(dll) = dll_opt {
-            let dll_str = dll.to_string_lossy().replace('\'', "''");
-            format!(
-                "Add-Type -AssemblyName System.Windows.Forms, System.Drawing\n\
-                 try {{\n\
-                     Add-Type -Path '{dll_str}'\n\
-                 }} catch {{\n\
-                     $code = @'\n{WIN_SNIP_CS}\n'@\n\
-                     Add-Type -TypeDefinition $code -ReferencedAssemblies System.Windows.Forms, System.Drawing\n\
-                 }}\n\
-                 [HdSnipForm]::Run('{out_str}')\n"
-            )
-        } else {
-            format!(
-                "Add-Type -AssemblyName System.Windows.Forms, System.Drawing\n\
-                 $code = @'\n{WIN_SNIP_CS}\n'@\n\
-                 Add-Type -TypeDefinition $code -ReferencedAssemblies System.Windows.Forms, System.Drawing\n\
-                 [HdSnipForm]::Run('{out_str}')\n"
-            )
-        };
-        if std::fs::write(&script_path, ps_script).is_err() {
-            return None;
-        }
-        let sp = script_path.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            use std::os::windows::process::CommandExt;
-            use std::time::{Duration, Instant};
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-                GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
-            };
-            use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
-
-            // Wait briefly for shortcut modifier keys (e.g. Ctrl+Alt+S) to be released so
-            // held Alt never puts WinForms into menu mode or interferes with focus.
-            let mod_deadline = Instant::now() + Duration::from_millis(400);
-            let mods = [
-                VK_CONTROL as i32,
-                VK_MENU as i32,
-                VK_SHIFT as i32,
-                VK_LWIN as i32,
-                VK_RWIN as i32,
-            ];
-            while Instant::now() < mod_deadline {
-                let any_down = mods
-                    .iter()
-                    .any(|&vk| (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0);
-                if !any_down {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-
-            // Allow the child PowerShell WinForms overlay to take foreground focus even
-            // when triggered via a global hotkey while HoverDict is in the background.
-            unsafe {
-                AllowSetForegroundWindow(u32::MAX);
-            }
-
-            let Ok(mut child) = Command::new("powershell")
-                .args([
-                    "-STA",
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-File",
-                ])
-                .arg(&sp)
-                .creation_flags(0x08000000)
-                .spawn()
-            else {
-                return;
-            };
-            let hard_deadline = Instant::now() + Duration::from_secs(65);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) => {
-                        if Instant::now() >= hard_deadline {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(40));
-                    }
-                    Err(_) => break,
-                }
-            }
-        })
-        .await;
-        let _ = std::fs::remove_file(&script_path);
-        if out.exists() {
-            Some(out)
-        } else {
-            None
-        }
+        tokio::task::spawn_blocking(win_snip::capture_area)
+            .await
+            .ok()
+            .flatten()
     }
 }
 
