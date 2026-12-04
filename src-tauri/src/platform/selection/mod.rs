@@ -27,6 +27,7 @@ pub struct HoverUiaResult {
     pub context_words: Vec<String>,
 }
 
+#[allow(dead_code)]
 fn is_cjk_char(ch: char) -> bool {
     let cp = ch as u32;
     (0x4E00..=0x9FFF).contains(&cp)
@@ -36,6 +37,7 @@ fn is_cjk_char(ch: char) -> bool {
 
 /// Parse an accessibility element's Name into either a direct single-word hit or
 /// a list of context candidate words for OCR correction.
+#[allow(dead_code)]
 pub fn parse_uia_hover_name(raw: &str) -> HoverUiaResult {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 120 {

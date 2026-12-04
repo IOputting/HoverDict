@@ -73,6 +73,7 @@ fn clean_word_token(raw: &str) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct HoverOcrHints {
     /// True when the cursor is over the desktop wallpaper / desktop icon list.
+    #[allow(dead_code)]
     pub is_desktop: bool,
     /// Optional candidate words from OS Accessibility (e.g. Windows UIA element Name)
     /// used to fuzzy-correct minor 1-2 char OCR errors such as "Internee" -> "Internet".
@@ -143,10 +144,10 @@ fn extract_white_text_mask(rgb: &RgbImage, scale: u32) -> GrayImage {
     let oh_u = oh as usize;
     let mut lum_orig = vec![0u16; ow_u * oh_u];
     for (x, y, px) in rgb.enumerate_pixels() {
-        let r = px.0[0] as u16;
-        let g = px.0[1] as u16;
-        let b = px.0[2] as u16;
-        lum_orig[y as usize * ow_u + x as usize] = (r * 299 + g * 587 + b * 114) / 1000;
+        let r = px.0[0] as u32;
+        let g = px.0[1] as u32;
+        let b = px.0[2] as u32;
+        lum_orig[y as usize * ow_u + x as usize] = ((r * 299 + g * 587 + b * 114) / 1000) as u16;
     }
 
     let mut has_dark_halo = vec![false; ow_u * oh_u];

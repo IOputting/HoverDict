@@ -167,17 +167,14 @@ fn is_hover_label_control(elem: &IUIAutomationElement) -> bool {
     let Ok(ct) = (unsafe { elem.CurrentControlType() }) else {
         return false;
     };
-    matches!(
-        ct,
-        UIA_ListItemControlTypeId
-            | UIA_ButtonControlTypeId
-            | UIA_MenuItemControlTypeId
-            | UIA_TabItemControlTypeId
-            | UIA_TreeItemControlTypeId
-            | UIA_HyperlinkControlTypeId
-            | UIA_TextControlTypeId
-            | UIA_DataItemControlTypeId
-    )
+    ct == UIA_ListItemControlTypeId
+        || ct == UIA_ButtonControlTypeId
+        || ct == UIA_MenuItemControlTypeId
+        || ct == UIA_TabItemControlTypeId
+        || ct == UIA_TreeItemControlTypeId
+        || ct == UIA_HyperlinkControlTypeId
+        || ct == UIA_TextControlTypeId
+        || ct == UIA_DataItemControlTypeId
 }
 
 fn query_uia_hover(uia: &IUIAutomation, x: i32, y: i32) -> HoverUiaResult {
