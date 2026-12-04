@@ -32,6 +32,16 @@ const EV_KEY: u16 = 0x01;
 #[cfg(target_os = "linux")]
 const EV_REL: u16 = 0x02;
 #[cfg(target_os = "linux")]
+const EV_ABS: u16 = 0x03;
+#[cfg(target_os = "linux")]
+const ABS_X: u16 = 0x00;
+#[cfg(target_os = "linux")]
+const ABS_Y: u16 = 0x01;
+#[cfg(target_os = "linux")]
+const ABS_MT_POSITION_X: u16 = 0x35;
+#[cfg(target_os = "linux")]
+const ABS_MT_POSITION_Y: u16 = 0x36;
+#[cfg(target_os = "linux")]
 const KEY_RELEASE: i32 = 0;
 #[cfg(target_os = "linux")]
 const KEY_PRESS: i32 = 1;
@@ -308,7 +318,7 @@ pub fn sync_gnome_hotkeys(hotkeys: &HashMap<String, String>, bin_path: &str) -> 
         let path = format!("{base_path}/hoverdict-{action}/");
         let item_schema = format!("{schema}.custom-keybinding:{path}");
         let accel = to_gnome_accel(spec);
-        let cmd = format!("{bin_path} --ctl {}", action.replace('_', "-"));
+        let cmd = format!("\"{bin_path}\" --ctl {action}");
         let name = format!("HoverDict: {action}");
 
         let _ = Command::new("gsettings").args(["set", &item_schema, "name", &name]).status();
@@ -366,6 +376,8 @@ where
             let mut pressed: HashSet<u16> = HashSet::new();
             let mut btn_down = false;
             let mut moved_px: i32 = 0;
+            let mut last_abs_x: Option<i32> = None;
+            let mut last_abs_y: Option<i32> = None;
             let mut down_at = Instant::now();
             let mut last_click_at = Instant::now() - std::time::Duration::from_secs(10);
             let mut last_mouse_move = Instant::now() - std::time::Duration::from_secs(10);
@@ -450,6 +462,42 @@ where
                         };
                         off += ev_size;
 
+                        if ev.ev_type == EV_ABS {
+                            if ev.code == ABS_X || ev.code == ABS_MT_POSITION_X {
+                                if let Some(prev) = last_abs_x {
+                                    let d = (ev.value - prev).abs();
+                                    if d > 2 && d < 4000 {
+                                        last_mouse_move = now;
+                                        let scaled = (d / 4).max(1);
+                                        hover_none_moved = hover_none_moved.saturating_add(scaled);
+                                        if hover_none_moved >= 5 {
+                                            hover_none_armed = true;
+                                        }
+                                        if btn_down {
+                                            moved_px = moved_px.saturating_add(scaled);
+                                        }
+                                    }
+                                }
+                                last_abs_x = Some(ev.value);
+                            } else if ev.code == ABS_Y || ev.code == ABS_MT_POSITION_Y {
+                                if let Some(prev) = last_abs_y {
+                                    let d = (ev.value - prev).abs();
+                                    if d > 2 && d < 4000 {
+                                        last_mouse_move = now;
+                                        let scaled = (d / 4).max(1);
+                                        hover_none_moved = hover_none_moved.saturating_add(scaled);
+                                        if hover_none_moved >= 5 {
+                                            hover_none_armed = true;
+                                        }
+                                        if btn_down {
+                                            moved_px = moved_px.saturating_add(scaled);
+                                        }
+                                    }
+                                }
+                                last_abs_y = Some(ev.value);
+                            }
+                            continue;
+                        }
                         if ev.ev_type == EV_REL {
                             if ev.code == REL_X || ev.code == REL_Y {
                                 if ev.value.abs() > 1 {
@@ -477,6 +525,8 @@ where
                             if ev.value == KEY_PRESS {
                                 btn_down = true;
                                 moved_px = 0;
+                                last_abs_x = None;
+                                last_abs_y = None;
                                 down_at = now;
                                 hover_contaminated = true;
                                 on_event(InputAction::OutsideClick);
@@ -484,14 +534,14 @@ where
                                 btn_down = false;
                                 let elapsed = now.duration_since(down_at).as_secs_f32();
                                 if snap.enable_mouse_selection {
-                                    if moved_px >= 16 && (0.06..=8.0).contains(&elapsed) {
+                                    if moved_px >= 8 && (0.04..=10.0).contains(&elapsed) {
                                         click_count = 0;
                                         on_event(InputAction::SelectionGesture {
                                             is_multi_click: false,
                                             started_on_text: false,
                                         });
-                                    } else if moved_px < 10 && elapsed < 0.35 {
-                                        if now.duration_since(last_click_at).as_secs_f32() <= 0.42 {
+                                    } else if moved_px < 10 && elapsed < 0.45 {
+                                        if now.duration_since(last_click_at).as_secs_f32() <= 0.45 {
                                             click_count = click_count.saturating_add(1);
                                         } else {
                                             click_count = 1;
@@ -526,6 +576,22 @@ where
                             let mods = active_mods(&pressed);
                             let is_pure_hover_mod = mods.len() == 1 && mods[0] == snap.hover_modifier;
 
+                            let mut matched_hotkey = false;
+                            for (action, spec) in &snap.hotkeys {
+                                let (hmods, hkey) = parse_hotkey(spec);
+                                if key_to_evdev(&hkey) == Some(ev.code) && hmods == mods {
+                                    matched_hotkey = true;
+                                    let ok = last_fire
+                                        .get(action)
+                                        .map(|t| now.duration_since(*t).as_millis() > 350)
+                                        .unwrap_or(true);
+                                    if ok {
+                                        last_fire.insert(action.clone(), now);
+                                        on_event(InputAction::Hotkey(action.clone()));
+                                    }
+                                }
+                            }
+
                             if is_modifier_code(ev.code) {
                                 if is_pure_hover_mod && hover_since.is_none() {
                                     hover_since = Some(now);
@@ -538,20 +604,8 @@ where
                                 if hover_since.is_some() {
                                     hover_contaminated = true;
                                 }
-                                on_event(InputAction::Dismiss);
-                            }
-
-                            for (action, spec) in &snap.hotkeys {
-                                let (hmods, hkey) = parse_hotkey(spec);
-                                if key_to_evdev(&hkey) == Some(ev.code) && hmods == mods {
-                                    let ok = last_fire
-                                        .get(action)
-                                        .map(|t| now.duration_since(*t).as_millis() > 350)
-                                        .unwrap_or(true);
-                                    if ok {
-                                        last_fire.insert(action.clone(), now);
-                                        on_event(InputAction::Hotkey(action.clone()));
-                                    }
+                                if !matched_hotkey {
+                                    on_event(InputAction::Dismiss);
                                 }
                             }
                         } else if ev.value == KEY_RELEASE {
@@ -880,6 +934,8 @@ where
             let mut last_mouse_move = Instant::now() - std::time::Duration::from_secs(10);
             let mut prev_pos = (0i32, 0i32);
             let mut last_fire: HashMap<String, Instant> = HashMap::new();
+            let mut active_hotkeys: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             let mut hover_since: Option<Instant> = None;
             let mut hover_contaminated = false;
             let mut hover_triggered = false;
@@ -916,9 +972,9 @@ where
                     let dist = (cur.0 - down_pos.0).abs() + (cur.1 - down_pos.1).abs();
                     let is_dbl = now.duration_since(last_click_up).as_millis() < 420;
                     last_click_up = now;
-                    if dist >= 10 || is_dbl {
+                    if dist >= 6 || is_dbl {
                         on_event(InputAction::SelectionGesture {
-                            is_multi_click: is_dbl && dist < 10,
+                            is_multi_click: is_dbl && dist < 6,
                             started_on_text: false,
                         });
                     }
@@ -949,10 +1005,15 @@ where
                 }
                 mods.sort_unstable();
 
+                // Global hotkeys (edge-triggered: holding down the combo never re-fires until released)
                 for (action, spec) in &snap.hotkeys {
                     let (hmods, hkey) = parse_hotkey(spec);
-                    if let Some(kc) = key_to_macos_code(&hkey) {
-                        if hmods == mods && key_state(COMBINED, kc) {
+                    let pressed_now = key_to_macos_code(&hkey)
+                        .map(|kc| hmods == mods && key_state(COMBINED, kc))
+                        .unwrap_or(false);
+                    if pressed_now {
+                        if !active_hotkeys.contains(action) {
+                            active_hotkeys.insert(action.clone());
                             let ok = last_fire
                                 .get(action)
                                 .map(|t| now.duration_since(*t).as_millis() > 350)
@@ -962,6 +1023,8 @@ where
                                 on_event(InputAction::Hotkey(action.clone()));
                             }
                         }
+                    } else {
+                        active_hotkeys.remove(action);
                     }
                 }
 

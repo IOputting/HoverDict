@@ -388,6 +388,7 @@ fn query_in_mini(app: &AppHandle, text: &str) {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
@@ -410,6 +411,7 @@ fn encode_base64(bytes: &[u8]) -> String {
 /// Returns `None` if PipeWire is unavailable (caller falls back to `capture_interactive_area`),
 /// `Some(None)` if user cancelled, or `Some(Some(path))` on successful selection.
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<std::path::PathBuf>> {
     let st = app.state::<AppState>();
     let frame = st.capturer.grab_full_frame().await?;
@@ -529,19 +531,11 @@ fn run_ocr_flow(app: AppHandle, silent: bool) {
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
 
-        let path_opt = {
-            #[cfg(target_os = "linux")]
-            {
-                match capture_via_pipewire_snip(&app).await {
-                    Some(res) => res,
-                    None => capture_interactive_area().await,
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                capture_interactive_area().await
-            }
-        };
+        // Use native interactive capture on all platforms (Linux XDG Desktop Portal /
+        // grim+slurp / scrot, macOS screencapture, Windows native Win32 overlay) so
+        // GNOME/KDE Wayland never freezes trying to stream multi-MB base64 PNGs into a
+        // fullscreen WebKitGTK window.
+        let path_opt = capture_interactive_area().await;
 
         // Keep ocr_capturing active briefly so the mouse-up from finishing the snip drag is ignored
         let app_clear = app.clone();
@@ -584,7 +578,9 @@ fn run_ocr_flow(app: AppHandle, silent: bool) {
 }
 
 fn handle_action(app: &AppHandle, action: &str, payload: Option<String>) {
-    match action {
+    // Normalize hyphens to underscores so both GNOME `--ctl ocr-translate` and internal `ocr_translate` work.
+    let norm = action.replace('-', "_");
+    match norm.as_str() {
         "toggle_mini" => toggle_mini(app),
         "show_mini" => show_managed_window(app, "mini"),
         "translate_selection" => {
@@ -1092,6 +1088,18 @@ fn main() {
             let label = win.label().to_string();
             match event {
                 WindowEvent::CloseRequested { api, .. } => {
+                    if label == "snip" {
+                        let st = win.app_handle().state::<AppState>();
+                        if let Some(tx) = st
+                            .snip_tx
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        {
+                            let _ = tx.send(None);
+                        }
+                        return;
+                    }
                     api.prevent_close();
                     if label == "mini" {
                         let st = win.app_handle().state::<AppState>();
@@ -1215,7 +1223,7 @@ fn main() {
                             #[cfg(target_os = "linux")]
                             {
                                 // Wait briefly so the target app finishes updating PRIMARY selection
-                                let delay = if is_multi_click { 24 } else { 38 };
+                                let delay = if is_multi_click { 30 } else { 45 };
                                 tokio::time::sleep(Duration::from_millis(delay)).await;
 
                                 // Probe cursor & read PRIMARY selection passively in parallel
@@ -1223,15 +1231,24 @@ fn main() {
                                     tokio::task::spawn_blocking(|| selection::read_passive(None)),
                                     tokio::task::spawn_blocking(probe_exact_cursor),
                                 );
-                                let text = text_res.ok().flatten().unwrap_or_default();
+                                let mut text = text_res.ok().flatten().unwrap_or_default();
+                                // Wayland clients sometimes publish PRIMARY slightly after mouse-up; retry once.
+                                if text.is_empty() {
+                                    tokio::time::sleep(Duration::from_millis(55)).await;
+                                    text = tokio::task::spawn_blocking(|| selection::read_passive(None))
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or_default();
+                                }
                                 if text.is_empty() {
                                     return;
                                 }
                                 let text = truncate_chars(&text, MAX_SELECTION_CHARS);
-                                // Ignore unchanged stale PRIMARY (prevents popping on empty double-clicks)
+                                // Ignore unchanged stale PRIMARY on plain drags (allow double-clicks to re-trigger)
                                 {
                                     let mut prev = st.last_primary_text.lock_safe();
-                                    if *prev == text {
+                                    if !is_multi_click && *prev == text {
                                         return;
                                     }
                                     *prev = text.clone();
@@ -1744,6 +1761,18 @@ fn main() {
             // Pre-warm initial PRIMARY snapshot (Linux only) + PipeWire ScreenCast silently in background
             let h_pw = handle.clone();
             tauri::async_runtime::spawn(async move {
+                #[cfg(target_os = "linux")]
+                {
+                    let (hotkeys_snap, exe_path_snap) = {
+                        let st = h_pw.state::<AppState>();
+                        let hk = st.config.lock_safe().hotkeys.clone();
+                        (hk, st.exe_path.clone())
+                    };
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = sync_gnome_hotkeys(&hotkeys_snap, &exe_path_snap);
+                    })
+                    .await;
+                }
                 #[cfg(target_os = "linux")]
                 if let Ok(Some(init_sel)) =
                     tokio::task::spawn_blocking(|| selection::read_passive(None)).await

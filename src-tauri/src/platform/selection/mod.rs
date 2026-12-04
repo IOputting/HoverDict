@@ -145,7 +145,14 @@ pub fn is_likely_text_surface(x: i32, y: i32) -> bool {
     {
         windows::is_likely_text_surface(x, y)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (x, y);
+        // macOS apps without AXSelectedText (e.g. Electron/Chrome/terminals) still rely on
+        // deferred copy fallback when the user clicks the 「译」 button.
+        true
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (x, y);
         false
