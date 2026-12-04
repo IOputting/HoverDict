@@ -68,6 +68,33 @@ fn encode_png(gray: &GrayImage) -> Vec<u8> {
     buf.into_inner()
 }
 
+/// Extract bright, low-saturation text (e.g. white desktop icon labels, subtitles,
+/// HUD overlays) on colored/textured photo wallpapers as crisp black ink on white.
+fn extract_white_text_mask(rgb: &RgbImage, scale: u32) -> GrayImage {
+    let scaled = if scale > 1 {
+        imageops::resize(
+            rgb,
+            rgb.width() * scale,
+            rgb.height() * scale,
+            imageops::FilterType::Lanczos3,
+        )
+    } else {
+        rgb.clone()
+    };
+    let (w, h) = scaled.dimensions();
+    let mut out = GrayImage::new(w, h);
+    for (x, y, px) in scaled.enumerate_pixels() {
+        let r = px.0[0] as u32;
+        let g = px.0[1] as u32;
+        let b = px.0[2] as u32;
+        let lum = (r * 299 + g * 587 + b * 114) / 1000;
+        let sat = r.max(g).max(b) - r.min(g).min(b);
+        let is_white_text = lum > 175 && sat < 60;
+        out.put_pixel(x, y, Luma([if is_white_text { 0 } else { 255 }]));
+    }
+    out
+}
+
 /// Fast local adaptive binarization using an integral image (summed-area table).
 /// Produces crisp black text on white background even on low-contrast or textured
 /// backgrounds (e.g. white desktop icon labels over a photo wallpaper).
@@ -436,6 +463,15 @@ pub fn ocr_word_at_crop(crop: &RgbImage, rel_x: i32, rel_y: i32) -> Option<Strin
                     best_hit = pick_better_hit(best_hit, Some(hit2));
                 }
             }
+            let white_mask = extract_white_text_mask(&strip, 2);
+            if let Some(boxes_wm) = run_windows_ocr_boxes_gray(&white_mask, 2) {
+                if let Some(hit_wm) = hit_test(&boxes_wm, rel_x, strip_rel_y, 10) {
+                    if is_strong_hit(&hit_wm) {
+                        return Some(hit_wm);
+                    }
+                    best_hit = pick_better_hit(best_hit, Some(hit_wm));
+                }
+            }
             let bin_strip = binarize_crop_adaptive(&strip, 2);
             if let Some(boxes_bin) = run_windows_ocr_boxes_gray(&bin_strip, 2) {
                 if let Some(hit_bin) = hit_test(&boxes_bin, rel_x, strip_rel_y, 10) {
@@ -456,6 +492,18 @@ pub fn ocr_word_at_crop(crop: &RgbImage, rel_x: i32, rel_y: i32) -> Option<Strin
                         return Some(hit2);
                     }
                     best_hit = pick_better_hit(best_hit, Some(hit2));
+                }
+            }
+            let white_mask = extract_white_text_mask(&strip, 2);
+            let wm_png = encode_png(&white_mask);
+            if let Some(boxes_wm) =
+                run_macos_ocr_boxes(&wm_png, white_mask.width(), white_mask.height(), 2)
+            {
+                if let Some(hit_wm) = hit_test(&boxes_wm, rel_x, strip_rel_y, 10) {
+                    if is_strong_hit(&hit_wm) {
+                        return Some(hit_wm);
+                    }
+                    best_hit = pick_better_hit(best_hit, Some(hit_wm));
                 }
             }
             let bin_strip = binarize_crop_adaptive(&strip, 2);
@@ -482,6 +530,17 @@ pub fn ocr_word_at_crop(crop: &RgbImage, rel_x: i32, rel_y: i32) -> Option<Strin
                     return Some(hit2);
                 }
                 best_hit = pick_better_hit(best_hit, Some(hit2));
+            }
+        }
+        let wm2 = extract_white_text_mask(&strip, 3);
+        let wm2_png = encode_png(&wm2);
+        if let Some(tsv_wm) = run_tesseract(&wm2_png, "7", true) {
+            let boxes_wm = parse_tsv(&tsv_wm, 3);
+            if let Some(hit_wm) = hit_test(&boxes_wm, rel_x, strip_rel_y, 10) {
+                if is_strong_hit(&hit_wm) {
+                    return Some(hit_wm);
+                }
+                best_hit = pick_better_hit(best_hit, Some(hit_wm));
             }
         }
         let bin2 = binarize_crop_adaptive(&strip, 3);
@@ -534,9 +593,76 @@ pub fn clean_ocr_text(raw: &str) -> String {
     cur.trim().to_string()
 }
 
+/// Heuristic readability score used to choose between language engines (e.g. `en-GB`
+/// vs `zh-Hans-CN` on Windows) and between raw vs preprocessed OCR passes.
+#[allow(dead_code)]
+fn score_ocr_text(text: &str) -> i32 {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return i32::MIN / 4;
+    }
+    let mut score: i32 = 0;
+    for ch in trimmed.chars() {
+        if is_cjk(ch) {
+            score += 4;
+        } else if ch.is_ascii_alphabetic() {
+            score += 2;
+        } else if ch.is_ascii_digit() || ch.is_whitespace() {
+            score += 1;
+        } else if matches!(
+            ch,
+            '.' | ',' | '!' | '?' | ';' | ':' | '-' | '\'' | '"' | '(' | ')' | '/' | '，' | '。'
+                | '！' | '？' | '：' | '；' | '（' | '）' | '、'
+        ) {
+            score += 0;
+        } else if ('\u{00c0}'..='\u{024f}').contains(&ch) {
+            // Latin-extended diacritics (e.g. Ä, ï, ß) are a classic sign of an English
+            // OCR engine misreading CJK strokes as garbled Latin.
+            score -= 6;
+        } else {
+            score -= 3;
+        }
+    }
+    // Penalize mixed digit/letter/symbol soup tokens like "U4Älffi)JIl"
+    for tok in trimmed.split_whitespace() {
+        let has_alpha = tok.chars().any(|c| c.is_ascii_alphabetic());
+        let has_digit = tok.chars().any(|c| c.is_ascii_digit());
+        let has_weird = tok
+            .chars()
+            .any(|c| ('\u{00c0}'..='\u{024f}').contains(&c) || matches!(c, '|' | ')' | '(' | ']' | '['));
+        if has_alpha && has_weird {
+            score -= 8;
+        }
+        if has_alpha && has_digit && tok.len() >= 5 {
+            score -= 3;
+        }
+    }
+    score
+}
+
+#[allow(dead_code)]
+fn looks_garbled_latin(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let total = trimmed.chars().filter(|c| !c.is_whitespace()).count().max(1);
+    let weird = trimmed
+        .chars()
+        .filter(|&c| {
+            ('\u{00c0}'..='\u{024f}').contains(&c)
+                || (!c.is_ascii_alphanumeric() && !is_cjk(c) && !c.is_whitespace())
+        })
+        .count();
+    weird * 4 >= total || score_ocr_text(trimmed) < (total as i32)
+}
+
 #[cfg(target_os = "windows")]
 mod win_ocr {
-    use super::{OcrBox, PUNCT_STRIP};
+    use super::{
+        binarize_crop_adaptive, extract_white_text_mask, is_cjk, looks_garbled_latin,
+        score_ocr_text, OcrBox, PUNCT_STRIP,
+    };
     use std::path::PathBuf;
     use std::sync::OnceLock;
     use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
@@ -547,6 +673,7 @@ mod win_ocr {
     struct CachedEngines {
         primary: Option<OcrEngine>,
         english: Option<OcrEngine>,
+        chinese: Option<OcrEngine>,
     }
 
     // OcrEngine is an agile WinRT object (safe to call from MTA threads).
@@ -554,6 +681,23 @@ mod win_ocr {
     unsafe impl Sync for CachedEngines {}
 
     static ENGINES: OnceLock<CachedEngines> = OnceLock::new();
+
+    fn find_engine_by_prefix(prefix: &str) -> Option<OcrEngine> {
+        let langs = OcrEngine::AvailableRecognizerLanguages().ok()?;
+        let n = langs.Size().unwrap_or(0);
+        for i in 0..n {
+            if let Ok(lang) = langs.GetAt(i) {
+                if let Ok(tag) = lang.LanguageTag() {
+                    if tag.to_string().to_ascii_lowercase().starts_with(prefix) {
+                        if let Ok(eng) = OcrEngine::TryCreateFromLanguage(&lang) {
+                            return Some(eng);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
 
     fn get_engines() -> &'static CachedEngines {
         ENGINES.get_or_init(|| {
@@ -574,34 +718,50 @@ mod win_ocr {
                 .as_ref()
                 .and_then(|e| e.RecognizerLanguage().ok())
                 .and_then(|l| l.LanguageTag().ok())
-                .map(|s| s.to_string())
+                .map(|s| s.to_string().to_ascii_lowercase())
                 .unwrap_or_default();
 
-            let english = if primary_tag.to_ascii_lowercase().starts_with("en") {
+            let english = if primary_tag.starts_with("en") {
                 None
             } else {
-                OcrEngine::AvailableRecognizerLanguages()
-                    .ok()
-                    .and_then(|langs| {
-                        let n = langs.Size().unwrap_or(0);
-                        for i in 0..n {
-                            if let Ok(lang) = langs.GetAt(i) {
-                                if let Ok(tag) = lang.LanguageTag() {
-                                    if tag.to_string().to_ascii_lowercase().starts_with("en") {
-                                        return OcrEngine::TryCreateFromLanguage(&lang).ok();
-                                    }
-                                }
-                            }
-                        }
-                        None
-                    })
+                find_engine_by_prefix("en")
             };
 
-            CachedEngines { primary, english }
+            let chinese = if primary_tag.starts_with("zh") {
+                None
+            } else {
+                find_engine_by_prefix("zh-hans").or_else(|| find_engine_by_prefix("zh"))
+            };
+
+            CachedEngines {
+                primary,
+                english,
+                chinese,
+            }
         })
     }
 
-    fn recognize_rgba(rgba: &image::RgbaImage) -> Option<OcrResult> {
+    fn ocr_result_text(res: &OcrResult) -> String {
+        if let Ok(lines) = res.Lines() {
+            let mut out = Vec::new();
+            for i in 0..lines.Size().unwrap_or(0) {
+                if let Ok(line) = lines.GetAt(i) {
+                    if let Ok(t) = line.Text() {
+                        let s = t.to_string();
+                        if !s.trim().is_empty() {
+                            out.push(s);
+                        }
+                    }
+                }
+            }
+            return out.join("\n").trim().to_string();
+        }
+        res.Text()
+            .map(|s| s.to_string().trim().to_string())
+            .unwrap_or_default()
+    }
+
+    fn recognize_rgba(rgba: &image::RgbaImage, try_all_langs: bool) -> Option<OcrResult> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -632,45 +792,97 @@ mod win_ocr {
         )
         .ok()?;
 
-        let mut res = primary.RecognizeAsync(&bitmap).ok()?.join().ok()?;
-        let text = res.Text().map(|s| s.to_string()).unwrap_or_default();
-        let has_cjk = text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+        let mut best_res = primary.RecognizeAsync(&bitmap).ok()?.join().ok()?;
+        let mut best_text = ocr_result_text(&best_res);
+        let mut best_score = score_ocr_text(&best_text);
+
+        let has_cjk = best_text.chars().any(is_cjk);
         if !has_cjk {
             if let Some(ref en_eng) = engines.english {
                 if let Ok(op) = en_eng.RecognizeAsync(&bitmap) {
                     if let Ok(en_res) = op.join() {
-                        if let Ok(en_txt) = en_res.Text() {
-                            if !en_txt.to_string().trim().is_empty() {
-                                res = en_res;
-                            }
+                        let en_txt = ocr_result_text(&en_res);
+                        let en_score = score_ocr_text(&en_txt);
+                        if !en_txt.is_empty() && en_score >= best_score {
+                            best_res = en_res;
+                            best_text = en_txt;
+                            best_score = en_score;
                         }
                     }
                 }
             }
         }
-        Some(res)
-    }
 
-    pub fn ocr_file(path: &PathBuf) -> Option<String> {
-        let rgba = image::open(path).ok()?.to_rgba8();
-        let res = recognize_rgba(&rgba)?;
-        let lines = res.Lines().ok()?;
-        let mut out = Vec::new();
-        for i in 0..lines.Size().unwrap_or(0) {
-            if let Ok(line) = lines.GetAt(i) {
-                if let Ok(t) = line.Text() {
-                    let s = t.to_string();
-                    if !s.trim().is_empty() {
-                        out.push(s);
+        // If profile language is non-Chinese (e.g. en-GB) and zh-Hans is installed,
+        // also try Chinese when doing full screenshot OCR or when Latin output looks garbled.
+        if let Some(ref zh_eng) = engines.chinese {
+            if try_all_langs || best_text.is_empty() || looks_garbled_latin(&best_text) {
+                if let Ok(op) = zh_eng.RecognizeAsync(&bitmap) {
+                    if let Ok(zh_res) = op.join() {
+                        let zh_txt = ocr_result_text(&zh_res);
+                        let zh_score = score_ocr_text(&zh_txt);
+                        if !zh_txt.is_empty() && zh_score > best_score {
+                            best_res = zh_res;
+                        }
                     }
                 }
             }
         }
-        let joined = out.join("\n").trim().to_string();
-        if joined.is_empty() {
+
+        Some(best_res)
+    }
+
+    pub fn ocr_file(path: &PathBuf) -> Option<String> {
+        let mut rgb = image::open(path).ok()?.to_rgb8();
+        let (w, h) = rgb.dimensions();
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).min(4096);
+        if w > max_dim || h > max_dim {
+            let ratio = (max_dim as f32 / w.max(h) as f32).min(1.0);
+            let nw = ((w as f32 * ratio).round() as u32).max(1);
+            let nh = ((h as f32 * ratio).round() as u32).max(1);
+            rgb = image::imageops::resize(&rgb, nw, nh, image::imageops::FilterType::Lanczos3);
+        } else if w < 400 || h < 120 {
+            let scale = 2u32;
+            rgb = image::imageops::resize(
+                &rgb,
+                w * scale,
+                h * scale,
+                image::imageops::FilterType::Lanczos3,
+            );
+        }
+
+        let rgba = image::DynamicImage::ImageRgb8(rgb.clone()).to_rgba8();
+        let mut best_text = recognize_rgba(&rgba, true)
+            .map(|r| ocr_result_text(&r))
+            .unwrap_or_default();
+        let mut best_score = score_ocr_text(&best_text);
+
+        // If raw screenshot OCR failed or looks garbled (e.g. white text over busy photo),
+        // retry with white-text mask and adaptive binarization and keep the best result.
+        if best_text.is_empty() || looks_garbled_latin(&best_text) {
+            for candidate_gray in [
+                extract_white_text_mask(&rgb, 1),
+                binarize_crop_adaptive(&rgb, 1),
+            ] {
+                let c_rgba = image::DynamicImage::ImageLuma8(candidate_gray).to_rgba8();
+                if let Some(res) = recognize_rgba(&c_rgba, true) {
+                    let txt = ocr_result_text(&res);
+                    let sc = score_ocr_text(&txt);
+                    if !txt.is_empty() && sc > best_score {
+                        best_text = txt;
+                        best_score = sc;
+                    }
+                }
+            }
+        }
+
+        if best_text.is_empty() {
             None
         } else {
-            Some(joined)
+            Some(best_text)
         }
     }
 
@@ -731,13 +943,13 @@ mod win_ocr {
             rgb.clone()
         };
         let rgba = image::DynamicImage::ImageRgb8(scaled).to_rgba8();
-        let res = recognize_rgba(&rgba)?;
+        let res = recognize_rgba(&rgba, false)?;
         extract_boxes(&res, scale.max(1) as i32)
     }
 
     pub fn ocr_boxes_from_gray(gray: &image::GrayImage, scale: i32) -> Option<Vec<OcrBox>> {
         let rgba = image::DynamicImage::ImageLuma8(gray.clone()).to_rgba8();
-        let res = recognize_rgba(&rgba)?;
+        let res = recognize_rgba(&rgba, false)?;
         extract_boxes(&res, scale.max(1))
     }
 }
@@ -1158,6 +1370,7 @@ public class HdSnipForm : Form {{
         this.DoubleBuffered = true;
         this.Cursor = Cursors.Cross;
         this.KeyPreview = true;
+        this.Shown += (s, e) => {{ this.Activate(); this.Focus(); }};
     }}
 
     protected override void OnKeyDown(KeyEventArgs e) {{
@@ -1168,6 +1381,7 @@ public class HdSnipForm : Form {{
         if (e.Button == MouseButtons.Right) {{ this.Close(); return; }}
         if (e.Button == MouseButtons.Left) {{
             _dragging = true;
+            this.Capture = true;
             _start = e.Location;
             _sel = new Rectangle(e.Location, Size.Empty);
         }}
@@ -1298,5 +1512,14 @@ mod tests {
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].text, "Internet");
         assert_eq!(merged[1].text, "Cafe");
+    }
+
+    #[test]
+    fn ocr_score_prefers_chinese_over_garbled_latin() {
+        let garbled = "U4Älffi)JIl";
+        let chinese = "中文识别测试";
+        assert!(looks_garbled_latin(garbled));
+        assert!(score_ocr_text(chinese) > score_ocr_text(garbled));
+        assert!(score_ocr_text("Hello world") > score_ocr_text(garbled));
     }
 }

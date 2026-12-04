@@ -15,13 +15,29 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     VK_CONTROL, VK_INSERT, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetCursorInfo, GetForegroundWindow, GetWindowThreadProcessId, LoadCursorW, CURSORINFO,
+    CURSOR_SHOWING, IDC_IBEAM,
+};
 
 use crate::platform::clipboard::{read_clipboard, write_clipboard_private};
 
 use super::TargetCtx;
 
 const UIA_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// Returns true if the current OS mouse cursor is the standard I-beam text cursor.
+pub fn is_text_cursor() -> bool {
+    unsafe {
+        let mut ci: CURSORINFO = std::mem::zeroed();
+        ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut ci) == 0 || (ci.flags & CURSOR_SHOWING) == 0 {
+            return false;
+        }
+        let ibeam = LoadCursorW(std::ptr::null_mut(), IDC_IBEAM);
+        !ibeam.is_null() && ci.hCursor == ibeam
+    }
+}
 
 pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
     let hwnd: HWND = unsafe { GetForegroundWindow() };

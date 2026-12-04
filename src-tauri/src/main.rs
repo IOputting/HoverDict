@@ -1207,9 +1207,7 @@ fn main() {
                             #[cfg(not(target_os = "linux"))]
                             {
                                 // Never send Ctrl+C / Cmd+C on drag/selection release!
-                                // Snapshot target window context & show 「译」 immediately;
-                                // actual text read (UIA / AX first, then copy fallback) runs on click.
-                                let delay = if is_multi_click { 16 } else { 20 };
+                                let delay = if is_multi_click { 30 } else { 20 };
                                 tokio::time::sleep(Duration::from_millis(delay)).await;
 
                                 let pos = tokio::task::spawn_blocking(probe_exact_cursor)
@@ -1225,8 +1223,35 @@ fn main() {
                                 .await
                                 .unwrap_or_else(|_| TargetCtx::empty(Some((x, y))));
 
-                                *st.pending_selection.lock_safe() =
-                                    PendingSelection::Deferred { ctx };
+                                if is_multi_click {
+                                    // Double-click without dragging: only pop up if text was
+                                    // actually selected (passive UIA/AX) or cursor is an I-beam
+                                    // text cursor (e.g. Git Bash / Electron without UIA).
+                                    let ctx_probe = ctx.clone();
+                                    let (passive_txt, is_ibeam) = tokio::task::spawn_blocking(move || {
+                                        let txt = selection::read_passive(Some(&ctx_probe));
+                                        let ibeam = selection::is_text_cursor();
+                                        (txt, ibeam)
+                                    })
+                                    .await
+                                    .unwrap_or((None, false));
+
+                                    if let Some(text) = passive_txt.filter(|t| !t.is_empty() && t.len() <= 4000) {
+                                        *st.pending_selection.lock_safe() = PendingSelection::Ready {
+                                            text,
+                                            at: Instant::now(),
+                                        };
+                                    } else if is_ibeam {
+                                        *st.pending_selection.lock_safe() =
+                                            PendingSelection::Deferred { ctx };
+                                    } else {
+                                        return;
+                                    }
+                                } else {
+                                    // Drag selection: always show 「译」; actual read runs on click.
+                                    *st.pending_selection.lock_safe() =
+                                        PendingSelection::Deferred { ctx };
+                                }
 
                                 let (px, py) =
                                     clamp_pos_for_app(&app_c, x + 4, y + 6, 36, 36, sw, sh);

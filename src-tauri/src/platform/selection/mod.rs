@@ -42,6 +42,19 @@ impl TargetCtx {
     }
 }
 
+/// Check if the current system mouse cursor is an I-beam text selection cursor.
+#[allow(dead_code)]
+pub fn is_text_cursor() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_text_cursor()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Snapshot the currently focused external window/process context before showing the 「译」 popup.
 pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
     #[cfg(target_os = "windows")]
