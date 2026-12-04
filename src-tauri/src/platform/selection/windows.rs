@@ -8,9 +8,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
-    UIA_ButtonControlTypeId, UIA_DataItemControlTypeId, UIA_HyperlinkControlTypeId,
-    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TextControlTypeId, UIA_TextPatternId, UIA_TreeItemControlTypeId,
+    UIA_DataItemControlTypeId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TextPatternId, UIA_TreeItemControlTypeId,
 };
 use windows_sys::Win32::Foundation::{HWND, POINT as SysPoint};
 use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
@@ -234,13 +233,13 @@ fn is_hover_label_control(elem: &IUIAutomationElement) -> bool {
     let Ok(ct) = (unsafe { elem.CurrentControlType() }) else {
         return false;
     };
+    // Restrict direct UIA hover lookup to native list/tree/menu/tab/data items
+    // (desktop icons, Explorer items, menus, tabs) so web aria-labels on buttons/links/text
+    // never override visual OCR of the exact word under the cursor.
     ct == UIA_ListItemControlTypeId
-        || ct == UIA_ButtonControlTypeId
         || ct == UIA_MenuItemControlTypeId
         || ct == UIA_TabItemControlTypeId
         || ct == UIA_TreeItemControlTypeId
-        || ct == UIA_HyperlinkControlTypeId
-        || ct == UIA_TextControlTypeId
         || ct == UIA_DataItemControlTypeId
 }
 

@@ -636,6 +636,8 @@ where
             let mut last_mouse_move = Instant::now() - std::time::Duration::from_secs(10);
             let mut prev_pos = (0i32, 0i32);
             let mut last_fire: HashMap<String, Instant> = HashMap::new();
+            let mut active_hotkeys: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             let mut hover_since: Option<Instant> = None;
             let mut hover_contaminated = false;
             let mut hover_triggered = false;
@@ -742,11 +744,15 @@ where
                 }
                 mods.sort_unstable();
 
-                // Global hotkeys
+                // Global hotkeys (edge-triggered: holding down the combo never re-fires until released)
                 for (action, spec) in &snap.hotkeys {
                     let (hmods, hkey) = parse_hotkey(spec);
-                    if let Some(vk) = key_to_vk(&hkey) {
-                        if hmods == mods && is_down(vk) {
+                    let pressed_now = key_to_vk(&hkey)
+                        .map(|vk| hmods == mods && is_down(vk))
+                        .unwrap_or(false);
+                    if pressed_now {
+                        if !active_hotkeys.contains(action) {
+                            active_hotkeys.insert(action.clone());
                             let ok = last_fire
                                 .get(action)
                                 .map(|t| now.duration_since(*t).as_millis() > 350)
@@ -756,6 +762,8 @@ where
                                 on_event(InputAction::Hotkey(action.clone()));
                             }
                         }
+                    } else {
+                        active_hotkeys.remove(action);
                     }
                 }
 
@@ -872,6 +880,8 @@ where
             let mut last_mouse_move = Instant::now() - std::time::Duration::from_secs(10);
             let mut prev_pos = (0i32, 0i32);
             let mut last_fire: HashMap<String, Instant> = HashMap::new();
+            let mut active_hotkeys: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             let mut hover_since: Option<Instant> = None;
             let mut hover_contaminated = false;
             let mut hover_triggered = false;

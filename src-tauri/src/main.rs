@@ -493,12 +493,18 @@ async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<std::path::
 }
 
 fn run_ocr_flow(app: AppHandle, silent: bool) {
-    tauri::async_runtime::spawn(async move {
-        // Suppress selection/hover popups while the interactive screenshot overlay is active
-        app.state::<AppState>()
-            .ocr_capturing
-            .store(true, Ordering::SeqCst);
+    // Atomically prevent re-entrant OCR captures (e.g. holding down the shortcut key)
+    // so two fullscreen snipping overlays can never stack on top of each other.
+    if app
+        .state::<AppState>()
+        .ocr_capturing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
 
+    tauri::async_runtime::spawn(async move {
         // Hide HoverDict windows first so they never block the area to capture.
         let app_hide = app.clone();
         let _ = app.run_on_main_thread(move || {

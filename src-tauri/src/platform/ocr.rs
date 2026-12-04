@@ -695,12 +695,15 @@ fn merge_tight_fragments(boxes: &[OcrBox]) -> Vec<OcrBox> {
             let overlap = (y_bot - y_top).max(0);
             let min_h = prev.h.min(b.h).max(1);
             let gap = b.x - (prev.x + prev.w);
-            let max_gap = (min_h / 3).max(2);
+            let has_tiny_frag =
+                prev.text.chars().count() <= 2 || b.text.chars().count() <= 2;
             let both_latin = !prev.text.chars().any(is_cjk)
                 && !b.text.chars().any(is_cjk)
                 && prev.text.chars().all(|c| c.is_alphanumeric())
                 && b.text.chars().all(|c| c.is_alphanumeric());
-            both_latin && overlap * 2 >= min_h && gap >= -2 && gap <= max_gap
+            // Only merge strictly touching/overlapping tiny fragments (gap <= 1px) so
+            // normal space-separated words (often 3-5px apart) are never glued together.
+            both_latin && has_tiny_frag && overlap * 2 >= min_h && gap >= -2 && gap <= 1
         } else {
             false
         };
@@ -839,58 +842,71 @@ pub fn ocr_word_at_crop_with_hints(
         None
     };
 
-    // Windows native WinRT OCR (parallel passes + consensus voting)
+    // Windows native WinRT OCR (parallel multi-pass + per-language local hit-test + consensus voting)
     #[cfg(target_os = "windows")]
     {
+        let collect_hits = |sets: Vec<Vec<OcrBox>>,
+                            rx: i32,
+                            ry: i32,
+                            tol: i32,
+                            weight: i32|
+         -> Vec<HitCandidate> {
+            sets.into_iter()
+                .filter_map(|b| hit_test_candidate(&b, rx, ry, tol, weight))
+                .collect()
+        };
+
         if hints.is_desktop {
             // Desktop wallpaper / icon labels: prioritize white-text mask (3x & 2x) in parallel
             std::thread::scope(|s| {
                 let h_full = s.spawn(|| {
-                    run_windows_ocr_boxes_rgb(crop, 2)
-                        .and_then(|b| hit_test_candidate(&b, rel_x, rel_y, 8, 10))
+                    collect_hits(run_windows_ocr_boxes_rgb(crop, 2), rel_x, rel_y, 8, 10)
                 });
-                let h_wm3 = s.spawn(|| {
-                    let (strip, sry) = strip_opt.as_ref()?;
-                    let wm = extract_white_text_mask(strip, 3);
-                    run_windows_ocr_boxes_gray(&wm, 3)
-                        .and_then(|b| hit_test_candidate(&b, rel_x, *sry, 10, 28))
+                let h_wm3 = s.spawn(|| match strip_opt.as_ref() {
+                    Some((strip, sry)) => {
+                        let wm = extract_white_text_mask(strip, 3);
+                        collect_hits(run_windows_ocr_boxes_gray(&wm, 3), rel_x, *sry, 10, 28)
+                    }
+                    None => Vec::new(),
                 });
-                let h_wm2 = s.spawn(|| {
-                    let (strip, sry) = strip_opt.as_ref()?;
-                    let wm = extract_white_text_mask(strip, 2);
-                    run_windows_ocr_boxes_gray(&wm, 2)
-                        .and_then(|b| hit_test_candidate(&b, rel_x, *sry, 10, 24))
+                let h_wm2 = s.spawn(|| match strip_opt.as_ref() {
+                    Some((strip, sry)) => {
+                        let wm = extract_white_text_mask(strip, 2);
+                        collect_hits(run_windows_ocr_boxes_gray(&wm, 2), rel_x, *sry, 10, 24)
+                    }
+                    None => Vec::new(),
                 });
-                let h_bin = s.spawn(|| {
-                    let (strip, sry) = strip_opt.as_ref()?;
-                    let bin = binarize_crop_adaptive(strip, 2);
-                    run_windows_ocr_boxes_gray(&bin, 2)
-                        .and_then(|b| hit_test_candidate(&b, rel_x, *sry, 10, 14))
+                let h_bin = s.spawn(|| match strip_opt.as_ref() {
+                    Some((strip, sry)) => {
+                        let bin = binarize_crop_adaptive(strip, 2);
+                        collect_hits(run_windows_ocr_boxes_gray(&bin, 2), rel_x, *sry, 10, 14)
+                    }
+                    None => Vec::new(),
                 });
 
                 for h in [h_wm3, h_wm2, h_bin, h_full] {
-                    if let Ok(Some(c)) = h.join() {
-                        candidates.push(c);
+                    if let Ok(mut list) = h.join() {
+                        candidates.append(&mut list);
                     }
                 }
             });
         } else {
-            // Normal UI: Phase 1 runs full RGB 2x + strip RGB 2x in parallel.
-            // Return immediately only when both agree on a clean word (consensus >= 2).
+            // Normal UI: Phase 1 runs full RGB 2x + strip RGB 2x in parallel across installed languages.
+            // Return immediately only when >= 2 passes agree on a clean word.
             std::thread::scope(|s| {
                 let h_full = s.spawn(|| {
-                    run_windows_ocr_boxes_rgb(crop, 2)
-                        .and_then(|b| hit_test_candidate(&b, rel_x, rel_y, 8, 18))
+                    collect_hits(run_windows_ocr_boxes_rgb(crop, 2), rel_x, rel_y, 8, 18)
                 });
-                let h_strip = s.spawn(|| {
-                    let (strip, sry) = strip_opt.as_ref()?;
-                    run_windows_ocr_boxes_rgb(strip, 2)
-                        .and_then(|b| hit_test_candidate(&b, rel_x, *sry, 10, 18))
+                let h_strip = s.spawn(|| match strip_opt.as_ref() {
+                    Some((strip, sry)) => {
+                        collect_hits(run_windows_ocr_boxes_rgb(strip, 2), rel_x, *sry, 10, 18)
+                    }
+                    None => Vec::new(),
                 });
 
                 for h in [h_full, h_strip] {
-                    if let Ok(Some(c)) = h.join() {
-                        candidates.push(c);
+                    if let Ok(mut list) = h.join() {
+                        candidates.append(&mut list);
                     }
                 }
             });
@@ -904,23 +920,20 @@ pub fn ocr_word_at_crop_with_hints(
                 std::thread::scope(|s| {
                     let h_wm3 = s.spawn(|| {
                         let wm = extract_white_text_mask(strip, 3);
-                        run_windows_ocr_boxes_gray(&wm, 3)
-                            .and_then(|b| hit_test_candidate(&b, rel_x, sry, 10, 22))
+                        collect_hits(run_windows_ocr_boxes_gray(&wm, 3), rel_x, sry, 10, 22)
                     });
                     let h_wm2 = s.spawn(|| {
                         let wm = extract_white_text_mask(strip, 2);
-                        run_windows_ocr_boxes_gray(&wm, 2)
-                            .and_then(|b| hit_test_candidate(&b, rel_x, sry, 10, 20))
+                        collect_hits(run_windows_ocr_boxes_gray(&wm, 2), rel_x, sry, 10, 20)
                     });
                     let h_bin = s.spawn(|| {
                         let bin = binarize_crop_adaptive(strip, 2);
-                        run_windows_ocr_boxes_gray(&bin, 2)
-                            .and_then(|b| hit_test_candidate(&b, rel_x, sry, 10, 14))
+                        collect_hits(run_windows_ocr_boxes_gray(&bin, 2), rel_x, sry, 10, 14)
                     });
 
                     for h in [h_wm3, h_wm2, h_bin] {
-                        if let Ok(Some(c)) = h.join() {
-                            candidates.push(c);
+                        if let Ok(mut list) = h.join() {
+                            candidates.append(&mut list);
                         }
                     }
                 });
@@ -938,15 +951,19 @@ pub fn ocr_word_at_crop_with_hints(
                     let h_lwm = s.spawn(|| {
                         let wm = extract_white_text_mask(&lower, 2);
                         run_windows_ocr_boxes_gray(&wm, 2)
-                            .and_then(|b| hit_test_below_icon(&b, rel_x, 16))
+                            .into_iter()
+                            .filter_map(|b| hit_test_below_icon(&b, rel_x, 16))
+                            .collect::<Vec<_>>()
                     });
                     let h_lrgb = s.spawn(|| {
                         run_windows_ocr_boxes_rgb(&lower, 2)
-                            .and_then(|b| hit_test_below_icon(&b, rel_x, 12))
+                            .into_iter()
+                            .filter_map(|b| hit_test_below_icon(&b, rel_x, 12))
+                            .collect::<Vec<_>>()
                     });
                     for h in [h_lwm, h_lrgb] {
-                        if let Ok(Some(c)) = h.join() {
-                            candidates.push(c);
+                        if let Ok(mut list) = h.join() {
+                            candidates.append(&mut list);
                         }
                     }
                 });
@@ -1453,7 +1470,55 @@ mod win_ocr {
         }
     }
 
-    pub fn ocr_boxes_from_rgb(rgb: &image::RgbImage, scale: u32) -> Option<Vec<OcrBox>> {
+    fn recognize_all_langs_rgba(rgba: &image::RgbaImage) -> Vec<OcrResult> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let engines = get_engines();
+        let (w, h) = rgba.dimensions();
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
+        let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for px in rgba.pixels() {
+            bgra.push(px[2]);
+            bgra.push(px[1]);
+            bgra.push(px[0]);
+            bgra.push(px[3]);
+        }
+        let Ok(writer) = DataWriter::new() else {
+            return Vec::new();
+        };
+        if writer.WriteBytes(&bgra).is_err() {
+            return Vec::new();
+        }
+        let Ok(ibuf) = writer.DetachBuffer() else {
+            return Vec::new();
+        };
+        let Ok(bitmap) = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+            &ibuf,
+            BitmapPixelFormat::Bgra8,
+            w as i32,
+            h as i32,
+            BitmapAlphaMode::Premultiplied,
+        ) else {
+            return Vec::new();
+        };
+
+        let mut results = Vec::new();
+        for eng_opt in [&engines.primary, &engines.english, &engines.chinese] {
+            if let Some(ref eng) = eng_opt {
+                if let Ok(op) = eng.RecognizeAsync(&bitmap) {
+                    if let Ok(r) = op.join() {
+                        results.push(r);
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    pub fn ocr_boxes_from_rgb(rgb: &image::RgbImage, scale: u32) -> Vec<Vec<OcrBox>> {
         let scaled = if scale > 1 {
             image::imageops::resize(
                 rgb,
@@ -1465,18 +1530,24 @@ mod win_ocr {
             rgb.clone()
         };
         let rgba = image::DynamicImage::ImageRgb8(scaled).to_rgba8();
-        let res = recognize_rgba(&rgba, false)?;
-        extract_boxes(&res, scale.max(1) as i32)
+        let sc = scale.max(1) as i32;
+        recognize_all_langs_rgba(&rgba)
+            .iter()
+            .filter_map(|r| extract_boxes(r, sc))
+            .collect()
     }
 
     pub fn prewarm() {
         let _ = get_engines();
     }
 
-    pub fn ocr_boxes_from_gray(gray: &image::GrayImage, scale: i32) -> Option<Vec<OcrBox>> {
+    pub fn ocr_boxes_from_gray(gray: &image::GrayImage, scale: i32) -> Vec<Vec<OcrBox>> {
         let rgba = image::DynamicImage::ImageLuma8(gray.clone()).to_rgba8();
-        let res = recognize_rgba(&rgba, false)?;
-        extract_boxes(&res, scale.max(1))
+        let sc = scale.max(1);
+        recognize_all_langs_rgba(&rgba)
+            .iter()
+            .filter_map(|r| extract_boxes(r, sc))
+            .collect()
     }
 }
 
@@ -1486,12 +1557,12 @@ fn run_windows_ocr(path: &PathBuf) -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn run_windows_ocr_boxes_rgb(rgb: &RgbImage, scale: u32) -> Option<Vec<OcrBox>> {
+fn run_windows_ocr_boxes_rgb(rgb: &RgbImage, scale: u32) -> Vec<Vec<OcrBox>> {
     win_ocr::ocr_boxes_from_rgb(rgb, scale)
 }
 
 #[cfg(target_os = "windows")]
-fn run_windows_ocr_boxes_gray(gray: &GrayImage, scale: i32) -> Option<Vec<OcrBox>> {
+fn run_windows_ocr_boxes_gray(gray: &GrayImage, scale: i32) -> Vec<Vec<OcrBox>> {
     win_ocr::ocr_boxes_from_gray(gray, scale)
 }
 
@@ -2117,31 +2188,39 @@ mod tests {
     fn merge_tight_latin_fragments_preserves_word_spaces() {
         let boxes = vec![
             OcrBox {
-                text: "Inter".into(),
+                text: "Interne".into(),
                 x: 10,
                 y: 20,
-                w: 30,
+                w: 44,
                 h: 14,
             },
             OcrBox {
-                text: "net".into(),
-                x: 42, // gap = 2px <= 14/3
+                text: "t".into(),
+                x: 55, // gap = 1px, tiny 1-char fragment -> merges
                 y: 20,
-                w: 22,
+                w: 6,
                 h: 14,
             },
             OcrBox {
                 text: "Cafe".into(),
-                x: 76, // gap = 12px > 14/3 (real space)
+                x: 65, // gap = 4px (normal word space) -> MUST NOT merge
+                y: 20,
+                w: 28,
+                h: 14,
+            },
+            OcrBox {
+                text: "Menu".into(),
+                x: 96, // gap = 3px (tight normal word space) -> MUST NOT merge
                 y: 20,
                 w: 28,
                 h: 14,
             },
         ];
         let merged = merge_tight_fragments(&boxes);
-        assert_eq!(merged.len(), 2);
+        assert_eq!(merged.len(), 3);
         assert_eq!(merged[0].text, "Internet");
         assert_eq!(merged[1].text, "Cafe");
+        assert_eq!(merged[2].text, "Menu");
     }
 
     #[test]
