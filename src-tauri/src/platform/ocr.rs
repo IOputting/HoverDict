@@ -1836,6 +1836,24 @@ public class HdSnipForm : Form {
 #[cfg(target_os = "windows")]
 fn get_windows_snip_dll() -> Option<PathBuf> {
     use std::os::windows::process::CommandExt;
+    use std::sync::{Mutex, OnceLock};
+
+    static SNIP_DLL_CACHE: OnceLock<PathBuf> = OnceLock::new();
+    static SNIP_DLL_LOCK: Mutex<()> = Mutex::new(());
+
+    if let Some(cached) = SNIP_DLL_CACHE.get() {
+        if cached.is_file() {
+            return Some(cached.clone());
+        }
+    }
+
+    let _guard = SNIP_DLL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = SNIP_DLL_CACHE.get() {
+        if cached.is_file() {
+            return Some(cached.clone());
+        }
+    }
+
     let mut h: u64 = 14695981039346656037;
     for b in WIN_SNIP_CS.as_bytes() {
         h ^= *b as u64;
@@ -1845,6 +1863,7 @@ fn get_windows_snip_dll() -> Option<PathBuf> {
     let _ = std::fs::create_dir_all(&dir);
     let dll = dir.join(format!("hd-snip-{h:016x}.dll"));
     if dll.is_file() {
+        let _ = SNIP_DLL_CACHE.set(dll.clone());
         return Some(dll);
     }
     let id = uuid::Uuid::new_v4().simple().to_string();
@@ -1876,10 +1895,12 @@ fn get_windows_snip_dll() -> Option<PathBuf> {
     let _ = std::fs::remove_file(&script_path);
     if ok && tmp_dll.is_file() {
         if std::fs::rename(&tmp_dll, &dll).is_ok() {
+            let _ = SNIP_DLL_CACHE.set(dll.clone());
             return Some(dll);
         }
         let _ = std::fs::remove_file(&tmp_dll);
         if dll.is_file() {
+            let _ = SNIP_DLL_CACHE.set(dll.clone());
             return Some(dll);
         }
     }

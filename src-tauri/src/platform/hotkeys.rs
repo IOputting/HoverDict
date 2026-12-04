@@ -590,6 +590,18 @@ fn key_to_vk(key: &str) -> Option<i32> {
         "enter" => 0x0D,
         "tab" => 0x09,
         "esc" | "escape" => 0x1B,
+        "f1" => 0x70,
+        "f2" => 0x71,
+        "f3" => 0x72,
+        "f4" => 0x73,
+        "f5" => 0x74,
+        "f6" => 0x75,
+        "f7" => 0x76,
+        "f8" => 0x77,
+        "f9" => 0x78,
+        "f10" => 0x79,
+        "f11" => 0x7A,
+        "f12" => 0x7B,
         _ => return None,
     })
 }

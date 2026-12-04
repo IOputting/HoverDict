@@ -1524,7 +1524,7 @@ fn main() {
                             };
 
                             let mut res = match tokio::time::timeout(
-                                Duration::from_secs(8),
+                                Duration::from_millis(4500),
                                 st.engine.translate_one(
                                     gen,
                                     &svc_id,
@@ -1789,7 +1789,8 @@ fn main() {
                         });
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                // Pre-warm OCR engines & Windows snip DLL immediately (0ms delay) on a blocking thread
+                // so fresh-install OCR hotkeys are ready as fast as possible without racing.
                 let _ = tokio::task::spawn_blocking(crate::platform::ocr::prewarm_ocr).await;
                 let st = h_pw.state::<AppState>();
                 let has_tok = !st.capturer.restore_token().is_empty();

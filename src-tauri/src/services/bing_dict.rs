@@ -69,7 +69,7 @@ fn clean_phonetic_text(raw: &str) -> String {
 pub async fn translate(
     http: &reqwest::Client,
     text: &str,
-    _from_lang: &str,
+    from_lang: &str,
     to_lang: &str,
 ) -> TranslationResult {
     let mut res = empty_result("bing_dict", text, to_lang);
@@ -78,16 +78,37 @@ pub async fn translate(
         return res;
     }
 
+    // Bing Dictionary is designed for single words / short phrases. For long sentences,
+    // immediately delegate to Bing Translator instead of downloading a ~380KB HTML page that
+    // will fail to match dictionary entries.
+    let word_count = q.split_whitespace().count();
+    if word_count > 4 || q.chars().count() > 48 {
+        let mut fb = super::bing::translate(http, q, from_lang, to_lang).await;
+        fb.service_id = "bing_dict".into();
+        return fb;
+    }
+
     let resp = match http
         .get("https://cn.bing.com/dict/search")
-        .timeout(Duration::from_secs(25))
-        .query(&[("q", q)])
+        .timeout(Duration::from_secs(6))
+        .query(&[("q", q), ("mkt", "zh-CN"), ("setLang", "zh")])
         .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+        .header("Cookie", "_EDGE_S=mkt=zh-cn; _EDGE_V=1")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
         .send()
         .await
     {
         Ok(r) => r,
         Err(e) => {
+            // Fast fallback to Youdao dict when Bing dict times out or is blocked
+            let mut fb = super::youdao::translate(http, q, from_lang, to_lang).await;
+            if fb.error.is_none() && (!fb.translated_text.is_empty() || !fb.parts.is_empty()) {
+                fb.service_id = "bing_dict".into();
+                return fb;
+            }
             res.error = Some(e.to_string());
             return res;
         }
@@ -96,10 +117,19 @@ pub async fn translate(
         res.error = Some(format!("HTTP {}", resp.status()));
         return res;
     }
-    let html = match resp.text().await {
-        Ok(t) => t,
-        Err(e) => {
+    let html = match tokio::time::timeout(Duration::from_secs(5), resp.text()).await {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => {
             res.error = Some(e.to_string());
+            return res;
+        }
+        Err(_) => {
+            let mut fb = super::youdao::translate(http, q, from_lang, to_lang).await;
+            if fb.error.is_none() && (!fb.translated_text.is_empty() || !fb.parts.is_empty()) {
+                fb.service_id = "bing_dict".into();
+                return fb;
+            }
+            res.error = Some("Bing 词典响应超时".into());
             return res;
         }
     };
@@ -171,6 +201,12 @@ pub async fn translate(
     }
 
     if res.parts.is_empty() && lines.is_empty() {
+        // Fallback to Bing Translator when Bing Dict has no dictionary entry or was redirected
+        let mut fb = super::bing::translate(http, q, from_lang, to_lang).await;
+        if fb.error.is_none() && !fb.translated_text.is_empty() {
+            fb.service_id = "bing_dict".into();
+            return fb;
+        }
         res.error = Some("Bing 词典未收录该词条".into());
     } else {
         res.translated_text = lines.join("\n");
