@@ -25,6 +25,8 @@ use crate::core::sync::LockExt;
 use crate::core::text::truncate_chars;
 use crate::platform::clipboard::write_clipboard;
 use crate::platform::cursor::{probe_exact_cursor, query_pointer_fast};
+#[cfg(target_os = "linux")]
+use crate::platform::hotkeys::has_evdev_access;
 use crate::platform::hotkeys::{
     check_hotkey_conflicts, notify_listener_config_changed, start_input_listener,
     sync_gnome_hotkeys, InputAction, ListenerConfig,
@@ -433,8 +435,19 @@ async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<std::path::
     let png_bytes = tokio::task::spawn_blocking({
         let f = frame.clone();
         move || {
+            // Downscale the preview image to <= 1600px on the long edge so base64 IPC
+            // stays compact (~200-400KB) and never freezes WebKitGTK; final crop still
+            // uses the original full-resolution `frame`.
+            let preview = if f.width() > 1600 || f.height() > 1600 {
+                let ratio = 1600.0 / f.width().max(f.height()) as f32;
+                let pw = ((f.width() as f32 * ratio).round() as u32).max(1);
+                let ph = ((f.height() as f32 * ratio).round() as u32).max(1);
+                image::imageops::resize(&f, pw, ph, image::imageops::FilterType::Triangle)
+            } else {
+                f
+            };
             let mut buf = std::io::Cursor::new(Vec::new());
-            let _ = image::DynamicImage::ImageRgb8(f).write_to(&mut buf, image::ImageFormat::Png);
+            let _ = image::DynamicImage::ImageRgb8(preview).write_to(&mut buf, image::ImageFormat::Png);
             buf.into_inner()
         }
     })
@@ -546,11 +559,28 @@ fn run_ocr_flow(app: AppHandle, silent: bool) {
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
 
-        // Use native interactive capture on all platforms (Linux XDG Desktop Portal /
-        // grim+slurp / scrot, macOS screencapture, Windows native Win32 overlay) so
-        // GNOME/KDE Wayland never freezes trying to stream multi-MB base64 PNGs into a
-        // fullscreen WebKitGTK window.
-        let path_opt = capture_interactive_area().await;
+        // On Linux Wayland: if PipeWire ScreenCast is already authorized (remembered once
+        // permanently), use the fast scaled-preview PipeWire snip overlay so GNOME never
+        // pops up the "Share screenshot?" confirmation dialog on every capture.
+        // Otherwise fall back to native capture_interactive_area() (gnome-screenshot / Portal).
+        let path_opt = {
+            #[cfg(target_os = "linux")]
+            {
+                let has_pw = !app.state::<AppState>().capturer.needs_wayland_auth();
+                if has_pw {
+                    match capture_via_pipewire_snip(&app).await {
+                        Some(res) => res,
+                        None => capture_interactive_area().await,
+                    }
+                } else {
+                    capture_interactive_area().await
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                capture_interactive_area().await
+            }
+        };
 
         // Keep ocr_capturing active briefly so the mouse-up from finishing the snip drag is ignored
         let app_clear = app.clone();
@@ -622,6 +652,37 @@ fn handle_action(app: &AppHandle, action: &str, payload: Option<String>) {
             }
         }
         "settings" => show_managed_window(app, "settings"),
+        "grant_input_perm" => {
+            #[cfg(target_os = "linux")]
+            {
+                tauri::async_runtime::spawn(async move {
+                    let ok = tokio::task::spawn_blocking(|| {
+                        let user = std::env::var("USER").unwrap_or_default();
+                        if user.is_empty() {
+                            return false;
+                        }
+                        std::process::Command::new("pkexec")
+                            .args(["usermod", "-aG", "input", &user])
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if ok {
+                        send_notification(
+                            "HoverDict 权限授权成功",
+                            "已将当前用户加入 input 组，请注销并重新登录后悬停取词即可生效",
+                        );
+                    } else {
+                        send_notification(
+                            "HoverDict 需要 input 权限",
+                            "请手动运行: sudo usermod -aG input $USER 并重新登录",
+                        );
+                    }
+                });
+            }
+        }
         "quit" => {
             app.state::<AppState>().capturer.stop();
             let _ = std::fs::remove_file(crate::core::config::runtime_socket_path());
@@ -885,12 +946,12 @@ fn set_hover_card_hovered(state: State<'_, AppState>, hovered: bool) {
 }
 
 #[tauri::command]
-fn get_snip_image(state: State<'_, AppState>) -> String {
-    state
+async fn get_snip_image(state: State<'_, AppState>) -> Result<String, String> {
+    Ok(state
         .snip_data_url
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
+        .clone())
 }
 
 #[tauri::command]
@@ -1192,6 +1253,23 @@ fn main() {
             let m_quit = MenuItem::with_id(app, "quit", "退出 HoverDict", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
+            #[cfg(target_os = "linux")]
+            let menu = if !has_evdev_access() {
+                let m_perm = MenuItem::with_id(
+                    app,
+                    "grant_input_perm",
+                    "授权悬停取词权限 (input 组)",
+                    true,
+                    None::<&str>,
+                )?;
+                Menu::with_items(
+                    app,
+                    &[&m_mini, &sep1, &m_sel, &m_ocr, &m_perm, &sep2, &m_set, &m_quit],
+                )?
+            } else {
+                Menu::with_items(app, &[&m_mini, &sep1, &m_sel, &m_ocr, &sep2, &m_set, &m_quit])?
+            };
+            #[cfg(not(target_os = "linux"))]
             let menu = Menu::with_items(app, &[&m_mini, &sep1, &m_sel, &m_ocr, &sep2, &m_set, &m_quit])?;
 
             let _tray = TrayIconBuilder::new()
@@ -1791,6 +1869,12 @@ fn main() {
                     };
                     let _ = tokio::task::spawn_blocking(move || {
                         let _ = sync_gnome_hotkeys(&hotkeys_snap, &exe_path_snap);
+                        if !has_evdev_access() {
+                            send_notification(
+                                "HoverDict 提示",
+                                "当前用户无 /dev/input 权限：划词翻译与快捷键已可用；如需悬停取词，请在托盘菜单点击「授权悬停取词权限」",
+                            );
+                        }
                     })
                     .await;
                 }

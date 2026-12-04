@@ -355,6 +355,34 @@ pub fn sync_gnome_hotkeys(_hotkeys: &HashMap<String, String>, _bin_path: &str) -
     Ok(0)
 }
 
+/// Returns true if the current process can read at least one `/dev/input/event*` device
+/// (required on Linux for global evdev modifier-hold hover lookup). Always true on Win/macOS.
+#[allow(dead_code)]
+pub fn has_evdev_access() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/dev/input") {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("event")
+                    && std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(entry.path())
+                        .is_ok()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn start_input_listener<F>(cfg: Arc<Mutex<ListenerConfig>>, on_event: F)
 where
@@ -379,7 +407,28 @@ where
                 }
             }
             if files.is_empty() {
-                return;
+                // Zero-privilege fallback when user is not in the `input` group:
+                // poll PRIMARY selection changes so text selection popup still works out of the box!
+                let mut last_sel =
+                    crate::platform::selection::read_passive(None).unwrap_or_default();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(220));
+                    let enabled = cfg
+                        .lock()
+                        .map(|c| c.enable_mouse_selection)
+                        .unwrap_or(true);
+                    if !enabled {
+                        continue;
+                    }
+                    let cur = crate::platform::selection::read_passive(None).unwrap_or_default();
+                    if !cur.is_empty() && cur != last_sel {
+                        last_sel = cur;
+                        on_event(InputAction::SelectionGesture {
+                            is_multi_click: false,
+                            started_on_text: true,
+                        });
+                    }
+                }
             }
 
             let mut pressed: HashSet<u16> = HashSet::new();
