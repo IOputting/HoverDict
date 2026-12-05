@@ -459,7 +459,7 @@ function mountPop() {
   let timer = null;
   const resetTimer = () => {
     clearTimeout(timer);
-    timer = setTimeout(() => invoke("hide_window", { label: "pop" }), 5000);
+    timer = setTimeout(() => invoke("hide_window", { label: "pop" }), 2000);
   };
   const btn = document.getElementById("pop-go");
   btn.onclick = () => {
@@ -468,7 +468,7 @@ function mountPop() {
   };
   btn.onmouseenter = () => clearTimeout(timer);
   btn.onmouseleave = () => {
-    timer = setTimeout(() => invoke("hide_window", { label: "pop" }), 2200);
+    timer = setTimeout(() => invoke("hide_window", { label: "pop" }), 1200);
   };
   listen("pop-show", resetTimer);
 }

@@ -209,16 +209,47 @@ fn configure_popup_window(win: &tauri::WebviewWindow) {
     {
         if let Ok(hwnd) = win.hwnd() {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
-                GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW,
+                GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, GWL_STYLE, WS_BORDER,
+                WS_CAPTION, WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
             };
+            #[link(name = "dwmapi")]
+            extern "system" {
+                fn DwmSetWindowAttribute(
+                    hwnd: windows_sys::Win32::Foundation::HWND,
+                    dw_attribute: u32,
+                    pv_attribute: *const std::ffi::c_void,
+                    cb_attribute: u32,
+                ) -> i32;
+            }
             unsafe {
                 let raw = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+                let style = GetWindowLongPtrW(raw, GWL_STYLE);
+                let strip = (WS_BORDER | WS_THICKFRAME | WS_DLGFRAME | WS_CAPTION) as isize;
+                SetWindowLongPtrW(raw, GWL_STYLE, style & !strip);
+
                 let ex = GetWindowLongPtrW(raw, GWL_EXSTYLE);
                 SetWindowLongPtrW(
                     raw,
                     GWL_EXSTYLE,
                     ex | (WS_EX_NOACTIVATE as isize) | (WS_EX_TOOLWINDOW as isize),
+                );
+
+                // Disable Windows 11 DWM 1px border & auto-rounding on transparent popup windows
+                const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+                const DWMWCP_DONOTROUND: u32 = 1;
+                const DWMWA_BORDER_COLOR: u32 = 34;
+                const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+                let _ = DwmSetWindowAttribute(
+                    raw,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &DWMWCP_DONOTROUND as *const u32 as *const _,
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    raw,
+                    DWMWA_BORDER_COLOR,
+                    &DWMWA_COLOR_NONE as *const u32 as *const _,
+                    std::mem::size_of::<u32>() as u32,
                 );
             }
         }
@@ -1117,9 +1148,9 @@ async fn fetch_service_icon(
     state: State<'_, AppState>,
     endpoint: String,
     name: String,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let http = state.engine.http_client();
-    crate::services::fetch_service_icon(&http, &endpoint, &name).await
+    Ok(crate::services::fetch_service_icon(&http, &endpoint, &name).await)
 }
 
 #[tauri::command]
