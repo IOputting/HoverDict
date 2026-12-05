@@ -69,18 +69,7 @@ const KNOWN_ICONS: &[(&str, &str)] = &[
     ("generativelanguage", "icons/Gemini.png"),
     ("ollama", "icons/Ollama.png"),
     ("11434", "icons/Ollama.png"),
-    ("groq", "icons/Groq.png"),
-    ("moonshot", "icons/Kimi.png"),
-    ("kimi", "icons/Kimi.png"),
-    ("bigmodel", "icons/Zhipu.png"),
-    ("zhipu", "icons/Zhipu.png"),
-    ("openrouter", "icons/OpenRouter.png"),
-    ("github", "icons/GitHub.png"),
-    ("claude", "icons/claude-code.png"),
-    ("anthropic", "icons/claude-code.png"),
     ("deepl", "icons/DeepL.png"),
-    ("volc", "icons/Volcano.png"),
-    ("doubao", "icons/Doubao.png"),
 ];
 
 pub fn resolve_service_icon(service_id: &str, cfg: &ServiceConfig) -> String {
@@ -89,6 +78,10 @@ pub fn resolve_service_icon(service_id: &str, cfg: &ServiceConfig) -> String {
         "google" => "icons/google_web.png".into(),
         "bing" | "bing_dict" => "icons/Bing.png".into(),
         "deepl" => "icons/DeepL.png".into(),
+        "deepseek" => "icons/DeepSeek.png".into(),
+        "openai" => "icons/OpenAI.png".into(),
+        "gemini" => "icons/Gemini.png".into(),
+        "ollama" => "icons/Ollama.png".into(),
         "freedict" | "mymemory" => "app-icon.png".into(),
         _ => {
             if !cfg.icon_url.is_empty() {
@@ -100,16 +93,135 @@ pub fn resolve_service_icon(service_id: &str, cfg: &ServiceConfig) -> String {
                     return (*path).to_string();
                 }
             }
-            if let Ok(u) = url::Url::parse(&cfg.endpoint) {
-                if let Some(host) = u.host_str() {
-                    if !host.starts_with("localhost") && !host.starts_with("127.") {
-                        return format!("{}://{}/favicon.ico", u.scheme(), host);
-                    }
-                }
-            }
             "icons/CustomOpenAI.png".into()
         }
     }
+}
+
+fn encode_base64_icon(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn extract_root_domain(host: &str) -> String {
+    let parts: Vec<&str> = host.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 2 {
+        return host.to_string();
+    }
+    // Handle common two-part ccTLDs like co.uk, com.cn, org.cn
+    let last2 = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+    if matches!(
+        last2.as_str(),
+        "com.cn" | "net.cn" | "org.cn" | "gov.cn" | "co.uk" | "co.jp" | "com.hk" | "com.tw"
+    ) && parts.len() >= 3
+    {
+        format!("{}.{last2}", parts[parts.len() - 3])
+    } else {
+        last2
+    }
+}
+
+fn detect_image_mime(bytes: &[u8], header_ct: &str) -> Option<&'static str> {
+    if bytes.len() < 16 || bytes.len() > 256 * 1024 {
+        return None;
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) || bytes.starts_with(&[0x00, 0x00, 0x02, 0x00]) {
+        return Some("image/x-icon");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]).to_lowercase();
+    if head.contains("<svg") {
+        return Some("image/svg+xml");
+    }
+    let ct = header_ct.to_lowercase();
+    if ct.starts_with("image/png") {
+        return Some("image/png");
+    }
+    if ct.starts_with("image/x-icon") || ct.starts_with("image/vnd.microsoft.icon") {
+        return Some("image/x-icon");
+    }
+    if ct.starts_with("image/jpeg") {
+        return Some("image/jpeg");
+    }
+    if ct.starts_with("image/webp") {
+        return Some("image/webp");
+    }
+    None
+}
+
+/// Automatically resolve or download a service icon (local preset or favicon encoded as data URL).
+pub async fn fetch_service_icon(
+    http: &reqwest::Client,
+    endpoint: &str,
+    name: &str,
+) -> Option<String> {
+    let hay = format!("{name} {endpoint}").to_lowercase();
+    for (kw, path) in KNOWN_ICONS {
+        if hay.contains(kw) {
+            return Some((*path).to_string());
+        }
+    }
+    let parsed = url::Url::parse(endpoint.trim()).ok()?;
+    let host = parsed.host_str()?.to_lowercase();
+    if host == "localhost" || host.starts_with("127.") || host.starts_with("192.168.") || host.starts_with("10.") {
+        return None;
+    }
+    let root = extract_root_domain(&host);
+    let mut candidates = vec![
+        format!("https://{root}/favicon.ico"),
+        format!("https://{root}/favicon.png"),
+    ];
+    if host != root {
+        candidates.push(format!("{}://{host}/favicon.ico", parsed.scheme()));
+    }
+    candidates.push(format!("https://www.google.com/s2/favicons?domain={root}&sz=64"));
+    candidates.push(format!("https://icons.duckduckgo.com/ip3/{root}.ico"));
+
+    for url in candidates {
+        let Ok(resp) = http
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let Ok(bytes) = resp.bytes().await else {
+            continue;
+        };
+        if let Some(mime) = detect_image_mime(&bytes, &ct) {
+            return Some(format!("data:{mime};base64,{}", encode_base64_icon(&bytes)));
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -123,7 +235,12 @@ struct CacheKey {
 
 fn service_config_fingerprint(scfg: &ServiceConfig) -> u64 {
     let mut h: u64 = 14695981039346656037;
-    for part in [scfg.endpoint.trim(), scfg.model.trim(), scfg.api_key.trim()] {
+    for part in [
+        scfg.endpoint.trim(),
+        scfg.model.trim(),
+        scfg.api_key.trim(),
+        scfg.prompt.trim(),
+    ] {
         for b in part.as_bytes() {
             h ^= *b as u64;
             h = h.wrapping_mul(1099511628211);
@@ -327,6 +444,10 @@ impl ServiceEngine {
         res.timing_ms = t0.elapsed().as_millis() as u64;
         res.is_streaming = false;
         res.is_finished = true;
+
+        if res.error.is_none() && res.translated_text.trim().is_empty() && res.parts.is_empty() {
+            res.error = Some("接口未返回有效翻译结果，请检查配置".into());
+        }
 
         if res.error.is_none() && (!res.translated_text.is_empty() || !res.parts.is_empty()) {
             self.cache.lock_safe().insert(cache_key, res.clone());

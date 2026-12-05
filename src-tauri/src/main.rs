@@ -1113,6 +1113,16 @@ async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) -> Resul
 }
 
 #[tauri::command]
+async fn fetch_service_icon(
+    state: State<'_, AppState>,
+    endpoint: String,
+    name: String,
+) -> Option<String> {
+    let http = state.engine.http_client();
+    crate::services::fetch_service_icon(&http, &endpoint, &name).await
+}
+
+#[tauri::command]
 fn get_app_version() -> String {
     crate::core::updater::CURRENT_VERSION.to_string()
 }
@@ -1267,6 +1277,7 @@ fn main() {
             finish_snip,
             mark_internal_click,
             pop_button_clicked,
+            fetch_service_icon,
             get_app_version,
             check_and_update,
             authorize_screencast,

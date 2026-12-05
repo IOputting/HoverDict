@@ -175,7 +175,7 @@ curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/un
 
 ### 应用内更新
 
-打开 **设置 → 外观 → 软件更新**，点击 **一键更新** 即可自动检查 GitHub Releases；若已是最新版本会直接提示，有新版本则自动下载并替换当前位置的应用后重启。
+打开 **设置 → 网络与更新**，点击 **一键更新** 即可自动检查 GitHub Releases；若已是最新版本会直接提示，有新版本则自动下载并替换当前位置的应用后重启。
 
 ---
 

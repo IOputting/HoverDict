@@ -10,6 +10,7 @@ use super::{empty_result, TranslationResult};
 #[derive(Debug, PartialEq, Eq)]
 enum SseEvent {
     Delta(String),
+    Error(String),
     Done,
 }
 
@@ -54,6 +55,9 @@ impl SseLineParser {
             return Some(SseEvent::Done);
         }
         let obj = serde_json::from_str::<Value>(data_str).ok()?;
+        if let Some(err_msg) = extract_error_message(&obj) {
+            return Some(SseEvent::Error(err_msg));
+        }
         let delta = obj
             .pointer("/choices/0/delta/content")
             .and_then(|v| v.as_str())?;
@@ -63,6 +67,66 @@ impl SseLineParser {
             Some(SseEvent::Delta(delta.to_string()))
         }
     }
+}
+
+pub const DEFAULT_SYSTEM_PROMPT: &str = "你是专业翻译助手。请将用户输入精准、自然地翻译为{target_lang}。保留原有段落格式与代码，只输出译文，不要附加任何解释或引号。";
+
+fn build_system_prompt(custom_prompt: &str, target_name: &str) -> String {
+    let trimmed = custom_prompt.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_SYSTEM_PROMPT.replace("{target_lang}", target_name);
+    }
+    if trimmed.contains("{target_lang}") {
+        trimmed.replace("{target_lang}", target_name)
+    } else {
+        format!("{trimmed}\n\n目标语言：{target_name}")
+    }
+}
+
+fn extract_error_message(obj: &Value) -> Option<String> {
+    if let Some(msg) = obj.pointer("/error/message").and_then(|v| v.as_str()) {
+        if !msg.trim().is_empty() {
+            return Some(msg.trim().to_string());
+        }
+    }
+    if let Some(err) = obj.get("error").and_then(|v| v.as_str()) {
+        if !err.trim().is_empty() {
+            return Some(err.trim().to_string());
+        }
+    }
+    for key in ["message", "msg"] {
+        if let Some(m) = obj.get(key).and_then(|v| v.as_str()) {
+            if !m.trim().is_empty() && obj.get("choices").is_none() {
+                return Some(m.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_fallback_body(raw_body: &str) -> Result<String, String> {
+    let trimmed = raw_body.trim();
+    if trimmed.is_empty() {
+        return Err("接口返回 200 但无任何译文内容，请检查接口地址、模型或 API Key".into());
+    }
+    if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(content) = obj
+            .pointer("/choices/0/message/content")
+            .and_then(|v| v.as_str())
+        {
+            let t = content.trim();
+            if !t.is_empty() {
+                return Ok(t.to_string());
+            }
+        }
+        if let Some(err) = extract_error_message(&obj) {
+            return Err(format!("接口返回错误: {}", truncate_chars(&err, 180)));
+        }
+    }
+    Err(format!(
+        "接口返回 200 但未解析到有效译文：{}",
+        truncate_chars(trimmed, 160)
+    ))
 }
 
 pub async fn translate_stream<F>(
@@ -89,10 +153,7 @@ where
     }
 
     let target_name = lang_label(to_lang);
-    let system_prompt = format!(
-        "你是专业翻译助手。请将用户输入精准、自然地翻译为{}。保留原有段落格式与代码，只输出译文，不要附加任何解释或引号。",
-        target_name
-    );
+    let system_prompt = build_system_prompt(&scfg.prompt, target_name);
 
     let payload = serde_json::json!({
         "model": model,
@@ -130,6 +191,8 @@ where
     let mut stream = resp.bytes_stream();
     let mut parser = SseLineParser::default();
     let mut acc = String::new();
+    let mut raw_sample: Vec<u8> = Vec::new();
+    let mut stream_error: Option<String> = None;
 
     let emit_delta = |acc_text: &str| {
         let partial = TranslationResult {
@@ -164,9 +227,17 @@ where
                 return res;
             }
         };
+        if acc.is_empty() && raw_sample.len() < 4096 {
+            let take = (4096 - raw_sample.len()).min(bytes.len());
+            raw_sample.extend_from_slice(&bytes[..take]);
+        }
         for ev in parser.feed(&bytes) {
             match ev {
                 SseEvent::Done => break 'outer,
+                SseEvent::Error(err) => {
+                    stream_error = Some(err);
+                    break 'outer;
+                }
                 SseEvent::Delta(delta) => {
                     acc.push_str(&delta);
                     emit_delta(&acc);
@@ -176,13 +247,37 @@ where
     }
 
     for ev in parser.finish() {
-        if let SseEvent::Delta(delta) = ev {
-            acc.push_str(&delta);
-            emit_delta(&acc);
+        match ev {
+            SseEvent::Delta(delta) => {
+                acc.push_str(&delta);
+                emit_delta(&acc);
+            }
+            SseEvent::Error(err) if stream_error.is_none() => {
+                stream_error = Some(err);
+            }
+            _ => {}
         }
     }
 
-    res.translated_text = acc.trim().to_string();
+    let trimmed = acc.trim().to_string();
+    if !trimmed.is_empty() {
+        res.translated_text = trimmed;
+        if let Some(err) = stream_error {
+            res.error = Some(err);
+        }
+        return res;
+    }
+
+    if let Some(err) = stream_error {
+        res.error = Some(format!("接口返回错误: {}", truncate_chars(&err, 180)));
+        return res;
+    }
+
+    let raw_str = String::from_utf8_lossy(&raw_sample);
+    match parse_fallback_body(&raw_str) {
+        Ok(text_out) => res.translated_text = text_out,
+        Err(err) => res.error = Some(err),
+    }
     res
 }
 
@@ -218,5 +313,28 @@ mod tests {
         let mut parser = SseLineParser::default();
         let events = parser.feed(payload.as_bytes());
         assert_eq!(events, vec![SseEvent::Delta("A".into()), SseEvent::Done]);
+    }
+
+    #[test]
+    fn custom_prompt_replaces_placeholder_or_appends_target() {
+        assert!(build_system_prompt("", "中文").contains("中文"));
+        assert_eq!(
+            build_system_prompt("Translate to {target_lang} concisely.", "英文"),
+            "Translate to 英文 concisely."
+        );
+        assert_eq!(
+            build_system_prompt("学术风格翻译", "中文"),
+            "学术风格翻译\n\n目标语言：中文"
+        );
+    }
+
+    #[test]
+    fn fallback_body_rejects_empty_or_error_200() {
+        assert!(parse_fallback_body("").is_err());
+        assert!(parse_fallback_body("<html>404</html>").is_err());
+        let err = parse_fallback_body(r#"{"error":{"message":"Invalid API key"}}"#).unwrap_err();
+        assert!(err.contains("Invalid API key"));
+        let ok = parse_fallback_body(r#"{"choices":[{"message":{"content":"你好"}}]}"#).unwrap();
+        assert_eq!(ok, "你好");
     }
 }

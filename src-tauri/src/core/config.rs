@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-pub const BUILTIN_SERVICES: [&str; 7] = [
+pub const BUILTIN_SERVICES: [&str; 11] = [
     "youdao",
     "google",
     "bing",
@@ -11,6 +11,10 @@ pub const BUILTIN_SERVICES: [&str; 7] = [
     "freedict",
     "mymemory",
     "deepl",
+    "deepseek",
+    "openai",
+    "gemini",
+    "ollama",
 ];
 
 pub fn config_dir() -> PathBuf {
@@ -91,6 +95,7 @@ pub struct ServiceConfig {
     pub api_key: String,
     pub model: String,
     pub icon_url: String,
+    pub prompt: String,
 }
 
 impl Default for ServiceConfig {
@@ -103,6 +108,7 @@ impl Default for ServiceConfig {
             api_key: String::new(),
             model: String::new(),
             icon_url: String::new(),
+            prompt: String::new(),
         }
     }
 }
@@ -178,6 +184,50 @@ pub fn default_services() -> HashMap<String, ServiceConfig> {
                 enabled: false,
                 builtin: true,
                 name: "DeepL 翻译".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "deepseek".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "DeepSeek".into(),
+                endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
+                model: "deepseek-chat".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "openai".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "OpenAI".into(),
+                endpoint: "https://api.openai.com/v1/chat/completions".into(),
+                model: "gpt-4o-mini".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "gemini".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "Gemini".into(),
+                endpoint: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions".into(),
+                model: "gemini-2.0-flash".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "ollama".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "Ollama (本地)".into(),
+                endpoint: "http://localhost:11434/v1/chat/completions".into(),
+                model: "qwen2.5:7b".into(),
                 ..Default::default()
             },
         ),
@@ -266,6 +316,12 @@ impl AppConfig {
             entry.builtin = true;
             if entry.name.is_empty() {
                 entry.name = defaults[sid].name.clone();
+            }
+            if entry.endpoint.is_empty() && !defaults[sid].endpoint.is_empty() {
+                entry.endpoint = defaults[sid].endpoint.clone();
+            }
+            if entry.model.is_empty() && !defaults[sid].model.is_empty() {
+                entry.model = defaults[sid].model.clone();
             }
         }
         // Keep only built-in and valid custom_* services
