@@ -636,13 +636,25 @@ function mountHover() {
 async function mountSettings() {
   let cfg = await invoke("get_config");
   const appVersion = await invoke("get_app_version").catch(() => "");
-  let tab = "general";
+  const justUpdated = await invoke("take_just_updated").catch(() => null);
+  let tab = justUpdated ? "network" : "general";
   let selectedSvc = cfg.service_order[0] || "youdao";
   let saveTimer = null;
-  let updating = false;
-  let updateMsg = "";
-  let updateMsgColor = "";
+  let checkingUpdate = false;
+  let applyingUpdate = false;
+  let availableUpdate = null;
+  let updateMsg = justUpdated ? `✓ 已成功更新至 v${justUpdated}` : "";
+  let updateMsgColor = justUpdated ? "#22c55e" : "";
   const root = document.getElementById("app");
+
+  listen("updated-notice", (e) => {
+    const ver = e.payload || appVersion;
+    tab = "network";
+    availableUpdate = null;
+    updateMsg = `✓ 已成功更新至 v${ver}`;
+    updateMsgColor = "#22c55e";
+    render();
+  });
 
   const BUILTIN_AI_IDS = new Set(["deepseek", "openai", "gemini", "ollama"]);
   const DEFAULT_PROMPT_HINT = "留空使用默认提示词。支持 {target_lang} 占位符，例如：你是专业翻译助手，请将用户输入精准翻译为{target_lang}，只输出译文。";
@@ -1151,13 +1163,15 @@ async function mountSettings() {
           <div class="section-title">版本与更新</div>
           <div class="form-row">
             <span class="form-label">当前版本</span>
-            <div style="display:flex;align-items:center;gap:10px;flex:1;justify-content:flex-end;">
+            <div style="display:flex;align-items:center;gap:8px;flex:1;justify-content:flex-end;flex-wrap:wrap;">
               <span style="font-weight:600;">${appVersion ? `v${esc(appVersion)}` : "未知"}</span>
-              <button class="btn btn-primary" id="s-update-btn" ${updating ? "disabled" : ""}>${updating ? "检查 / 下载中…" : "一键更新"}</button>
+              <button class="btn" id="s-check-btn" ${(checkingUpdate || applyingUpdate) ? "disabled" : ""}>${checkingUpdate ? "检查中…" : "检查更新"}</button>
+              ${availableUpdate ? `<button class="btn btn-primary" id="s-apply-btn" ${applyingUpdate ? "disabled" : ""}>${applyingUpdate ? "下载更新中…" : `一键更新到 v${esc(availableUpdate.latest_version)}`}</button>` : ""}
             </div>
           </div>
-          ${updateMsg ? `<div class="muted" style="${updateMsgColor ? `color:${updateMsgColor};` : ""}">${esc(updateMsg)}</div>` : ""}
-          <div class="muted">点击一键更新将向 GitHub Releases 查询最新版本；若有更新会自动下载并替换当前位置的应用后重启。</div>
+          ${updateMsg ? `<div class="muted" style="${updateMsgColor ? `color:${updateMsgColor};font-weight:500;` : ""}">${esc(updateMsg)}</div>` : ""}
+          <label class="check-row"><input type="checkbox" id="s-auto-update" ${cfg.auto_update ? "checked" : ""} /> 启动时自动检查并静默更新到最新版本</label>
+          <div class="muted">先检查是否有新版本，再一键下载替换当前应用并在重启后提示更新结果。</div>
         </div>
       `;
       document.getElementById("s-proxy-mode").onchange = (e) => { cfg.proxy_mode = e.target.value; render(); autoSave(true); };
@@ -1165,24 +1179,52 @@ async function mountSettings() {
       if (proxyUrlEl) {
         proxyUrlEl.oninput = (e) => { cfg.proxy_url = e.target.value.trim(); autoSave(false); };
       }
-      document.getElementById("s-update-btn").onclick = async () => {
-        if (updating) return;
-        updating = true;
-        updateMsg = "正在检查最新版本…";
+      document.getElementById("s-auto-update").onchange = (e) => { cfg.auto_update = e.target.checked; autoSave(true); };
+      document.getElementById("s-check-btn").onclick = async () => {
+        if (checkingUpdate || applyingUpdate) return;
+        checkingUpdate = true;
+        availableUpdate = null;
+        updateMsg = "正在向 GitHub Releases 检查更新…";
         updateMsgColor = "";
         render();
         try {
-          const res = await invoke("check_and_update");
-          updateMsg = res.message || "已完成";
-          updateMsgColor = "#22c55e";
+          const res = await invoke("check_update");
+          if (res.has_update) {
+            availableUpdate = res;
+            updateMsg = res.message || `发现新版本 v${res.latest_version}`;
+            updateMsgColor = "var(--accent)";
+          } else {
+            updateMsg = res.message || `当前已是最新版本 (v${appVersion})`;
+            updateMsgColor = "#22c55e";
+          }
         } catch (err) {
-          updateMsg = String(err || "更新失败");
+          updateMsg = String(err || "检查更新失败");
           updateMsgColor = "var(--danger)";
         } finally {
-          updating = false;
+          checkingUpdate = false;
           render();
         }
       };
+      const applyBtn = document.getElementById("s-apply-btn");
+      if (applyBtn) {
+        applyBtn.onclick = async () => {
+          if (applyingUpdate || checkingUpdate) return;
+          applyingUpdate = true;
+          updateMsg = `正在下载 v${availableUpdate?.latest_version || ""} 并准备替换…`;
+          updateMsgColor = "";
+          render();
+          try {
+            const res = await invoke("apply_update");
+            updateMsg = res.message || "正在重启完成更新…";
+            updateMsgColor = "#22c55e";
+          } catch (err) {
+            updateMsg = String(err || "更新失败");
+            updateMsgColor = "var(--danger)";
+            applyingUpdate = false;
+            render();
+          }
+        };
+      }
     }
   }
   render();

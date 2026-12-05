@@ -79,6 +79,7 @@ struct AppState {
     last_primary_text: Mutex<String>,
     snip_data_url: Mutex<String>,
     snip_tx: Mutex<Option<tokio::sync::oneshot::Sender<Option<[f64; 4]>>>>,
+    just_updated_version: Mutex<Option<String>>,
     exe_path: String,
 }
 
@@ -1159,12 +1160,25 @@ fn get_app_version() -> String {
 }
 
 #[tauri::command]
-async fn check_and_update(
+fn take_just_updated(state: State<'_, AppState>) -> Option<String> {
+    state.just_updated_version.lock_safe().take()
+}
+
+#[tauri::command]
+async fn check_update(
+    state: State<'_, AppState>,
+) -> Result<crate::core::updater::CheckUpdateResult, String> {
+    let http = state.engine.http_client();
+    crate::core::updater::check_for_update(&http).await
+}
+
+#[tauri::command]
+async fn apply_update(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<crate::core::updater::UpdateStatus, String> {
     let http = state.engine.http_client();
-    let res = crate::core::updater::check_and_apply_update(&http).await?;
+    let res = crate::core::updater::download_and_apply_update(&http, true).await?;
     if res.status == "updating" {
         let app_c = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -1234,7 +1248,17 @@ fn main() {
         std::process::exit(code);
     }
 
-    let start_hidden = std::env::args().any(|a| a == "--hidden");
+    let args: Vec<String> = std::env::args().collect();
+    let start_hidden = args.iter().any(|a| a == "--hidden");
+    let updated_open_ver: Option<String> = args
+        .windows(2)
+        .find(|w| w[0] == "--updated")
+        .map(|w| w[1].clone());
+    let updated_silent_ver: Option<String> = args
+        .windows(2)
+        .find(|w| w[0] == "--updated-silent")
+        .map(|w| w[1].clone());
+    let just_updated_any = updated_open_ver.is_some() || updated_silent_ver.is_some();
 
     if ipc::is_instance_running() {
         let _ = ipc::send_command("show_mini", None);
@@ -1252,6 +1276,7 @@ fn main() {
     }
 
     let cfg = AppConfig::load();
+    let auto_update_enabled = cfg.auto_update;
     let start_hidden = start_hidden || cfg.start_hidden;
     let exe_path = std::env::current_exe()
         .ok()
@@ -1284,6 +1309,7 @@ fn main() {
         last_primary_text: Mutex::new(String::new()),
         snip_data_url: Mutex::new(String::new()),
         snip_tx: Mutex::new(None),
+        just_updated_version: Mutex::new(updated_open_ver.clone()),
         exe_path,
     };
 
@@ -1310,7 +1336,9 @@ fn main() {
             pop_button_clicked,
             fetch_service_icon,
             get_app_version,
-            check_and_update,
+            take_just_updated,
+            check_update,
+            apply_update,
             authorize_screencast,
         ])
         .on_window_event(|win, event| {
@@ -2183,7 +2211,36 @@ fn main() {
                 }
             });
 
-            if !start_hidden {
+            if let Some(ver) = updated_open_ver.clone() {
+                send_notification("HoverDict 更新完成", &format!("已成功更新至 v{ver}"));
+                let h_upd = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    show_managed_window(&h_upd, "settings");
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let _ = h_upd.emit_to("settings", "updated-notice", ver);
+                });
+            } else if let Some(ver) = updated_silent_ver.clone() {
+                send_notification("HoverDict 已自动更新", &format!("当前已是最新版本 v{ver}"));
+            } else if auto_update_enabled && !just_updated_any {
+                let h_auto = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(8)).await;
+                    let http = h_auto.state::<AppState>().engine.http_client();
+                    if let Ok(res) =
+                        crate::core::updater::download_and_apply_update(&http, false).await
+                    {
+                        if res.status == "updating" {
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            h_auto.state::<AppState>().capturer.stop();
+                            let _ = std::fs::remove_file(crate::core::config::runtime_socket_path());
+                            h_auto.exit(0);
+                        }
+                    }
+                });
+            }
+
+            if !start_hidden && updated_open_ver.is_none() {
                 show_managed_window(&handle, "mini");
             }
             Ok(())

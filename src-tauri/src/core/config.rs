@@ -240,6 +240,7 @@ pub struct AppConfig {
     pub theme: String, // "auto" | "dark" | "light"
     pub font_size: u32,
     pub auto_start: bool,
+    pub auto_update: bool,
     pub start_hidden: bool,
     pub enable_mouse_selection_popup: bool,
     pub enable_hover_lookup: bool,
@@ -266,6 +267,7 @@ impl Default for AppConfig {
             theme: "auto".into(),
             font_size: 14,
             auto_start: false,
+            auto_update: false,
             start_hidden: false,
             enable_mouse_selection_popup: true,
             enable_hover_lookup: true,
