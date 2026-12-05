@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::platform::clipboard::{read_clipboard, write_clipboard};
 
-use super::TargetCtx;
+use super::{PassiveSelection, TargetCtx};
 
 type CFTypeRef = *const c_void;
 type CFStringRef = *const c_void;
@@ -161,20 +161,19 @@ pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
     TargetCtx {
         hwnd: 0,
         pid: frontmost_pid(),
-        process_name: String::new(),
         cursor,
         captured_at: Instant::now(),
     }
 }
 
-pub fn read_passive(_ctx: Option<&TargetCtx>) -> Option<String> {
+pub fn read_passive_status(_ctx: Option<&TargetCtx>) -> PassiveSelection {
     if !ensure_ax_trusted() {
-        return None;
+        return PassiveSelection::Unavailable;
     }
     unsafe {
         let sys = AXUIElementCreateSystemWide();
         if sys.is_null() {
-            return None;
+            return PassiveSelection::Unavailable;
         }
         let focused_attr = cf_string_new("AXFocusedUIElement");
         let mut focused_elem: CFTypeRef = std::ptr::null();
@@ -188,7 +187,7 @@ pub fn read_passive(_ctx: Option<&TargetCtx>) -> Option<String> {
         CFRelease(sys);
 
         if err1 != K_AX_ERROR_SUCCESS || focused_elem.is_null() {
-            return None;
+            return PassiveSelection::Unavailable;
         }
 
         let sel_attr = cf_string_new("AXSelectedText");
@@ -203,11 +202,14 @@ pub fn read_passive(_ctx: Option<&TargetCtx>) -> Option<String> {
         CFRelease(focused_elem);
 
         if err2 != K_AX_ERROR_SUCCESS || sel_val.is_null() {
-            return None;
+            return PassiveSelection::Unavailable;
         }
         let out = cf_string_to_rust(sel_val);
         CFRelease(sel_val);
-        out
+        match out {
+            Some(s) => PassiveSelection::Selected(s),
+            None => PassiveSelection::Empty,
+        }
     }
 }
 

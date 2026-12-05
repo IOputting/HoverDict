@@ -159,14 +159,22 @@ pub fn is_likely_text_surface(x: i32, y: i32) -> bool {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PassiveSelection {
+    /// Native accessibility/PRIMARY API confirmed non-empty selected text.
+    Selected(String),
+    /// Native accessibility/PRIMARY API confirmed that nothing is currently selected.
+    Empty,
+    /// Target control/app does not expose selection via passive API.
+    Unavailable,
+}
+
 #[derive(Clone, Debug)]
 pub struct TargetCtx {
     #[allow(dead_code)]
     pub hwnd: isize,
     #[allow(dead_code)]
     pub pid: u32,
-    #[allow(dead_code)]
-    pub process_name: String,
     #[allow(dead_code)]
     pub cursor: Option<(i32, i32)>,
     pub captured_at: Instant,
@@ -177,7 +185,6 @@ impl TargetCtx {
         Self {
             hwnd: 0,
             pid: 0,
-            process_name: String::new(),
             cursor,
             captured_at: Instant::now(),
         }
@@ -227,24 +234,42 @@ pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
     }
 }
 
-/// Passively read the currently selected text without sending any synthetic keystrokes.
-pub fn read_passive(ctx: Option<&TargetCtx>) -> Option<String> {
-    let raw: Option<String> = {
+/// Passively read the currently selected text along with whether empty selection was confirmed.
+#[allow(dead_code)]
+pub fn read_passive_status(ctx: Option<&TargetCtx>) -> PassiveSelection {
+    let raw = {
         #[cfg(target_os = "windows")]
         {
-            windows::read_passive(ctx)
+            windows::read_passive_status(ctx)
         }
         #[cfg(target_os = "macos")]
         {
-            macos::read_passive(ctx)
+            macos::read_passive_status(ctx)
         }
         #[cfg(target_os = "linux")]
         {
-            linux::read_passive(ctx)
+            linux::read_passive_status(ctx)
         }
     };
-    raw.map(|s| sanitize_extracted_text(&s))
-        .filter(|s| !s.is_empty())
+    match raw {
+        PassiveSelection::Selected(s) => {
+            let cleaned = sanitize_extracted_text(&s);
+            if cleaned.is_empty() {
+                PassiveSelection::Empty
+            } else {
+                PassiveSelection::Selected(cleaned)
+            }
+        }
+        other => other,
+    }
+}
+
+/// Passively read the currently selected text without sending any synthetic keystrokes.
+pub fn read_passive(ctx: Option<&TargetCtx>) -> Option<String> {
+    match read_passive_status(ctx) {
+        PassiveSelection::Selected(s) => Some(s),
+        _ => None,
+    }
 }
 
 /// Read selected text when the user explicitly confirms (clicking 「译」 or pressing hotkey).

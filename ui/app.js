@@ -635,9 +635,13 @@ function mountHover() {
 // ---------------- 4. Streamlined 3-Tab Settings ----------------
 async function mountSettings() {
   let cfg = await invoke("get_config");
+  const appVersion = await invoke("get_app_version").catch(() => "");
   let tab = "appearance";
   let selectedSvc = cfg.service_order[0] || "youdao";
   let saveTimer = null;
+  let updating = false;
+  let updateMsg = "";
+  let updateMsgColor = "";
   const root = document.getElementById("app");
 
   async function persistNow() {
@@ -717,6 +721,13 @@ async function mountSettings() {
         <label class="check-row"><input type="checkbox" id="s-stop-tts" ${cfg.stop_tts_on_hide !== false ? "checked" : ""} /> 窗口失焦或关闭时自动停止朗读</label>
         <label class="check-row"><input type="checkbox" id="s-hide-failed" ${cfg.hide_failed_services ? "checked" : ""} /> 自动隐藏出错或未收录词条的翻译服务</label>
         <label class="check-row"><input type="checkbox" id="s-prio-ready" ${cfg.prioritize_ready_results ? "checked" : ""} /> 优先展示先返回的结果（按默认优先级动态顶序）</label>
+        <div class="form-row" style="padding-top:6px;border-top:1px solid var(--border);">
+          <span class="form-label">软件更新${appVersion ? ` (v${esc(appVersion)})` : ""}</span>
+          <div style="display:flex;align-items:center;gap:8px;flex:1;justify-content:flex-end;">
+            <span class="muted" id="s-update-msg" style="${updateMsgColor ? `color:${updateMsgColor};` : ""}">${esc(updateMsg)}</span>
+            <button class="btn" id="s-update-btn" ${updating ? "disabled" : ""}>${updating ? "检查/下载中…" : "一键更新"}</button>
+          </div>
+        </div>
         <div class="muted">默认自动识别中英互译，支持在翻译窗口随时切换任意语种。</div>
       `;
       document.getElementById("s-theme").onchange = (e) => { cfg.theme = e.target.value; autoSave(true); };
@@ -731,6 +742,24 @@ async function mountSettings() {
       document.getElementById("s-stop-tts").onchange = (e) => { cfg.stop_tts_on_hide = e.target.checked; autoSave(true); };
       document.getElementById("s-hide-failed").onchange = (e) => { cfg.hide_failed_services = e.target.checked; autoSave(true); };
       document.getElementById("s-prio-ready").onchange = (e) => { cfg.prioritize_ready_results = e.target.checked; autoSave(true); };
+      document.getElementById("s-update-btn").onclick = async () => {
+        if (updating) return;
+        updating = true;
+        updateMsg = "正在检查最新版本…";
+        updateMsgColor = "";
+        render();
+        try {
+          const res = await invoke("check_and_update");
+          updateMsg = res.message || "已完成";
+          updateMsgColor = "#22c55e";
+        } catch (err) {
+          updateMsg = String(err || "更新失败");
+          updateMsgColor = "var(--danger)";
+        } finally {
+          updating = false;
+          render();
+        }
+      };
     } else if (tab === "services") {
       const scfg = cfg.services[selectedSvc] || {};
       const isBuiltin = !!scfg.builtin;

@@ -1113,6 +1113,30 @@ async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) -> Resul
 }
 
 #[tauri::command]
+fn get_app_version() -> String {
+    crate::core::updater::CURRENT_VERSION.to_string()
+}
+
+#[tauri::command]
+async fn check_and_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::core::updater::UpdateStatus, String> {
+    let http = state.engine.http_client();
+    let res = crate::core::updater::check_and_apply_update(&http).await?;
+    if res.status == "updating" {
+        let app_c = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            app_c.state::<AppState>().capturer.stop();
+            let _ = std::fs::remove_file(crate::core::config::runtime_socket_path());
+            app_c.exit(0);
+        });
+    }
+    Ok(res)
+}
+
+#[tauri::command]
 async fn authorize_screencast(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
     if let Some(w) = app.get_webview_window("hover") {
         let _ = w.hide();
@@ -1243,6 +1267,8 @@ fn main() {
             finish_snip,
             mark_internal_click,
             pop_button_clicked,
+            get_app_version,
+            check_and_update,
             authorize_screencast,
         ])
         .on_window_event(|win, event| {
@@ -1456,7 +1482,7 @@ fn main() {
                             #[cfg(not(target_os = "linux"))]
                             {
                                 // Never send Ctrl+C / Cmd+C on drag/selection release!
-                                let delay = if is_multi_click { 35 } else { 38 };
+                                let delay = if is_multi_click { 40 } else { 38 };
                                 tokio::time::sleep(Duration::from_millis(delay)).await;
 
                                 if st.ocr_capturing.load(Ordering::SeqCst) {
@@ -1484,37 +1510,62 @@ fn main() {
                                 .await
                                 .unwrap_or_else(|_| (TargetCtx::empty(Some((x, y))), false));
 
-                                // Show 「译」 when:
-                                // 1) Passive UIA/AX read returns selected text (allow re-selecting the
-                                //    same word on double-click or when cursor was on text), OR
-                                // 2) Cursor hit I-beam during the drag OR the target is a known text
-                                //    surface (browsers, VS Code/Electron, terminals, PDF readers, chat),
-                                //    while Desktop/Explorer/Taskbar and window drags are excluded.
+                                // Probe OS accessibility selection passively. On double-click, allow
+                                // one brief retry in case the app commits word selection ~50-80ms
+                                // after mouse-up.
                                 let ctx_probe = ctx.clone();
-                                let passive_txt = tokio::task::spawn_blocking(move || {
-                                    selection::read_passive(Some(&ctx_probe))
+                                let mut passive = tokio::task::spawn_blocking(move || {
+                                    selection::read_passive_status(Some(&ctx_probe))
                                 })
                                 .await
-                                .ok()
-                                .flatten();
+                                .unwrap_or(selection::PassiveSelection::Unavailable);
 
-                                if let Some(raw_text) = passive_txt.filter(|t| !t.is_empty()) {
-                                    let text = truncate_chars(&raw_text, MAX_SELECTION_CHARS);
-                                    let mut prev = st.last_primary_text.lock_safe();
-                                    if !started_on_text && !is_multi_click && !likely_text && *prev == text {
+                                if is_multi_click
+                                    && !matches!(passive, selection::PassiveSelection::Selected(_))
+                                {
+                                    tokio::time::sleep(Duration::from_millis(45)).await;
+                                    let ctx_retry = ctx.clone();
+                                    passive = tokio::task::spawn_blocking(move || {
+                                        selection::read_passive_status(Some(&ctx_retry))
+                                    })
+                                    .await
+                                    .unwrap_or(selection::PassiveSelection::Unavailable);
+                                }
+
+                                match passive {
+                                    selection::PassiveSelection::Selected(raw_text) => {
+                                        let text = truncate_chars(&raw_text, MAX_SELECTION_CHARS);
+                                        let mut prev = st.last_primary_text.lock_safe();
+                                        if *prev == text
+                                            && !started_on_text
+                                            && (is_multi_click || !likely_text)
+                                        {
+                                            return;
+                                        }
+                                        *prev = text.clone();
+                                        drop(prev);
+                                        *st.pending_selection.lock_safe() = PendingSelection::Ready {
+                                            text,
+                                            at: Instant::now(),
+                                        };
+                                    }
+                                    selection::PassiveSelection::Empty => {
+                                        // Target app explicitly confirmed nothing is selected
+                                        // (e.g. double-clicked blank space, empty line, or non-text).
+                                        st.last_primary_text.lock_safe().clear();
                                         return;
                                     }
-                                    *prev = text.clone();
-                                    drop(prev);
-                                    *st.pending_selection.lock_safe() = PendingSelection::Ready {
-                                        text,
-                                        at: Instant::now(),
-                                    };
-                                } else if started_on_text || (likely_text && !(cfg!(target_os = "macos") && is_multi_click)) {
-                                    *st.pending_selection.lock_safe() =
-                                        PendingSelection::Deferred { ctx };
-                                } else {
-                                    return;
+                                    selection::PassiveSelection::Unavailable => {
+                                        // Never pop up on double-click when we cannot confirm text
+                                        // was actually selected. For drag-selection, keep deferred
+                                        // fallback for terminals/viewers that lack UIA/AX support.
+                                        if !is_multi_click && (started_on_text || likely_text) {
+                                            *st.pending_selection.lock_safe() =
+                                                PendingSelection::Deferred { ctx };
+                                        } else {
+                                            return;
+                                        }
+                                    }
                                 }
 
                                 let (px, py) =

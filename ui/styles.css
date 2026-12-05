@@ -145,6 +145,10 @@ html.transparent-mode, body.transparent-mode {
 .btn:hover {
   border-color: var(--accent);
 }
+.btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
 .btn-primary {
   background: var(--accent);
   color: #fff;
@@ -512,10 +516,6 @@ html.transparent-mode, body.transparent-mode {
   display: flex;
   flex-direction: column;
   gap: 6px;
-}
-@keyframes fadeIn {
-  from { opacity: 0; transform: translateY(2px); }
-  to { opacity: 1; transform: translateY(0); }
 }
 
 .focus-row {

@@ -84,8 +84,9 @@ jobs:
           mkdir -p dist/HoverDict
           cp "src-tauri/target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/HoverDict/
           cp README.md dist/HoverDict/
+          cp scripts/uninstall.sh dist/HoverDict/
+          chmod +x dist/HoverDict/uninstall.sh
           if [ "${{ runner.os }}" = "Linux" ]; then
-            cp install.sh dist/HoverDict/
             cp src-tauri/icons/icon.png dist/HoverDict/hoverdict.png
           fi
           tar -czf "dist/${{ matrix.archive }}" -C dist HoverDict
@@ -97,6 +98,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist\HoverDict | Out-Null
           Copy-Item "src-tauri\target\${{ matrix.target }}\release\${{ matrix.bin }}" dist\HoverDict\
           Copy-Item README.md dist\HoverDict\
+          Copy-Item scripts\uninstall.ps1 dist\HoverDict\
           Compress-Archive -Path dist\HoverDict\* -DestinationPath "dist\${{ matrix.archive }}" -Force
 
       - name: Upload build artifact

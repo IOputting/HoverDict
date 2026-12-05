@@ -24,7 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::platform::clipboard::{read_clipboard, write_clipboard_private};
 
-use super::{HoverUiaResult, TargetCtx};
+use super::{HoverUiaResult, PassiveSelection, TargetCtx};
 
 const UIA_TIMEOUT: Duration = Duration::from_millis(150);
 
@@ -76,7 +76,6 @@ pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
     TargetCtx {
         hwnd: hwnd as isize,
         pid,
-        process_name: String::new(),
         cursor,
         captured_at: Instant::now(),
     }
@@ -185,7 +184,7 @@ pub fn is_likely_text_surface(x: i32, y: i32) -> bool {
 enum UiaRequest {
     Selection {
         cursor: Option<(i32, i32)>,
-        reply: mpsc::SyncSender<Option<String>>,
+        reply: mpsc::SyncSender<PassiveSelection>,
     },
     HoverElement {
         x: i32,
@@ -212,7 +211,8 @@ fn uia_worker() -> &'static mpsc::Sender<UiaRequest> {
                         UiaRequest::Selection { cursor, reply } => {
                             let result = uia
                                 .as_ref()
-                                .and_then(|u| query_uia_selection(u, cursor));
+                                .map(|u| query_uia_selection(u, cursor))
+                                .unwrap_or(PassiveSelection::Unavailable);
                             let _ = reply.try_send(result);
                         }
                         UiaRequest::HoverElement { x, y, reply } => {
@@ -274,32 +274,44 @@ pub fn read_hover_uia(x: i32, y: i32) -> HoverUiaResult {
         .unwrap_or_default()
 }
 
-fn query_uia_selection(uia: &IUIAutomation, cursor: Option<(i32, i32)>) -> Option<String> {
-    let focused = unsafe { uia.GetFocusedElement() }.ok();
-    if let Some(ref elem) = focused {
-        if let Some(txt) = extract_text_pattern(elem) {
-            return Some(txt);
+fn query_uia_selection(uia: &IUIAutomation, cursor: Option<(i32, i32)>) -> PassiveSelection {
+    let mut focused_empty = false;
+    if let Ok(elem) = unsafe { uia.GetFocusedElement() } {
+        match extract_text_pattern(&elem) {
+            PassiveSelection::Selected(txt) => return PassiveSelection::Selected(txt),
+            PassiveSelection::Empty => focused_empty = true,
+            PassiveSelection::Unavailable => {}
         }
     }
     if let Some((x, y)) = cursor {
         if let Ok(elem) = unsafe { uia.ElementFromPoint(POINT { x, y }) } {
-            if let Some(txt) = extract_text_pattern(&elem) {
-                return Some(txt);
-            }
+            return extract_text_pattern(&elem);
         }
     }
-    None
+    if focused_empty {
+        PassiveSelection::Empty
+    } else {
+        PassiveSelection::Unavailable
+    }
 }
 
 fn extract_text_pattern(
     elem: &windows::Win32::UI::Accessibility::IUIAutomationElement,
-) -> Option<String> {
-    let pat_unk = unsafe { elem.GetCurrentPattern(UIA_TextPatternId) }.ok()?;
-    let pat: IUIAutomationTextPattern = pat_unk.cast().ok()?;
-    let ranges = unsafe { pat.GetSelection() }.ok()?;
-    let count = unsafe { ranges.Length() }.ok()?;
+) -> PassiveSelection {
+    let Ok(pat_unk) = (unsafe { elem.GetCurrentPattern(UIA_TextPatternId) }) else {
+        return PassiveSelection::Unavailable;
+    };
+    let Ok(pat): Result<IUIAutomationTextPattern, _> = pat_unk.cast() else {
+        return PassiveSelection::Unavailable;
+    };
+    let Ok(ranges) = (unsafe { pat.GetSelection() }) else {
+        return PassiveSelection::Unavailable;
+    };
+    let Ok(count) = (unsafe { ranges.Length() }) else {
+        return PassiveSelection::Unavailable;
+    };
     if count <= 0 {
-        return None;
+        return PassiveSelection::Empty;
     }
     let mut parts = Vec::new();
     for i in 0..count {
@@ -314,13 +326,13 @@ fn extract_text_pattern(
     }
     let joined = parts.join("\n").trim().to_string();
     if joined.is_empty() {
-        None
+        PassiveSelection::Empty
     } else {
-        Some(joined)
+        PassiveSelection::Selected(joined)
     }
 }
 
-pub fn read_passive(ctx: Option<&TargetCtx>) -> Option<String> {
+pub fn read_passive_status(ctx: Option<&TargetCtx>) -> PassiveSelection {
     let cursor = ctx.and_then(|c| c.cursor);
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     if uia_worker()
@@ -330,9 +342,11 @@ pub fn read_passive(ctx: Option<&TargetCtx>) -> Option<String> {
         })
         .is_err()
     {
-        return None;
+        return PassiveSelection::Unavailable;
     }
-    reply_rx.recv_timeout(UIA_TIMEOUT).ok().flatten()
+    reply_rx
+        .recv_timeout(UIA_TIMEOUT)
+        .unwrap_or(PassiveSelection::Unavailable)
 }
 
 fn wait_modifiers_released(max_wait: Duration) {
