@@ -261,7 +261,7 @@ mod tests {
 
     #[test]
     fn parse_dict_html_extracts_fields() {
-        let sample = r#"
+        let sample = r##"
             <div class="hd_prUS b_primtxt">美&#160;[hə&#39;loʊ]</div>
             <div class="hd_pr b_primtxt">英&#160;[hə&#39;ləʊ]</div>
             <ul>
@@ -271,7 +271,7 @@ mod tests {
             <div class="hd_if"><span>复数：</span><a href="#">hellos</a></div>
             <div class="sen_en b_regtxt">Hello, world!</div>
             <div class="sen_cn b_regtxt">你好，世界！</div>
-        "#;
+        "##;
         let mut res = empty_result("bing_dict", "hello", "zh-CN");
         parse_dict_html(sample, &mut res);
         assert_eq!(res.phonetics.len(), 2);
