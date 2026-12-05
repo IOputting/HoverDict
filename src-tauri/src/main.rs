@@ -2026,7 +2026,14 @@ fn main() {
                     };
                     for svc in [primary_svc.as_str(), "bing_dict", "youdao"] {
                         let url = match svc {
-                            "bing_dict" | "bing" => "https://cn.bing.com/dict/search",
+                            "bing_dict" | "bing" => {
+                                let ep = cfg_snap
+                                    .services
+                                    .get(svc)
+                                    .map(|s| s.endpoint.as_str())
+                                    .unwrap_or("");
+                                crate::services::bing::warm_url(ep)
+                            }
                             "youdao" => "https://dict.youdao.com/",
                             "google" => "https://translate.googleapis.com/",
                             _ => continue,

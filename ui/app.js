@@ -735,6 +735,7 @@ async function mountSettings() {
       const scfg = cfg.services[selectedSvc] || {};
       const isBuiltin = !!scfg.builtin;
       const isDeepL = selectedSvc === "deepl";
+      const isBing = selectedSvc === "bing" || selectedSvc === "bing_dict";
       const svcIcon = (sid) => {
         if (sid === "youdao") return "icons/Youdao.png";
         if (sid === "google") return "icons/google_web.png";
@@ -782,6 +783,16 @@ async function mountSettings() {
               <div class="muted">${builtinDesc.deepl}</div>
               <div class="form-row"><span class="form-label">Auth Key</span><input class="text-input" type="password" id="svc-key" value="${esc(scfg.api_key)}" placeholder="DeepL Auth Key（使用自建 DeepLX 可留空）" /></div>
               <div class="form-row"><span class="form-label">接口地址</span><input class="text-input" id="svc-ep" value="${esc(scfg.endpoint)}" placeholder="留空自动识别官方 Free/Pro，或填 DeepLX 地址" /></div>
+            ` : isBing ? `
+              <div class="muted">${builtinDesc[selectedSvc]}</div>
+              <div class="form-row">
+                <span class="form-label">线路域名</span>
+                <select class="select" id="svc-bing-host">
+                  <option value="" ${!scfg.endpoint ? "selected" : ""}>自动（失败时自动切换）</option>
+                  <option value="cn.bing.com" ${scfg.endpoint === "cn.bing.com" ? "selected" : ""}>cn.bing.com（国内直连推荐）</option>
+                  <option value="www.bing.com" ${scfg.endpoint === "www.bing.com" ? "selected" : ""}>www.bing.com（海外 / 代理推荐）</option>
+                </select>
+              </div>
             ` : isBuiltin ? `<div class="muted">${builtinDesc[selectedSvc] || "免配置服务，开箱即用。"}</div>` : `
               <div class="form-row"><span class="form-label">名称</span><input class="text-input" id="svc-name" value="${esc(scfg.name)}" placeholder="DeepSeek / OpenAI / Ollama / DeepLX" /></div>
               <div class="form-row"><span class="form-label">接口地址</span><input class="text-input" id="svc-ep" value="${esc(scfg.endpoint)}" placeholder="https://api.openai.com/v1/chat/completions" /></div>
@@ -898,6 +909,8 @@ async function mountSettings() {
       if (isDeepL) {
         document.getElementById("svc-key").oninput = (e) => { scfg.api_key = e.target.value; autoSave(false); };
         document.getElementById("svc-ep").oninput = (e) => { scfg.endpoint = e.target.value; autoSave(false); };
+      } else if (isBing) {
+        document.getElementById("svc-bing-host").onchange = (e) => { scfg.endpoint = e.target.value; autoSave(true); };
       } else if (!isBuiltin) {
         document.getElementById("svc-name").oninput = (e) => { scfg.name = e.target.value; autoSave(false); };
         document.getElementById("svc-ep").oninput = (e) => { scfg.endpoint = e.target.value; autoSave(false); };

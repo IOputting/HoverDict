@@ -64,10 +64,11 @@ fn clean_phonetic_text(raw: &str) -> String {
         .to_string()
 }
 
-/// Bing Dictionary (https://cn.bing.com/dict/search) — free, no API key required.
+/// Bing Dictionary (`cn.bing.com` / `www.bing.com`) — free, no API key required.
 /// Extracts US/UK phonetics, multi-POS Chinese/English definitions, word exchanges, and bilingual examples.
 pub async fn translate(
     http: &reqwest::Client,
+    endpoint: &str,
     text: &str,
     from_lang: &str,
     to_lang: &str,
@@ -83,59 +84,108 @@ pub async fn translate(
     // will fail to match dictionary entries.
     let word_count = q.split_whitespace().count();
     if word_count > 4 || q.chars().count() > 48 {
-        let mut fb = super::bing::translate(http, q, from_lang, to_lang).await;
+        let mut fb = super::bing::translate(http, endpoint, q, from_lang, to_lang).await;
         fb.service_id = "bing_dict".into();
         return fb;
     }
 
-    let resp = match http
-        .get("https://cn.bing.com/dict/search")
-        .timeout(Duration::from_secs(6))
-        .query(&[("q", q), ("mkt", "zh-CN"), ("setLang", "zh")])
-        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-        .header("Cookie", "_EDGE_S=mkt=zh-cn; _EDGE_V=1")
-        .header(
-            "User-Agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        )
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            // Fast fallback to Youdao dict when Bing dict times out or is blocked
-            let mut fb = super::youdao::translate(http, q, from_lang, to_lang).await;
-            if fb.error.is_none() && (!fb.translated_text.is_empty() || !fb.parts.is_empty()) {
-                fb.service_id = "bing_dict".into();
-                return fb;
+    let pref = super::bing::normalize_host_pref(endpoint);
+    let hosts = super::bing::resolve_hosts(endpoint, super::bing::HOST_CN);
+    let is_auto = pref.is_empty();
+
+    let mut html_opt: Option<String> = None;
+    let mut last_err = String::new();
+
+    for (idx, &host) in hosts.iter().enumerate() {
+        // Use a single unified timeout covering both headers and full body download.
+        // In auto mode, fail over quickly (8s) from the first host to the alternate host (12s).
+        let attempt_timeout = if is_auto && idx == 0 {
+            Duration::from_secs(8)
+        } else {
+            Duration::from_secs(12)
+        };
+        let url = format!("https://{host}/dict/search");
+        let fetch_fut = async {
+            let resp = http
+                .get(&url)
+                .timeout(attempt_timeout)
+                .query(&[("q", q), ("mkt", "zh-CN"), ("setLang", "zh")])
+                .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+                .header("Cookie", "_EDGE_S=mkt=zh-cn; _EDGE_V=1")
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                )
+                .send()
+                .await
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        format!("{host} 请求超时")
+                    } else {
+                        format!("{host}: {e}")
+                    }
+                })?;
+
+            if !resp.status().is_success() {
+                return Err(format!("{host} HTTP {}", resp.status()));
             }
-            res.error = Some(e.to_string());
-            return res;
+            let resolved_host = resp.url().host_str().unwrap_or(host).to_string();
+            let body = resp.text().await.map_err(|e| {
+                if e.is_timeout() {
+                    format!("{host} 响应体读取超时")
+                } else {
+                    format!("{host}: {e}")
+                }
+            })?;
+            Ok((resolved_host, body))
+        };
+
+        match tokio::time::timeout(attempt_timeout + Duration::from_secs(1), fetch_fut).await {
+            Ok(Ok((resolved_host, body))) => {
+                if is_auto {
+                    super::bing::note_working_host(&resolved_host);
+                }
+                html_opt = Some(body);
+                break;
+            }
+            Ok(Err(e)) => {
+                last_err = e;
+            }
+            Err(_) => {
+                last_err = format!("{host} 响应超时");
+            }
         }
-    };
-    if !resp.status().is_success() {
-        res.error = Some(format!("HTTP {}", resp.status()));
-        return res;
     }
-    let html = match tokio::time::timeout(Duration::from_secs(5), resp.text()).await {
-        Ok(Ok(t)) => t,
-        Ok(Err(e)) => {
-            res.error = Some(e.to_string());
-            return res;
-        }
-        Err(_) => {
-            let mut fb = super::youdao::translate(http, q, from_lang, to_lang).await;
-            if fb.error.is_none() && (!fb.translated_text.is_empty() || !fb.parts.is_empty()) {
-                fb.service_id = "bing_dict".into();
-                return fb;
-            }
-            res.error = Some("Bing 词典响应超时".into());
+
+    let html = match html_opt {
+        Some(h) => h,
+        None => {
+            res.error = Some(if pref.is_empty() {
+                format!("Bing 词典请求失败（{last_err}）")
+            } else {
+                format!("Bing 词典请求失败（{last_err}，可在设置中切换线路域名）")
+            });
             return res;
         }
     };
 
+    parse_dict_html(&html, &mut res);
+
+    if res.parts.is_empty() && res.translated_text.is_empty() {
+        // Fallback to Bing Translator when Bing Dict has no dictionary entry or was redirected
+        let mut fb = super::bing::translate(http, endpoint, q, from_lang, to_lang).await;
+        if fb.error.is_none() && !fb.translated_text.is_empty() {
+            fb.service_id = "bing_dict".into();
+            return fb;
+        }
+        res.error = Some("Bing 词典未收录该词条".into());
+    }
+    res
+}
+
+fn parse_dict_html(html: &str, res: &mut TranslationResult) {
     // 1. Phonetics (US / UK)
-    if let Some(c) = PR_US_RE.captures(&html) {
+    if let Some(c) = PR_US_RE.captures(html) {
         let txt = clean_phonetic_text(&c[1]);
         if !txt.is_empty() {
             res.phonetics.push(Phonetic {
@@ -145,7 +195,7 @@ pub async fn translate(
             });
         }
     }
-    if let Some(c) = PR_UK_RE.captures(&html) {
+    if let Some(c) = PR_UK_RE.captures(html) {
         let txt = clean_phonetic_text(&c[1]);
         if !txt.is_empty() && !res.phonetics.iter().any(|p| p.text == txt) {
             res.phonetics.push(Phonetic {
@@ -158,7 +208,7 @@ pub async fn translate(
 
     // 2. Parts of speech & definitions
     let mut lines: Vec<String> = Vec::new();
-    for cap in POS_DEF_RE.captures_iter(&html).take(8) {
+    for cap in POS_DEF_RE.captures_iter(html).take(8) {
         let pos = strip_html(&cap[1]);
         let def = strip_html(&cap[2]);
         if def.is_empty() {
@@ -178,7 +228,7 @@ pub async fn translate(
     }
 
     // 3. Word forms / exchanges (div class="hd_if")
-    if let Some(block) = IF_RE.captures(&html) {
+    if let Some(block) = IF_RE.captures(html) {
         for item in EX_ITEM_RE.captures_iter(&block[1]) {
             let name = strip_html(&item[1]).trim_end_matches(&['：', ':'][..]).to_string();
             let val = strip_html(&item[2]);
@@ -189,7 +239,7 @@ pub async fn translate(
     }
 
     // 4. Bilingual examples (div class="se_li")
-    for cap in EX_RE.captures_iter(&html).take(3) {
+    for cap in EX_RE.captures_iter(html).take(3) {
         let src = strip_html(&cap[1]);
         let tgt = strip_html(&cap[2]);
         if !src.is_empty() {
@@ -200,16 +250,40 @@ pub async fn translate(
         }
     }
 
-    if res.parts.is_empty() && lines.is_empty() {
-        // Fallback to Bing Translator when Bing Dict has no dictionary entry or was redirected
-        let mut fb = super::bing::translate(http, q, from_lang, to_lang).await;
-        if fb.error.is_none() && !fb.translated_text.is_empty() {
-            fb.service_id = "bing_dict".into();
-            return fb;
-        }
-        res.error = Some("Bing 词典未收录该词条".into());
-    } else {
+    if !lines.is_empty() {
         res.translated_text = lines.join("\n");
     }
-    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_dict_html_extracts_fields() {
+        let sample = r#"
+            <div class="hd_prUS b_primtxt">美&#160;[hə&#39;loʊ]</div>
+            <div class="hd_pr b_primtxt">英&#160;[hə&#39;ləʊ]</div>
+            <ul>
+                <li><span class="pos">int.</span><span class="def b_regtxt"><span>你好；喂</span></span></li>
+                <li><span class="pos">n.</span><span class="def b_regtxt"><span>招呼；问候</span></span></li>
+            </ul>
+            <div class="hd_if"><span>复数：</span><a href="#">hellos</a></div>
+            <div class="sen_en b_regtxt">Hello, world!</div>
+            <div class="sen_cn b_regtxt">你好，世界！</div>
+        "#;
+        let mut res = empty_result("bing_dict", "hello", "zh-CN");
+        parse_dict_html(sample, &mut res);
+        assert_eq!(res.phonetics.len(), 2);
+        assert_eq!(res.phonetics[0].accent, "US");
+        assert_eq!(res.phonetics[0].text, "[hə'loʊ]");
+        assert_eq!(res.parts.len(), 2);
+        assert_eq!(res.parts[0].pos, "int.");
+        assert_eq!(res.parts[0].means, vec!["你好；喂"]);
+        assert_eq!(res.exchanges.len(), 1);
+        assert_eq!(res.exchanges[0].value, "hellos");
+        assert_eq!(res.examples.len(), 1);
+        assert_eq!(res.examples[0].source, "Hello, world!");
+        assert!(res.translated_text.contains("int. 你好；喂"));
+    }
 }

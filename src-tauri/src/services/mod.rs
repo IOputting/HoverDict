@@ -187,7 +187,8 @@ fn build_http_client(proxy_mode: &str, proxy_url: &str) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(5))
         .read_timeout(std::time::Duration::from_secs(20))
-        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        .pool_idle_timeout(std::time::Duration::from_secs(30))
+        .tcp_keepalive(Some(std::time::Duration::from_secs(30)))
         .tcp_nodelay(true)
         .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
 
@@ -291,8 +292,8 @@ impl ServiceEngine {
         let mut res = match service_id {
             "youdao" => youdao::translate(&http, text, from_lang, to_lang).await,
             "google" => google::translate(&http, text, from_lang, to_lang).await,
-            "bing" => bing::translate(&http, text, from_lang, to_lang).await,
-            "bing_dict" => bing_dict::translate(&http, text, from_lang, to_lang).await,
+            "bing" => bing::translate(&http, &scfg.endpoint, text, from_lang, to_lang).await,
+            "bing_dict" => bing_dict::translate(&http, &scfg.endpoint, text, from_lang, to_lang).await,
             "freedict" => freedict::translate(&http, text, from_lang, to_lang).await,
             "mymemory" => mymemory::translate(&http, text, from_lang, to_lang).await,
             "deepl" => deepl::translate(&http, &scfg, text, from_lang, to_lang).await,
