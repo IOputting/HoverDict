@@ -73,11 +73,13 @@ export function mountHover() {
     }
 
     if (p.state === "need_auth") {
+      const title = p.title || "需要一次静默截屏授权";
+      const message = p.message || "悬浮取词通过本地 OCR 识别单词，多屏请在弹窗中勾选所有显示器，授权一次后永久记住。";
       root.innerHTML = `
         <div class="hover-wrap">
           <div class="hover-card">
-            <div style="font-weight:600;font-size:var(--fs-sm);">需要一次静默截屏授权</div>
-            <div class="muted">悬浮取词通过本地 OCR 识别单词，授权一次后永久记住。</div>
+            <div style="font-weight:600;font-size:var(--fs-sm);">${esc(title)}</div>
+            <div class="muted">${esc(message)}</div>
             <div style="display:flex;justify-content:flex-end;gap:6px;margin-top:4px;">
               <button class="btn" id="auth-cancel">取消</button>
               <button class="btn btn-primary" id="auth-ok">立即授权</button>

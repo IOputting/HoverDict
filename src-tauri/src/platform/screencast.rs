@@ -35,6 +35,7 @@ struct PwState {
     streams: Vec<PwStream>,
     last_used: Instant,
     restore_token: String,
+    missing_monitor_auth: bool,
 }
 
 fn sample_to_rgb(sample: &gst::Sample) -> Option<RgbImage> {
@@ -117,6 +118,7 @@ impl SilentCapturer {
                 streams: Vec::new(),
                 last_used: Instant::now(),
                 restore_token,
+                missing_monitor_auth: false,
             })),
         }
     }
@@ -129,12 +131,21 @@ impl SilentCapturer {
         guard.streams.is_empty() && guard.restore_token.is_empty()
     }
 
+    pub fn needs_monitor_reauth(&self) -> bool {
+        if !is_wayland() || matches!(desktop_env().as_str(), "sway" | "hyprland") {
+            return false;
+        }
+        self.state.lock_safe().missing_monitor_auth
+    }
+
     pub fn restore_token(&self) -> String {
         self.state.lock_safe().restore_token.clone()
     }
 
     pub fn clear_restore_token(&self) {
-        self.state.lock_safe().restore_token.clear();
+        let mut g = self.state.lock_safe();
+        g.restore_token.clear();
+        g.missing_monitor_auth = false;
     }
 
     pub async fn start_portal_session(&self) -> Result<String, String> {
@@ -335,6 +346,7 @@ impl SilentCapturer {
         guard.streams = built_streams;
         guard.last_used = Instant::now();
         guard.restore_token = new_token.clone();
+        guard.missing_monitor_auth = false;
         Ok(new_token)
     }
 
@@ -347,15 +359,17 @@ impl SilentCapturer {
         screen_w: i32,
         screen_h: i32,
     ) -> Option<(RgbImage, i32, i32, f32, f32)> {
-        let rx = rx.max(0);
-        let ry = ry.max(0);
         let rw = rw.max(16);
         let rh = rh.max(12);
+        let cx = rx + rw / 2;
+        let cy = ry + rh / 2;
 
         // 1. wlroots (Sway / Hyprland)
         if is_wayland() && matches!(desktop_env().as_str(), "sway" | "hyprland") && which("grim") {
+            let crx = rx.max(0);
+            let cry = ry.max(0);
             if let Ok(out) = Command::new("grim")
-                .args(["-g", &format!("{rx},{ry} {rw}x{rh}"), "-"])
+                .args(["-g", &format!("{crx},{cry} {rw}x{rh}"), "-"])
                 .output()
             {
                 if out.status.success() {
@@ -363,7 +377,7 @@ impl SilentCapturer {
                         let rgb = img.to_rgb8();
                         let sx = rgb.width() as f32 / rw as f32;
                         let sy = rgb.height() as f32 / rh as f32;
-                        return Some((rgb, rx, ry, sx, sy));
+                        return Some((rgb, crx, cry, sx, sy));
                     }
                 }
             }
@@ -372,8 +386,6 @@ impl SilentCapturer {
         // 2. GNOME / KDE Wayland via on-demand PipeWire ScreenCast (multi-monitor aware)
         if is_wayland() {
             self.ensure_session_started().await?;
-            let cx = rx + rw / 2;
-            let cy = ry + rh / 2;
             let (frame, mx, my, mw, mh) = self.grab_stream_for_point(cx, cy, screen_w, screen_h).await?;
             let fw = frame.width() as i32;
             let fh = frame.height() as i32;
@@ -399,14 +411,16 @@ impl SilentCapturer {
         }
 
         // 3. X11 fallback via import (ImageMagick) or scrot
+        let crx = rx.max(0);
+        let cry = ry.max(0);
         if which("import") {
             if let Ok(out) = Command::new("import")
-                .args(["-window", "root", "-crop", &format!("{rw}x{rh}+{rx}+{ry}"), "png:-"])
+                .args(["-window", "root", "-crop", &format!("{rw}x{rh}+{crx}+{cry}"), "png:-"])
                 .output()
             {
                 if out.status.success() {
                     if let Ok(img) = image::load_from_memory(&out.stdout) {
-                        return Some((img.to_rgb8(), rx, ry, 1.0, 1.0));
+                        return Some((img.to_rgb8(), crx, cry, 1.0, 1.0));
                     }
                 }
             }
@@ -472,18 +486,36 @@ impl SilentCapturer {
                     return None;
                 }
                 g.last_used = Instant::now();
-                let picked_idx = g
-                    .streams
-                    .iter()
-                    .position(|s| {
-                        s.mon_w > 0
-                            && s.mon_h > 0
-                            && cx >= s.mon_x
-                            && cx < s.mon_x + s.mon_w
-                            && cy >= s.mon_y
-                            && cy < s.mon_y + s.mon_h
-                    })
-                    .unwrap_or(0);
+                let exact_idx = g.streams.iter().position(|s| {
+                    s.mon_w > 0
+                        && s.mon_h > 0
+                        && cx >= s.mon_x
+                        && cx < s.mon_x + s.mon_w
+                        && cy >= s.mon_y
+                        && cy < s.mon_y + s.mon_h
+                });
+                let picked_idx = if let Some(idx) = exact_idx {
+                    g.missing_monitor_auth = false;
+                    idx
+                } else {
+                    let any_has_geom = g.streams.iter().any(|s| s.mon_w > 0 && s.mon_h > 0);
+                    if any_has_geom {
+                        // Cursor is on a monitor that wasn't selected in the ScreenCast portal
+                        // (e.g. user authorized only the primary screen or plugged in a 2nd monitor).
+                        // Do NOT silently crop the wrong monitor — signal re-authorization instead.
+                        g.missing_monitor_auth = true;
+                        crate::core::log::warn(
+                            "screencast",
+                            &format!(
+                                "point ({cx},{cy}) outside all {} authorized PipeWire stream(s)",
+                                g.streams.len()
+                            ),
+                        );
+                        return None;
+                    }
+                    g.missing_monitor_auth = false;
+                    0
+                };
                 let s = &g.streams[picked_idx];
                 let eff_w = if s.mon_w > 0 { s.mon_w } else { screen_w };
                 let eff_h = if s.mon_h > 0 { s.mon_h } else { screen_h };
@@ -597,6 +629,10 @@ mod imp {
         pub fn needs_wayland_auth(&self) -> bool {
             false
         }
+        pub fn needs_monitor_reauth(&self) -> bool {
+            false
+        }
+        pub fn clear_restore_token(&self) {}
         pub async fn start_portal_session(&self) -> Result<String, String> {
             Ok(String::new())
         }
@@ -705,6 +741,10 @@ mod imp {
         pub fn needs_wayland_auth(&self) -> bool {
             false
         }
+        pub fn needs_monitor_reauth(&self) -> bool {
+            false
+        }
+        pub fn clear_restore_token(&self) {}
         pub async fn start_portal_session(&self) -> Result<String, String> {
             Ok(String::new())
         }

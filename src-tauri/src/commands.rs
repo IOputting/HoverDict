@@ -481,6 +481,16 @@ pub async fn authorize_screencast(
     if let Some(w) = app.get_webview_window("hover") {
         let _ = w.hide();
     }
+    // Always clear any stale single-monitor restore_token before interactive authorization
+    // so GNOME/KDE opens the monitor picker and lets the user select all monitors.
+    state.capturer.clear_restore_token();
+    {
+        let mut cfg = state.config.lock_safe();
+        if !cfg.screencast_restore_token.is_empty() {
+            cfg.screencast_restore_token.clear();
+            let _ = cfg.save();
+        }
+    }
     match state.capturer.start_portal_session().await {
         Ok(token) => {
             if !token.is_empty() {

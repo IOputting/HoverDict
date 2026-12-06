@@ -28,12 +28,7 @@ pub fn clamp_pos_for_app(
     sh: i32,
 ) -> (i32, i32) {
     if let Ok(monitors) = app.available_monitors() {
-        #[cfg(target_os = "linux")]
-        let use_monitor_clamp = monitors.len() > 1;
-        #[cfg(not(target_os = "linux"))]
-        let use_monitor_clamp = !monitors.is_empty();
-
-        if use_monitor_clamp {
+        if !monitors.is_empty() {
             let mon_bounds = |m: &tauri::Monitor| -> (i32, i32, i32, i32, i32, i32) {
                 let p = m.position();
                 let s = m.size();
@@ -46,13 +41,9 @@ pub fn clamp_pos_for_app(
                     let mh = (s.height as f64 / sf).round() as i32;
                     (mx, my, mw, mh, w, h)
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(not(target_os = "macos"))]
                 {
-                    (p.x, p.y, s.width as i32, s.height as i32, w, h)
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    let scale = m.scale_factor();
+                    let scale = m.scale_factor().max(0.5);
                     let pw = (w as f64 * scale).round() as i32;
                     let ph = (h as f64 * scale).round() as i32;
                     (p.x, p.y, s.width as i32, s.height as i32, pw, ph)
@@ -168,6 +159,20 @@ pub fn configure_popup_window(win: &tauri::WebviewWindow) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn target_monitor_scale(app: &AppHandle, win: &tauri::WebviewWindow, px: i32, py: i32) -> f64 {
+    if let Ok(monitors) = app.available_monitors() {
+        if let Some(m) = monitors.iter().find(|m| {
+            let p = m.position();
+            let s = m.size();
+            px >= p.x && px < p.x + s.width as i32 && py >= p.y && py < p.y + s.height as i32
+        }) {
+            return m.scale_factor().max(0.5);
+        }
+    }
+    win.scale_factor().unwrap_or(1.0).max(0.5)
+}
+
 pub fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
     if let Ok(mut clicks) = app.state::<AppState>().internal_clicks.try_lock() {
         clicks.insert(label.to_string(), Instant::now());
@@ -197,7 +202,7 @@ pub fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
             let _ = win.set_position(PhysicalPosition::new(px, py));
             #[cfg(target_os = "linux")]
             if let Ok(gtk_win) = win.gtk_window() {
-                let sf = win.scale_factor().unwrap_or(1.0).max(0.5);
+                let sf = target_monitor_scale(&app_c, &win, px, py);
                 let lx = (px as f64 / sf).round() as i32;
                 let ly = (py as f64 / sf).round() as i32;
                 if lbl == "pop" {
@@ -220,7 +225,7 @@ pub fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
                     if win.is_visible().unwrap_or(false) {
                         let _ = win.set_position(PhysicalPosition::new(px, py));
                         if let Ok(gtk_win) = win.gtk_window() {
-                            let sf = win.scale_factor().unwrap_or(1.0).max(0.5);
+                            let sf = target_monitor_scale(&app_c3, &win, px, py);
                             let lx = (px as f64 / sf).round() as i32;
                             let ly = (py as f64 / sf).round() as i32;
                             gtk_win.move_(lx, ly);

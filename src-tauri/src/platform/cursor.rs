@@ -4,9 +4,71 @@
 mod imp {
     use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
     use std::ptr;
+    use std::sync::OnceLock;
     use std::time::Duration;
 
     use crate::platform::is_wayland;
+
+#[repr(C)]
+struct XRRMonitorInfo {
+    name: c_ulong,
+    primary: c_int,
+    automatic: c_int,
+    noutput: c_int,
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    mwidth: c_int,
+    mheight: c_int,
+    outputs: *mut c_ulong,
+}
+
+type XRRGetMonitorsFn =
+    unsafe extern "C" fn(*mut c_void, c_ulong, c_int, *mut c_int) -> *mut XRRMonitorInfo;
+type XRRFreeMonitorsFn = unsafe extern "C" fn(*mut XRRMonitorInfo);
+
+fn x11_lib() -> *mut c_void {
+    static LIB: OnceLock<usize> = OnceLock::new();
+    *LIB.get_or_init(|| unsafe {
+        libc::dlopen(b"libX11.so.6\0".as_ptr() as *const c_char, libc::RTLD_LAZY) as usize
+    }) as *mut c_void
+}
+
+fn xrandr_lib() -> *mut c_void {
+    static LIB: OnceLock<usize> = OnceLock::new();
+    *LIB.get_or_init(|| unsafe {
+        libc::dlopen(b"libXrandr.so.2\0".as_ptr() as *const c_char, libc::RTLD_LAZY) as usize
+    }) as *mut c_void
+}
+
+/// Returns a list of `(x, y, w, h, is_primary)` for active X11/XWayland monitors via XRandR 1.5.
+unsafe fn query_xrandr_monitors(dpy: *mut c_void, root: c_ulong) -> Vec<(i32, i32, i32, i32, bool)> {
+    let lib = xrandr_lib();
+    if lib.is_null() {
+        return Vec::new();
+    }
+    let Some(get_mons): Option<XRRGetMonitorsFn> = load_sym(lib, b"XRRGetMonitors\0") else {
+        return Vec::new();
+    };
+    let Some(free_mons): Option<XRRFreeMonitorsFn> = load_sym(lib, b"XRRFreeMonitors\0") else {
+        return Vec::new();
+    };
+    let mut n: c_int = 0;
+    let ptr = get_mons(dpy, root, 1, &mut n);
+    if ptr.is_null() || n <= 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(n as usize);
+    for i in 0..(n as usize) {
+        let m = &*ptr.add(i);
+        if m.width > 0 && m.height > 0 {
+            out.push((m.x, m.y, m.width, m.height, m.primary != 0));
+        }
+    }
+    free_mons(ptr);
+    out
+}
 
 #[repr(C)]
 struct XVisualInfo {
@@ -113,7 +175,7 @@ unsafe fn load_sym<T>(handle: *mut c_void, name: &[u8]) -> Option<T> {
 /// Reliable whenever the cursor is over an XWayland window (such as HoverDict's own MiniWindow).
 pub fn query_pointer_fast() -> Option<(i32, i32)> {
     unsafe {
-        let lib = libc::dlopen(b"libX11.so.6\0".as_ptr() as *const c_char, libc::RTLD_LAZY);
+        let lib = x11_lib();
         if lib.is_null() {
             return None;
         }
@@ -146,7 +208,7 @@ pub fn query_pointer_fast() -> Option<(i32, i32)> {
 /// Uses a 32-bit ARGB visual with alpha=0 pixels so there is ZERO black flash!
 pub fn probe_exact_cursor() -> Option<(i32, i32, i32, i32)> {
     unsafe {
-        let lib = libc::dlopen(b"libX11.so.6\0".as_ptr() as *const c_char, libc::RTLD_LAZY);
+        let lib = x11_lib();
         if lib.is_null() {
             return None;
         }
@@ -185,7 +247,7 @@ pub fn probe_exact_cursor() -> Option<(i32, i32, i32, i32)> {
             dpy, root, &mut rw, &mut cw, &mut init_x, &mut init_y, &mut wx, &mut wy, &mut mask,
         );
 
-        let mut win: c_ulong = 0;
+        let mut wins: Vec<c_ulong> = Vec::new();
         let mut cmap: c_ulong = 0;
         if is_wayland() {
             let mut vi: XVisualInfo = std::mem::zeroed();
@@ -196,44 +258,70 @@ pub fn probe_exact_cursor() -> Option<(i32, i32, i32, i32)> {
                 attrs.border_pixel = 0;
                 attrs.colormap = cmap;
                 attrs.override_redirect = 1;
-                // Keep probe completely clear of Ubuntu's left Dock (0..76) and GNOME top bar (0..38),
-                // AND mark as _NET_WM_WINDOW_TYPE_TOOLTIP so the dock never jumps/dodges.
-                let px = 76.min(sw / 4);
-                let py = 38.min(sh / 4);
-                let pw = (sw - px).max(1) as c_uint;
-                let ph = (sh - py).max(1) as c_uint;
-                win = create_win(
-                    dpy,
-                    root,
-                    px,
-                    py,
-                    pw,
-                    ph,
-                    0,
-                    32,
-                    INPUT_OUTPUT,
-                    vi.visual,
-                    CW_BACK_PIXEL | CW_BORDER_PIXEL | CW_OVERRIDE_REDIRECT | CW_COLORMAP,
-                    &mut attrs,
-                );
-                if win != 0 {
-                    let wm_type = intern_atom(dpy, b"_NET_WM_WINDOW_TYPE\0".as_ptr() as *const c_char, 0);
-                    let tooltip_atom = intern_atom(dpy, b"_NET_WM_WINDOW_TYPE_TOOLTIP\0".as_ptr() as *const c_char, 0);
-                    let atom_type = intern_atom(dpy, b"ATOM\0".as_ptr() as *const c_char, 0);
-                    change_prop(
+
+                // Create one transparent tooltip probe window per active monitor via XRandR so
+                // multi-monitor layouts (including offset/stacked displays where (76, 38) falls in
+                // dead space) reliably receive `wl_pointer::enter` on EVERY monitor.
+                let mons = query_xrandr_monitors(dpy, root);
+                let rects: Vec<(i32, i32, c_uint, c_uint)> = if mons.is_empty() {
+                    let px = 76.min(sw / 4);
+                    let py = 38.min(sh / 4);
+                    vec![(px, py, (sw - px).max(1) as c_uint, (sh - py).max(1) as c_uint)]
+                } else {
+                    mons.into_iter()
+                        .map(|(mx, my, mw, mh, is_primary)| {
+                            // Keep probe clear of Ubuntu's left Dock (0..76) and GNOME top bar (0..38)
+                            // on the primary display; secondary displays only need a tiny 2px inset.
+                            let inset_l = if is_primary { 76.min(mw / 4) } else { 2 };
+                            let inset_t = if is_primary { 38.min(mh / 4) } else { 2 };
+                            let px = mx + inset_l;
+                            let py = my + inset_t;
+                            let pw = (mw - inset_l).max(1) as c_uint;
+                            let ph = (mh - inset_t).max(1) as c_uint;
+                            (px, py, pw, ph)
+                        })
+                        .collect()
+                };
+
+                let wm_type = intern_atom(dpy, b"_NET_WM_WINDOW_TYPE\0".as_ptr() as *const c_char, 0);
+                let tooltip_atom = intern_atom(dpy, b"_NET_WM_WINDOW_TYPE_TOOLTIP\0".as_ptr() as *const c_char, 0);
+                let atom_type = intern_atom(dpy, b"ATOM\0".as_ptr() as *const c_char, 0);
+
+                for (px, py, pw, ph) in rects {
+                    let w = create_win(
                         dpy,
-                        win,
-                        wm_type,
-                        atom_type,
-                        32,
+                        root,
+                        px,
+                        py,
+                        pw,
+                        ph,
                         0,
-                        &tooltip_atom as *const c_ulong as *const u8,
-                        1,
+                        32,
+                        INPUT_OUTPUT,
+                        vi.visual,
+                        CW_BACK_PIXEL | CW_BORDER_PIXEL | CW_OVERRIDE_REDIRECT | CW_COLORMAP,
+                        &mut attrs,
                     );
-                    map_raised(dpy, win);
-                    clear_win(dpy, win);
+                    if w != 0 {
+                        change_prop(
+                            dpy,
+                            w,
+                            wm_type,
+                            atom_type,
+                            32,
+                            0,
+                            &tooltip_atom as *const c_ulong as *const u8,
+                            1,
+                        );
+                        map_raised(dpy, w);
+                        clear_win(dpy, w);
+                        wins.push(w);
+                    }
+                }
+
+                if !wins.is_empty() {
                     sync(dpy, 0);
-                    // Wait for Mutter to composite the transparent surface and deliver the real
+                    // Wait for Mutter to composite the transparent surfaces and deliver the real
                     // wl_pointer::enter to XWayland. Return early as soon as coordinates update
                     // (typically ~16ms), or wait up to 64ms when the compositor is busy.
                     std::thread::sleep(Duration::from_millis(16));
@@ -258,9 +346,9 @@ pub fn probe_exact_cursor() -> Option<(i32, i32, i32, i32)> {
             dpy, root, &mut rw, &mut cw, &mut rx, &mut ry, &mut wx, &mut wy, &mut mask,
         );
 
-        if win != 0 {
-            unmap_win(dpy, win);
-            destroy_win(dpy, win);
+        for w in wins {
+            unmap_win(dpy, w);
+            destroy_win(dpy, w);
         }
         if cmap != 0 {
             free_cmap(dpy, cmap);

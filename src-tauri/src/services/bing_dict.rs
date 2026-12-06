@@ -83,7 +83,13 @@ pub async fn translate(
     // immediately delegate to Bing Translator instead of downloading a ~380KB HTML page that
     // will fail to match dictionary entries.
     let word_count = q.split_whitespace().count();
-    if word_count > 4 || q.chars().count() > 48 {
+    let has_cjk = q
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3040}'..='\u{30FF}').contains(&c));
+    let has_sent_punct = q
+        .chars()
+        .any(|c| matches!(c, '。' | '！' | '？' | '，' | '；' | '\n' | '\r'));
+    if word_count > 4 || q.chars().count() > 48 || has_sent_punct || (has_cjk && q.chars().count() > 10) {
         let mut fb = super::bing::translate(http, endpoint, q, from_lang, to_lang).await;
         fb.service_id = "bing_dict".into();
         return fb;

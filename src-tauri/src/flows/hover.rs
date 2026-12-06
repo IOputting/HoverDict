@@ -129,15 +129,27 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
                 );
             }
 
-            if crop_opt.is_none() && st.capturer.needs_wayland_auth() {
+            if crop_opt.is_none()
+                && (st.capturer.needs_wayland_auth() || st.capturer.needs_monitor_reauth())
+            {
+                let is_multi = st.capturer.needs_monitor_reauth();
                 if let Ok(mut c) = st.config.lock() {
                     c.screencast_restore_token.clear();
                     let _ = c.save();
                 }
+                show_popup_at(&app_c, "hover", hx, hy);
                 let _ = app_c.emit_to(
                     "hover",
                     "hover-state",
-                    serde_json::json!({"state": "need_auth"}),
+                    if is_multi {
+                        serde_json::json!({
+                            "state": "need_auth",
+                            "title": "当前屏幕未授权静默截屏",
+                            "message": "请在系统弹窗中同时勾选所有显示器，授权一次后永久记住。"
+                        })
+                    } else {
+                        serde_json::json!({"state": "need_auth"})
+                    },
                 );
                 return;
             }
