@@ -310,22 +310,51 @@ pub fn set_hover_card_hovered(state: State<'_, AppState>, hovered: bool) {
 }
 
 #[tauri::command]
-pub async fn get_snip_image(state: State<'_, AppState>) -> Result<String, String> {
+pub async fn get_snip_image(
+    state: State<'_, AppState>,
+    index: Option<usize>,
+) -> Result<String, String> {
+    let idx = index.unwrap_or(0);
     Ok(state
-        .snip_data_url
+        .snip_data_urls
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone())
+        .get(idx)
+        .cloned()
+        .unwrap_or_default())
 }
 
 #[tauri::command]
-pub async fn show_snip_window(app: AppHandle) -> Result<(), String> {
+pub async fn show_snip_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    label: Option<String>,
+) -> Result<(), String> {
+    let lbl = label.unwrap_or_else(|| "snip-0".into());
+    let geom = state
+        .snip_geoms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&lbl)
+        .copied();
     let app_c = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if let Some(w) = app_c.get_webview_window("snip") {
-            let _ = w.set_fullscreen(true);
+        if let Some(w) = app_c.get_webview_window(&lbl) {
+            if let Some([mx, my, mw, mh]) = geom {
+                let _ = w.set_position(tauri::PhysicalPosition::new(mx, my));
+                let _ = w.set_size(PhysicalSize::new(mw.max(320) as u32, mh.max(200) as u32));
+                #[cfg(target_os = "linux")]
+                if let Ok(gtk_win) = w.gtk_window() {
+                    use gtk::prelude::GtkWindowExt;
+                    gtk_win.move_(mx, my);
+                    gtk_win.resize(mw.max(320), mh.max(200));
+                }
+            }
             let _ = w.show();
-            let _ = w.set_focus();
+            let _ = w.set_fullscreen(true);
+            if lbl == "snip-0" {
+                let _ = w.set_focus();
+            }
         }
     });
     Ok(())
@@ -335,23 +364,46 @@ pub async fn show_snip_window(app: AppHandle) -> Result<(), String> {
 pub async fn finish_snip(
     app: AppHandle,
     state: State<'_, AppState>,
+    index: Option<usize>,
     rect: Option<[f64; 4]>,
 ) -> Result<(), String> {
+    let idx = index.unwrap_or(0);
     if let Some(tx) = state
         .snip_tx
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
     {
-        let _ = tx.send(rect);
+        let _ = tx.send(rect.map(|r| (idx, r)));
     }
     let app_c = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if let Some(w) = app_c.get_webview_window("snip") {
-            let _ = w.destroy();
+        let labels: Vec<String> = app_c
+            .webview_windows()
+            .keys()
+            .filter(|k| k.starts_with("snip"))
+            .cloned()
+            .collect();
+        for lbl in labels {
+            if let Some(w) = app_c.get_webview_window(&lbl) {
+                let _ = w.destroy();
+            }
         }
     });
     Ok(())
+}
+
+#[tauri::command]
+pub fn can_reauth_screencast() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::platform::is_wayland()
+            && !matches!(desktop_env().as_str(), "sway" | "hyprland")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 #[tauri::command]

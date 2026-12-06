@@ -593,20 +593,94 @@ impl SilentCapturer {
         }
     }
 
-    /// Grab a full-screen frame from the monitor containing `(cx, cy)` via on-demand PipeWire
-    /// ScreenCast, returning `(frame, mon_x, mon_y, mon_w, mon_h)`.
-    pub async fn grab_full_frame_at(
+    /// Grab a full-screen frame from EVERY authorized PipeWire monitor stream so OCR snip
+    /// can open an interactive overlay across all displays simultaneously.
+    pub async fn grab_all_frames(
         &self,
-        cx: i32,
-        cy: i32,
         screen_w: i32,
         screen_h: i32,
-    ) -> Option<(RgbImage, i32, i32, i32, i32)> {
+    ) -> Option<Vec<(RgbImage, i32, i32, i32, i32)>> {
         if !is_wayland() || matches!(desktop_env().as_str(), "sway" | "hyprland") {
             return None;
         }
         self.ensure_session_started().await?;
-        self.grab_stream_for_point(cx, cy, screen_w, screen_h).await
+        let state = self.state.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let targets: Vec<(usize, gst_app::AppSink, bool, i32, i32, i32, i32)> = {
+                let mut g = state.lock_safe();
+                if g.streams.is_empty() {
+                    return None;
+                }
+                g.last_used = Instant::now();
+                g.streams
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, s)| {
+                        let eff_w = if s.mon_w > 0 { s.mon_w } else { screen_w };
+                        let eff_h = if s.mon_h > 0 { s.mon_h } else { screen_h };
+                        (
+                            idx,
+                            s.appsink.clone(),
+                            s.last_frame.is_some(),
+                            s.mon_x,
+                            s.mon_y,
+                            eff_w,
+                            eff_h,
+                        )
+                    })
+                    .collect()
+            };
+
+            let mut out = Vec::with_capacity(targets.len());
+            for (idx, appsink, has_cached, mx, my, mw, mh) in targets {
+                let initial_wait = if has_cached {
+                    gst::ClockTime::from_mseconds(40)
+                } else {
+                    gst::ClockTime::from_mseconds(1200)
+                };
+                let mut latest = appsink.try_pull_sample(initial_wait);
+                for _ in 0..3 {
+                    match appsink.try_pull_sample(gst::ClockTime::from_mseconds(5)) {
+                        Some(newer) => latest = Some(newer),
+                        None => break,
+                    }
+                }
+                let img_opt = if let Some(sample) = latest {
+                    if let Some(img) = sample_to_rgb(&sample) {
+                        let mut g = state.lock_safe();
+                        g.last_used = Instant::now();
+                        if let Some(s) = g.streams.get_mut(idx) {
+                            s.last_frame = Some(img.clone());
+                        }
+                        Some(img)
+                    } else {
+                        let g = state.lock_safe();
+                        g.streams.get(idx).and_then(|s| s.last_frame.clone())
+                    }
+                } else {
+                    let g = state.lock_safe();
+                    g.streams.get(idx).and_then(|s| s.last_frame.clone())
+                };
+                if let Some(img) = img_opt {
+                    let out_w = if mw > 0 { mw } else { img.width() as i32 };
+                    let out_h = if mh > 0 { mh } else { img.height() as i32 };
+                    out.push((img, mx, my, out_w, out_h));
+                }
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(out)
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if res.is_some() {
+            self.schedule_idle_stop();
+        }
+        res
     }
 
     pub fn stop(&self) {

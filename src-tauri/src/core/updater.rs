@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const BUILD_COMMIT: &str = env!("HOVERDICT_BUILD_COMMIT");
+pub const BUILD_EPOCH: &str = env!("HOVERDICT_BUILD_EPOCH");
 const RELEASE_API_URL: &str = "https://api.github.com/repos/IOputting/HoverDict/releases/latest";
 
 #[derive(Serialize, Clone, Debug)]
@@ -36,6 +38,8 @@ struct GhRelease {
 struct GhAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    updated_at: String,
 }
 
 pub fn parse_version(raw: &str) -> Option<(u64, u64, u64)> {
@@ -53,6 +57,45 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
         (Some(l), Some(c)) => l > c,
         _ => false,
     }
+}
+
+pub fn is_same_version(latest: &str, current: &str) -> bool {
+    match (parse_version(latest), parse_version(current)) {
+        (Some(l), Some(c)) => l == c,
+        _ => false,
+    }
+}
+
+/// Parse an RFC 3339 / ISO-8601 UTC timestamp like `2026-12-06T13:16:35Z` into Unix seconds.
+pub fn parse_iso8601_utc(s: &str) -> Option<u64> {
+    let clean = s.trim().strip_suffix('Z')?;
+    let (date, time) = clean.split_once('T')?;
+    let mut dp = date.split('-');
+    let year: i64 = dp.next()?.parse().ok()?;
+    let month: i64 = dp.next()?.parse().ok()?;
+    let day: i64 = dp.next()?.parse().ok()?;
+    let mut tp = time.split(':');
+    let hour: i64 = tp.next()?.parse().ok()?;
+    let min: i64 = tp.next()?.parse().ok()?;
+    let sec: i64 = tp.next()?.split('.').next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    // Howard Hinnant's civil_from_days inverse (days since 1970-01-01)
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86400 + hour * 3600 + min * 60 + sec;
+    u64::try_from(secs).ok()
+}
+
+fn short_sha(s: &str) -> &str {
+    let t = s.trim();
+    &t[..t.len().min(7)]
 }
 
 /// Pure-Rust SHA-256 (FIPS 180-4) so release archives can be verified with zero extra crates.
@@ -422,7 +465,10 @@ pub async fn check_for_update(http: &reqwest::Client) -> Result<CheckUpdateResul
         .trim_start_matches(['v', 'V'])
         .to_string();
 
-    if !is_newer(&latest_version, CURRENT_VERSION) {
+    let version_newer = is_newer(&latest_version, CURRENT_VERSION);
+    let version_same = is_same_version(&latest_version, CURRENT_VERSION);
+
+    if !version_newer && !version_same {
         return Ok(CheckUpdateResult {
             has_update: false,
             current_version: CURRENT_VERSION.into(),
@@ -446,9 +492,84 @@ pub async fn check_for_update(http: &reqwest::Client) -> Result<CheckUpdateResul
         .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
         .map(|a| a.browser_download_url.clone());
 
+    let mut rebuild_reason: Option<String> = None;
+    if !version_newer && version_same {
+        // Same version tag (e.g. tag re-pushed/rebuilt): first check exact commit SHA from
+        // BUILD_COMMIT.txt; if unavailable (older releases), fall back to asset updated_at vs
+        // compile-time BUILD_EPOCH with a 15-minute CI upload grace window.
+        let mut commit_checked = false;
+        if !BUILD_COMMIT.trim().is_empty() {
+            if let Some(commit_asset) = release
+                .assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("BUILD_COMMIT.txt"))
+            {
+                if let Ok(cresp) = http
+                    .get(&commit_asset.browser_download_url)
+                    .header("User-Agent", format!("HoverDict/{CURRENT_VERSION}"))
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                {
+                    if cresp.status().is_success() {
+                        if let Ok(remote_commit) = cresp.text().await {
+                            let rc = remote_commit.trim();
+                            let lc = BUILD_COMMIT.trim();
+                            if rc.len() >= 7 && rc.chars().all(|c| c.is_ascii_hexdigit()) {
+                                commit_checked = true;
+                                if !rc.eq_ignore_ascii_case(lc) {
+                                    rebuild_reason = Some(format!(
+                                        "发现 v{latest_version} 的新构建（{} → {}）",
+                                        short_sha(lc),
+                                        short_sha(rc)
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !commit_checked {
+            let local_epoch = BUILD_EPOCH.trim().parse::<u64>().unwrap_or(0);
+            if local_epoch > 0 {
+                if let Some(remote_epoch) = parse_iso8601_utc(&asset.updated_at) {
+                    if remote_epoch > local_epoch.saturating_add(900) {
+                        rebuild_reason = Some(format!(
+                            "发现 v{latest_version} 的重新构建版本（{}）",
+                            asset.updated_at
+                        ));
+                    }
+                }
+            }
+        }
+
+        if rebuild_reason.is_none() {
+            let local_short = short_sha(BUILD_COMMIT);
+            let ver_label = if local_short.is_empty() {
+                format!("v{CURRENT_VERSION}")
+            } else {
+                format!("v{CURRENT_VERSION} ({local_short})")
+            };
+            return Ok(CheckUpdateResult {
+                has_update: false,
+                current_version: CURRENT_VERSION.into(),
+                latest_version,
+                download_url: String::new(),
+                asset_name: asset_name.into(),
+                sha256_url: None,
+                message: format!("当前已是最新版本 ({ver_label})"),
+            });
+        }
+    }
+
+    let message = rebuild_reason
+        .unwrap_or_else(|| format!("发现新版本 v{latest_version}（当前 v{CURRENT_VERSION}）"));
+
     crate::core::log::info(
         "updater",
-        &format!("found release v{latest_version} asset={asset_name}"),
+        &format!("found update v{latest_version} asset={asset_name} msg={message}"),
     );
 
     Ok(CheckUpdateResult {
@@ -458,7 +579,7 @@ pub async fn check_for_update(http: &reqwest::Client) -> Result<CheckUpdateResul
         download_url: asset.browser_download_url.clone(),
         asset_name: asset_name.into(),
         sha256_url,
-        message: format!("发现新版本 v{latest_version}（当前 v{CURRENT_VERSION}）"),
+        message,
     })
 }
 
@@ -575,7 +696,15 @@ mod tests {
         assert!(is_newer("v0.1.16", "0.1.15"));
         assert!(is_newer("0.2.0", "0.1.15"));
         assert!(!is_newer("v0.1.15", "0.1.15"));
+        assert!(is_same_version("v0.1.15", "0.1.15"));
         assert!(!is_newer("0.1.14", "0.1.15"));
+    }
+
+    #[test]
+    fn test_parse_iso8601_utc() {
+        assert_eq!(parse_iso8601_utc("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_iso8601_utc("2026-12-06T13:16:35Z"), Some(1796562995));
+        assert_eq!(parse_iso8601_utc("invalid"), None);
     }
 
     #[test]

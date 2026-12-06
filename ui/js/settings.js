@@ -1,14 +1,16 @@
 import { invoke, listen, esc, DEFAULT_PROMPT_HINT } from "./shared.js";
 
 export async function mountSettings() {
-  const [cfg, appVersion, justUpdated, catalogList, resolvedIcons, initialLogInfo] = await Promise.all([
-    invoke("get_config"),
-    invoke("get_app_version").catch(() => ""),
-    invoke("take_just_updated").catch(() => null),
-    invoke("get_service_catalog").catch(() => []),
-    invoke("resolve_service_icons").catch(() => ({})),
-    invoke("get_log_info").catch(() => ({ path: "", size_bytes: 0 })),
-  ]);
+  const [cfg, appVersion, justUpdated, catalogList, resolvedIcons, initialLogInfo, canReauthScreencast] =
+    await Promise.all([
+      invoke("get_config"),
+      invoke("get_app_version").catch(() => ""),
+      invoke("take_just_updated").catch(() => null),
+      invoke("get_service_catalog").catch(() => []),
+      invoke("resolve_service_icons").catch(() => ({})),
+      invoke("get_log_info").catch(() => ({ path: "", size_bytes: 0 })),
+      invoke("can_reauth_screencast").catch(() => false),
+    ]);
 
   const catalogMap = new Map((catalogList || []).map((m) => [m.id, m]));
   const iconDisplayMap = { ...(resolvedIcons || {}) };
@@ -566,6 +568,19 @@ export async function mountSettings() {
             <input id="hk-hov-hide" type="number" min="800" max="30000" step="200" value="${cfg.hover_auto_hide_ms || 3500}" class="text-input" />
           </div>
           <div class="muted">选择修饰键时仅单独按住且鼠标静止满该时长才触发（不误触 Ctrl+C 等组合键）；选择「无」则鼠标静止悬停即可自动取词。</div>
+          ${
+            canReauthScreencast
+              ? `
+          <div class="form-row" style="margin-top:4px;">
+            <span class="form-label">Wayland 截屏授权</span>
+            <div style="display:flex;align-items:center;gap:8px;flex:1;justify-content:flex-end;">
+              <button class="btn" id="hk-reauth-sc">重新授权多屏静默截屏</button>
+            </div>
+          </div>
+          <div class="muted" id="hk-reauth-msg">新增显示器或副屏无法取词/截图时，点此重新勾选所有显示器。</div>
+          `
+              : ""
+          }
         </div>
       `;
       pane.querySelectorAll("input[data-hk]").forEach((el) => {
@@ -613,6 +628,31 @@ export async function mountSettings() {
         cfg.hover_auto_hide_ms = Math.max(800, Math.min(30000, v));
         autoSave(true);
       };
+      const reauthBtn = document.getElementById("hk-reauth-sc");
+      if (reauthBtn) {
+        reauthBtn.onclick = async () => {
+          const msgEl = document.getElementById("hk-reauth-msg");
+          reauthBtn.disabled = true;
+          if (msgEl) {
+            msgEl.style.color = "";
+            msgEl.textContent = "请在系统弹窗中同时勾选所有显示器并点击共享…";
+          }
+          try {
+            await invoke("authorize_screencast");
+            if (msgEl) {
+              msgEl.style.color = "#22c55e";
+              msgEl.textContent = "✓ 多屏静默截屏授权成功";
+            }
+          } catch (err) {
+            if (msgEl) {
+              msgEl.style.color = "var(--danger)";
+              msgEl.textContent = `授权未完成：${err}`;
+            }
+          } finally {
+            reauthBtn.disabled = false;
+          }
+        };
+      }
     } else if (tab === "network") {
       const kb = logInfo.size_bytes ? `${Math.max(1, Math.round(logInfo.size_bytes / 1024))} KB` : "0 KB";
       pane.innerHTML = `

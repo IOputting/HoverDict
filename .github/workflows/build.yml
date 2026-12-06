@@ -119,11 +119,13 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate SHA256SUMS.txt & BUILD_COMMIT.txt
         shell: bash
         run: |
           (cd release-assets && sha256sum * > SHA256SUMS.txt)
+          printf '%s\n' "${GITHUB_SHA}" > release-assets/BUILD_COMMIT.txt
           cat release-assets/SHA256SUMS.txt
+          cat release-assets/BUILD_COMMIT.txt
 
       - name: Create Release
         uses: softprops/action-gh-release@v2

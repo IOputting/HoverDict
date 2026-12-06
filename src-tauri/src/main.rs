@@ -142,7 +142,8 @@ fn main() {
         internal_clicks: Mutex::new(HashMap::new()),
         pending_selection: Mutex::new(PendingSelection::None),
         last_primary_text: Mutex::new(String::new()),
-        snip_data_url: Mutex::new(String::new()),
+        snip_data_urls: Mutex::new(Vec::new()),
+        snip_geoms: Mutex::new(HashMap::new()),
         snip_tx: Mutex::new(None),
         just_updated_version: Mutex::new(updated_open_ver.clone()),
         exe_path,
@@ -179,12 +180,13 @@ fn main() {
             commands::check_update,
             commands::apply_update,
             commands::authorize_screencast,
+            commands::can_reauth_screencast,
         ])
         .on_window_event(|win, event| {
             let label = win.label().to_string();
             match event {
                 WindowEvent::CloseRequested { api, .. } => {
-                    if label == "snip" {
+                    if label.starts_with("snip") {
                         let st = win.app_handle().state::<AppState>();
                         if let Some(tx) = st
                             .snip_tx

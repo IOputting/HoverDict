@@ -25,7 +25,7 @@ async function boot() {
   if (ROUTE === "pop") return mountPop();
   if (ROUTE === "hover") return mountHover();
   if (ROUTE === "settings") return mountSettings();
-  if (ROUTE === "snip") return mountSnip();
+  if (ROUTE === "snip" || ROUTE.startsWith("snip-")) return mountSnip();
   return mountMini();
 }
 

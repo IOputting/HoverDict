@@ -1,9 +1,11 @@
-import { invoke } from "./shared.js";
+import { invoke, ROUTE } from "./shared.js";
 
 export async function mountSnip() {
-  const dataUrl = await invoke("get_snip_image");
+  const monitorIdx = ROUTE.startsWith("snip-") ? Math.max(0, Number(ROUTE.slice(5)) || 0) : 0;
+  const snipLabel = ROUTE.startsWith("snip-") ? ROUTE : "snip-0";
+  const dataUrl = await invoke("get_snip_image", { index: monitorIdx });
   if (!dataUrl) {
-    invoke("finish_snip", { rect: null });
+    invoke("finish_snip", { index: monitorIdx, rect: null });
     return;
   }
   document.documentElement.style.cssText =
@@ -88,7 +90,7 @@ export async function mountSnip() {
     syncCanvasSize();
     if (!shown) {
       shown = true;
-      invoke("show_snip_window").catch(() => {});
+      invoke("show_snip_window", { label: snipLabel }).catch(() => {});
       setTimeout(syncCanvasSize, 40);
       setTimeout(syncCanvasSize, 120);
     }
@@ -107,7 +109,7 @@ export async function mountSnip() {
 
   cv.addEventListener("mousedown", (e) => {
     if (e.button === 2) {
-      invoke("finish_snip", { rect: null });
+      invoke("finish_snip", { index: monitorIdx, rect: null });
       return;
     }
     if (e.button !== 0) return;
@@ -131,16 +133,16 @@ export async function mountSnip() {
     const x1 = Math.max(sx, cx) / cv.width;
     const y1 = Math.max(sy, cy) / cv.height;
     if (Math.abs(cx - sx) >= 8 && Math.abs(cy - sy) >= 8) {
-      invoke("finish_snip", { rect: [x0, y0, x1, y1] });
+      invoke("finish_snip", { index: monitorIdx, rect: [x0, y0, x1, y1] });
     } else {
-      invoke("finish_snip", { rect: null });
+      invoke("finish_snip", { index: monitorIdx, rect: null });
     }
   });
   cv.addEventListener("contextmenu", (e) => {
     e.preventDefault();
-    invoke("finish_snip", { rect: null });
+    invoke("finish_snip", { index: monitorIdx, rect: null });
   });
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") invoke("finish_snip", { rect: null });
+    if (e.key === "Escape") invoke("finish_snip", { index: monitorIdx, rect: null });
   });
 }

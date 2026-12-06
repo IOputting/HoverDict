@@ -35,6 +35,21 @@ fn encode_base64(bytes: &[u8]) -> String {
 }
 
 #[cfg(target_os = "linux")]
+pub fn destroy_all_snip_windows(app: &AppHandle) {
+    let labels: Vec<String> = app
+        .webview_windows()
+        .keys()
+        .filter(|k| k.starts_with("snip"))
+        .cloned()
+        .collect();
+    for lbl in labels {
+        if let Some(w) = app.get_webview_window(&lbl) {
+            let _ = w.destroy();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<std::path::PathBuf>> {
     let st = app.state::<AppState>();
     let (cx, cy, sw, sh) = tokio::task::spawn_blocking(probe_exact_cursor)
@@ -42,85 +57,120 @@ async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<std::path::
         .ok()
         .flatten()
         .unwrap_or((0, 0, 0, 0));
-    let (frame, mon_x, mon_y, mon_w, mon_h) = st
-        .capturer
-        .grab_full_frame_at(cx, cy, sw, sh)
-        .await?;
-    let jpeg_bytes = tokio::task::spawn_blocking({
-        let f = frame.clone();
+    let frames = st.capturer.grab_all_frames(sw, sh).await?;
+    if frames.is_empty() {
+        return None;
+    }
+
+    let data_urls: Vec<String> = tokio::task::spawn_blocking({
+        let imgs: Vec<image::RgbImage> = frames.iter().map(|(f, _, _, _, _)| f.clone()).collect();
         move || {
-            let mut buf = std::io::Cursor::new(Vec::new());
-            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 92);
-            if enc.encode_image(&f).is_ok() {
-                buf.into_inner()
-            } else {
-                Vec::new()
-            }
+            imgs.into_iter()
+                .map(|f| {
+                    let mut buf = std::io::Cursor::new(Vec::new());
+                    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 92);
+                    if enc.encode_image(&f).is_ok() {
+                        format!("data:image/jpeg;base64,{}", encode_base64(&buf.into_inner()))
+                    } else {
+                        String::new()
+                    }
+                })
+                .collect()
         }
     })
     .await
     .ok()?;
-    if jpeg_bytes.is_empty() {
+    if data_urls.iter().all(|u| u.is_empty()) {
         return None;
     }
-    let data_url = format!("data:image/jpeg;base64,{}", encode_base64(&jpeg_bytes));
-    *st.snip_data_url.lock().unwrap_or_else(|e| e.into_inner()) = data_url;
+
+    let geoms: Vec<(String, i32, i32, i32, i32, bool)> = frames
+        .iter()
+        .enumerate()
+        .map(|(idx, (_, mx, my, mw, mh))| {
+            let has_cursor = cx >= *mx && cx < *mx + *mw && cy >= *my && cy < *my + *mh;
+            (format!("snip-{idx}"), *mx, *my, *mw, *mh, has_cursor)
+        })
+        .collect();
+
+    *st.snip_data_urls.lock().unwrap_or_else(|e| e.into_inner()) = data_urls;
+    {
+        let mut gmap = st.snip_geoms.lock().unwrap_or_else(|e| e.into_inner());
+        gmap.clear();
+        for (lbl, mx, my, mw, mh, _) in &geoms {
+            gmap.insert(lbl.clone(), [*mx, *my, *mw, *mh]);
+        }
+    }
 
     let (tx, rx) = tokio::sync::oneshot::channel();
     *st.snip_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
 
     let app_w = app.clone();
+    let geoms_c = geoms.clone();
     let _ = app.run_on_main_thread(move || {
-        if let Some(old) = app_w.get_webview_window("snip") {
-            let _ = old.destroy();
+        destroy_all_snip_windows(&app_w);
+        for (idx, (lbl, mon_x, mon_y, mon_w, mon_h, has_cursor)) in geoms_c.iter().enumerate() {
+            let _ = tauri::WebviewWindowBuilder::new(
+                &app_w,
+                lbl,
+                tauri::WebviewUrl::App(format!("index.html#snip-{idx}").into()),
+            )
+            .title("HoverDict Snip")
+            .position(*mon_x as f64, *mon_y as f64)
+            .inner_size((*mon_w).max(320) as f64, (*mon_h).max(200) as f64)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .focused(*has_cursor)
+            .visible(false)
+            .build();
         }
-        let _ = tauri::WebviewWindowBuilder::new(
-            &app_w,
-            "snip",
-            tauri::WebviewUrl::App("index.html#snip".into()),
-        )
-        .title("HoverDict Snip")
-        .position(mon_x as f64, mon_y as f64)
-        .inner_size(mon_w.max(320) as f64, mon_h.max(200) as f64)
-        .decorations(false)
-        .fullscreen(true)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .focused(true)
-        .visible(false)
-        .build();
     });
 
     let app_fb = app.clone();
+    let geoms_fb = geoms.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_millis(280)).await;
         let app_fb2 = app_fb.clone();
         let _ = app_fb.run_on_main_thread(move || {
-            if let Some(w) = app_fb2.get_webview_window("snip") {
-                if !w.is_visible().unwrap_or(false) {
-                    let _ = w.set_fullscreen(true);
-                    let _ = w.show();
-                    let _ = w.set_focus();
+            for (lbl, mon_x, mon_y, _, _, has_cursor) in &geoms_fb {
+                if let Some(w) = app_fb2.get_webview_window(lbl) {
+                    if !w.is_visible().unwrap_or(false) {
+                        let _ = w.set_position(tauri::PhysicalPosition::new(*mon_x, *mon_y));
+                        let _ = w.show();
+                        let _ = w.set_fullscreen(true);
+                        if *has_cursor {
+                            let _ = w.set_focus();
+                        }
+                    }
                 }
             }
         });
     });
 
-    let rect = match tokio::time::timeout(Duration::from_secs(60), rx).await {
+    let selection = match tokio::time::timeout(Duration::from_secs(60), rx).await {
         Ok(Ok(r)) => r,
         _ => {
             let app_c = app.clone();
             let _ = app.run_on_main_thread(move || {
-                if let Some(w) = app_c.get_webview_window("snip") {
-                    let _ = w.destroy();
-                }
+                destroy_all_snip_windows(&app_c);
             });
             None
         }
     };
-    *st.snip_data_url.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+    st.snip_data_urls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    st.snip_geoms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 
-    let Some([x0, y0, x1, y1]) = rect else {
+    let Some((mon_idx, [x0, y0, x1, y1])) = selection else {
+        return Some(None);
+    };
+    let Some((frame, _, _, _, _)) = frames.into_iter().nth(mon_idx) else {
         return Some(None);
     };
     let fw = frame.width();
