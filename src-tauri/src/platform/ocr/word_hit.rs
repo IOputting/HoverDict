@@ -1,3 +1,5 @@
+use super::{looks_garbled_latin, score_ocr_text};
+
 const PUNCT_STRIP: &[char] = &[
     ' ', '\t', '\r', '\n', '.', ',', ';', ':', '!', '?', '"', '\'', '(', ')', '[', ']', '{', '}',
     '<', '>', '«', '»', '“', '”', '‘', '’', '/', '\\', '|', '`', '~', '@', '#', '$', '%', '^',
@@ -435,7 +437,7 @@ pub(super) fn hit_test_candidate(
     rel_x: i32,
     rel_y: i32,
     tol: i32,
-    pub(super) weight: i32,
+    weight: i32,
 ) -> Option<HitCandidate> {
     let boxes = merge_tight_fragments(boxes);
 

@@ -9,7 +9,7 @@ mod word_hit;
 
 #[cfg(target_os = "linux")]
 use futures_util::StreamExt;
-use image::RgbImage;
+use image::{imageops, RgbImage};
 use regex::Regex;
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
