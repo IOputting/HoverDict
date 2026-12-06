@@ -546,9 +546,15 @@ pub async fn download_and_apply_update(
     .map_err(|e| format!("更新任务异常: {e}"))?;
 
     if let Err(e) = res {
+        crate::core::log::warn("updater", &format!("apply failed: {e}"));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(e);
     }
+
+    crate::core::log::info(
+        "updater",
+        &format!("staged v{} and scheduled relaunch", info.latest_version),
+    );
 
     Ok(UpdateStatus {
         status: "updating".into(),

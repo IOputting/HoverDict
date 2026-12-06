@@ -70,75 +70,77 @@ pub struct ServiceMeta {
     pub description: &'static str,
 }
 
+pub const BUILTIN_CATALOG: &[ServiceMeta] = &[
+    ServiceMeta {
+        id: "youdao",
+        is_ai: false,
+        icon: "icons/Youdao.png",
+        description: "免费免配置词典与翻译，支持英美音标、多词性释义、词态变化与双语例句。",
+    },
+    ServiceMeta {
+        id: "google",
+        is_ai: false,
+        icon: "icons/google_web.png",
+        description: "免费免配置多语种神经机器翻译。",
+    },
+    ServiceMeta {
+        id: "bing",
+        is_ai: false,
+        icon: "icons/Bing.png",
+        description: "免费免配置微软必应翻译。",
+    },
+    ServiceMeta {
+        id: "bing_dict",
+        is_ai: false,
+        icon: "icons/Bing.png",
+        description: "免费免配置必应词典，提供英美音标、多词性释义、词态变化与双语例句。",
+    },
+    ServiceMeta {
+        id: "freedict",
+        is_ai: false,
+        icon: "app-icon.png",
+        description: "免费免配置英文词典 (dictionaryapi.dev)，提供英英多义项、发音与例句。",
+    },
+    ServiceMeta {
+        id: "mymemory",
+        is_ai: false,
+        icon: "app-icon.png",
+        description: "免费免配置多语种翻译接口 (MyMemory)，适合作为句段补充对照。",
+    },
+    ServiceMeta {
+        id: "deepl",
+        is_ai: false,
+        icon: "icons/DeepL.png",
+        description: "支持 DeepL 官方 Auth Key（:fx 免费 Key 自动走 api-free）或自建 DeepLX 接口地址。",
+    },
+    ServiceMeta {
+        id: "deepseek",
+        is_ai: true,
+        icon: "icons/DeepSeek.png",
+        description: "DeepSeek OpenAI 兼容接口，填入 API Key 即可使用（默认 deepseek-chat，支持流式输出）。",
+    },
+    ServiceMeta {
+        id: "openai",
+        is_ai: true,
+        icon: "icons/OpenAI.png",
+        description: "OpenAI 官方或兼容中转接口，填入 API Key 即可使用（默认 gpt-4o-mini）。",
+    },
+    ServiceMeta {
+        id: "gemini",
+        is_ai: true,
+        icon: "icons/Gemini.png",
+        description: "Google Gemini OpenAI 兼容接口，填入 Gemini API Key 即可使用（默认 gemini-2.0-flash）。",
+    },
+    ServiceMeta {
+        id: "ollama",
+        is_ai: true,
+        icon: "icons/Ollama.png",
+        description: "本地 Ollama 模型服务，无需 API Key，确保本地 Ollama 已启动并拉取对应模型即可。",
+    },
+];
+
 pub fn builtin_service_catalog() -> Vec<ServiceMeta> {
-    vec![
-        ServiceMeta {
-            id: "youdao",
-            is_ai: false,
-            icon: "icons/Youdao.png",
-            description: "免费免配置词典与翻译，支持英美音标、多词性释义、词态变化与双语例句。",
-        },
-        ServiceMeta {
-            id: "google",
-            is_ai: false,
-            icon: "icons/google_web.png",
-            description: "免费免配置多语种神经机器翻译。",
-        },
-        ServiceMeta {
-            id: "bing",
-            is_ai: false,
-            icon: "icons/Bing.png",
-            description: "免费免配置微软必应翻译。",
-        },
-        ServiceMeta {
-            id: "bing_dict",
-            is_ai: false,
-            icon: "icons/Bing.png",
-            description: "免费免配置必应词典，提供英美音标、多词性释义、词态变化与双语例句。",
-        },
-        ServiceMeta {
-            id: "freedict",
-            is_ai: false,
-            icon: "app-icon.png",
-            description: "免费免配置英文词典 (dictionaryapi.dev)，提供英英多义项、发音与例句。",
-        },
-        ServiceMeta {
-            id: "mymemory",
-            is_ai: false,
-            icon: "app-icon.png",
-            description: "免费免配置多语种翻译接口 (MyMemory)，适合作为句段补充对照。",
-        },
-        ServiceMeta {
-            id: "deepl",
-            is_ai: false,
-            icon: "icons/DeepL.png",
-            description: "支持 DeepL 官方 Auth Key（:fx 免费 Key 自动走 api-free）或自建 DeepLX 接口地址。",
-        },
-        ServiceMeta {
-            id: "deepseek",
-            is_ai: true,
-            icon: "icons/DeepSeek.png",
-            description: "DeepSeek OpenAI 兼容接口，填入 API Key 即可使用（默认 deepseek-chat，支持流式输出）。",
-        },
-        ServiceMeta {
-            id: "openai",
-            is_ai: true,
-            icon: "icons/OpenAI.png",
-            description: "OpenAI 官方或兼容中转接口，填入 API Key 即可使用（默认 gpt-4o-mini）。",
-        },
-        ServiceMeta {
-            id: "gemini",
-            is_ai: true,
-            icon: "icons/Gemini.png",
-            description: "Google Gemini OpenAI 兼容接口，填入 Gemini API Key 即可使用（默认 gemini-2.0-flash）。",
-        },
-        ServiceMeta {
-            id: "ollama",
-            is_ai: true,
-            icon: "icons/Ollama.png",
-            description: "本地 Ollama 模型服务，无需 API Key，确保本地 Ollama 已启动并拉取对应模型即可。",
-        },
-    ]
+    BUILTIN_CATALOG.to_vec()
 }
 
 const KNOWN_ICONS: &[(&str, &str)] = &[
@@ -202,29 +204,19 @@ pub fn resolve_icon_for_ui(icon_ref: &str) -> String {
 }
 
 pub fn resolve_service_icon(service_id: &str, cfg: &ServiceConfig) -> String {
-    match service_id {
-        "youdao" => "icons/Youdao.png".into(),
-        "google" => "icons/google_web.png".into(),
-        "bing" | "bing_dict" => "icons/Bing.png".into(),
-        "deepl" => "icons/DeepL.png".into(),
-        "deepseek" => "icons/DeepSeek.png".into(),
-        "openai" => "icons/OpenAI.png".into(),
-        "gemini" => "icons/Gemini.png".into(),
-        "ollama" => "icons/Ollama.png".into(),
-        "freedict" | "mymemory" => "app-icon.png".into(),
-        _ => {
-            if !cfg.icon_url.is_empty() {
-                return resolve_icon_for_ui(&cfg.icon_url);
-            }
-            let hay = format!("{} {}", cfg.name, cfg.endpoint).to_lowercase();
-            for (kw, path) in KNOWN_ICONS {
-                if hay.contains(kw) {
-                    return (*path).to_string();
-                }
-            }
-            "icons/CustomOpenAI.png".into()
+    if let Some(meta) = BUILTIN_CATALOG.iter().find(|m| m.id == service_id) {
+        return meta.icon.to_string();
+    }
+    if !cfg.icon_url.is_empty() {
+        return resolve_icon_for_ui(&cfg.icon_url);
+    }
+    let hay = format!("{} {}", cfg.name, cfg.endpoint).to_lowercase();
+    for (kw, path) in KNOWN_ICONS {
+        if hay.contains(kw) {
+            return (*path).to_string();
         }
     }
+    "icons/CustomOpenAI.png".into()
 }
 
 fn encode_base64_icon(bytes: &[u8]) -> String {
@@ -606,6 +598,13 @@ impl ServiceEngine {
 
         if res.error.is_none() && res.translated_text.trim().is_empty() && res.parts.is_empty() {
             res.error = Some("接口未返回有效翻译结果，请检查配置".into());
+        }
+
+        if let Some(ref err) = res.error {
+            crate::core::log::warn(
+                "translate",
+                &format!("service={service_id} ms={} err={err}", res.timing_ms),
+            );
         }
 
         if res.error.is_none() && (!res.translated_text.is_empty() || !res.parts.is_empty()) {

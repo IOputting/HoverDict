@@ -1,26 +1,20 @@
 //! Local OCR: interactive area screenshot + dark-mode-aware hover word hit-test.
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 mod preprocess;
+mod tesseract;
 #[cfg(target_os = "windows")]
 mod windows;
 mod word_hit;
 
-#[cfg(target_os = "linux")]
-use futures_util::StreamExt;
 use image::{imageops, RgbImage};
 use regex::Regex;
-#[cfg(target_os = "linux")]
-use std::collections::HashMap;
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-#[cfg(target_os = "linux")]
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
-
-#[cfg(target_os = "linux")]
-use super::{desktop_env, is_wayland, which};
+#[cfg(target_os = "macos")]
+use std::process::Command;
 
 pub use word_hit::HoverOcrHints;
 
@@ -32,137 +26,18 @@ use preprocess::{
     binarize_crop_adaptive, encode_png, extract_white_text_mask, pad_white, preprocess_crop,
     preprocess_crop_around,
 };
+use tesseract::{
+    parse_tsv, run_tesseract, run_tesseract_lang, tesseract_available, tesseract_default_lang,
+};
 #[cfg(target_os = "windows")]
 use windows::{run_windows_ocr, run_windows_ocr_boxes_gray, run_windows_ocr_boxes_rgb, win_ocr, win_snip};
 #[cfg(any(target_os = "windows", test))]
 use word_hit::{hit_test_below_icon, is_strong_hit};
 #[cfg(test)]
-use word_hit::{hit_test, merge_tight_fragments};
+use word_hit::{clean_word_token, hit_test, merge_tight_fragments, OcrBox};
 use word_hit::{
-    clean_word_token, has_consensus_early_return, hit_test_candidate, is_cjk,
-    select_best_candidate, HitCandidate, OcrBox,
+    has_consensus_early_return, hit_test_candidate, is_cjk, select_best_candidate, HitCandidate,
 };
-fn tesseract_available() -> bool {
-    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        let mut cmd = Command::new("tesseract");
-        cmd.arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        cmd.status().map(|s| s.success()).unwrap_or(false)
-    })
-}
-
-fn tesseract_default_lang() -> &'static str {
-    static LANG: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    *LANG.get_or_init(|| {
-        let mut cmd = Command::new("tesseract");
-        cmd.arg("--list-langs")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        if let Ok(out) = cmd.output() {
-            let txt = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let has_chi = txt.lines().any(|l| l.trim() == "chi_sim");
-            let has_eng = txt.lines().any(|l| l.trim() == "eng");
-            if has_chi && has_eng {
-                return "chi_sim+eng";
-            } else if has_chi {
-                return "chi_sim";
-            }
-        }
-        "eng"
-    })
-}
-
-fn run_tesseract_lang(png_bytes: &[u8], lang: &str, psm: &str, tsv: bool) -> Option<String> {
-    if !tesseract_available() {
-        return None;
-    }
-    let mut args = vec!["stdin", "stdout", "-l", lang, "--psm", psm, "--dpi", "300"];
-    if tsv {
-        args.push("tsv");
-    }
-    let mut cmd = Command::new("tesseract");
-    cmd.args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let mut child = cmd.spawn().ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(png_bytes);
-    }
-    let out = child.wait_with_output().ok()?;
-    if out.status.success() {
-        Some(String::from_utf8_lossy(&out.stdout).to_string())
-    } else {
-        None
-    }
-}
-
-fn run_tesseract(png_bytes: &[u8], psm: &str, tsv: bool) -> Option<String> {
-    run_tesseract_lang(png_bytes, tesseract_default_lang(), psm, tsv)
-}
-
-fn parse_tsv(tsv: &str, scale: i32, pad: i32, min_conf: f32) -> Vec<OcrBox> {
-    let mut boxes = Vec::new();
-    for line in tsv.lines().skip(1) {
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() < 12 {
-            continue;
-        }
-        let conf: f32 = cols[10].parse().unwrap_or(-1.0);
-        if conf < min_conf {
-            continue;
-        }
-        let text = clean_word_token(cols[11]);
-        if text.is_empty() {
-            continue;
-        }
-        let left: i32 = (cols[6].parse::<i32>().unwrap_or(0) - pad).max(0);
-        let top: i32 = (cols[7].parse::<i32>().unwrap_or(0) - pad).max(0);
-        let width: i32 = cols[8].parse().unwrap_or(0);
-        let height: i32 = cols[9].parse().unwrap_or(0);
-        if width <= 0 || height <= 0 {
-            continue;
-        }
-        let rw = (width / scale).max(1);
-        let rh = (height / scale).max(1);
-        if rh > 140 {
-            continue;
-        }
-        boxes.push(OcrBox {
-            text: text.to_string(),
-            x: left / scale,
-            y: top / scale,
-            w: rw,
-            h: rh,
-        });
-    }
-    boxes
-}
-
-
 pub fn ocr_word_at_crop_with_hints(
     crop: &RgbImage,
     rel_x: i32,
@@ -666,134 +541,11 @@ pub fn prewarm_ocr() {
     }
 }
 
+
 pub async fn capture_interactive_area() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
-        if is_wayland()
-            && matches!(desktop_env().as_str(), "sway" | "hyprland")
-            && which("grim")
-            && which("slurp")
-        {
-            if let Ok(g) = Command::new("slurp").output() {
-                if g.status.success() {
-                    let geom = String::from_utf8_lossy(&g.stdout).trim().to_string();
-                    let out = std::env::temp_dir()
-                        .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
-                    if Command::new("grim")
-                        .args(["-g", &geom, out.to_str()?])
-                        .status()
-                        .ok()?
-                        .success()
-                    {
-                        return Some(out);
-                    }
-                }
-            }
-        }
-
-        if !is_wayland() && which("scrot") {
-            let out = std::env::temp_dir()
-                .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
-            if Command::new("scrot")
-                .args(["-s", out.to_str()?])
-                .status()
-                .ok()?
-                .success()
-            {
-                return Some(out);
-            }
-        }
-
-        // Try native area screenshot tools if installed (instant interactive region selection)
-        if which("gnome-screenshot") {
-            let out = std::env::temp_dir()
-                .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
-            let out_c = out.clone();
-            let ok = tokio::task::spawn_blocking(move || {
-                Command::new("gnome-screenshot")
-                    .args(["-a", "-f"])
-                    .arg(&out_c)
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false)
-            })
-            .await
-            .unwrap_or(false);
-            if ok && out.exists() {
-                return Some(out);
-            }
-        }
-
-        if which("spectacle") {
-            let out = std::env::temp_dir()
-                .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
-            let out_c = out.clone();
-            let ok = tokio::task::spawn_blocking(move || {
-                Command::new("spectacle")
-                    .args(["-b", "-n", "-r", "-o"])
-                    .arg(&out_c)
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false)
-            })
-            .await
-            .unwrap_or(false);
-            if ok && out.exists() {
-                return Some(out);
-            }
-        }
-
-        // XDG Desktop Portal Screenshot (Ubuntu GNOME Wayland, KDE, X11)
-        let conn = zbus::Connection::session().await.ok()?;
-        let sender = conn
-            .unique_name()?
-            .as_str()
-            .trim_start_matches(':')
-            .replace('.', "_");
-        let token = format!(
-            "hd_shot_{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
-        );
-        let req_path = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
-
-        let req_proxy = zbus::Proxy::new(
-            &conn,
-            "org.freedesktop.portal.Desktop",
-            req_path.as_str(),
-            "org.freedesktop.portal.Request",
-        )
-        .await
-        .ok()?;
-        let mut stream = req_proxy.receive_signal("Response").await.ok()?;
-
-        let proxy = zbus::Proxy::new(
-            &conn,
-            "org.freedesktop.portal.Desktop",
-            "/org/freedesktop/portal/desktop",
-            "org.freedesktop.portal.Screenshot",
-        )
-        .await
-        .ok()?;
-        let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
-        opts.insert("handle_token", Value::from(token.as_str()));
-        opts.insert("interactive", Value::from(true));
-        let _: OwnedObjectPath = proxy.call("Screenshot", &("", opts)).await.ok()?;
-
-        let msg = tokio::time::timeout(std::time::Duration::from_secs(60), stream.next())
-            .await
-            .ok()??;
-        let (code, results): (u32, HashMap<String, OwnedValue>) = msg.body().deserialize().ok()?;
-        if code != 0 {
-            return None;
-        }
-        let uri_str = results.get("uri").and_then(|v| {
-            v.downcast_ref::<zbus::zvariant::Str>()
-                .ok()
-                .map(|s| s.as_str().to_string())
-                .or_else(|| String::try_from(v.try_clone().ok()?).ok())
-        })?;
-        let parsed = url::Url::parse(&uri_str).ok()?;
-        parsed.to_file_path().ok()
+        linux::capture_interactive_area().await
     }
 
     #[cfg(target_os = "macos")]

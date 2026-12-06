@@ -1,0 +1,282 @@
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::core::lang::{detect_language, resolve_target_language};
+use crate::core::sync::LockExt;
+use crate::platform::cursor::probe_exact_cursor;
+use crate::platform::ocr::{ocr_word_at_crop_with_hints, HoverOcrHints};
+use crate::platform::selection;
+use crate::platform::tts::speak_start;
+use crate::state::AppState;
+use crate::window::{clamp_pos_for_app, show_popup_at};
+pub fn handle_hover_trigger(app_c: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let st = app_c.state::<AppState>();
+        if st.ocr_capturing.load(Ordering::SeqCst) {
+            return;
+        }
+        let is_none_mode = st
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .hover_lookup_modifier
+            == "none";
+
+        let Some((x, y, sw, sh)) = tokio::task::spawn_blocking(probe_exact_cursor)
+            .await
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+
+        if is_none_mode {
+            if st.hover_card_hovered.load(Ordering::SeqCst) {
+                return;
+            }
+            let over_own = ["mini", "settings"].iter().any(|lbl| {
+                app_c
+                    .get_webview_window(lbl)
+                    .map(|w| {
+                        if !w.is_visible().unwrap_or(false) {
+                            return false;
+                        }
+                        match (w.outer_position(), w.outer_size()) {
+                            (Ok(pos), Ok(sz)) => {
+                                #[cfg(target_os = "macos")]
+                                let sf = w.scale_factor().unwrap_or(1.0).max(0.5);
+                                #[cfg(not(target_os = "macos"))]
+                                let sf = 1.0f64;
+                                let wx = (pos.x as f64 / sf).round() as i32;
+                                let wy = (pos.y as f64 / sf).round() as i32;
+                                let ww = (sz.width as f64 / sf).round() as i32;
+                                let wh = (sz.height as f64 / sf).round() as i32;
+                                x >= wx && x <= wx + ww && y >= wy && y <= wy + wh
+                            }
+                            _ => false,
+                        }
+                    })
+                    .unwrap_or(false)
+            });
+            if over_own {
+                return;
+            }
+        }
+
+        {
+            let (tx_vis, rx_vis) = tokio::sync::oneshot::channel::<bool>();
+            let app_hide = app_c.clone();
+            let _ = app_c.run_on_main_thread(move || {
+                let mut vis = false;
+                if let Some(hw) = app_hide.get_webview_window("hover") {
+                    if hw.is_visible().unwrap_or(false) {
+                        vis = true;
+                        let _ = hw.hide();
+                    }
+                }
+                let _ = tx_vis.send(vis);
+            });
+            if rx_vis.await.unwrap_or(false) {
+                tokio::time::sleep(Duration::from_millis(75)).await;
+            }
+        }
+
+        let gen = st.hover_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        if !is_none_mode {
+            let _ = app_c.emit_to("hover", "hover-state", serde_json::json!({"state": "focusing"}));
+        }
+
+        let (hx, hy) = clamp_pos_for_app(&app_c, x + 12, y + 18, 320, 180, sw, sh);
+
+        let (uia_res, is_desktop) = tokio::task::spawn_blocking(move || {
+            (selection::read_hover_uia(x, y), selection::is_desktop_point(x, y))
+        })
+        .await
+        .unwrap_or_default();
+        if st.hover_seq.load(Ordering::SeqCst) != gen {
+            return;
+        }
+
+        let used_uia_direct = uia_res.direct_word.is_some();
+        let word_opt = if let Some(direct_word) = uia_res.direct_word {
+            Some(direct_word)
+        } else {
+            if st.capturer.needs_wayland_auth() {
+                show_popup_at(&app_c, "hover", hx, hy);
+                let _ = app_c.emit_to(
+                    "hover",
+                    "hover-state",
+                    serde_json::json!({"state": "need_auth"}),
+                );
+                return;
+            }
+
+            let crop_opt = st
+                .capturer
+                .capture_region(x - 210, y - 60, 420, 150, sw, sh)
+                .await;
+            if st.hover_seq.load(Ordering::SeqCst) != gen {
+                return;
+            }
+
+            if !is_none_mode {
+                show_popup_at(&app_c, "hover", hx, hy);
+                let _ = app_c.emit_to(
+                    "hover",
+                    "hover-state",
+                    serde_json::json!({"state": "focusing"}),
+                );
+            }
+
+            if crop_opt.is_none() && st.capturer.needs_wayland_auth() {
+                if let Ok(mut c) = st.config.lock() {
+                    c.screencast_restore_token.clear();
+                    let _ = c.save();
+                }
+                let _ = app_c.emit_to(
+                    "hover",
+                    "hover-state",
+                    serde_json::json!({"state": "need_auth"}),
+                );
+                return;
+            }
+
+            let hints = HoverOcrHints {
+                is_desktop,
+                uia_words: uia_res.context_words,
+            };
+            match crop_opt {
+                Some((crop, ax, ay, sx, sy)) => {
+                    let rx = ((x - ax) as f32 * sx).round() as i32;
+                    let ry = ((y - ay) as f32 * sy).round() as i32;
+                    tokio::task::spawn_blocking(move || {
+                        ocr_word_at_crop_with_hints(&crop, rx, ry, &hints)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                }
+                None => None,
+            }
+        };
+        if st.hover_seq.load(Ordering::SeqCst) != gen {
+            return;
+        }
+
+        let Some(word) = word_opt.filter(|w| !w.trim().is_empty()) else {
+            crate::core::log::info("hover", &format!("miss at ({x},{y}) desktop={is_desktop}"));
+            if !is_none_mode {
+                show_popup_at(&app_c, "hover", hx, hy);
+                let _ = app_c.emit_to(
+                    "hover",
+                    "hover-state",
+                    serde_json::json!({"state": "miss", "message": "未识别到单词"}),
+                );
+            } else {
+                let app_h = app_c.clone();
+                let _ = app_c.run_on_main_thread(move || {
+                    if let Some(hw) = app_h.get_webview_window("hover") {
+                        let _ = hw.hide();
+                    }
+                });
+            }
+            return;
+        };
+
+        if is_none_mode || used_uia_direct {
+            show_popup_at(&app_c, "hover", hx, hy);
+        }
+        let _ = app_c.emit_to(
+            "hover",
+            "hover-state",
+            serde_json::json!({"state": "loading", "word": word}),
+        );
+
+        let cfg = st.config.lock_safe().clone();
+        let detected = detect_language(&word);
+        let target = resolve_target_language(detected, "auto");
+        let svc_id = if cfg.hover_service != "auto" && cfg.services.contains_key(&cfg.hover_service)
+        {
+            cfg.hover_service.clone()
+        } else {
+            cfg.service_order
+                .iter()
+                .find(|id| cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false))
+                .cloned()
+                .unwrap_or_else(|| "youdao".into())
+        };
+
+        let mut res = match tokio::time::timeout(
+            Duration::from_millis(4500),
+            st.engine
+                .translate_one(gen, &svc_id, &cfg, &word, "auto", &target, false, |_| {}),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                let mut r = crate::services::empty_result(&svc_id, &word, &target);
+                r.query_id = gen;
+                r.error = Some("查询超时，请重试".into());
+                r
+            }
+        };
+
+        if (res.error.is_some() || (res.translated_text.is_empty() && res.parts.is_empty()))
+            && st.hover_seq.load(Ordering::SeqCst) == gen
+        {
+            let fallback_id = cfg
+                .service_order
+                .iter()
+                .find(|id| {
+                    **id != svc_id && cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false)
+                })
+                .cloned()
+                .or_else(|| {
+                    if svc_id == "youdao" {
+                        Some("bing_dict".into())
+                    } else {
+                        Some("youdao".into())
+                    }
+                });
+            if let Some(fb_id) = fallback_id {
+                if let Ok(fb_res) = tokio::time::timeout(
+                    Duration::from_secs(6),
+                    st.engine
+                        .translate_one(gen, &fb_id, &cfg, &word, "auto", &target, false, |_| {}),
+                )
+                .await
+                {
+                    if fb_res.error.is_none()
+                        && (!fb_res.translated_text.is_empty() || !fb_res.parts.is_empty())
+                    {
+                        res = fb_res;
+                    }
+                }
+            }
+        }
+        if st.hover_seq.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        if cfg.hover_auto_speak {
+            let audio_url = res
+                .phonetics
+                .iter()
+                .find(|p| !p.audio_url.is_empty())
+                .map(|p| p.audio_url.clone());
+            speak_start(
+                st.engine.http_client(),
+                word.clone(),
+                detected.to_string(),
+                audio_url,
+            );
+        }
+        let _ = app_c.emit_to(
+            "hover",
+            "hover-state",
+            serde_json::json!({"state": "result", "word": word, "result": res}),
+        );
+    });
+}
+
