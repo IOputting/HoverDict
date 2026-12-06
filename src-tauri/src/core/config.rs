@@ -39,6 +39,9 @@ pub fn config_dir() -> PathBuf {
             });
         let modern = base.join("hoverdict");
         let legacy = base.join("easydict-linux");
+        if !modern.exists() && legacy.exists() {
+            let _ = fs::rename(&legacy, &modern);
+        }
         if modern.exists() || !legacy.exists() {
             modern
         } else {
@@ -73,6 +76,9 @@ pub fn cache_dir() -> PathBuf {
             });
         let modern = base.join("hoverdict");
         let legacy = base.join("easydict-linux");
+        if !modern.exists() && legacy.exists() {
+            let _ = fs::rename(&legacy, &modern);
+        }
         if modern.exists() || !legacy.exists() {
             modern
         } else {

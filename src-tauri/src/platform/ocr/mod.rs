@@ -32,9 +32,9 @@ use tesseract::{
 #[cfg(target_os = "windows")]
 use windows::{run_windows_ocr, run_windows_ocr_boxes_gray, run_windows_ocr_boxes_rgb, win_ocr, win_snip};
 #[cfg(any(target_os = "windows", test))]
-use word_hit::{hit_test_below_icon, is_strong_hit};
+use word_hit::{hit_test_below_icon, is_strong_hit, OcrBox};
 #[cfg(test)]
-use word_hit::{clean_word_token, hit_test, merge_tight_fragments, OcrBox};
+use word_hit::{clean_word_token, hit_test, merge_tight_fragments};
 use word_hit::{
     has_consensus_early_return, hit_test_candidate, is_cjk, select_best_candidate, HitCandidate,
 };

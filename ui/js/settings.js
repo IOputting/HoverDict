@@ -100,7 +100,15 @@ export async function mountSettings() {
     }
   }
 
+  let lastRenderedTab = tab;
+
   function render() {
+    const sameTab = lastRenderedTab === tab;
+    const prevPaneScroll = sameTab ? document.getElementById("pane")?.scrollTop || 0 : 0;
+    const prevSvcListScroll = sameTab ? root.querySelector(".svc-list")?.scrollTop || 0 : 0;
+    const prevSvcDetailScroll = sameTab ? root.querySelector(".svc-detail")?.scrollTop || 0 : 0;
+    lastRenderedTab = tab;
+
     root.innerHTML = `
       <div class="settings-wrap">
         <div class="settings-body">
@@ -716,6 +724,14 @@ export async function mountSettings() {
           }
         };
       }
+    }
+
+    if (sameTab) {
+      if (pane && prevPaneScroll) pane.scrollTop = prevPaneScroll;
+      const newSvcList = root.querySelector(".svc-list");
+      if (newSvcList && prevSvcListScroll) newSvcList.scrollTop = prevSvcListScroll;
+      const newSvcDetail = root.querySelector(".svc-detail");
+      if (newSvcDetail && prevSvcDetailScroll) newSvcDetail.scrollTop = prevSvcDetailScroll;
     }
   }
   render();
