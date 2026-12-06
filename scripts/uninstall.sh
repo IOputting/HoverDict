@@ -50,8 +50,10 @@ print(kept)
   fi
 
   echo "Removing config and cache directories..."
-  rm -rf "${CFG_BASE}/easydict-linux" \
+  rm -rf "${CFG_BASE}/hoverdict" \
+         "${CFG_BASE}/easydict-linux" \
          "${CFG_BASE}/HoverDict" \
+         "${CACHE_BASE}/hoverdict" \
          "${CACHE_BASE}/easydict-linux" \
          "${CACHE_BASE}/HoverDict"
 

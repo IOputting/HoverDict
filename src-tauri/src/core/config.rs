@@ -31,12 +31,20 @@ pub fn config_dir() -> PathBuf {
         .join("HoverDict");
 
     #[cfg(target_os = "linux")]
-    let dir = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
-        })
-        .join("easydict-linux");
+    let dir = {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+            });
+        let modern = base.join("hoverdict");
+        let legacy = base.join("easydict-linux");
+        if modern.exists() || !legacy.exists() {
+            modern
+        } else {
+            legacy
+        }
+    };
 
     let _ = fs::create_dir_all(&dir);
     dir
@@ -57,12 +65,20 @@ pub fn cache_dir() -> PathBuf {
         .join("HoverDict");
 
     #[cfg(target_os = "linux")]
-    let dir = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")
-        })
-        .join("easydict-linux");
+    let dir = {
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")
+            });
+        let modern = base.join("hoverdict");
+        let legacy = base.join("easydict-linux");
+        if modern.exists() || !legacy.exists() {
+            modern
+        } else {
+            legacy
+        }
+    };
 
     let _ = fs::create_dir_all(&dir);
     dir
@@ -241,6 +257,7 @@ pub struct AppConfig {
     pub font_size: u32,
     pub auto_start: bool,
     pub auto_update: bool,
+    pub enable_debug_log: bool,
     pub start_hidden: bool,
     pub enable_mouse_selection_popup: bool,
     pub enable_hover_lookup: bool,
@@ -268,6 +285,7 @@ impl Default for AppConfig {
             font_size: 14,
             auto_start: false,
             auto_update: false,
+            enable_debug_log: false,
             start_hidden: false,
             enable_mouse_selection_popup: true,
             enable_hover_lookup: true,
@@ -368,6 +386,11 @@ impl AppConfig {
         let tmp = path.with_extension("json.tmp");
         let text = serde_json::to_string_pretty(self).unwrap_or_default();
         fs::write(&tmp, text)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
         fs::rename(tmp, path)?;
         Ok(())
     }

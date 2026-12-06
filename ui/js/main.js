@@ -1,0 +1,32 @@
+import { invoke, listen, ROUTE, applyTheme } from "./shared.js";
+import { mountMini } from "./mini.js";
+import { mountPop } from "./pop.js";
+import { mountHover } from "./hover.js";
+import { mountSettings } from "./settings.js";
+import { mountSnip } from "./snip.js";
+
+if (["mini", "pop", "hover"].includes(ROUTE)) {
+  window.addEventListener(
+    "pointerdown",
+    () => {
+      invoke("mark_internal_click", { label: ROUTE }).catch(() => {});
+    },
+    true
+  );
+}
+
+async function boot() {
+  try {
+    const info = await invoke("get_theme");
+    applyTheme(info);
+  } catch {}
+  listen("theme-changed", (e) => applyTheme(e.payload));
+
+  if (ROUTE === "pop") return mountPop();
+  if (ROUTE === "hover") return mountHover();
+  if (ROUTE === "settings") return mountSettings();
+  if (ROUTE === "snip") return mountSnip();
+  return mountMini();
+}
+
+boot();

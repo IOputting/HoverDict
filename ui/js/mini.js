@@ -1,0 +1,386 @@
+import { invoke, listen, SVG, LANGUAGES, esc } from "./shared.js";
+
+export function mountMini() {
+  const root = document.getElementById("app");
+  const langOpts = LANGUAGES.map(([k, v]) => `<option value="${k}">${v}</option>`).join("");
+
+  root.innerHTML = `
+    <div class="topbar">
+      <div class="brand">
+        <img src="app-icon.png" alt="" />
+        <span>HoverDict</span>
+        <button id="detected-badge" class="badge badge-btn" title="点击切换翻译语种">中英自动</button>
+      </div>
+      <div class="toolbar">
+        <button class="icon-btn" id="btn-pin" title="置顶锁定（开启后失焦不自动关闭）">${SVG.pin}</button>
+        <button class="icon-btn" id="btn-settings" title="设置">${SVG.settings}</button>
+      </div>
+    </div>
+    <div class="query-wrap" id="query-wrap">
+      <div class="input-pane" id="input-pane">
+        <div class="card input-card">
+          <textarea id="src" class="source-input" rows="1" placeholder="输入或粘贴要翻译的文本… (Enter 翻译)"></textarea>
+          <div class="lang-drawer" id="lang-drawer" style="display:none;">
+            <select id="from-lang" class="select-compact">${langOpts}</select>
+            <button class="icon-btn" id="btn-swap" title="互换语种" style="width:24px;height:24px;">${SVG.swap}</button>
+            <select id="to-lang" class="select-compact">${langOpts}</select>
+          </div>
+          <div class="input-footer">
+            <div class="input-actions">
+              <button class="icon-btn" id="btn-speak-src" title="朗读 / 停止">${SVG.volume}</button>
+              <button class="icon-btn" id="btn-copy-src" title="复制原文">${SVG.copy}</button>
+              <button class="icon-btn" id="btn-ocr" title="OCR 截图翻译">${SVG.ocr}</button>
+              <button class="icon-btn" id="btn-clear" title="清空">${SVG.clear}</button>
+            </div>
+            <button class="btn btn-primary" id="btn-go" style="padding:4px 12px;">翻译</button>
+          </div>
+        </div>
+      </div>
+      <div class="splitter" id="splitter" title="拖动调整原文区域高度"></div>
+      <div id="results" class="results-list"></div>
+    </div>
+  `;
+
+  const queryWrap = document.getElementById("query-wrap");
+  const inputPane = document.getElementById("input-pane");
+  const splitter = document.getElementById("splitter");
+  const srcEl = document.getElementById("src");
+  const fromEl = document.getElementById("from-lang");
+  const toEl = document.getElementById("to-lang");
+  const badgeEl = document.getElementById("detected-badge");
+  const resultsEl = document.getElementById("results");
+
+  let manualHeight = false;
+  let userResizedWin = false;
+  let hideFailedServices = false;
+  let prioritizeReadyResults = false;
+  let lastAutoWinAt = 0;
+  let fitWinTimer = null;
+
+  const syncMiniPrefs = () =>
+    invoke("get_config")
+      .then((c) => {
+        if (!c) return;
+        if (c.window_geometry && c.window_geometry.mini) {
+          userResizedWin = true;
+        }
+        hideFailedServices = !!c.hide_failed_services;
+        prioritizeReadyResults = !!c.prioritize_ready_results;
+      })
+      .catch(() => {});
+  syncMiniPrefs();
+  listen("theme-changed", () => syncMiniPrefs());
+
+  function scheduleFitWindow() {
+    if (userResizedWin || window.innerWidth >= 720) return;
+    clearTimeout(fitWinTimer);
+    fitWinTimer = setTimeout(() => {
+      if (userResizedWin || window.innerWidth >= 720) return;
+      const topH = document.querySelector(".topbar")?.offsetHeight || 40;
+      const inpH = inputPane.offsetHeight || 86;
+      const resH = resultsEl.children.length ? resultsEl.scrollHeight : 0;
+      const desired = Math.round(topH + inpH + 14 + resH + 22);
+      lastAutoWinAt = Date.now();
+      invoke("resize_mini_height", { height: desired }).catch(() => {});
+    }, 55);
+  }
+
+  function autoFitInput() {
+    if (manualHeight || window.innerWidth >= 720) return;
+    inputPane.style.height = "auto";
+    srcEl.style.height = "auto";
+    const desired = Math.max(28, Math.min(srcEl.scrollHeight, 180));
+    srcEl.style.height = `${desired}px`;
+  }
+
+  srcEl.addEventListener("input", () => {
+    manualHeight = false;
+    autoFitInput();
+    scheduleFitWindow();
+  });
+  window.addEventListener("resize", () => {
+    if (Date.now() - lastAutoWinAt > 250) {
+      userResizedWin = true;
+    }
+    autoFitInput();
+  });
+
+  let dragging = false;
+  splitter.addEventListener("pointerdown", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    dragging = true;
+    manualHeight = true;
+    splitter.classList.add("dragging");
+    splitter.setPointerCapture(ev.pointerId);
+    invoke("mark_internal_click", { label: "mini" }).catch(() => {});
+  });
+  splitter.addEventListener("pointermove", (ev) => {
+    if (!dragging) return;
+    const rect = queryWrap.getBoundingClientRect();
+    const h = Math.max(86, Math.min(rect.height - 130, ev.clientY - rect.top));
+    inputPane.style.height = `${Math.round(h)}px`;
+    srcEl.style.height = "100%";
+  });
+  const endDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    splitter.classList.remove("dragging");
+    invoke("mark_internal_click", { label: "mini" }).catch(() => {});
+  };
+  splitter.addEventListener("pointerup", endDrag);
+  splitter.addEventListener("pointercancel", endDrag);
+
+  let currentQid = 0;
+  let detectedLang = "auto";
+  const cardMap = new Map();
+  const pendingResults = new Map();
+
+  function reorderResultCards() {
+    if (!prioritizeReadyResults) return;
+    const cards = Array.from(resultsEl.children);
+    cards.sort((a, b) => {
+      const ra = Number(a.dataset.readyRank ?? 1);
+      const rb = Number(b.dataset.readyRank ?? 1);
+      if (ra !== rb) return ra - rb;
+      return Number(a.dataset.orderIdx ?? 0) - Number(b.dataset.orderIdx ?? 0);
+    });
+    for (const c of cards) {
+      resultsEl.appendChild(c);
+    }
+  }
+
+  function applyResultToCard(r) {
+    if (r.query_id !== currentQid) return;
+    const card = cardMap.get(r.service_id);
+    if (!card) return;
+    card._data = r;
+    const metaEl = card.querySelector("[data-meta]");
+    const phEl = card.querySelector("[data-ph]");
+    const bodyEl = card.querySelector("[data-body]");
+    const partsEl = card.querySelector("[data-parts]");
+    const exchEl = card.querySelector("[data-exchanges]");
+    const exEl = card.querySelector("[data-examples]");
+
+    if (r.error) {
+      const hasPartial = Boolean(r.translated_text && r.translated_text.trim());
+      card.dataset.readyRank = hasPartial ? "1" : "2";
+      metaEl.textContent = `${r.timing_ms} ms`;
+      if (hideFailedServices && !hasPartial) {
+        card.style.display = "none";
+        const allCards = Array.from(cardMap.values());
+        const anyVisible = allCards.some((c) => c.style.display !== "none");
+        if (!anyVisible && allCards.length) {
+          allCards[0].style.display = "";
+        }
+      } else {
+        card.style.display = "";
+      }
+      bodyEl.style.display = "block";
+      if (hasPartial) {
+        bodyEl.innerHTML = `${esc(r.translated_text)}<div class="result-error" style="margin-top:6px">流式传输中断：${esc(r.error)}</div>`;
+      } else {
+        bodyEl.innerHTML = `<span class="result-error">${esc(r.error)}</span>`;
+      }
+      reorderResultCards();
+      scheduleFitWindow();
+      return;
+    }
+    card.dataset.readyRank = "0";
+    card.style.display = "";
+    metaEl.textContent = r.is_streaming ? "流式输出…" : r.timing_ms === 0 ? "缓存" : `${r.timing_ms} ms`;
+
+    if (r.phonetics && r.phonetics.length) {
+      phEl.style.display = "flex";
+      phEl.innerHTML = r.phonetics
+        .map(
+          (p) =>
+            `<button class="phonetic-pill" data-audio="${esc(p.audio_url)}">${esc(p.accent ? p.accent + " " : "")}${esc(p.text)}</button>`
+        )
+        .join("");
+      phEl.querySelectorAll("button").forEach((b) => {
+        b.onclick = () =>
+          invoke("speak_text", { text: r.original_text, lang: "en", audioUrl: b.dataset.audio || null });
+      });
+    }
+    if (r.parts && r.parts.length) {
+      partsEl.style.display = "flex";
+      partsEl.innerHTML = r.parts
+        .map(
+          (pt) =>
+            `<div class="part-row">${pt.pos ? `<span class="part-pos">${esc(pt.pos)}</span>` : ""}<span>${esc(pt.means.join("；"))}</span></div>`
+        )
+        .join("");
+      bodyEl.style.display = "none";
+    } else {
+      bodyEl.style.display = "block";
+      bodyEl.textContent = r.translated_text || "";
+    }
+    if (r.exchanges && r.exchanges.length) {
+      exchEl.style.display = "flex";
+      exchEl.innerHTML = r.exchanges
+        .map((x) => `<span class="exchange-tag"><b>${esc(x.name)}</b> ${esc(x.value)}</span>`)
+        .join("");
+    }
+    if (r.examples && r.examples.length) {
+      exEl.style.display = "flex";
+      exEl.innerHTML = r.examples
+        .slice(0, 3)
+        .map(
+          (ex) =>
+            `<div class="example-item"><div class="example-src">${esc(ex.source)}</div>${ex.target ? `<div class="example-tgt">${esc(ex.target)}</div>` : ""}</div>`
+        )
+        .join("");
+    }
+    reorderResultCards();
+    scheduleFitWindow();
+  }
+
+  async function doTranslate(bypassCache = false) {
+    const text = srcEl.value.trim();
+    if (!text) return;
+    try {
+      const meta = await invoke("start_translate", {
+        text,
+        fromLang: fromEl.value,
+        toLang: toEl.value,
+        bypassCache,
+      });
+      currentQid = meta.query_id;
+      for (const qid of pendingResults.keys()) {
+        if (qid < currentQid) pendingResults.delete(qid);
+      }
+      detectedLang = meta.detected_lang;
+      badgeEl.textContent = `${meta.detected_label} → ${meta.target_label}`;
+      badgeEl.style.display = "inline-block";
+
+      resultsEl.innerHTML = "";
+      cardMap.clear();
+      if (!meta.services.length) {
+        resultsEl.innerHTML = `<div class="muted" style="padding:12px;">没有启用的翻译服务，请在设置中启用。</div>`;
+        return;
+      }
+      meta.services.forEach((svc, idx) => {
+        const card = document.createElement("div");
+        card.className = "card result-card";
+        card.dataset.orderIdx = String(idx);
+        card.dataset.readyRank = "1";
+        card.innerHTML = `
+          <div class="result-head">
+            <img src="${esc(svc.icon)}" onerror="this.src='icons/CustomOpenAI.png'" />
+            <span class="result-title">${esc(svc.service_name)}</span>
+            <span class="result-meta" data-meta>翻译中…</span>
+            <div class="result-tools">
+              <button class="icon-btn" data-act="speak" title="朗读 / 停止">${SVG.volume}</button>
+              <button class="icon-btn" data-act="copy" title="复制">${SVG.copy}</button>
+              <button class="icon-btn" data-act="retry" title="重试">${SVG.retry}</button>
+            </div>
+          </div>
+          <div class="phonetics-row" data-ph style="display:none;"></div>
+          <div class="result-body" data-body><span class="muted">…</span></div>
+          <div class="parts-list" data-parts style="display:none;"></div>
+          <div class="exchanges-row" data-exchanges style="display:none;"></div>
+          <div class="examples-list" data-examples style="display:none;"></div>
+        `;
+        card._data = null;
+        card.addEventListener("click", (ev) => {
+          const btn = ev.target.closest("button[data-act]");
+          if (!btn) return;
+          const act = btn.dataset.act;
+          const d = card._data;
+          if (act === "copy" && d?.translated_text) {
+            invoke("copy_text", { text: d.translated_text });
+            btn.innerHTML = SVG.check;
+            btn.style.color = "#22c55e";
+            setTimeout(() => {
+              btn.innerHTML = SVG.copy;
+              btn.style.color = "";
+            }, 1100);
+          } else if (act === "speak" && d?.translated_text) {
+            invoke("speak_text", { text: d.translated_text, lang: d.target_lang || "zh-CN", audioUrl: null });
+          } else if (act === "retry") {
+            doTranslate(true);
+          }
+        });
+        resultsEl.appendChild(card);
+        cardMap.set(svc.service_id, card);
+      });
+
+      const buffered = pendingResults.get(currentQid);
+      if (buffered) {
+        pendingResults.delete(currentQid);
+        for (const r of buffered) applyResultToCard(r);
+      }
+      scheduleFitWindow();
+    } catch {}
+  }
+
+  listen("translate-result", (e) => {
+    const r = e.payload;
+    if (r.query_id === currentQid && cardMap.has(r.service_id)) {
+      applyResultToCard(r);
+    } else if (r.query_id > currentQid || (r.query_id === currentQid && !cardMap.has(r.service_id))) {
+      const list = pendingResults.get(r.query_id) || [];
+      list.push(r);
+      pendingResults.set(r.query_id, list);
+    }
+  });
+
+  listen("set-query", (e) => {
+    manualHeight = false;
+    srcEl.value = e.payload || "";
+    requestAnimationFrame(() => {
+      autoFitInput();
+      if (!userResizedWin) scheduleFitWindow();
+    });
+    doTranslate();
+  });
+
+  srcEl.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey) {
+      ev.preventDefault();
+      doTranslate();
+    } else if (ev.key === "Escape") {
+      invoke("hide_window", { label: "mini" });
+    }
+  });
+
+  document.getElementById("btn-go").onclick = () => doTranslate();
+  const langDrawer = document.getElementById("lang-drawer");
+  badgeEl.onclick = () => {
+    const open = langDrawer.style.display === "none";
+    langDrawer.style.display = open ? "flex" : "none";
+    scheduleFitWindow();
+  };
+  document.getElementById("btn-clear").onclick = () => {
+    manualHeight = false;
+    userResizedWin = false;
+    srcEl.value = "";
+    resultsEl.innerHTML = "";
+    badgeEl.textContent = "中英自动";
+    autoFitInput();
+    scheduleFitWindow();
+  };
+  document.getElementById("btn-copy-src").onclick = () => invoke("copy_text", { text: srcEl.value });
+  document.getElementById("btn-speak-src").onclick = () =>
+    invoke("speak_text", { text: srcEl.value, lang: detectedLang, audioUrl: null });
+  document.getElementById("btn-ocr").onclick = () => invoke("trigger_ocr");
+  document.getElementById("btn-settings").onclick = () => invoke("open_window", { label: "settings", query: null });
+  document.getElementById("btn-swap").onclick = () => {
+    const f = fromEl.value === "auto" ? detectedLang : fromEl.value;
+    const t = toEl.value;
+    if (t !== "auto") fromEl.value = t;
+    if (f !== "auto") toEl.value = f;
+    if (srcEl.value.trim()) doTranslate();
+  };
+
+  let pinned = false;
+  const pinBtn = document.getElementById("btn-pin");
+  pinBtn.onclick = () => {
+    pinned = !pinned;
+    pinBtn.classList.toggle("active", pinned);
+    invoke("set_mini_pinned", { pinned });
+  };
+
+  requestAnimationFrame(autoFitInput);
+}

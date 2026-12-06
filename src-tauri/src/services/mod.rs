@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::core::cache::{TtlCache, TRANSLATION_CACHE_CAP, TRANSLATION_CACHE_TTL};
-use crate::core::config::{AppConfig, ServiceConfig};
+use crate::core::config::{config_dir, AppConfig, ServiceConfig};
 use crate::core::sync::LockExt;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +62,85 @@ pub struct TranslationResult {
     pub timing_ms: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ServiceMeta {
+    pub id: &'static str,
+    pub is_ai: bool,
+    pub icon: &'static str,
+    pub description: &'static str,
+}
+
+pub fn builtin_service_catalog() -> Vec<ServiceMeta> {
+    vec![
+        ServiceMeta {
+            id: "youdao",
+            is_ai: false,
+            icon: "icons/Youdao.png",
+            description: "免费免配置词典与翻译，支持英美音标、多词性释义、词态变化与双语例句。",
+        },
+        ServiceMeta {
+            id: "google",
+            is_ai: false,
+            icon: "icons/google_web.png",
+            description: "免费免配置多语种神经机器翻译。",
+        },
+        ServiceMeta {
+            id: "bing",
+            is_ai: false,
+            icon: "icons/Bing.png",
+            description: "免费免配置微软必应翻译。",
+        },
+        ServiceMeta {
+            id: "bing_dict",
+            is_ai: false,
+            icon: "icons/Bing.png",
+            description: "免费免配置必应词典，提供英美音标、多词性释义、词态变化与双语例句。",
+        },
+        ServiceMeta {
+            id: "freedict",
+            is_ai: false,
+            icon: "app-icon.png",
+            description: "免费免配置英文词典 (dictionaryapi.dev)，提供英英多义项、发音与例句。",
+        },
+        ServiceMeta {
+            id: "mymemory",
+            is_ai: false,
+            icon: "app-icon.png",
+            description: "免费免配置多语种翻译接口 (MyMemory)，适合作为句段补充对照。",
+        },
+        ServiceMeta {
+            id: "deepl",
+            is_ai: false,
+            icon: "icons/DeepL.png",
+            description: "支持 DeepL 官方 Auth Key（:fx 免费 Key 自动走 api-free）或自建 DeepLX 接口地址。",
+        },
+        ServiceMeta {
+            id: "deepseek",
+            is_ai: true,
+            icon: "icons/DeepSeek.png",
+            description: "DeepSeek OpenAI 兼容接口，填入 API Key 即可使用（默认 deepseek-chat，支持流式输出）。",
+        },
+        ServiceMeta {
+            id: "openai",
+            is_ai: true,
+            icon: "icons/OpenAI.png",
+            description: "OpenAI 官方或兼容中转接口，填入 API Key 即可使用（默认 gpt-4o-mini）。",
+        },
+        ServiceMeta {
+            id: "gemini",
+            is_ai: true,
+            icon: "icons/Gemini.png",
+            description: "Google Gemini OpenAI 兼容接口，填入 Gemini API Key 即可使用（默认 gemini-2.0-flash）。",
+        },
+        ServiceMeta {
+            id: "ollama",
+            is_ai: true,
+            icon: "icons/Ollama.png",
+            description: "本地 Ollama 模型服务，无需 API Key，确保本地 Ollama 已启动并拉取对应模型即可。",
+        },
+    ]
+}
+
 const KNOWN_ICONS: &[(&str, &str)] = &[
     ("deepseek", "icons/DeepSeek.png"),
     ("openai", "icons/OpenAI.png"),
@@ -71,6 +150,56 @@ const KNOWN_ICONS: &[(&str, &str)] = &[
     ("11434", "icons/Ollama.png"),
     ("deepl", "icons/DeepL.png"),
 ];
+
+fn icons_cache_dir() -> std::path::PathBuf {
+    let dir = config_dir().join("icons");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn mime_from_ext(ext: &str) -> &'static str {
+    match ext {
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        _ => "image/png",
+    }
+}
+
+fn ext_from_mime(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "png",
+        "image/x-icon" => "ico",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        _ => "png",
+    }
+}
+
+/// Convert a stored `icon_url` (including `local-icon:<filename>`) into a WebView-renderable URI.
+pub fn resolve_icon_for_ui(icon_ref: &str) -> String {
+    let trimmed = icon_ref.trim();
+    if let Some(fname) = trimmed.strip_prefix("local-icon:") {
+        // Prevent path traversal
+        if !fname.is_empty() && !fname.contains(['/', '\\']) && !fname.contains("..") {
+            let path = icons_cache_dir().join(fname);
+            if let Ok(bytes) = std::fs::read(&path) {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("png")
+                    .to_ascii_lowercase();
+                let mime = mime_from_ext(&ext);
+                return format!("data:{mime};base64,{}", encode_base64_icon(&bytes));
+            }
+        }
+        return "icons/CustomOpenAI.png".into();
+    }
+    trimmed.to_string()
+}
 
 pub fn resolve_service_icon(service_id: &str, cfg: &ServiceConfig) -> String {
     match service_id {
@@ -85,7 +214,7 @@ pub fn resolve_service_icon(service_id: &str, cfg: &ServiceConfig) -> String {
         "freedict" | "mymemory" => "app-icon.png".into(),
         _ => {
             if !cfg.icon_url.is_empty() {
-                return cfg.icon_url.clone();
+                return resolve_icon_for_ui(&cfg.icon_url);
             }
             let hay = format!("{} {}", cfg.name, cfg.endpoint).to_lowercase();
             for (kw, path) in KNOWN_ICONS {
@@ -168,16 +297,37 @@ fn detect_image_mime(bytes: &[u8], header_ct: &str) -> Option<&'static str> {
     None
 }
 
-/// Automatically resolve or download a service icon (local preset or favicon encoded as data URL).
+#[derive(Debug, Clone, Serialize)]
+pub struct FetchedIcon {
+    /// Compact value persisted into `config.json` (e.g. `icons/DeepSeek.png` or `local-icon:<file>`).
+    pub stored: String,
+    /// WebView-ready URI (e.g. `icons/DeepSeek.png` or `data:image/png;base64,...`).
+    pub display: String,
+}
+
+fn fnv1a_hex(s: &str) -> String {
+    let mut h: u64 = 14695981039346656037;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    format!("{h:016x}")
+}
+
+/// Automatically resolve or download a service icon, persisting custom favicons to `config_dir()/icons/`.
 pub async fn fetch_service_icon(
     http: &reqwest::Client,
     endpoint: &str,
     name: &str,
-) -> Option<String> {
+) -> Option<FetchedIcon> {
     let hay = format!("{name} {endpoint}").to_lowercase();
     for (kw, path) in KNOWN_ICONS {
         if hay.contains(kw) {
-            return Some((*path).to_string());
+            let p = (*path).to_string();
+            return Some(FetchedIcon {
+                stored: p.clone(),
+                display: p,
+            });
         }
     }
     let parsed = url::Url::parse(endpoint.trim()).ok()?;
@@ -218,7 +368,16 @@ pub async fn fetch_service_icon(
             continue;
         };
         if let Some(mime) = detect_image_mime(&bytes, &ct) {
-            return Some(format!("data:{mime};base64,{}", encode_base64_icon(&bytes)));
+            let ext = ext_from_mime(mime);
+            let fname = format!("{}.{ext}", fnv1a_hex(&root));
+            let path = icons_cache_dir().join(&fname);
+            let display = format!("data:{mime};base64,{}", encode_base64_icon(&bytes));
+            let stored = if std::fs::write(&path, &bytes).is_ok() {
+                format!("local-icon:{fname}")
+            } else {
+                display.clone()
+            };
+            return Some(FetchedIcon { stored, display });
         }
     }
     None

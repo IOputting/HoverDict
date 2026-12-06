@@ -1,0 +1,496 @@
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager, PhysicalSize, State};
+
+use crate::core::cache::PENDING_SELECTION_TTL;
+use crate::core::config::{AppConfig, ServiceConfig};
+use crate::core::lang::{detect_language, lang_label, resolve_target_language};
+use crate::core::sync::LockExt;
+use crate::core::text::truncate_chars;
+use crate::flows::run_ocr_flow;
+use crate::platform::clipboard::write_clipboard;
+use crate::platform::hotkeys::{
+    check_hotkey_conflicts, notify_listener_config_changed, sync_gnome_hotkeys,
+};
+use crate::platform::selection;
+use crate::platform::tts::speak_toggle;
+use crate::platform::{desktop_env, send_notification, sync_autostart};
+use crate::services::{
+    builtin_service_catalog, resolve_service_icon, FetchedIcon, ServiceMeta, TranslationResult,
+};
+use crate::state::{
+    AppState, LogInfo, PendingSelection, QueryMeta, SaveConfigResponse, ServiceCardInit, ThemeInfo,
+    MAX_SELECTION_CHARS,
+};
+use crate::window::{hide_mini, maybe_stop_tts, query_in_mini, resolve_dark, show_managed_window};
+
+#[tauri::command]
+pub fn get_theme(state: State<'_, AppState>) -> ThemeInfo {
+    let cfg = state.config.lock_safe();
+    ThemeInfo {
+        dark: resolve_dark(&cfg),
+        font_size: cfg.font_size,
+    }
+}
+
+#[tauri::command]
+pub fn get_config(state: State<'_, AppState>) -> AppConfig {
+    state.config.lock_safe().clone()
+}
+
+#[tauri::command]
+pub fn get_service_catalog() -> Vec<ServiceMeta> {
+    builtin_service_catalog()
+}
+
+#[tauri::command]
+pub fn resolve_service_icons(state: State<'_, AppState>) -> HashMap<String, String> {
+    let cfg = state.config.lock_safe();
+    cfg.services
+        .iter()
+        .map(|(sid, scfg)| (sid.clone(), resolve_service_icon(sid, scfg)))
+        .collect()
+}
+
+#[tauri::command]
+pub async fn save_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut new_cfg: AppConfig,
+) -> Result<SaveConfigResponse, String> {
+    new_cfg.normalize();
+    let conflicts = check_hotkey_conflicts(&new_cfg.hotkeys);
+    if !conflicts.is_empty() {
+        return Ok(SaveConfigResponse {
+            ok: false,
+            conflicts,
+        });
+    }
+
+    {
+        let old = state.config.lock_safe();
+        if new_cfg.screencast_restore_token.is_empty() {
+            new_cfg.screencast_restore_token = old.screencast_restore_token.clone();
+        }
+        new_cfg.window_geometry = old.window_geometry.clone();
+    }
+
+    let theme_info = ThemeInfo {
+        dark: resolve_dark(&new_cfg),
+        font_size: new_cfg.font_size,
+    };
+
+    {
+        let mut lc = state.listener_cfg.lock_safe();
+        lc.hotkeys = new_cfg.hotkeys.clone();
+        lc.enable_mouse_selection = new_cfg.enable_mouse_selection_popup;
+        lc.enable_hover_lookup = new_cfg.enable_hover_lookup;
+        lc.hover_modifier = new_cfg.hover_lookup_modifier.clone();
+        lc.hover_delay_ms = new_cfg.hover_lookup_delay_ms;
+    }
+    notify_listener_config_changed();
+    crate::core::log::set_enabled(new_cfg.enable_debug_log);
+
+    let proxy_changed = {
+        let old = state.config.lock_safe();
+        old.proxy_mode != new_cfg.proxy_mode || old.proxy_url != new_cfg.proxy_url
+    };
+    let cfg_to_persist = new_cfg.clone();
+    let exe_path = state.exe_path.clone();
+    if proxy_changed {
+        state
+            .engine
+            .update_proxy(&new_cfg.proxy_mode, &new_cfg.proxy_url);
+    }
+    *state.config.lock_safe() = new_cfg;
+    state.engine.clear_cache();
+
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = cfg_to_persist.save();
+        if desktop_env() == "gnome" {
+            let _ = sync_gnome_hotkeys(&cfg_to_persist.hotkeys, &exe_path);
+        }
+        sync_autostart(
+            cfg_to_persist.auto_start,
+            &exe_path,
+            cfg_to_persist.start_hidden,
+        );
+    })
+    .await;
+
+    let _ = app.emit("theme-changed", theme_info);
+    Ok(SaveConfigResponse {
+        ok: true,
+        conflicts: Vec::new(),
+    })
+}
+
+#[tauri::command]
+pub async fn test_service(
+    state: State<'_, AppState>,
+    service_id: String,
+    scfg: ServiceConfig,
+) -> Result<TranslationResult, String> {
+    let mut cfg = state.config.lock_safe().clone();
+    cfg.services.insert(service_id.clone(), scfg);
+    let res = state
+        .engine
+        .translate_one(0, &service_id, &cfg, "hello", "en", "zh-CN", true, |_| {})
+        .await;
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn start_translate(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: String,
+    from_lang: String,
+    to_lang: String,
+    bypass_cache: bool,
+) -> Result<QueryMeta, String> {
+    let cleaned = text.trim().to_string();
+    if cleaned.is_empty() {
+        return Err("empty".into());
+    }
+    let query_id = state.query_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let detected = if from_lang == "auto" || from_lang.is_empty() {
+        detect_language(&cleaned).to_string()
+    } else {
+        from_lang.clone()
+    };
+    let resolved_to = resolve_target_language(&detected, &to_lang);
+
+    let cfg = state.config.lock_safe().clone();
+    let enabled_ids: Vec<String> = cfg
+        .service_order
+        .iter()
+        .filter(|id| cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false))
+        .cloned()
+        .collect();
+
+    let services_init: Vec<ServiceCardInit> = enabled_ids
+        .iter()
+        .map(|id| {
+            let scfg = cfg.services.get(id).cloned().unwrap_or_default();
+            ServiceCardInit {
+                service_id: id.clone(),
+                service_name: if scfg.name.is_empty() {
+                    id.clone()
+                } else {
+                    scfg.name.clone()
+                },
+                icon: resolve_service_icon(id, &scfg),
+            }
+        })
+        .collect();
+
+    for sid in enabled_ids {
+        let app_c = app.clone();
+        let engine = state.engine.clone();
+        let cfg_c = cfg.clone();
+        let txt_c = cleaned.clone();
+        let from_c = from_lang.clone();
+        let to_c = resolved_to.clone();
+
+        tauri::async_runtime::spawn(async move {
+            let res = engine
+                .translate_one(
+                    query_id,
+                    &sid,
+                    &cfg_c,
+                    &txt_c,
+                    &from_c,
+                    &to_c,
+                    bypass_cache,
+                    |partial| {
+                        let _ = app_c.emit_to("mini", "translate-result", partial.clone());
+                    },
+                )
+                .await;
+            let _ = app_c.emit_to("mini", "translate-result", res);
+        });
+    }
+
+    Ok(QueryMeta {
+        query_id,
+        detected_label: lang_label(&detected).into(),
+        detected_lang: detected,
+        target_label: lang_label(&resolved_to).into(),
+        target_lang: resolved_to,
+        services: services_init,
+    })
+}
+
+#[tauri::command]
+pub async fn copy_text(text: String) {
+    let _ = tokio::task::spawn_blocking(move || {
+        write_clipboard(&text);
+    })
+    .await;
+}
+
+#[tauri::command]
+pub async fn speak_text(
+    state: State<'_, AppState>,
+    text: String,
+    lang: String,
+    audio_url: Option<String>,
+) -> Result<(), String> {
+    speak_toggle(state.engine.http_client(), text, lang, audio_url);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn trigger_ocr(app: AppHandle) {
+    run_ocr_flow(app, false);
+}
+
+#[tauri::command]
+pub async fn open_window(app: AppHandle, label: String, query: Option<String>) {
+    if let Some(q) = query {
+        query_in_mini(&app, &q);
+    } else {
+        show_managed_window(&app, &label);
+    }
+}
+
+#[tauri::command]
+pub async fn hide_window(app: AppHandle, label: String) {
+    let app_c = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_c.get_webview_window(&label) {
+            let state = app_c.state::<AppState>();
+            if label == "mini" {
+                hide_mini(&win, &state);
+            } else {
+                if label == "hover" {
+                    state.hover_card_hovered.store(false, Ordering::SeqCst);
+                    maybe_stop_tts(&state);
+                }
+                let _ = win.hide();
+            }
+        }
+    });
+}
+
+#[tauri::command]
+pub async fn resize_mini_height(app: AppHandle, height: u32) {
+    let clamped = height.clamp(190, 660);
+    let app_c = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_c.get_webview_window("mini") {
+            let state = app_c.state::<AppState>();
+            if let Ok(cur) = win.inner_size() {
+                #[cfg(target_os = "linux")]
+                let target_h = clamped;
+                #[cfg(not(target_os = "linux"))]
+                let target_h =
+                    (clamped as f64 * win.scale_factor().unwrap_or(1.0)).round() as u32;
+                if (cur.height as i32 - target_h as i32).abs() > 12 {
+                    if let Ok(mut t) = state.mini_geom_at.try_lock() {
+                        *t = Instant::now();
+                    }
+                    let _ = win.set_size(PhysicalSize::new(cur.width, target_h));
+                }
+            }
+        }
+    });
+}
+
+#[tauri::command]
+pub fn set_mini_pinned(state: State<'_, AppState>, pinned: bool) {
+    state.mini_pinned.store(pinned, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub fn set_hover_card_hovered(state: State<'_, AppState>, hovered: bool) {
+    state.hover_card_hovered.store(hovered, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub async fn get_snip_image(state: State<'_, AppState>) -> Result<String, String> {
+    Ok(state
+        .snip_data_url
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone())
+}
+
+#[tauri::command]
+pub async fn show_snip_window(app: AppHandle) -> Result<(), String> {
+    let app_c = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = app_c.get_webview_window("snip") {
+            let _ = w.set_fullscreen(true);
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn finish_snip(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    rect: Option<[f64; 4]>,
+) -> Result<(), String> {
+    if let Some(tx) = state
+        .snip_tx
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let _ = tx.send(rect);
+    }
+    let app_c = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = app_c.get_webview_window("snip") {
+            let _ = w.destroy();
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub fn mark_internal_click(state: State<'_, AppState>, label: String) {
+    if let Ok(mut map) = state.internal_clicks.try_lock() {
+        map.insert(label, Instant::now());
+    }
+}
+
+#[tauri::command]
+pub async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    {
+        let now = Instant::now();
+        let mut clicks = state.internal_clicks.lock_safe();
+        clicks.insert("pop".into(), now);
+        clicks.insert("mini".into(), now);
+    }
+    let pending = std::mem::replace(
+        &mut *state.pending_selection.lock_safe(),
+        PendingSelection::None,
+    );
+    let app_c = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = app_c.get_webview_window("pop") {
+            let _ = w.hide();
+        }
+    });
+
+    let txt = match pending {
+        PendingSelection::None => String::new(),
+        PendingSelection::Ready { text, at } => {
+            if at.elapsed() < PENDING_SELECTION_TTL {
+                text
+            } else {
+                String::new()
+            }
+        }
+        PendingSelection::Deferred { ctx } => {
+            if ctx.captured_at.elapsed() >= PENDING_SELECTION_TTL {
+                String::new()
+            } else {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                tokio::task::spawn_blocking(move || {
+                    selection::read_with_copy_fallback(Some(&ctx)).unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default()
+            }
+        }
+    };
+
+    if !txt.is_empty() {
+        state.last_primary_text.lock_safe().clear();
+        let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
+        query_in_mini(&app, &query);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn fetch_service_icon(
+    state: State<'_, AppState>,
+    endpoint: String,
+    name: String,
+) -> Result<Option<FetchedIcon>, String> {
+    let http = state.engine.http_client();
+    Ok(crate::services::fetch_service_icon(&http, &endpoint, &name).await)
+}
+
+#[tauri::command]
+pub fn get_log_info() -> LogInfo {
+    let path = crate::core::log::log_path();
+    let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    LogInfo {
+        path: path.to_string_lossy().to_string(),
+        size_bytes,
+    }
+}
+
+#[tauri::command]
+pub fn clear_log() -> Result<(), String> {
+    crate::core::log::clear_log()
+}
+
+#[tauri::command]
+pub fn get_app_version() -> String {
+    crate::core::updater::CURRENT_VERSION.to_string()
+}
+
+#[tauri::command]
+pub fn take_just_updated(state: State<'_, AppState>) -> Option<String> {
+    state.just_updated_version.lock_safe().take()
+}
+
+#[tauri::command]
+pub async fn check_update(
+    state: State<'_, AppState>,
+) -> Result<crate::core::updater::CheckUpdateResult, String> {
+    let http = state.engine.http_client();
+    crate::core::updater::check_for_update(&http).await
+}
+
+#[tauri::command]
+pub async fn apply_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::core::updater::UpdateStatus, String> {
+    let http = state.engine.http_client();
+    let res = crate::core::updater::download_and_apply_update(&http, true).await?;
+    if res.status == "updating" {
+        let app_c = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            app_c.state::<AppState>().capturer.stop();
+            let _ = std::fs::remove_file(crate::core::config::runtime_socket_path());
+            app_c.exit(0);
+        });
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn authorize_screencast(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    if let Some(w) = app.get_webview_window("hover") {
+        let _ = w.hide();
+    }
+    match state.capturer.start_portal_session().await {
+        Ok(token) => {
+            if !token.is_empty() {
+                let mut cfg = state.config.lock_safe();
+                cfg.screencast_restore_token = token;
+                let _ = cfg.save();
+            }
+            send_notification("HoverDict", "静默截屏授权成功，悬浮取词已就绪");
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
+}

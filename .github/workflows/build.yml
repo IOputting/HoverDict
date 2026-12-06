@@ -68,8 +68,8 @@ jobs:
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev
 
-      - name: Run unit tests (Linux)
-        if: runner.os == 'Linux'
+      - name: Run unit tests (Linux / Windows / macOS)
+        if: matrix.name != 'macos-x86_64'
         working-directory: src-tauri
         run: cargo test
 
@@ -118,6 +118,12 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
 
       - name: Create Release
         uses: softprops/action-gh-release@v2

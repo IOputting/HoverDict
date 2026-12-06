@@ -1,0 +1,562 @@
+const PUNCT_STRIP: &[char] = &[
+    ' ', '\t', '\r', '\n', '.', ',', ';', ':', '!', '?', '"', '\'', '(', ')', '[', ']', '{', '}',
+    '<', '>', '«', '»', '“', '”', '‘', '’', '/', '\\', '|', '`', '~', '@', '#', '$', '%', '^',
+    '&', '*', '+', '=', '—', '–', '-', '_', '•', '·', '‧', '∙', '°', '¬', '¦', '§', '¨', '…',
+    '「', '」', '『', '』', '【', '】', '《', '》', '、', '，', '。', '；', '：', '！', '？',
+];
+
+/// Clean OCR noise characters (e.g. `æ`, `•`, `#`, `_`) that frequently stick to English words
+/// when an OCR engine misreads wallpaper texture or drop-shadows next to glyphs.
+pub(super) fn clean_word_token(raw: &str) -> String {
+    let mut s = raw.trim().trim_matches(PUNCT_STRIP).to_string();
+    if s.is_empty() {
+        return s;
+    }
+    let has_cjk = s.chars().any(is_cjk);
+    let ascii_alpha = s.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    let total = s.chars().count();
+    // For predominantly ASCII-Latin words, strip sticky OCR edge/interior artifacts
+    // (such as "Internetæ" -> "Internet", "COnvet#_" -> "COnvet", "ntet•net" -> "ntetnet").
+    if !has_cjk && ascii_alpha >= 2 && ascii_alpha * 10 >= total * 6 {
+        let is_latin_noise = |c: char| {
+            matches!(
+                c,
+                'æ' | 'Æ'
+                    | 'œ'
+                    | 'Œ'
+                    | 'ß'
+                    | '•'
+                    | '·'
+                    | '#'
+                    | '_'
+                    | '|'
+                    | '`'
+                    | '~'
+                    | '*'
+                    | '\''
+                    | '’'
+                    | '‘'
+                    | '“'
+                    | '”'
+            ) || PUNCT_STRIP.contains(&c)
+        };
+        s = s.trim_matches(is_latin_noise).to_string();
+        // Remove interior bullet/hash/underscore noise injected between letters
+        if s.chars().any(|c| matches!(c, '•' | '·' | '#' | '¦')) {
+            s = s
+                .chars()
+                .filter(|&c| !matches!(c, '•' | '·' | '#' | '¦'))
+                .collect();
+        }
+        s = s.trim_matches(is_latin_noise).to_string();
+    }
+    s
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HoverOcrHints {
+    /// True when the cursor is over the desktop wallpaper / desktop icon list.
+    #[allow(dead_code)]
+    pub is_desktop: bool,
+    /// Optional candidate words from OS Accessibility (e.g. Windows UIA element Name)
+    /// used to fuzzy-correct minor 1-2 char OCR errors such as "Internee" -> "Internet".
+    pub uia_words: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct OcrBox {
+    pub(super) text: String,
+    pub(super) x: i32,
+    pub(super) y: i32,
+    pub(super) w: i32,
+    pub(super) h: i32,
+}
+
+
+pub(super) fn is_cjk(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x4E00..=0x9FFF).contains(&cp) || (0x3040..=0x30FF).contains(&cp) || (0xAC00..=0xD7AF).contains(&cp)
+}
+
+pub(super) fn refine_word(b: &OcrBox, rel_x: i32) -> String {
+    let chars: Vec<char> = b.text.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    // 1. Long CJK phrase: pick 3-4 chars centered around cursor
+    if chars.len() > 5 && chars.iter().any(|&c| is_cjk(c)) {
+        let ratio = ((rel_x - b.x) as f32 / b.w.max(1) as f32).clamp(0.0, 0.999);
+        let idx = (ratio * chars.len() as f32) as usize;
+        let start = idx.saturating_sub(1);
+        let end = (start + 4).min(chars.len());
+        return chars[start..end].iter().collect();
+    }
+    // 2. Compound tokens like "README.md", "dismiss/crash", "hover_lookup", "foo-bar":
+    //    split on separators and pick the exact sub-word under rel_x.
+    let is_sep = |c: char| matches!(c, '.' | '/' | '\\' | '_' | '-' | ':' | ';' | ',' | '(' | ')' | '[' | ']');
+    if chars.iter().any(|&c| is_sep(c)) {
+        let mut segs: Vec<(usize, usize, String)> = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            while i < chars.len() && is_sep(chars[i]) {
+                i += 1;
+            }
+            let start = i;
+            while i < chars.len() && !is_sep(chars[i]) {
+                i += 1;
+            }
+            if i > start {
+                let s: String = chars[start..i].iter().collect();
+                if s.chars().any(|c| c.is_alphabetic() || is_cjk(c)) {
+                    segs.push((start, i, s));
+                }
+            }
+        }
+        if !segs.is_empty() {
+            let ratio = ((rel_x - b.x) as f32 / b.w.max(1) as f32).clamp(0.0, 0.999);
+            let target_idx = (ratio * chars.len() as f32) as usize;
+            if let Some((_, _, hit)) = segs
+                .iter()
+                .find(|(s, e, _)| target_idx >= *s && target_idx < *e)
+                .or_else(|| {
+                    segs.iter().min_by_key(|(s, e, _)| {
+                        let mid = (*s + *e) / 2;
+                        mid.abs_diff(target_idx)
+                    })
+                })
+            {
+                return hit.clone();
+            }
+        }
+    }
+    b.text.clone()
+}
+
+pub(super) fn is_strong_hit(word: &str) -> bool {
+    if word.chars().any(is_cjk) {
+        return true;
+    }
+    word.chars().filter(|c| c.is_alphabetic()).count() >= 2
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct HitCandidate {
+    pub(super) word: String,
+    direct: bool,
+    pub(super) weight: i32,
+}
+
+pub(super) fn normalize_vote_key(word: &str) -> String {
+    clean_word_token(word).to_lowercase()
+}
+
+pub(super) fn keys_equivalent(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    // Treat leading 'l' vs 'i' confusion (common when zh-Hans OCR reads English "Internet" as "lnternet")
+    // as the same vote bucket for ASCII words of length >= 4.
+    if a.len() == b.len()
+        && a.len() >= 4
+        && a.is_ascii()
+        && b.is_ascii()
+        && a[1..] == b[1..]
+    {
+        let ab = a.as_bytes()[0];
+        let bb = b.as_bytes()[0];
+        if (ab == b'i' && bb == b'l') || (ab == b'l' && bb == b'i') {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn levenshtein_ascii_ci(a: &str, b: &str) -> usize {
+    let aa: Vec<u8> = a.bytes().map(|c| c.to_ascii_lowercase()).collect();
+    let bb: Vec<u8> = b.bytes().map(|c| c.to_ascii_lowercase()).collect();
+    let m = aa.len();
+    let n = bb.len();
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = if aa[i - 1] == bb[j - 1] { 0 } else { 1 };
+            curr[j] = (prev[j] + 1)
+                .min(curr[j - 1] + 1)
+                .min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n]
+}
+
+pub(super) fn pick_preferred_surface(current: &str, candidate: &str, cur_w: i32, cand_w: i32) -> bool {
+    // Prefer leading 'I' over leading 'l' when words are otherwise identical (e.g. "Internet" > "lnternet")
+    if current.len() == candidate.len()
+        && current.is_ascii()
+        && candidate.is_ascii()
+        && current.len() >= 4
+        && current[1..].eq_ignore_ascii_case(&candidate[1..])
+    {
+        if current.starts_with('l') && candidate.starts_with('I') {
+            return true;
+        }
+        if current.starts_with('I') && candidate.starts_with('l') {
+            return false;
+        }
+    }
+    let cur_sc = score_ocr_text(current) + cur_w;
+    let cand_sc = score_ocr_text(candidate) + cand_w;
+    cand_sc > cur_sc
+}
+
+struct VoteGroup {
+    key: String,
+    rep: String,
+    rep_weight: i32,
+    votes: usize,
+    total_weight: i32,
+    has_direct: bool,
+}
+
+pub(super) fn build_vote_groups(candidates: &[HitCandidate]) -> Vec<VoteGroup> {
+    let mut groups: Vec<VoteGroup> = Vec::new();
+    for c in candidates {
+        let cleaned = clean_word_token(&c.word);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let key = normalize_vote_key(&cleaned);
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(g) = groups.iter_mut().find(|g| keys_equivalent(&g.key, &key)) {
+            g.votes += 1;
+            g.total_weight += c.weight;
+            g.has_direct |= c.direct;
+            if pick_preferred_surface(&g.rep, &cleaned, g.rep_weight, c.weight) {
+                g.rep = cleaned;
+                g.rep_weight = c.weight;
+                g.key = key;
+            }
+        } else {
+            groups.push(VoteGroup {
+                key,
+                rep: cleaned,
+                rep_weight: c.weight,
+                votes: 1,
+                total_weight: c.weight,
+                has_direct: c.direct,
+            });
+        }
+    }
+    groups
+}
+
+/// Early return only when at least 2 independent passes agree on a clean, substantial word.
+pub(super) fn has_consensus_early_return(candidates: &[HitCandidate]) -> Option<String> {
+    if candidates.len() < 2 {
+        return None;
+    }
+    let groups = build_vote_groups(candidates);
+    let best = groups.iter().max_by_key(|g| (g.votes, g.total_weight))?;
+    let char_len = best.rep.chars().count();
+    let substantial = best.rep.chars().any(is_cjk) || char_len >= 3;
+    if best.votes >= 2
+        && best.has_direct
+        && substantial
+        && is_strong_hit(&best.rep)
+        && !looks_garbled_latin(&best.rep)
+    {
+        return Some(best.rep.clone());
+    }
+    None
+}
+
+pub(super) fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOcrHints) -> Option<String> {
+    let groups = build_vote_groups(candidates);
+    if groups.is_empty() {
+        return None;
+    }
+
+    // Score each vote group: consensus votes + pass weights + completeness + UIA alignment - fragment penalty
+    let mut scores: Vec<(i32, String)> = Vec::with_capacity(groups.len());
+    for i in 0..groups.len() {
+        let g = &groups[i];
+        let mut sc: i32 = (g.votes as i32) * 100 + g.total_weight;
+        if g.has_direct {
+            sc += 30;
+        }
+        if is_strong_hit(&g.rep) {
+            sc += 40;
+        } else {
+            sc -= 50;
+        }
+        let len = g.rep.chars().count().min(24) as i32;
+        sc += len * 4;
+        sc += score_ocr_text(&g.rep);
+        // Valid CJK hits (often 1-2 chars) must not lose to longer ASCII hallucinations
+        // from pure-`eng` passes (e.g. `eng` misreading Chinese strokes as "Rina" or "AS").
+        if g.has_direct && g.rep.chars().any(is_cjk) {
+            sc += 50;
+        }
+        if looks_garbled_latin(&g.rep) {
+            sc -= 60;
+        }
+
+        // Fragment suppression: if this group is a strict substring of a longer clean candidate
+        // (e.g. "Ve" vs "convert", "nternet" vs "Internet"), penalize the fragment and boost the full word.
+        let mut is_fragment = false;
+        let mut absorbs_fragment = false;
+        for (j, other) in groups.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            if g.key.len() < other.key.len()
+                && g.key.len() >= 2
+                && other.key.contains(&g.key)
+                && !looks_garbled_latin(&other.rep)
+            {
+                is_fragment = true;
+            }
+            if other.key.len() < g.key.len()
+                && other.key.len() >= 2
+                && g.key.contains(&other.key)
+                && !looks_garbled_latin(&g.rep)
+            {
+                absorbs_fragment = true;
+            }
+        }
+        if is_fragment {
+            sc -= 35;
+        }
+        if absorbs_fragment {
+            sc += 30;
+        }
+
+        // Optional UIA accessible-name alignment (fixes 1-2 char errors like "Internee" -> "Internet")
+        let mut final_word = g.rep.clone();
+        if !hints.uia_words.is_empty() {
+            if let Some(exact) = hints
+                .uia_words
+                .iter()
+                .find(|u| u.eq_ignore_ascii_case(&g.rep))
+            {
+                sc += 160;
+                final_word = exact.clone();
+            } else if g.rep.is_ascii() && g.rep.len() >= 4 {
+                let mut best_uia: Option<(usize, &String)> = None;
+                for u in &hints.uia_words {
+                    if !u.is_ascii() || u.len() < 4 {
+                        continue;
+                    }
+                    let dist = levenshtein_ascii_ci(&g.rep, u);
+                    let max_len = g.rep.len().max(u.len());
+                    if dist <= 2 && dist * 3 <= max_len {
+                        if best_uia.map(|(bd, _)| dist < bd).unwrap_or(true) {
+                            best_uia = Some((dist, u));
+                        }
+                    }
+                }
+                if let Some((dist, u)) = best_uia {
+                    sc += if dist == 1 { 140 } else { 110 };
+                    final_word = u.clone();
+                }
+            }
+        }
+
+        scores.push((sc, final_word));
+    }
+
+    // Break ties deterministically in favor of higher score, then longer word
+    scores
+        .into_iter()
+        .max_by_key(|(sc, w)| (*sc, w.chars().count()))
+        .map(|(_, w)| w)
+}
+
+/// Merge tightly-touching horizontal Latin/alphanumeric OCR fragments on the same line
+/// (e.g. when an engine splits a single word at a low-contrast stroke), without merging
+/// distinct space-separated words or CJK phrases.
+pub(super) fn merge_tight_fragments(boxes: &[OcrBox]) -> Vec<OcrBox> {
+    if boxes.len() <= 1 {
+        return boxes.to_vec();
+    }
+    let mut sorted = boxes.to_vec();
+    sorted.sort_by_key(|b| (b.y / 6, b.x));
+    let mut merged: Vec<OcrBox> = Vec::with_capacity(sorted.len());
+
+    for b in sorted {
+        let can_merge = if let Some(prev) = merged.last() {
+            let y_top = prev.y.max(b.y);
+            let y_bot = (prev.y + prev.h).min(b.y + b.h);
+            let overlap = (y_bot - y_top).max(0);
+            let min_h = prev.h.min(b.h).max(1);
+            let gap = b.x - (prev.x + prev.w);
+            let has_tiny_frag =
+                prev.text.chars().count() <= 2 || b.text.chars().count() <= 2;
+            let both_latin = !prev.text.chars().any(is_cjk)
+                && !b.text.chars().any(is_cjk)
+                && prev.text.chars().all(|c| c.is_alphanumeric())
+                && b.text.chars().all(|c| c.is_alphanumeric());
+            // Only merge strictly touching/overlapping tiny fragments (gap <= 1px) so
+            // normal space-separated words (often 3-5px apart) are never glued together.
+            both_latin && has_tiny_frag && overlap * 2 >= min_h && gap >= -2 && gap <= 1
+        } else {
+            false
+        };
+
+        if can_merge {
+            if let Some(prev) = merged.last_mut() {
+                let right = (prev.x + prev.w).max(b.x + b.w);
+                let top = prev.y.min(b.y);
+                let bot = (prev.y + prev.h).max(b.y + b.h);
+                prev.text.push_str(&b.text);
+                prev.w = (right - prev.x).max(1);
+                prev.y = top;
+                prev.h = (bot - top).max(1);
+            }
+        } else {
+            merged.push(b);
+        }
+    }
+    merged
+}
+
+pub(super) fn hit_test_candidate(
+    boxes: &[OcrBox],
+    rel_x: i32,
+    rel_y: i32,
+    tol: i32,
+    pub(super) weight: i32,
+) -> Option<HitCandidate> {
+    let boxes = merge_tight_fragments(boxes);
+
+    let direct: Vec<&OcrBox> = boxes
+        .iter()
+        .filter(|b| {
+            rel_x >= b.x - tol
+                && rel_x <= b.x + b.w + tol
+                && rel_y >= b.y - tol
+                && rel_y <= b.y + b.h + tol
+        })
+        .collect();
+    if let Some(best) = direct.into_iter().min_by_key(|b| {
+        let dx = (b.x + b.w / 2 - rel_x) as i64;
+        let dy = (b.y + b.h / 2 - rel_y) as i64;
+        dx * dx + dy * dy
+    }) {
+        let mut word = clean_word_token(&refine_word(best, rel_x));
+        // Tesseract `chi_sim` emits one CJK character per TSV box. When the cursor lands on
+        // a single CJK char, pair it with its immediate same-line CJK neighbor (if tightly
+        // adjacent) so hovering over Chinese words yields a 2-char word instead of 1 char.
+        if word.chars().count() == 1 && word.chars().all(is_cjk) {
+            let max_gap = best.h.max(12);
+            let same_row = |other: &OcrBox| {
+                let y_top = best.y.max(other.y);
+                let y_bot = (best.y + best.h).min(other.y + other.h);
+                (y_bot - y_top) * 2 >= best.h.min(other.h).max(1)
+            };
+            let right_nb = boxes
+                .iter()
+                .filter(|o| {
+                    o.x > best.x
+                        && o.x - (best.x + best.w) <= max_gap
+                        && same_row(o)
+                        && o.text.chars().any(is_cjk)
+                })
+                .min_by_key(|o| o.x);
+            let left_nb = boxes
+                .iter()
+                .filter(|o| {
+                    o.x < best.x
+                        && best.x - (o.x + o.w) <= max_gap
+                        && same_row(o)
+                        && o.text.chars().any(is_cjk)
+                })
+                .max_by_key(|o| o.x);
+            if let Some(r) = right_nb {
+                let r_ch: String = r.text.chars().filter(|&c| is_cjk(c)).take(1).collect();
+                if !r_ch.is_empty() {
+                    word.push_str(&r_ch);
+                }
+            } else if let Some(l) = left_nb {
+                let l_ch: String = l.text.chars().rev().filter(|&c| is_cjk(c)).take(1).collect();
+                if !l_ch.is_empty() {
+                    word = format!("{l_ch}{word}");
+                }
+            }
+        }
+        if !word.is_empty() {
+            return Some(HitCandidate {
+                word,
+                direct: true,
+                weight,
+            });
+        }
+    }
+
+    // Same-line fallback: only accept substantial words (CJK or >=2 Latin letters)
+    // so stray single-character OCR noise near the cursor is never returned as a false hit.
+    let same_line: Vec<&OcrBox> = boxes
+        .iter()
+        .filter(|b| rel_y >= b.y - 10 && rel_y <= b.y + b.h + 10)
+        .collect();
+    if let Some(best) = same_line
+        .into_iter()
+        .min_by_key(|b| (rel_x - b.x).abs().min((rel_x - (b.x + b.w)).abs()))
+    {
+        let dx = (rel_x - best.x).abs().min((rel_x - (best.x + best.w)).abs());
+        if dx <= 28 {
+            let word = clean_word_token(&refine_word(best, rel_x));
+            if is_strong_hit(&word) {
+                return Some(HitCandidate {
+                    word,
+                    direct: false,
+                    weight: weight - 5,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Fallback hit-test for when the cursor rests on an icon graphic above its label:
+/// finds the closest substantial label directly below rel_x inside the lower strip.
+#[allow(dead_code)]
+pub(super) fn hit_test_below_icon(boxes: &[OcrBox], rel_x: i32, weight: i32) -> Option<HitCandidate> {
+    let boxes = merge_tight_fragments(boxes);
+    let best = boxes
+        .iter()
+        .filter(|b| rel_x >= b.x - 42 && rel_x <= b.x + b.w + 42)
+        .filter(|b| is_strong_hit(&clean_word_token(&b.text)))
+        .min_by_key(|b| {
+            let cx = b.x + b.w / 2;
+            let dx = (cx - rel_x).abs();
+            // Prefer horizontally aligned labels closest to the top of the lower strip
+            (dx / 8, b.y)
+        })?;
+    let word = clean_word_token(&refine_word(best, rel_x));
+    if is_strong_hit(&word) {
+        Some(HitCandidate {
+            word,
+            direct: false,
+            weight,
+        })
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+pub(super) fn hit_test(boxes: &[OcrBox], rel_x: i32, rel_y: i32, tol: i32) -> Option<String> {
+    hit_test_candidate(boxes, rel_x, rel_y, tol, 10).map(|c| c.word)
+}
+

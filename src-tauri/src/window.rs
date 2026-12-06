@@ -1,0 +1,367 @@
+#[cfg(target_os = "linux")]
+use gtk::prelude::{GtkWindowExt, WidgetExt};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
+
+use crate::core::config::AppConfig;
+use crate::core::sync::LockExt;
+use crate::platform::detect_system_dark_mode;
+use crate::platform::tts::stop_speaking;
+use crate::state::AppState;
+
+pub fn resolve_dark(cfg: &AppConfig) -> bool {
+    match cfg.theme.as_str() {
+        "dark" => true,
+        "light" => false,
+        _ => detect_system_dark_mode(),
+    }
+}
+
+pub fn clamp_pos_for_app(
+    app: &AppHandle,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    sw: i32,
+    sh: i32,
+) -> (i32, i32) {
+    if let Ok(monitors) = app.available_monitors() {
+        #[cfg(target_os = "linux")]
+        let use_monitor_clamp = monitors.len() > 1;
+        #[cfg(not(target_os = "linux"))]
+        let use_monitor_clamp = !monitors.is_empty();
+
+        if use_monitor_clamp {
+            let mon_bounds = |m: &tauri::Monitor| -> (i32, i32, i32, i32, i32, i32) {
+                let p = m.position();
+                let s = m.size();
+                #[cfg(target_os = "macos")]
+                {
+                    let sf = m.scale_factor().max(0.5);
+                    let mx = (p.x as f64 / sf).round() as i32;
+                    let my = (p.y as f64 / sf).round() as i32;
+                    let mw = (s.width as f64 / sf).round() as i32;
+                    let mh = (s.height as f64 / sf).round() as i32;
+                    (mx, my, mw, mh, w, h)
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    (p.x, p.y, s.width as i32, s.height as i32, w, h)
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let scale = m.scale_factor();
+                    let pw = (w as f64 * scale).round() as i32;
+                    let ph = (h as f64 * scale).round() as i32;
+                    (p.x, p.y, s.width as i32, s.height as i32, pw, ph)
+                }
+            };
+            let picked = monitors
+                .iter()
+                .find(|m| {
+                    let (mx, my, mw, mh, _, _) = mon_bounds(m);
+                    x >= mx && x < mx + mw && y >= my && y < my + mh
+                })
+                .or_else(|| {
+                    monitors.iter().min_by_key(|m| {
+                        let (mx, my, mw, mh, _, _) = mon_bounds(m);
+                        let cx = mx + mw / 2;
+                        let cy = my + mh / 2;
+                        let dx = (x - cx) as i64;
+                        let dy = (y - cy) as i64;
+                        dx * dx + dy * dy
+                    })
+                });
+            if let Some(m) = picked {
+                let (mx, my, mw, mh, pw, ph) = mon_bounds(m);
+                let min_x = mx + 8;
+                let max_x = (mx + mw - pw - 8).max(min_x);
+                let min_y = my + 8;
+                let max_y = (my + mh - ph - 8).max(min_y);
+                return (x.clamp(min_x, max_x), y.clamp(min_y, max_y));
+            }
+        }
+    }
+    clamp_pos(x, y, w, h, sw, sh)
+}
+
+pub fn clamp_pos(x: i32, y: i32, w: i32, h: i32, sw: i32, sh: i32) -> (i32, i32) {
+    let nx = x.clamp(8, (sw - w - 8).max(8));
+    let ny = y.clamp(8, (sh - h - 8).max(8));
+    (nx, ny)
+}
+
+pub fn configure_popup_window(win: &tauri::WebviewWindow) {
+    #[cfg(target_os = "linux")]
+    if let Ok(gtk_win) = win.gtk_window() {
+        gtk_win.set_decorated(false);
+        gtk_win.set_accept_focus(false);
+        gtk_win.set_skip_taskbar_hint(true);
+        gtk_win.set_skip_pager_hint(true);
+        gtk_win.set_keep_above(true);
+        gtk_win.set_type_hint(gdk::WindowTypeHint::Tooltip);
+        if win.label() == "pop" {
+            gtk_win.set_size_request(36, 36);
+            gtk_win.set_default_size(36, 36);
+            gtk_win.resize(36, 36);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(hwnd) = win.hwnd() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, GWL_STYLE, WS_BORDER,
+                WS_CAPTION, WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+            };
+            #[link(name = "dwmapi")]
+            extern "system" {
+                fn DwmSetWindowAttribute(
+                    hwnd: windows_sys::Win32::Foundation::HWND,
+                    dw_attribute: u32,
+                    pv_attribute: *const std::ffi::c_void,
+                    cb_attribute: u32,
+                ) -> i32;
+            }
+            unsafe {
+                let raw = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+                let style = GetWindowLongPtrW(raw, GWL_STYLE);
+                let strip = (WS_BORDER | WS_THICKFRAME | WS_DLGFRAME | WS_CAPTION) as isize;
+                SetWindowLongPtrW(raw, GWL_STYLE, style & !strip);
+
+                let ex = GetWindowLongPtrW(raw, GWL_EXSTYLE);
+                SetWindowLongPtrW(
+                    raw,
+                    GWL_EXSTYLE,
+                    ex | (WS_EX_NOACTIVATE as isize) | (WS_EX_TOOLWINDOW as isize),
+                );
+
+                // Disable Windows 11 DWM 1px border & auto-rounding on transparent popup windows
+                const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+                const DWMWCP_DONOTROUND: u32 = 1;
+                const DWMWA_BORDER_COLOR: u32 = 34;
+                const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+                let _ = DwmSetWindowAttribute(
+                    raw,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &DWMWCP_DONOTROUND as *const u32 as *const _,
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    raw,
+                    DWMWA_BORDER_COLOR,
+                    &DWMWA_COLOR_NONE as *const u32 as *const _,
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+        if win.label() == "pop" {
+            let _ = win.set_size(tauri::LogicalSize::new(36.0, 36.0));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if win.label() == "pop" {
+            let _ = win.set_size(tauri::LogicalSize::new(36.0, 36.0));
+        }
+    }
+}
+
+pub fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
+    if let Ok(mut clicks) = app.state::<AppState>().internal_clicks.try_lock() {
+        clicks.insert(label.to_string(), Instant::now());
+    }
+    let app_c = app.clone();
+    let lbl = label.to_string();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_c.get_webview_window(&lbl) {
+            #[cfg(target_os = "linux")]
+            if lbl == "pop" {
+                let _ = win.set_size(PhysicalSize::new(36, 36));
+            }
+            #[cfg(target_os = "macos")]
+            let _ = win.set_position(tauri::LogicalPosition::new(px as f64, py as f64));
+            #[cfg(not(target_os = "macos"))]
+            let _ = win.set_position(PhysicalPosition::new(px, py));
+            #[cfg(not(target_os = "linux"))]
+            if lbl == "pop" {
+                let _ = win.set_size(tauri::LogicalSize::new(36.0, 36.0));
+            } else if lbl == "hover" {
+                let _ = win.set_size(tauri::LogicalSize::new(320.0, 180.0));
+            }
+            let _ = win.show();
+            #[cfg(target_os = "macos")]
+            let _ = win.set_position(tauri::LogicalPosition::new(px as f64, py as f64));
+            #[cfg(not(target_os = "macos"))]
+            let _ = win.set_position(PhysicalPosition::new(px, py));
+            #[cfg(target_os = "linux")]
+            if let Ok(gtk_win) = win.gtk_window() {
+                let sf = win.scale_factor().unwrap_or(1.0).max(0.5);
+                let lx = (px as f64 / sf).round() as i32;
+                let ly = (py as f64 / sf).round() as i32;
+                if lbl == "pop" {
+                    gtk_win.set_size_request(36, 36);
+                    gtk_win.resize(36, 36);
+                }
+                gtk_win.move_(lx, ly);
+            }
+        }
+    });
+    #[cfg(target_os = "linux")]
+    {
+        let app_c2 = app.clone();
+        let lbl2 = label.to_string();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let app_c3 = app_c2.clone();
+            let _ = app_c2.run_on_main_thread(move || {
+                if let Some(win) = app_c3.get_webview_window(&lbl2) {
+                    if win.is_visible().unwrap_or(false) {
+                        let _ = win.set_position(PhysicalPosition::new(px, py));
+                        if let Ok(gtk_win) = win.gtk_window() {
+                            let sf = win.scale_factor().unwrap_or(1.0).max(0.5);
+                            let lx = (px as f64 / sf).round() as i32;
+                            let ly = (py as f64 / sf).round() as i32;
+                            gtk_win.move_(lx, ly);
+                        }
+                    }
+                }
+            });
+        });
+    }
+}
+
+pub fn apply_geometry(win: &tauri::WebviewWindow, geom: [i32; 4]) {
+    let [x, y, w, h] = geom;
+    let cw = w.clamp(240, 2560) as u32;
+    let ch = h.clamp(160, 2000) as u32;
+    let _ = win.set_position(PhysicalPosition::new(x, y));
+    let _ = win.set_size(PhysicalSize::new(cw, ch));
+}
+
+pub fn save_window_geom(
+    app: &AppHandle,
+    win: &tauri::WebviewWindow,
+    state: &AppState,
+    key: &str,
+    immediate: bool,
+) {
+    if !win.is_visible().unwrap_or(false) {
+        return;
+    }
+    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) {
+        if size.width >= 240 && size.height >= 160 && size.width <= 3840 && size.height <= 2400 {
+            let geom = [pos.x, pos.y, size.width as i32, size.height as i32];
+            let changed = if let Ok(mut cfg) = state.config.try_lock() {
+                if cfg.window_geometry.get(key) != Some(&geom) {
+                    cfg.window_geometry.insert(key.to_string(), geom);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if changed {
+                let gen = state.geom_save_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                if immediate {
+                    let cfg_snap = state.config.lock_safe().clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let _ = cfg_snap.save();
+                    });
+                } else {
+                    let app_c = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        let st = app_c.state::<AppState>();
+                        if st.geom_save_gen.load(Ordering::SeqCst) == gen {
+                            let cfg_snap = st.config.lock_safe().clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = cfg_snap.save();
+                            })
+                            .await;
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+pub fn show_managed_window(app: &AppHandle, label: &str) {
+    let app_c = app.clone();
+    let lbl = label.to_string();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_c.get_webview_window(&lbl) {
+            let state = app_c.state::<AppState>();
+            let saved_mini = if lbl == "mini" {
+                if let Ok(mut t) = state.mini_shown_at.try_lock() {
+                    *t = Instant::now();
+                }
+                if let Ok(mut t) = state.mini_geom_at.try_lock() {
+                    *t = Instant::now();
+                }
+                state
+                    .config
+                    .try_lock()
+                    .ok()
+                    .and_then(|cfg| cfg.window_geometry.get("mini").copied())
+            } else {
+                None
+            };
+            if let Some(geom) = saved_mini {
+                apply_geometry(&win, geom);
+            }
+            let _ = win.show();
+            if let Some(geom) = saved_mini {
+                apply_geometry(&win, geom);
+            }
+            let _ = win.set_focus();
+        }
+    });
+}
+
+pub fn maybe_stop_tts(state: &AppState) {
+    if state
+        .config
+        .try_lock()
+        .map(|c| c.stop_tts_on_hide)
+        .unwrap_or(true)
+    {
+        stop_speaking();
+    }
+}
+
+pub fn hide_mini(win: &tauri::WebviewWindow, state: &AppState) {
+    save_window_geom(win.app_handle(), win, state, "mini", true);
+    maybe_stop_tts(state);
+    let _ = win.hide();
+}
+
+pub fn toggle_mini(app: &AppHandle) {
+    let app_c = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_c.get_webview_window("mini") {
+            let state = app_c.state::<AppState>();
+            if win.is_visible().unwrap_or(false) {
+                let shown_age = state
+                    .mini_shown_at
+                    .try_lock()
+                    .map(|t| t.elapsed())
+                    .unwrap_or_default();
+                if shown_age < Duration::from_millis(450) {
+                    return;
+                }
+                hide_mini(&win, &state);
+            } else {
+                show_managed_window(&app_c, "mini");
+            }
+        }
+    });
+}
+
+pub fn query_in_mini(app: &AppHandle, text: &str) {
+    show_managed_window(app, "mini");
+    let _ = app.emit_to("mini", "set-query", text.to_string());
+}
