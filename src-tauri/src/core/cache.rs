@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::core::config::cache_dir;
+use crate::services::TranslationResult;
 
 /// Centralized cache TTL and capacity limits.
 pub const TRANSLATION_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -156,6 +158,67 @@ pub fn purge_tts_disk_cache() {
             if std::fs::remove_file(&path).is_ok() {
                 total_bytes = total_bytes.saturating_sub(len);
             }
+        }
+    }
+}
+
+/// Persistent disk-backed cache for hover-lookup word translations (used when `keep_hover_cache` is enabled).
+static HOVER_WORD_CACHE: OnceLock<Mutex<HashMap<String, TranslationResult>>> = OnceLock::new();
+
+fn hover_cache_path() -> PathBuf {
+    cache_dir().join("hover_words.json")
+}
+
+fn hover_cache_key(service_id: &str, target_lang: &str, word: &str) -> String {
+    format!("{service_id}\t{target_lang}\t{}", word.trim().to_lowercase())
+}
+
+fn hover_word_store() -> &'static Mutex<HashMap<String, TranslationResult>> {
+    HOVER_WORD_CACHE.get_or_init(|| {
+        let map = std::fs::read_to_string(hover_cache_path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<HashMap<String, TranslationResult>>(&s).ok())
+            .unwrap_or_default();
+        Mutex::new(map)
+    })
+}
+
+pub fn get_hover_word_cache(
+    service_id: &str,
+    target_lang: &str,
+    word: &str,
+) -> Option<TranslationResult> {
+    let key = hover_cache_key(service_id, target_lang, word);
+    hover_word_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+}
+
+pub fn put_hover_word_cache(
+    service_id: &str,
+    target_lang: &str,
+    word: &str,
+    res: &TranslationResult,
+) {
+    let key = hover_cache_key(service_id, target_lang, word);
+    let snapshot = {
+        let mut guard = hover_word_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut stored = res.clone();
+        stored.timing_ms = 0;
+        stored.is_streaming = false;
+        stored.is_finished = true;
+        guard.insert(key, stored);
+        serde_json::to_string(&*guard).ok()
+    };
+    if let Some(json) = snapshot {
+        let path = hover_cache_path();
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(tmp, path);
         }
     }
 }

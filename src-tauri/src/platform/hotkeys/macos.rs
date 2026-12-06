@@ -53,6 +53,7 @@ where
             let mut prev_rbtn = false;
             let mut prev_esc = false;
             let mut down_pos = (0i32, 0i32);
+            let mut last_click_pos = (0i32, 0i32);
             let mut last_click_up = Instant::now() - std::time::Duration::from_secs(10);
             let mut last_mouse_move = Instant::now() - std::time::Duration::from_secs(10);
             let mut prev_pos = (0i32, 0i32);
@@ -93,11 +94,15 @@ where
                     on_event(InputAction::OutsideClick);
                 } else if !lbtn && prev_lbtn && snap.enable_mouse_selection {
                     let dist = (cur.0 - down_pos.0).abs() + (cur.1 - down_pos.1).abs();
-                    let is_dbl = now.duration_since(last_click_up).as_millis() < 420;
+                    let click_gap =
+                        (cur.0 - last_click_pos.0).abs() + (cur.1 - last_click_pos.1).abs();
+                    let is_dbl =
+                        now.duration_since(last_click_up).as_millis() < 450 && click_gap <= 10;
                     last_click_up = now;
-                    if dist >= 6 || is_dbl {
+                    last_click_pos = cur;
+                    if dist >= 10 || is_dbl {
                         on_event(InputAction::SelectionGesture {
-                            is_multi_click: is_dbl && dist < 6,
+                            is_multi_click: is_dbl && dist < 10,
                             started_on_text: false,
                         });
                     }

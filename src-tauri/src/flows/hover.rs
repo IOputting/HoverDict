@@ -207,19 +207,44 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
                 .unwrap_or_else(|| "youdao".into())
         };
 
-        let mut res = match tokio::time::timeout(
-            Duration::from_millis(4500),
-            st.engine
-                .translate_one(gen, &svc_id, &cfg, &word, "auto", &target, false, |_| {}),
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(_) => {
-                let mut r = crate::services::empty_result(&svc_id, &word, &target);
-                r.query_id = gen;
-                r.error = Some("查询超时，请重试".into());
-                r
+        let mut res = if cfg.keep_hover_cache {
+            if let Some(mut cached) =
+                crate::core::cache::get_hover_word_cache(&svc_id, &target, &word)
+            {
+                cached.query_id = gen;
+                cached
+            } else {
+                match tokio::time::timeout(
+                    Duration::from_millis(4500),
+                    st.engine
+                        .translate_one(gen, &svc_id, &cfg, &word, "auto", &target, false, |_| {}),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        let mut r = crate::services::empty_result(&svc_id, &word, &target);
+                        r.query_id = gen;
+                        r.error = Some("查询超时，请重试".into());
+                        r
+                    }
+                }
+            }
+        } else {
+            match tokio::time::timeout(
+                Duration::from_millis(4500),
+                st.engine
+                    .translate_one(gen, &svc_id, &cfg, &word, "auto", &target, false, |_| {}),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => {
+                    let mut r = crate::services::empty_result(&svc_id, &word, &target);
+                    r.query_id = gen;
+                    r.error = Some("查询超时，请重试".into());
+                    r
+                }
             }
         };
 
@@ -258,6 +283,18 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
         }
         if st.hover_seq.load(Ordering::SeqCst) != gen {
             return;
+        }
+        if cfg.keep_hover_cache
+            && res.error.is_none()
+            && (!res.translated_text.is_empty() || !res.parts.is_empty())
+        {
+            let svc_save = svc_id.clone();
+            let tgt_save = target.clone();
+            let word_save = word.clone();
+            let res_save = res.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::core::cache::put_hover_word_cache(&svc_save, &tgt_save, &word_save, &res_save);
+            });
         }
         if cfg.hover_auto_speak {
             let audio_url = res

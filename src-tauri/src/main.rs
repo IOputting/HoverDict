@@ -420,7 +420,10 @@ fn main() {
                 loop {
                     ticker.tick().await;
                     let st = h_janitor.state::<AppState>();
-                    st.engine.purge_expired_cache();
+                    let keep_hover_cache = st.config.lock_safe().keep_hover_cache;
+                    if !keep_hover_cache {
+                        st.engine.purge_expired_cache();
+                    }
                     crate::services::bing::purge_expired_creds().await;
                     st.capturer.purge_stale_frame();
                     {
@@ -433,8 +436,10 @@ fn main() {
                             *pending = PendingSelection::None;
                         }
                     }
-                    let _ = tokio::task::spawn_blocking(|| {
-                        purge_tts_disk_cache();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if !keep_hover_cache {
+                            purge_tts_disk_cache();
+                        }
                         purge_temp_files();
                     })
                     .await;

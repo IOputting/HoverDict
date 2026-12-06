@@ -272,6 +272,9 @@ pub struct AppConfig {
     pub stop_tts_on_hide: bool,
     pub hover_lookup_modifier: String, // "ctrl" | "alt" | "shift" | "none"
     pub hover_lookup_delay_ms: u64,
+    pub pop_auto_hide_ms: u64,
+    pub hover_auto_hide_ms: u64,
+    pub keep_hover_cache: bool,
     pub screencast_restore_token: String,
     pub mini_auto_hide: bool,
     pub hide_failed_services: bool,
@@ -300,6 +303,9 @@ impl Default for AppConfig {
             stop_tts_on_hide: true,
             hover_lookup_modifier: "ctrl".into(),
             hover_lookup_delay_ms: 350,
+            pop_auto_hide_ms: 2000,
+            hover_auto_hide_ms: 3500,
+            keep_hover_cache: false,
             screencast_restore_token: String::new(),
             mini_auto_hide: true,
             hide_failed_services: false,
@@ -378,6 +384,8 @@ impl AppConfig {
             self.hover_lookup_delay_ms = 350;
         }
         self.hover_lookup_delay_ms = self.hover_lookup_delay_ms.clamp(150, 3000);
+        self.pop_auto_hide_ms = self.pop_auto_hide_ms.clamp(500, 15000);
+        self.hover_auto_hide_ms = self.hover_auto_hide_ms.clamp(800, 30000);
         if self.hover_service != "auto" && !self.services.contains_key(&self.hover_service) {
             self.hover_service = "auto".into();
         }

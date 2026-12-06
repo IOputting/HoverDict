@@ -57,6 +57,7 @@ where
             let mut prev_rbtn = false;
             let mut prev_esc = false;
             let mut down_pos = (0i32, 0i32);
+            let mut last_click_pos = (0i32, 0i32);
             let mut down_on_text = false;
             let mut down_fg_hwnd: isize = 0;
             let mut down_fg_rect = (0i32, 0i32, 0i32, 0i32);
@@ -120,8 +121,12 @@ where
                     }
                 } else if !lbtn && prev_lbtn && snap.enable_mouse_selection {
                     let dist = (pt.x - down_pos.0).abs() + (pt.y - down_pos.1).abs();
-                    let is_dbl = now.duration_since(last_click_up).as_millis() < 420;
+                    let click_gap =
+                        (pt.x - last_click_pos.0).abs() + (pt.y - last_click_pos.1).abs();
+                    let is_dbl =
+                        now.duration_since(last_click_up).as_millis() < 450 && click_gap <= 10;
                     last_click_up = now;
+                    last_click_pos = (pt.x, pt.y);
                     // Suppress drags that moved or resized the foreground window (titlebar / border drag)
                     let mut window_moved = false;
                     let fg = unsafe { GetForegroundWindow() };
@@ -139,10 +144,14 @@ where
                             }
                         }
                     }
+                    let ctrl_or_alt_held = is_down(VK_CONTROL as i32)
+                        || is_down(VK_MENU as i32)
+                        || is_down(VK_LWIN as i32)
+                        || is_down(VK_RWIN as i32);
                     let on_text = down_on_text || crate::platform::selection::is_text_cursor();
-                    if !window_moved && (dist >= 6 || is_dbl) {
+                    if !window_moved && !ctrl_or_alt_held && (dist >= 10 || is_dbl) {
                         on_event(InputAction::SelectionGesture {
-                            is_multi_click: is_dbl && dist < 6,
+                            is_multi_click: is_dbl && dist < 10,
                             started_on_text: on_text,
                         });
                     }

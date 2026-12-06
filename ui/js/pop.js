@@ -18,9 +18,22 @@ export function mountPop() {
     </div>
   `;
   let timer = null;
+  let autoHideMs = 2000;
+
+  const syncPopCfg = () =>
+    invoke("get_config")
+      .then((c) => {
+        if (c && c.pop_auto_hide_ms) {
+          autoHideMs = Math.max(500, Math.min(15000, Number(c.pop_auto_hide_ms) || 2000));
+        }
+      })
+      .catch(() => {});
+  syncPopCfg();
+  listen("theme-changed", syncPopCfg);
+
   const resetTimer = () => {
     clearTimeout(timer);
-    timer = setTimeout(() => invoke("hide_window", { label: "pop" }), 2000);
+    timer = setTimeout(() => invoke("hide_window", { label: "pop" }), autoHideMs);
   };
   const btn = document.getElementById("pop-go");
   btn.onclick = () => {
@@ -29,7 +42,10 @@ export function mountPop() {
   };
   btn.onmouseenter = () => clearTimeout(timer);
   btn.onmouseleave = () => {
-    timer = setTimeout(() => invoke("hide_window", { label: "pop" }), 1200);
+    timer = setTimeout(
+      () => invoke("hide_window", { label: "pop" }),
+      Math.min(autoHideMs, 1200)
+    );
   };
   listen("pop-show", resetTimer);
 }

@@ -138,8 +138,30 @@ pub fn handle_selection_gesture(
                     return;
                 }
                 selection::PassiveSelection::Unavailable => {
-                    if !is_multi_click && (started_on_text || likely_text) {
-                        *st.pending_selection.lock_safe() = PendingSelection::Deferred { ctx };
+                    // Target app/control did not expose selection via UIA/AX.
+                    // Verify via terminal-safe copy probe (Ctrl+Insert on Windows, Cmd+C on macOS)
+                    // with automatic clipboard restoration BEFORE showing the 「译」 popup so we
+                    // never pop up on empty double-clicks/clicks AND reliably catch double-clicks
+                    // in apps without UIA/AX support.
+                    if started_on_text || likely_text {
+                        let ctx_copy = ctx.clone();
+                        let probed = tokio::task::spawn_blocking(move || {
+                            selection::probe_copy_fallback(Some(&ctx_copy))
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(raw_text) = probed.filter(|t| !t.is_empty()) {
+                            let text = truncate_chars(&raw_text, MAX_SELECTION_CHARS);
+                            *st.last_primary_text.lock_safe() = text.clone();
+                            *st.pending_selection.lock_safe() = PendingSelection::Ready {
+                                text,
+                                at: Instant::now(),
+                            };
+                        } else {
+                            st.last_primary_text.lock_safe().clear();
+                            return;
+                        }
                     } else {
                         return;
                     }

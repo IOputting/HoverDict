@@ -7,6 +7,25 @@ export function mountHover() {
   let hovered = false;
   let hideTimer = null;
   let currentState = "";
+  let autoHideMs = 3500;
+
+  const syncHoverCfg = () =>
+    invoke("get_config")
+      .then((c) => {
+        if (c && c.hover_auto_hide_ms) {
+          autoHideMs = Math.max(800, Math.min(30000, Number(c.hover_auto_hide_ms) || 3500));
+        }
+      })
+      .catch(() => {});
+  syncHoverCfg();
+  listen("theme-changed", syncHoverCfg);
+
+  const scheduleAutoHide = (ms = autoHideMs) => {
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(() => {
+      if (!hovered) invoke("hide_window", { label: "hover" });
+    }, ms);
+  };
 
   const setHovered = (v) => {
     if (hovered === v) return;
@@ -25,7 +44,7 @@ export function mountHover() {
   root.onmouseleave = () => {
     setHovered(false);
     if (currentState === "focusing" || currentState === "loading" || currentState === "need_auth") return;
-    hideTimer = setTimeout(() => invoke("hide_window", { label: "hover" }), 1100);
+    scheduleAutoHide(Math.min(autoHideMs, 1200));
   };
 
   listen("hover-release", () => {
@@ -33,10 +52,7 @@ export function mountHover() {
       return;
     }
     if (!hovered) {
-      clearTimeout(hideTimer);
-      hideTimer = setTimeout(() => {
-        if (!hovered) invoke("hide_window", { label: "hover" });
-      }, 3500);
+      scheduleAutoHide(autoHideMs);
     }
   });
 
@@ -161,6 +177,9 @@ export function mountHover() {
         invoke("open_window", { label: "mini", query: p.word });
       };
       document.getElementById("hv-x").onclick = () => invoke("hide_window", { label: "hover" });
+      if (!hovered) {
+        scheduleAutoHide(autoHideMs);
+      }
     }
   });
 }

@@ -272,14 +272,10 @@ pub fn read_passive(ctx: Option<&TargetCtx>) -> Option<String> {
     }
 }
 
-/// Read selected text when the user explicitly confirms (clicking 「译」 or pressing hotkey).
-/// Tries passive native API first, then falls back to terminal-safe copy + clipboard restore.
-pub fn read_with_copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
-    if let Some(txt) = read_passive(ctx) {
-        if !txt.is_empty() {
-            return Some(txt);
-        }
-    }
+/// Probe selected text via terminal-safe copy + clipboard restore when passive accessibility API
+/// is unavailable for the target app. Returns `Some(text)` only if text was actually selected.
+#[allow(dead_code)]
+pub fn probe_copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
     let raw: Option<String> = {
         #[cfg(target_os = "windows")]
         {
@@ -291,11 +287,23 @@ pub fn read_with_copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
         }
         #[cfg(target_os = "linux")]
         {
+            let _ = ctx;
             None
         }
     };
     raw.map(|s| sanitize_extracted_text(&s))
         .filter(|s| !s.is_empty())
+}
+
+/// Read selected text when the user explicitly confirms (clicking 「译」 or pressing hotkey).
+/// Tries passive native API first, then falls back to terminal-safe copy + clipboard restore.
+pub fn read_with_copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
+    if let Some(txt) = read_passive(ctx) {
+        if !txt.is_empty() {
+            return Some(txt);
+        }
+    }
+    probe_copy_fallback(ctx)
 }
 
 /// Used by the explicit "translate_selection" hotkey: passive read -> copy fallback -> clipboard.

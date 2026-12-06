@@ -416,8 +416,8 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
     send_ctrl_insert();
 
     let mut changed = false;
-    for _ in 0..24 {
-        std::thread::sleep(Duration::from_millis(15));
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_millis(12));
         if unsafe { GetClipboardSequenceNumber() } != seq_before {
             changed = true;
             break;

@@ -529,8 +529,13 @@ export async function mountSettings() {
         <div class="settings-section">
           <div class="section-title">划词与悬浮取词</div>
           <label class="check-row"><input type="checkbox" id="hk-pop" ${cfg.enable_mouse_selection_popup ? "checked" : ""} /> 划词或双击选中文字时弹出「译」图标</label>
+          <div class="form-row">
+            <span class="form-label">「译」图标自动隐去 (ms)</span>
+            <input id="hk-pop-hide" type="number" min="500" max="15000" step="200" value="${cfg.pop_auto_hide_ms || 2000}" class="text-input" />
+          </div>
           <label class="check-row"><input type="checkbox" id="hk-hov" ${cfg.enable_hover_lookup ? "checked" : ""} /> 鼠标悬停本地静默 OCR 取词</label>
           <label class="check-row"><input type="checkbox" id="hk-hov-spk" ${cfg.hover_auto_speak !== false ? "checked" : ""} /> 悬浮取词时自动朗读识别到的单词</label>
+          <label class="check-row"><input type="checkbox" id="hk-hov-cache" ${cfg.keep_hover_cache ? "checked" : ""} /> 永久保留悬浮取词的单词翻译与音频缓存（不自动清理）</label>
           <div class="form-row">
             <span class="form-label">悬浮取词触发键</span>
             <select id="hk-mod" class="select">
@@ -556,6 +561,10 @@ export async function mountSettings() {
             <span class="form-label">鼠标悬停时长 (ms)</span>
             <input id="hk-delay" type="number" min="150" max="3000" step="50" value="${cfg.hover_lookup_delay_ms || 350}" class="text-input" />
           </div>
+          <div class="form-row">
+            <span class="form-label">悬浮卡片自动隐去 (ms)</span>
+            <input id="hk-hov-hide" type="number" min="800" max="30000" step="200" value="${cfg.hover_auto_hide_ms || 3500}" class="text-input" />
+          </div>
           <div class="muted">选择修饰键时仅单独按住且鼠标静止满该时长才触发（不误触 Ctrl+C 等组合键）；选择「无」则鼠标静止悬停即可自动取词。</div>
         </div>
       `;
@@ -569,12 +578,21 @@ export async function mountSettings() {
         cfg.enable_mouse_selection_popup = e.target.checked;
         autoSave(true);
       };
+      document.getElementById("hk-pop-hide").onchange = (e) => {
+        const v = Number(e.target.value) || 2000;
+        cfg.pop_auto_hide_ms = Math.max(500, Math.min(15000, v));
+        autoSave(true);
+      };
       document.getElementById("hk-hov").onchange = (e) => {
         cfg.enable_hover_lookup = e.target.checked;
         autoSave(true);
       };
       document.getElementById("hk-hov-spk").onchange = (e) => {
         cfg.hover_auto_speak = e.target.checked;
+        autoSave(true);
+      };
+      document.getElementById("hk-hov-cache").onchange = (e) => {
+        cfg.keep_hover_cache = e.target.checked;
         autoSave(true);
       };
       document.getElementById("hk-mod").onchange = (e) => {
@@ -588,6 +606,11 @@ export async function mountSettings() {
       document.getElementById("hk-delay").onchange = (e) => {
         const v = Number(e.target.value) || 350;
         cfg.hover_lookup_delay_ms = Math.max(150, Math.min(3000, v));
+        autoSave(true);
+      };
+      document.getElementById("hk-hov-hide").onchange = (e) => {
+        const v = Number(e.target.value) || 3500;
+        cfg.hover_auto_hide_ms = Math.max(800, Math.min(30000, v));
         autoSave(true);
       };
     } else if (tab === "network") {
