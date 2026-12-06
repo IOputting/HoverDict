@@ -10,7 +10,7 @@ mod imp {
     use gstreamer_video as gst_video;
     use image::RgbImage;
     use std::collections::HashMap;
-    use std::os::unix::io::AsRawFd;
+    use std::os::unix::io::IntoRawFd;
     use std::process::Command;
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
@@ -267,22 +267,30 @@ impl SilentCapturer {
             return Err("empty streams".into());
         }
 
-        // 4. OpenPipeWireRemote
-        let empty: HashMap<&str, Value<'_>> = HashMap::new();
-        let pw_fd: OwnedFd = proxy
-            .call("OpenPipeWireRemote", &(&sess_path, empty))
-            .await
-            .map_err(|e| e.to_string())?;
-
-        // 5. Build a lightweight GStreamer pipeline per stream (no videoconvert in hot path).
+        // 4 & 5. Open an independent PipeWire remote socket PER stream and build a lightweight
+        // GStreamer pipeline for each monitor.
+        // CRITICAL: Never `dup()` a single `OpenPipeWireRemote` fd across multiple `pipewiresrc`
+        // pipelines — `dup()` shares the same underlying Unix socket, so concurrent `pipewiresrc`
+        // elements race on PipeWire protocol frames and the 2nd monitor fails to deliver frames!
         // The session auto-closes after PIPEWIRE_IDLE_TIMEOUT (10s) so GNOME never keeps
         // screen sharing active in the background.
         let mut built_streams = Vec::with_capacity(raw_streams.len());
         for (node_id, props) in raw_streams {
-            let dup_fd = unsafe { libc::dup(pw_fd.as_raw_fd()) };
-            if dup_fd < 0 {
-                continue;
-            }
+            let empty: HashMap<&str, Value<'_>> = HashMap::new();
+            let pw_fd: OwnedFd = match proxy
+                .call("OpenPipeWireRemote", &(&sess_path, empty))
+                .await
+            {
+                Ok(fd) => fd,
+                Err(e) => {
+                    crate::core::log::warn(
+                        "screencast",
+                        &format!("OpenPipeWireRemote failed for node={node_id}: {e}"),
+                    );
+                    continue;
+                }
+            };
+            let raw_fd = std::os::fd::OwnedFd::from(pw_fd).into_raw_fd();
             let (mon_x, mon_y) = props
                 .get("position")
                 .and_then(|v| v.try_clone().ok())
@@ -295,19 +303,19 @@ impl SilentCapturer {
                 .unwrap_or((0, 0));
 
             let direct_desc = format!(
-                "pipewiresrc fd={dup_fd} path={node_id} do-timestamp=true ! \
+                "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true ! \
                  video/x-raw,format={{BGRx,BGRA,RGBx,RGBA,RGB,BGR}} ! \
                  appsink name=sink max-buffers=1 drop=true sync=false"
             );
             let fallback_desc = format!(
-                "pipewiresrc fd={dup_fd} path={node_id} do-timestamp=true ! \
+                "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true ! \
                  videoconvert ! video/x-raw,format=RGB ! \
                  appsink name=sink max-buffers=1 drop=true sync=false"
             );
             let Ok(elem) = gst::parse::launch(&direct_desc)
                 .or_else(|_| gst::parse::launch(&fallback_desc))
             else {
-                unsafe { libc::close(dup_fd) };
+                unsafe { libc::close(raw_fd) };
                 continue;
             };
             let Ok(pipeline) = elem.dynamic_cast::<gst::Pipeline>() else {
@@ -323,6 +331,10 @@ impl SilentCapturer {
                 let _ = pipeline.set_state(gst::State::Null);
                 continue;
             }
+            crate::core::log::info(
+                "screencast",
+                &format!("started stream node={node_id} geom=({mon_x},{mon_y} {mon_w}x{mon_h})"),
+            );
             built_streams.push(PwStream {
                 pipeline,
                 appsink,
@@ -533,7 +545,7 @@ impl SilentCapturer {
             let initial_wait = if has_cached {
                 gst::ClockTime::from_mseconds(40)
             } else {
-                gst::ClockTime::from_mseconds(800)
+                gst::ClockTime::from_mseconds(1200)
             };
             let mut latest = appsink.try_pull_sample(initial_wait);
             for _ in 0..3 {
