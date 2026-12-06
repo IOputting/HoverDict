@@ -34,11 +34,13 @@ use preprocess::{
 };
 #[cfg(target_os = "windows")]
 use windows::{run_windows_ocr, run_windows_ocr_boxes_gray, run_windows_ocr_boxes_rgb, win_ocr, win_snip};
+#[cfg(any(target_os = "windows", test))]
+use word_hit::{hit_test_below_icon, is_strong_hit};
 #[cfg(test)]
 use word_hit::{hit_test, merge_tight_fragments};
 use word_hit::{
-    clean_word_token, has_consensus_early_return, hit_test_below_icon, hit_test_candidate, is_cjk,
-    is_strong_hit, select_best_candidate, HitCandidate, OcrBox,
+    clean_word_token, has_consensus_early_return, hit_test_candidate, is_cjk,
+    select_best_candidate, HitCandidate, OcrBox,
 };
 fn tesseract_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

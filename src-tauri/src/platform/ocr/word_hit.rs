@@ -144,7 +144,7 @@ pub(super) fn is_strong_hit(word: &str) -> bool {
 #[derive(Debug, Clone)]
 pub(super) struct HitCandidate {
     pub(super) word: String,
-    direct: bool,
+    pub(super) direct: bool,
     pub(super) weight: i32,
 }
 
@@ -228,7 +228,7 @@ struct VoteGroup {
     has_direct: bool,
 }
 
-pub(super) fn build_vote_groups(candidates: &[HitCandidate]) -> Vec<VoteGroup> {
+fn build_vote_groups(candidates: &[HitCandidate]) -> Vec<VoteGroup> {
     let mut groups: Vec<VoteGroup> = Vec::new();
     for c in candidates {
         let cleaned = clean_word_token(&c.word);
