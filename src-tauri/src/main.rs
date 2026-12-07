@@ -119,8 +119,8 @@ fn main() {
         .unwrap_or_else(|| "hoverdict".into());
 
     let listener_cfg = Arc::new(Mutex::new(ListenerConfig {
-        hotkeys: cfg.hotkeys.clone(),
-        enable_mouse_selection: cfg.enable_mouse_selection_popup,
+        hotkeys: cfg.effective_hotkeys(),
+        enable_mouse_selection: cfg.selection_popup_enabled(),
         enable_hover_lookup: cfg.enable_hover_lookup,
         hover_modifier: cfg.hover_lookup_modifier.clone(),
         hover_delay_ms: cfg.hover_lookup_delay_ms,
@@ -338,7 +338,7 @@ fn main() {
                 {
                     let (hotkeys_snap, exe_path_snap) = {
                         let st = h_pw.state::<AppState>();
-                        let hk = st.config.lock_safe().hotkeys.clone();
+                        let hk = st.config.lock_safe().effective_hotkeys();
                         (hk, st.exe_path.clone())
                     };
                     let _ = tokio::task::spawn_blocking(move || {

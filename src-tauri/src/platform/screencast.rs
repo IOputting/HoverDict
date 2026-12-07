@@ -31,11 +31,30 @@ struct PwStream {
 }
 
 struct PwState {
-    _dbus_conn: Option<zbus::Connection>,
+    dbus_conn: Option<zbus::Connection>,
+    session_path: Option<String>,
     streams: Vec<PwStream>,
     last_used: Instant,
     restore_token: String,
     missing_monitor_auth: bool,
+}
+
+async fn close_portal_session(conn: Option<zbus::Connection>, session_path: Option<String>) {
+    if let (Some(c), Some(sp)) = (conn, session_path) {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            if let Ok(proxy) = zbus::Proxy::new(
+                &c,
+                "org.freedesktop.portal.Desktop",
+                sp.as_str(),
+                "org.freedesktop.portal.Session",
+            )
+            .await
+            {
+                let _: zbus::Result<()> = proxy.call("Close", &()).await;
+            }
+        })
+        .await;
+    }
 }
 
 fn sample_to_rgb(sample: &gst::Sample) -> Option<RgbImage> {
@@ -114,7 +133,8 @@ impl SilentCapturer {
         let _ = gst::init();
         Self {
             state: Arc::new(Mutex::new(PwState {
-                _dbus_conn: None,
+                dbus_conn: None,
+                session_path: None,
                 streams: Vec::new(),
                 last_used: Instant::now(),
                 restore_token,
@@ -349,16 +369,20 @@ impl SilentCapturer {
             return Err("failed to start any PipeWire stream".into());
         }
 
-        let mut guard = self.state.lock_safe();
-        for old in guard.streams.drain(..) {
-            let _ = old.pipeline.set_state(gst::State::Null);
-        }
-        // CRITICAL: keep `conn` alive inside PwState while active!
-        guard._dbus_conn = Some(conn);
-        guard.streams = built_streams;
-        guard.last_used = Instant::now();
-        guard.restore_token = new_token.clone();
-        guard.missing_monitor_auth = false;
+        let (old_conn, old_sp) = {
+            let mut guard = self.state.lock_safe();
+            for old in guard.streams.drain(..) {
+                let _ = old.pipeline.set_state(gst::State::Null);
+            }
+            let prev_conn = guard.dbus_conn.replace(conn);
+            let prev_sp = guard.session_path.replace(sess_str);
+            guard.streams = built_streams;
+            guard.last_used = Instant::now();
+            guard.restore_token = new_token.clone();
+            guard.missing_monitor_auth = false;
+            (prev_conn, prev_sp)
+        };
+        close_portal_session(old_conn, old_sp).await;
         Ok(new_token)
     }
 
@@ -470,17 +494,55 @@ impl SilentCapturer {
         let state_idle = self.state.clone();
         tokio::spawn(async move {
             tokio::time::sleep(PIPEWIRE_IDLE_TIMEOUT).await;
-            let _ = tokio::task::spawn_blocking(move || {
+            let taken = {
                 let mut g = state_idle.lock_safe();
                 if !g.streams.is_empty() && g.last_used.elapsed() >= PIPEWIRE_IDLE_TIMEOUT {
-                    for s in g.streams.drain(..) {
+                    let streams: Vec<PwStream> = g.streams.drain(..).collect();
+                    let conn = g.dbus_conn.take();
+                    let sp = g.session_path.take();
+                    Some((streams, conn, sp))
+                } else {
+                    None
+                }
+            };
+            if let Some((streams, conn, sp)) = taken {
+                let _ = tokio::task::spawn_blocking(move || {
+                    for s in streams {
                         let _ = s.pipeline.set_state(gst::State::Null);
                     }
-                    g._dbus_conn = None;
+                })
+                .await;
+                close_portal_session(conn, sp).await;
+            }
+        });
+    }
+
+    /// Immediately tear down the active PipeWire ScreenCast session once we have
+    /// captured the frame(s) and have a persisted `restore_token` for silent
+    /// re-entry next time, so GNOME/KDE never keeps the screen-sharing indicator
+    /// active after OCR/screenshot is already done.
+    pub async fn release_if_restorable(&self) {
+        let taken = {
+            let mut g = self.state.lock_safe();
+            if g.streams.is_empty() || g.restore_token.is_empty() {
+                None
+            } else {
+                let streams: Vec<PwStream> = g.streams.drain(..).collect();
+                let conn = g.dbus_conn.take();
+                let sp = g.session_path.take();
+                Some((streams, conn, sp))
+            }
+        };
+        if let Some((streams, conn, sp)) = taken {
+            let _ = tokio::task::spawn_blocking(move || {
+                for s in streams {
+                    let _ = s.pipeline.set_state(gst::State::Null);
                 }
             })
             .await;
-        });
+            close_portal_session(conn, sp).await;
+            crate::core::log::info("screencast", "released PipeWire session after capture");
+        }
     }
 
     async fn grab_stream_for_point(
@@ -577,7 +639,9 @@ impl SilentCapturer {
         .ok()
         .flatten();
 
-        if res.is_some() {
+        if !self.restore_token().is_empty() {
+            self.release_if_restorable().await;
+        } else if res.is_some() {
             self.schedule_idle_stop();
         }
         res
@@ -589,7 +653,8 @@ impl SilentCapturer {
             for s in g.streams.drain(..) {
                 let _ = s.pipeline.set_state(gst::State::Null);
             }
-            g._dbus_conn = None;
+            g.dbus_conn = None;
+            g.session_path = None;
         }
     }
 
@@ -677,7 +742,9 @@ impl SilentCapturer {
         .ok()
         .flatten();
 
-        if res.is_some() {
+        if !self.restore_token().is_empty() {
+            self.release_if_restorable().await;
+        } else if res.is_some() {
             self.schedule_idle_stop();
         }
         res
@@ -688,7 +755,8 @@ impl SilentCapturer {
         for s in g.streams.drain(..) {
             let _ = s.pipeline.set_state(gst::State::Null);
         }
-        g._dbus_conn = None;
+        g.dbus_conn = None;
+        g.session_path = None;
     }
 }
 }
@@ -808,6 +876,7 @@ mod imp {
             .ok()
             .flatten()
         }
+        pub async fn release_if_restorable(&self) {}
         pub fn purge_stale_frame(&self) {}
         pub fn stop(&self) {}
     }
@@ -889,6 +958,7 @@ mod imp {
             .ok()
             .flatten()
         }
+        pub async fn release_if_restorable(&self) {}
         pub fn purge_stale_frame(&self) {}
         pub fn stop(&self) {}
     }

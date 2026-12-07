@@ -3,10 +3,11 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use super::{parse_hotkey, InputAction, ListenerConfig};
+use super::{parse_hotkey, InputAction, ListenerConfig, LISTENER_CFG_VER};
 const EV_KEY: u16 = 0x01;
 const EV_REL: u16 = 0x02;
 const EV_ABS: u16 = 0x03;
@@ -52,6 +53,8 @@ fn key_to_evdev(key: &str) -> Option<u16> {
         "y" => 21, "z" => 44,
         "0" => 11, "1" => 2, "2" => 3, "3" => 4, "4" => 5, "5" => 6, "6" => 7, "7" => 8, "8" => 9, "9" => 10,
         "space" => 57, "enter" => 28, "tab" => 15, "esc" | "escape" => 1,
+        "f1" => 59, "f2" => 60, "f3" => 61, "f4" => 62, "f5" => 63, "f6" => 64,
+        "f7" => 65, "f8" => 66, "f9" => 67, "f10" => 68, "f11" => 87, "f12" => 88,
         _ => return None,
     })
 }
@@ -149,6 +152,8 @@ where
             let mut hover_none_armed = true;
             let mut hover_none_moved: i32 = 0;
             let mut last_fire: HashMap<String, Instant> = HashMap::new();
+            let mut snap = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut local_ver = LISTENER_CFG_VER.load(Ordering::Acquire);
 
             let ev_size = std::mem::size_of::<InputEvent>();
             let mut raw_buf = vec![0u8; ev_size * 32];
@@ -170,13 +175,11 @@ where
                 }
 
                 let now = Instant::now();
-                let snap = cfg.lock().map(|c| c.clone()).unwrap_or(ListenerConfig {
-                    hotkeys: HashMap::new(),
-                    enable_mouse_selection: true,
-                    enable_hover_lookup: true,
-                    hover_modifier: "ctrl".into(),
-                    hover_delay_ms: 350,
-                });
+                let cur_ver = LISTENER_CFG_VER.load(Ordering::Acquire);
+                if cur_ver != local_ver {
+                    snap = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    local_ver = cur_ver;
+                }
 
                 // Trigger hover OCR ONLY when:
                 // 1) ONLY the single hover modifier key is held (pressed.len() == 1, no other key!)

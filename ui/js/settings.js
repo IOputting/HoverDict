@@ -102,6 +102,115 @@ export async function mountSettings() {
     }
   }
 
+  const NAV_ICONS = {
+    general: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
+    services: `<svg viewBox="0 0 24 24"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>`,
+    capture: `<svg viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="2"/></svg>`,
+    hotkeys: `<svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01"/><path d="M10 8h.01"/><path d="M14 8h.01"/><path d="M18 8h.01"/><path d="M8 12h.01"/><path d="M12 12h.01"/><path d="M16 12h.01"/><path d="M7 16h10"/></svg>`,
+    network: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>`,
+  };
+
+  function getSelectionMode() {
+    if (["hotkey", "popup", "both", "none"].includes(cfg.selection_trigger_mode)) {
+      return cfg.selection_trigger_mode;
+    }
+    return cfg.enable_mouse_selection_popup ? "both" : "hotkey";
+  }
+
+  function formatKeyEvent(ev) {
+    const modOnly = new Set(["Control", "Shift", "Alt", "Meta"]);
+    if (modOnly.has(ev.key)) return null;
+    let main = "";
+    const code = ev.code || "";
+    if (/^Key[A-Z]$/.test(code)) {
+      main = code.slice(3);
+    } else if (/^Digit[0-9]$/.test(code)) {
+      main = code.slice(5);
+    } else if (/^F([1-9]|1[0-2])$/.test(code)) {
+      main = code;
+    } else if (code === "Space") {
+      main = "Space";
+    } else if (code === "Tab") {
+      main = "Tab";
+    } else if (code === "Enter") {
+      main = "Enter";
+    } else if (/^[a-zA-Z0-9]$/.test(ev.key)) {
+      main = ev.key.toUpperCase();
+    } else {
+      return null;
+    }
+    const parts = [];
+    if (ev.ctrlKey) parts.push("Ctrl");
+    if (ev.altKey) parts.push("Alt");
+    if (ev.shiftKey) parts.push("Shift");
+    if (ev.metaKey) parts.push("Super");
+    // Require at least one modifier for non-function keys to avoid blocking normal typing
+    if (parts.length === 0 && !/^F([1-9]|1[0-2])$/.test(main)) {
+      return null;
+    }
+    parts.push(main);
+    return parts.join("+");
+  }
+
+  function bindHotkeyRecorders(container) {
+    container.querySelectorAll("input[data-hk]").forEach((el) => {
+      const hkKey = el.dataset.hk;
+      el.addEventListener("focus", () => {
+        el.classList.add("recording");
+        el.placeholder = "请按下快捷键 (Esc 取消)";
+      });
+      el.addEventListener("blur", () => {
+        el.classList.remove("recording");
+        el.placeholder = "点击录入快捷键";
+        el.value = cfg.hotkeys[hkKey] || "";
+      });
+      el.addEventListener("keydown", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (ev.key === "Escape") {
+          el.blur();
+          return;
+        }
+        if ((ev.key === "Backspace" || ev.key === "Delete") && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && !ev.metaKey) {
+          cfg.hotkeys[hkKey] = "";
+          el.value = "";
+          autoSave(true);
+          el.blur();
+          return;
+        }
+        const spec = formatKeyEvent(ev);
+        if (spec) {
+          cfg.hotkeys[hkKey] = spec;
+          el.value = spec;
+          autoSave(true);
+          el.blur();
+        }
+      });
+    });
+    container.querySelectorAll("button[data-hk-clear]").forEach((btn) => {
+      btn.onclick = () => {
+        const hkKey = btn.dataset.hkClear;
+        cfg.hotkeys[hkKey] = "";
+        const inp = container.querySelector(`input[data-hk="${hkKey}"]`);
+        if (inp) inp.value = "";
+        autoSave(true);
+      };
+    });
+  }
+
+  function renderHotkeyRow(k, lbl, extraHint = "") {
+    return `
+      <div class="form-row">
+        <span class="form-label">${lbl}</span>
+        <div class="hk-box">
+          <input class="text-input hk-input" data-hk="${k}" value="${esc(cfg.hotkeys[k] || "")}" readonly placeholder="点击录入快捷键" title="点击后直接按下组合键录入，按 Backspace 清空" />
+          <button type="button" class="hk-clear" data-hk-clear="${k}" title="清空快捷键">×</button>
+        </div>
+      </div>
+      ${extraHint}
+    `;
+  }
+
   let lastRenderedTab = tab;
 
   function render() {
@@ -115,10 +224,11 @@ export async function mountSettings() {
       <div class="settings-wrap">
         <div class="settings-body">
           <div class="settings-nav">
-            <button class="nav-item ${tab === "general" ? "active" : ""}" data-tab="general">常规</button>
-            <button class="nav-item ${tab === "services" ? "active" : ""}" data-tab="services">翻译服务</button>
-            <button class="nav-item ${tab === "hotkeys" ? "active" : ""}" data-tab="hotkeys">取词与快捷键</button>
-            <button class="nav-item ${tab === "network" ? "active" : ""}" data-tab="network">网络与更新</button>
+            <button class="nav-item ${tab === "general" ? "active" : ""}" data-tab="general">${NAV_ICONS.general}<span>常规</span></button>
+            <button class="nav-item ${tab === "services" ? "active" : ""}" data-tab="services">${NAV_ICONS.services}<span>翻译服务</span></button>
+            <button class="nav-item ${tab === "capture" ? "active" : ""}" data-tab="capture">${NAV_ICONS.capture}<span>取词设置</span></button>
+            <button class="nav-item ${tab === "hotkeys" ? "active" : ""}" data-tab="hotkeys">${NAV_ICONS.hotkeys}<span>快捷键</span></button>
+            <button class="nav-item ${tab === "network" ? "active" : ""}" data-tab="network">${NAV_ICONS.network}<span>网络与关于</span></button>
           </div>
           <div class="settings-pane" id="pane"></div>
         </div>
@@ -226,7 +336,7 @@ export async function mountSettings() {
             <div class="svc-item ${sid === selectedSvc ? "active" : ""}" data-sid="${esc(sid)}" role="button" tabindex="0" title="按住上下拖动可调整翻译显示与取词优先级顺序">
               <span class="svc-grip">⋮⋮</span>
               <img src="${esc(ic)}" onerror="this.src='icons/CustomOpenAI.png'" draggable="false" />
-              <span>${esc(s.name || sid)}</span>
+              <span class="svc-item-name">${esc(s.name || sid)}</span>
               <span class="svc-dot ${s.enabled ? "on" : ""}"></span>
             </div>
           `;
@@ -506,93 +616,116 @@ export async function mountSettings() {
           out.textContent = `失败：${err}`;
         }
       };
-    } else if (tab === "hotkeys") {
-      const hkDefs = [
-        ["toggle_mini", "显示 / 隐藏翻译窗口"],
-        ["translate_selection", "翻译选中 / 剪贴板"],
-        ["ocr_translate", "OCR 截图翻译"],
-        ["ocr_silent", "静默 OCR 仅复制"],
+    } else if (tab === "capture") {
+      const selMode = getSelectionMode();
+      const popupOn = selMode === "popup" || selMode === "both";
+      const hkOn = selMode === "hotkey" || selMode === "both";
+      const modeDefs = [
+        ["both", "图标 + 快捷键", "同时启用"],
+        ["popup", "仅「译」图标", "选中即弹出"],
+        ["hotkey", "仅快捷键", "选中后按键"],
+        ["none", "关闭", "不启用划词"],
       ];
+      const modeBadge = modeDefs.find(([k]) => k === selMode)?.[1] || "";
+
       pane.innerHTML = `
         <div class="settings-section">
-          <div class="section-title">全局快捷键</div>
-          ${hkDefs
-            .map(
-              ([k, lbl]) => `
+          <div class="section-header">
+            <div class="section-title">划词与双击取词</div>
+            <span class="section-badge">${esc(modeBadge)}</span>
+          </div>
+          <div class="seg-group" id="sel-mode-group">
+            ${modeDefs
+              .map(
+                ([k, title, sub]) => `
+              <button type="button" class="seg-btn ${selMode === k ? "active" : ""}" data-sel-mode="${k}">
+                <span>${title}</span>
+                <span class="seg-sub">${sub}</span>
+              </button>
+            `
+              )
+              .join("")}
+          </div>
+          <div class="sub-group ${hkOn ? "" : "is-disabled"}">
+            ${renderHotkeyRow("translate_selection", "划词翻译快捷键")}
+          </div>
+          <div class="sub-group ${popupOn ? "" : "is-disabled"}">
             <div class="form-row">
-              <span class="form-label">${lbl}</span>
-              <input class="text-input" data-hk="${k}" value="${esc(cfg.hotkeys[k] || "")}" />
+              <span class="form-label">「译」图标自动隐去 (ms)</span>
+              <input id="hk-pop-hide" type="number" min="500" max="15000" step="200" value="${cfg.pop_auto_hide_ms || 2000}" class="text-input" />
             </div>
-          `
-            )
-            .join("")}
+          </div>
+          <div class="muted">划词或双击选中文字后，可按所选方式点击「译」图标或直接按下划词翻译快捷键即可翻译。</div>
         </div>
 
         <div class="settings-section">
-          <div class="section-title">划词与悬浮取词</div>
-          <label class="check-row"><input type="checkbox" id="hk-pop" ${cfg.enable_mouse_selection_popup ? "checked" : ""} /> 划词或双击选中文字时弹出「译」图标</label>
-          <div class="form-row">
-            <span class="form-label">「译」图标自动隐去 (ms)</span>
-            <input id="hk-pop-hide" type="number" min="500" max="15000" step="200" value="${cfg.pop_auto_hide_ms || 2000}" class="text-input" />
+          <div class="section-header">
+            <div class="section-title">鼠标悬停取词 (OCR)</div>
+            <span class="section-badge">${cfg.enable_hover_lookup ? "已启用" : "已关闭"}</span>
           </div>
-          <label class="check-row"><input type="checkbox" id="hk-hov" ${cfg.enable_hover_lookup ? "checked" : ""} /> 鼠标悬停本地静默 OCR 取词</label>
-          <label class="check-row"><input type="checkbox" id="hk-hov-spk" ${cfg.hover_auto_speak !== false ? "checked" : ""} /> 悬浮取词时自动朗读识别到的单词</label>
-          <label class="check-row"><input type="checkbox" id="hk-hov-cache" ${cfg.keep_hover_cache ? "checked" : ""} /> 永久保留悬浮取词的单词翻译与音频缓存（不自动清理）</label>
-          <div class="form-row">
-            <span class="form-label">悬浮取词触发键</span>
-            <select id="hk-mod" class="select">
-              <option value="ctrl" ${cfg.hover_lookup_modifier === "ctrl" ? "selected" : ""}>Ctrl</option>
-              <option value="alt" ${cfg.hover_lookup_modifier === "alt" ? "selected" : ""}>Alt</option>
-              <option value="shift" ${cfg.hover_lookup_modifier === "shift" ? "selected" : ""}>Shift</option>
-              <option value="none" ${cfg.hover_lookup_modifier === "none" ? "selected" : ""}>无（仅悬停即可触发）</option>
-            </select>
+          <label class="check-row"><input type="checkbox" id="hk-hov" ${cfg.enable_hover_lookup ? "checked" : ""} /> 启用鼠标悬停本地静默 OCR 取词</label>
+          <div class="sub-group ${cfg.enable_hover_lookup ? "" : "is-disabled"}">
+            <div class="form-grid-2">
+              <div class="form-field">
+                <span class="form-label">触发修饰键</span>
+                <select id="hk-mod" class="select">
+                  <option value="ctrl" ${cfg.hover_lookup_modifier === "ctrl" ? "selected" : ""}>Ctrl</option>
+                  <option value="alt" ${cfg.hover_lookup_modifier === "alt" ? "selected" : ""}>Alt</option>
+                  <option value="shift" ${cfg.hover_lookup_modifier === "shift" ? "selected" : ""}>Shift</option>
+                  <option value="none" ${cfg.hover_lookup_modifier === "none" ? "selected" : ""}>无（仅悬停触发）</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <span class="form-label">悬浮取词翻译服务</span>
+                <select id="hk-svc" class="select">
+                  <option value="auto" ${!cfg.hover_service || cfg.hover_service === "auto" ? "selected" : ""}>自动（首个启用）</option>
+                  ${cfg.service_order
+                    .map((sid) => {
+                      const s = cfg.services[sid] || {};
+                      return `<option value="${esc(sid)}" ${cfg.hover_service === sid ? "selected" : ""}>${esc(s.name || sid)}</option>`;
+                    })
+                    .join("")}
+                </select>
+              </div>
+              <div class="form-field">
+                <span class="form-label">鼠标悬停时长 (ms)</span>
+                <input id="hk-delay" type="number" min="150" max="3000" step="50" value="${cfg.hover_lookup_delay_ms || 350}" class="text-input" />
+              </div>
+              <div class="form-field">
+                <span class="form-label">悬浮卡片自动隐去 (ms)</span>
+                <input id="hk-hov-hide" type="number" min="800" max="30000" step="200" value="${cfg.hover_auto_hide_ms || 3500}" class="text-input" />
+              </div>
+            </div>
+            <label class="check-row"><input type="checkbox" id="hk-hov-spk" ${cfg.hover_auto_speak !== false ? "checked" : ""} /> 悬浮取词时自动朗读识别到的单词</label>
+            <label class="check-row"><input type="checkbox" id="hk-hov-cache" ${cfg.keep_hover_cache ? "checked" : ""} /> 永久保留悬浮取词的单词翻译与音频缓存（不自动清理）</label>
+            <div class="muted">选择修饰键时仅单独按住且鼠标静止满该时长才触发（不误触 Ctrl+C 等组合键）；选择「无」则鼠标静止悬停即可自动取词。</div>
           </div>
-          <div class="form-row">
-            <span class="form-label">悬浮取词翻译服务</span>
-            <select id="hk-svc" class="select">
-              <option value="auto" ${!cfg.hover_service || cfg.hover_service === "auto" ? "selected" : ""}>自动（按服务列表首个启用）</option>
-              ${cfg.service_order
-                .map((sid) => {
-                  const s = cfg.services[sid] || {};
-                  return `<option value="${esc(sid)}" ${cfg.hover_service === sid ? "selected" : ""}>${esc(s.name || sid)}</option>`;
-                })
-                .join("")}
-            </select>
-          </div>
-          <div class="form-row">
-            <span class="form-label">鼠标悬停时长 (ms)</span>
-            <input id="hk-delay" type="number" min="150" max="3000" step="50" value="${cfg.hover_lookup_delay_ms || 350}" class="text-input" />
-          </div>
-          <div class="form-row">
-            <span class="form-label">悬浮卡片自动隐去 (ms)</span>
-            <input id="hk-hov-hide" type="number" min="800" max="30000" step="200" value="${cfg.hover_auto_hide_ms || 3500}" class="text-input" />
-          </div>
-          <div class="muted">选择修饰键时仅单独按住且鼠标静止满该时长才触发（不误触 Ctrl+C 等组合键）；选择「无」则鼠标静止悬停即可自动取词。</div>
           ${
             canReauthScreencast
               ? `
-          <div class="form-row" style="margin-top:4px;">
+          <div class="form-row" style="margin-top:2px;">
             <span class="form-label">Wayland 截屏授权</span>
             <div style="display:flex;align-items:center;gap:8px;flex:1;justify-content:flex-end;">
               <button class="btn" id="hk-reauth-sc">重新授权多屏静默截屏</button>
             </div>
           </div>
-          <div class="muted" id="hk-reauth-msg">新增显示器或副屏无法取词/截图时，点此重新勾选所有显示器。</div>
+          <div class="muted" id="hk-reauth-msg">新增显示器或副屏无法取词/截图时，点此重新勾选所有显示器（截屏取词后会自动释放录屏）。</div>
           `
               : ""
           }
         </div>
       `;
-      pane.querySelectorAll("input[data-hk]").forEach((el) => {
-        el.oninput = () => {
-          cfg.hotkeys[el.dataset.hk] = el.value.trim();
-          autoSave(false);
+
+      pane.querySelectorAll("button[data-sel-mode]").forEach((btn) => {
+        btn.onclick = () => {
+          const m = btn.dataset.selMode;
+          cfg.selection_trigger_mode = m;
+          cfg.enable_mouse_selection_popup = m === "popup" || m === "both";
+          render();
+          autoSave(true);
         };
       });
-      document.getElementById("hk-pop").onchange = (e) => {
-        cfg.enable_mouse_selection_popup = e.target.checked;
-        autoSave(true);
-      };
+      bindHotkeyRecorders(pane);
       document.getElementById("hk-pop-hide").onchange = (e) => {
         const v = Number(e.target.value) || 2000;
         cfg.pop_auto_hide_ms = Math.max(500, Math.min(15000, v));
@@ -600,6 +733,7 @@ export async function mountSettings() {
       };
       document.getElementById("hk-hov").onchange = (e) => {
         cfg.enable_hover_lookup = e.target.checked;
+        render();
         autoSave(true);
       };
       document.getElementById("hk-hov-spk").onchange = (e) => {
@@ -641,7 +775,7 @@ export async function mountSettings() {
             await invoke("authorize_screencast");
             if (msgEl) {
               msgEl.style.color = "#22c55e";
-              msgEl.textContent = "✓ 多屏静默截屏授权成功";
+              msgEl.textContent = "✓ 多屏静默截屏授权成功（已自动释放闲置录屏）";
             }
           } catch (err) {
             if (msgEl) {
@@ -651,6 +785,38 @@ export async function mountSettings() {
           } finally {
             reauthBtn.disabled = false;
           }
+        };
+      }
+    } else if (tab === "hotkeys") {
+      const selMode = getSelectionMode();
+      const selHkOn = selMode === "hotkey" || selMode === "both";
+      const hkDefs = [
+        ["toggle_mini", "显示 / 隐藏翻译窗口"],
+        ["translate_selection", "划词 / 剪贴板翻译"],
+        ["ocr_translate", "OCR 截图翻译"],
+        ["ocr_silent", "静默 OCR 仅复制"],
+      ];
+      pane.innerHTML = `
+        <div class="settings-section">
+          <div class="section-title">全局快捷键</div>
+          ${hkDefs
+            .map(([k, lbl]) => {
+              const extra =
+                k === "translate_selection" && !selHkOn
+                  ? `<div class="muted">当前划词触发方式未启用快捷键，可前往 <button type="button" class="link-btn" id="jump-capture">取词设置</button> 切换为「仅快捷键」或「图标 + 快捷键」。</div>`
+                  : "";
+              return renderHotkeyRow(k, lbl, extra);
+            })
+            .join("")}
+          <div class="muted">点击输入框后直接按下目标组合键即可录入（支持 Ctrl / Alt / Shift / Super + 字母、数字或 F1–F12），按 Backspace 或右侧 × 可清空。</div>
+        </div>
+      `;
+      bindHotkeyRecorders(pane);
+      const jumpBtn = document.getElementById("jump-capture");
+      if (jumpBtn) {
+        jumpBtn.onclick = () => {
+          tab = "capture";
+          render();
         };
       }
     } else if (tab === "network") {

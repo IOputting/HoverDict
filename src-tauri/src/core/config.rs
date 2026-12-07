@@ -266,6 +266,8 @@ pub struct AppConfig {
     pub enable_debug_log: bool,
     pub start_hidden: bool,
     pub enable_mouse_selection_popup: bool,
+    #[serde(default)]
+    pub selection_trigger_mode: String, // "hotkey" | "popup" | "both" | "none"
     pub enable_hover_lookup: bool,
     pub hover_auto_speak: bool,
     pub hover_service: String, // "auto" or any service_id in `services`
@@ -297,6 +299,7 @@ impl Default for AppConfig {
             enable_debug_log: false,
             start_hidden: false,
             enable_mouse_selection_popup: true,
+            selection_trigger_mode: "both".into(),
             enable_hover_lookup: true,
             hover_auto_speak: true,
             hover_service: "auto".into(),
@@ -393,6 +396,33 @@ impl AppConfig {
             self.proxy_mode = "system".into();
         }
         self.proxy_url = self.proxy_url.trim().to_string();
+        if !matches!(
+            self.selection_trigger_mode.as_str(),
+            "hotkey" | "popup" | "both" | "none"
+        ) {
+            self.selection_trigger_mode = if self.enable_mouse_selection_popup {
+                "both".into()
+            } else {
+                "hotkey".into()
+            };
+        }
+        self.enable_mouse_selection_popup = self.selection_popup_enabled();
+    }
+
+    pub fn selection_popup_enabled(&self) -> bool {
+        matches!(self.selection_trigger_mode.as_str(), "popup" | "both")
+    }
+
+    pub fn selection_hotkey_enabled(&self) -> bool {
+        matches!(self.selection_trigger_mode.as_str(), "hotkey" | "both")
+    }
+
+    pub fn effective_hotkeys(&self) -> HashMap<String, String> {
+        let mut hk = self.hotkeys.clone();
+        if !self.selection_hotkey_enabled() {
+            hk.remove("translate_selection");
+        }
+        hk
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -407,5 +437,41 @@ impl AppConfig {
         }
         fs::rename(tmp, path)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_selection_trigger_mode_migration_and_effective_hotkeys() {
+        let mut legacy_on: AppConfig =
+            serde_json::from_str(r#"{"enable_mouse_selection_popup": true}"#).unwrap();
+        legacy_on.normalize();
+        assert_eq!(legacy_on.selection_trigger_mode, "both");
+        assert!(legacy_on.selection_popup_enabled());
+        assert!(legacy_on.selection_hotkey_enabled());
+        assert!(legacy_on.effective_hotkeys().contains_key("translate_selection"));
+
+        let mut legacy_off: AppConfig =
+            serde_json::from_str(r#"{"enable_mouse_selection_popup": false}"#).unwrap();
+        legacy_off.normalize();
+        assert_eq!(legacy_off.selection_trigger_mode, "hotkey");
+        assert!(!legacy_off.selection_popup_enabled());
+        assert!(legacy_off.selection_hotkey_enabled());
+        assert!(legacy_off.effective_hotkeys().contains_key("translate_selection"));
+
+        let mut popup_only = AppConfig::default();
+        popup_only.selection_trigger_mode = "popup".into();
+        popup_only.normalize();
+        assert!(popup_only.enable_mouse_selection_popup);
+        assert!(!popup_only.effective_hotkeys().contains_key("translate_selection"));
+
+        let mut none_mode = AppConfig::default();
+        none_mode.selection_trigger_mode = "none".into();
+        none_mode.normalize();
+        assert!(!none_mode.enable_mouse_selection_popup);
+        assert!(!none_mode.effective_hotkeys().contains_key("translate_selection"));
     }
 }

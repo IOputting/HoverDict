@@ -283,15 +283,20 @@ html.transparent-mode, body.transparent-mode {
 
 .select {
   flex: 1;
+  min-width: 0;
+  width: 0;
+  max-width: 100%;
   background: var(--surface);
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 8px;
-  padding: 5px 10px;
+  padding: 6px 10px;
   font: inherit;
   font-size: var(--fs-sm);
   outline: none;
   cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .select:hover, .select:focus {
   border-color: var(--accent);
@@ -591,16 +596,20 @@ html.transparent-mode, body.transparent-mode {
   gap: 14px;
 }
 .settings-nav {
-  width: 140px;
+  width: 148px;
+  flex-shrink: 0;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 5px;
+  padding: 6px;
   display: flex;
   flex-direction: column;
   gap: 3px;
 }
 .nav-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   border: none;
   background: transparent;
   color: var(--muted);
@@ -610,6 +619,17 @@ html.transparent-mode, body.transparent-mode {
   font: inherit;
   font-size: var(--fs-sm);
   cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.nav-item svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 .nav-item:hover {
   background: var(--surface-alt);
@@ -624,27 +644,171 @@ html.transparent-mode, body.transparent-mode {
   flex: 1;
   min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: 12px;
   padding-right: 2px;
 }
 .settings-section {
+  min-width: 0;
+  max-width: 100%;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 12px 14px;
+  padding: 13px 15px;
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
 }
 .section-title {
   font-size: var(--fs-xs);
   font-weight: 700;
   color: var(--muted);
-  letter-spacing: 0.02em;
-  padding-bottom: 4px;
+  letter-spacing: 0.03em;
+  padding-bottom: 6px;
   border-bottom: 1px solid var(--border);
+}
+.section-header .section-title {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+.section-badge {
+  font-size: var(--fs-xxs);
+  color: var(--accent);
+  background: var(--badge-bg);
+  border-radius: 99px;
+  padding: 2px 8px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.sub-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: opacity 0.15s ease;
+}
+.sub-group.is-disabled {
+  opacity: 0.48;
+  pointer-events: none;
+}
+.seg-group {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.seg-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 8px 6px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  cursor: pointer;
+  text-align: center;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+.seg-btn:hover {
+  border-color: var(--accent);
+}
+.seg-btn.active {
+  background: var(--badge-bg);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.seg-sub {
+  font-size: var(--fs-xxs);
+  color: var(--muted);
+  font-weight: 400;
+}
+.seg-btn.active .seg-sub {
+  color: var(--accent);
+  opacity: 0.85;
+}
+.form-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+}
+.form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.form-field .form-label {
+  min-width: 0;
+  width: auto;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+.form-field .text-input,
+.form-field .select {
+  width: 100%;
+  flex: none;
+}
+.hk-box {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.hk-input {
+  text-align: center;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+}
+.hk-input.recording {
+  border-color: var(--accent);
+  background: var(--badge-bg);
+  color: var(--accent);
+}
+.hk-clear {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface-alt);
+  color: var(--muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  transition: border-color 0.12s, color 0.12s;
+}
+.hk-clear:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.link-btn {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  padding: 0;
+  text-decoration: underline;
 }
 .font-slider-row {
   flex: 1;
@@ -669,11 +833,13 @@ html.transparent-mode, body.transparent-mode {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-width: 0;
 }
 .form-label {
   font-size: var(--fs-sm);
   color: var(--text);
-  min-width: 125px;
+  min-width: 132px;
+  flex-shrink: 0;
 }
 .text-input {
   flex: 1;
@@ -790,6 +956,14 @@ html.transparent-mode, body.transparent-mode {
   width: 16px;
   height: 16px;
   border-radius: 3px;
+  flex-shrink: 0;
+}
+.svc-item-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .svc-dot {
   width: 6px;
@@ -797,6 +971,7 @@ html.transparent-mode, body.transparent-mode {
   border-radius: 50%;
   background: var(--border);
   margin-left: auto;
+  flex-shrink: 0;
 }
 .svc-dot.on {
   background: #22c55e;
@@ -813,11 +988,11 @@ html.transparent-mode, body.transparent-mode {
 }
 .svc-detail .form-row {
   min-width: 0;
-  gap: 8px;
+  gap: 10px;
 }
 .svc-detail .form-label {
-  min-width: 64px;
-  width: 64px;
+  min-width: 72px;
+  width: 72px;
   flex-shrink: 0;
 }
 .settings-footer {

@@ -60,7 +60,8 @@ pub async fn save_config(
     mut new_cfg: AppConfig,
 ) -> Result<SaveConfigResponse, String> {
     new_cfg.normalize();
-    let conflicts = check_hotkey_conflicts(&new_cfg.hotkeys);
+    let effective_hk = new_cfg.effective_hotkeys();
+    let conflicts = check_hotkey_conflicts(&effective_hk);
     if !conflicts.is_empty() {
         return Ok(SaveConfigResponse {
             ok: false,
@@ -83,8 +84,8 @@ pub async fn save_config(
 
     {
         let mut lc = state.listener_cfg.lock_safe();
-        lc.hotkeys = new_cfg.hotkeys.clone();
-        lc.enable_mouse_selection = new_cfg.enable_mouse_selection_popup;
+        lc.hotkeys = effective_hk.clone();
+        lc.enable_mouse_selection = new_cfg.selection_popup_enabled();
         lc.enable_hover_lookup = new_cfg.enable_hover_lookup;
         lc.hover_modifier = new_cfg.hover_lookup_modifier.clone();
         lc.hover_delay_ms = new_cfg.hover_lookup_delay_ms;
@@ -109,7 +110,7 @@ pub async fn save_config(
     let _ = tokio::task::spawn_blocking(move || {
         let _ = cfg_to_persist.save();
         if desktop_env() == "gnome" {
-            let _ = sync_gnome_hotkeys(&cfg_to_persist.hotkeys, &exe_path);
+            let _ = sync_gnome_hotkeys(&cfg_to_persist.effective_hotkeys(), &exe_path);
         }
         sync_autostart(
             cfg_to_persist.auto_start,
@@ -550,6 +551,9 @@ pub async fn authorize_screencast(
                 cfg.screencast_restore_token = token;
                 let _ = cfg.save();
             }
+            // Immediately release the portal stream after obtaining the restore token
+            // so GNOME/KDE doesn't keep the screen-sharing indicator active while idle.
+            state.capturer.release_if_restorable().await;
             send_notification("HoverDict", "静默截屏授权成功，悬浮取词已就绪");
             Ok(true)
         }
