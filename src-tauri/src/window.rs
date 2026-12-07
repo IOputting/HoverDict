@@ -295,6 +295,85 @@ pub fn save_window_geom(
     }
 }
 
+/// Place a popup/window of logical size `(w, h)` near cursor `(cx, cy)` without occluding
+/// the text directly under the cursor: prefers below, then above, then right/left, clamped
+/// strictly inside the active monitor bounds.
+pub fn place_avoiding_cursor(
+    app: &AppHandle,
+    cx: i32,
+    cy: i32,
+    w: i32,
+    h: i32,
+    sw: i32,
+    sh: i32,
+) -> (i32, i32) {
+    let (mx, my, mw, mh, pw, ph, pad) = if let Ok(monitors) = app.available_monitors() {
+        let mon_bounds = |m: &tauri::Monitor| -> (i32, i32, i32, i32, i32, i32, i32) {
+            let p = m.position();
+            let s = m.size();
+            #[cfg(target_os = "macos")]
+            {
+                let sf = m.scale_factor().max(0.5);
+                let mx = (p.x as f64 / sf).round() as i32;
+                let my = (p.y as f64 / sf).round() as i32;
+                let mw = (s.width as f64 / sf).round() as i32;
+                let mh = (s.height as f64 / sf).round() as i32;
+                (mx, my, mw, mh, w, h, 24)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let scale = m.scale_factor().max(0.5);
+                let pw = (w as f64 * scale).round() as i32;
+                let ph = (h as f64 * scale).round() as i32;
+                let pad = (24.0 * scale).round() as i32;
+                (p.x, p.y, s.width as i32, s.height as i32, pw, ph, pad)
+            }
+        };
+        monitors
+            .iter()
+            .find(|m| {
+                let (mx, my, mw, mh, _, _, _) = mon_bounds(m);
+                cx >= mx && cx < mx + mw && cy >= my && cy < my + mh
+            })
+            .or_else(|| {
+                monitors.iter().min_by_key(|m| {
+                    let (mx, my, mw, mh, _, _, _) = mon_bounds(m);
+                    let dx = (cx - (mx + mw / 2)) as i64;
+                    let dy = (cy - (my + mh / 2)) as i64;
+                    dx * dx + dy * dy
+                })
+            })
+            .map(mon_bounds)
+            .unwrap_or((0, 0, sw.max(800), sh.max(600), w, h, 24))
+    } else {
+        (0, 0, sw.max(800), sh.max(600), w, h, 24)
+    };
+
+    let min_x = mx + 8;
+    let max_x = (mx + mw - pw - 8).max(min_x);
+    let min_y = my + 8;
+    let max_y = (my + mh - ph - 8).max(min_y);
+
+    // 1. Prefer below cursor (leaves the selected line above completely visible)
+    if cy + pad + ph <= my + mh - 8 {
+        let px = (cx - pw / 5).clamp(min_x, max_x);
+        return (px, cy + pad);
+    }
+    // 2. Otherwise place above cursor (leaves the selected line below completely visible)
+    if cy - pad - ph >= my + 8 {
+        let px = (cx - pw / 5).clamp(min_x, max_x);
+        return (px, cy - pad - ph);
+    }
+    // 3. Fallback: side placement (right or left of cursor)
+    if cx + pad + pw <= mx + mw - 8 {
+        return (cx + pad, (cy - ph / 3).clamp(min_y, max_y));
+    }
+    if cx - pad - pw >= mx + 8 {
+        return (cx - pad - pw, (cy - ph / 3).clamp(min_y, max_y));
+    }
+    ((cx + pad).clamp(min_x, max_x), (cy + pad).clamp(min_y, max_y))
+}
+
 pub fn show_managed_window(app: &AppHandle, label: &str) {
     let app_c = app.clone();
     let lbl = label.to_string();
@@ -329,24 +408,40 @@ pub fn show_managed_window(app: &AppHandle, label: &str) {
             } else {
                 None
             };
-            let target_geom = if lbl == "mini" {
+            if lbl == "mini" {
                 if let Some((cx, cy, sw, sh)) = cursor_opt {
-                    let (w, h) = saved_mini
-                        .map(|g| (g[2].clamp(240, 2560), g[3].clamp(160, 2000)))
-                        .unwrap_or((440, 380));
-                    let (px, py) = clamp_pos_for_app(&app_c, cx + 14, cy + 16, w, h, sw, sh);
-                    Some([px, py, w, h])
-                } else {
-                    saved_mini
+                    // Compact initial size so we never cover surrounding text;
+                    // the frontend auto-fits height smoothly to show full details.
+                    let w = 360i32;
+                    let h = 230i32;
+                    let (px, py) = place_avoiding_cursor(&app_c, cx, cy, w, h, sw, sh);
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = win.set_size(tauri::LogicalSize::new(w as f64, h as f64));
+                        let _ = win.set_position(tauri::LogicalPosition::new(px as f64, py as f64));
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let sf = win.scale_factor().unwrap_or(1.0).max(0.5);
+                        let pw = (w as f64 * sf).round() as u32;
+                        let ph = (h as f64 * sf).round() as u32;
+                        let _ = win.set_size(PhysicalSize::new(pw, ph));
+                        let _ = win.set_position(PhysicalPosition::new(px, py));
+                    }
+                    let _ = win.show();
+                    #[cfg(target_os = "macos")]
+                    let _ = win.set_position(tauri::LogicalPosition::new(px as f64, py as f64));
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = win.set_position(PhysicalPosition::new(px, py));
+                    let _ = win.set_focus();
+                    return;
                 }
-            } else {
-                None
-            };
-            if let Some(geom) = target_geom {
+            }
+            if let Some(geom) = saved_mini {
                 apply_geometry(&win, geom);
             }
             let _ = win.show();
-            if let Some(geom) = target_geom {
+            if let Some(geom) = saved_mini {
                 apply_geometry(&win, geom);
             }
             let _ = win.set_focus();

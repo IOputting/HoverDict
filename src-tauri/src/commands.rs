@@ -384,6 +384,24 @@ pub async fn resize_mini_height(app: AppHandle, height: u32) {
                         *t = Instant::now();
                     }
                     let _ = win.set_size(PhysicalSize::new(cur.width, target_h));
+                    // Keep bottom edge inside the current monitor when growing
+                    if let (Ok(pos), Ok(monitors)) = (win.outer_position(), app_c.available_monitors()) {
+                        if let Some(m) = monitors.iter().find(|m| {
+                            let mp = m.position();
+                            let ms = m.size();
+                            pos.x >= mp.x
+                                && pos.x < mp.x + ms.width as i32
+                                && pos.y >= mp.y
+                                && pos.y < mp.y + ms.height as i32
+                        }) {
+                            let mp = m.position();
+                            let ms = m.size();
+                            let max_y = (mp.y + ms.height as i32 - target_h as i32 - 44).max(mp.y + 8);
+                            if pos.y > max_y {
+                                let _ = win.set_position(tauri::PhysicalPosition::new(pos.x, max_y));
+                            }
+                        }
+                    }
                 }
             }
         }

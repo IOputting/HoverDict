@@ -12,6 +12,10 @@ export function mountMini() {
         <button id="detected-badge" class="badge badge-btn" title="点击切换翻译语种">中英自动</button>
       </div>
       <div class="toolbar">
+        <span class="nav-group" id="nav-group" style="display:none;">
+          <button class="icon-btn" id="btn-back" title="返回上一个 (Alt+←)" disabled>${SVG.arrowLeft}</button>
+          <button class="icon-btn" id="btn-fwd" title="前进下一个 (Alt+→)" disabled>${SVG.arrowRight}</button>
+        </span>
         <button class="icon-btn" id="btn-pin" title="置顶锁定（开启后失焦不自动关闭）">${SVG.pin}</button>
         <button class="icon-btn" id="btn-settings" title="设置">${SVG.settings}</button>
       </div>
@@ -49,20 +53,68 @@ export function mountMini() {
   const toEl = document.getElementById("to-lang");
   const badgeEl = document.getElementById("detected-badge");
   const resultsEl = document.getElementById("results");
+  const navGroupEl = document.getElementById("nav-group");
+  const backBtn = document.getElementById("btn-back");
+  const fwdBtn = document.getElementById("btn-fwd");
 
   let manualHeight = false;
   let userResizedWin = false;
+  let miniFollowCursor = false;
   let hideFailedServices = false;
   let prioritizeReadyResults = false;
   let autoCopyTranslation = false;
   let lastAutoWinAt = 0;
   let fitWinTimer = null;
 
+  const navStack = [];
+  let navIdx = -1;
+
+  function updateNavUi() {
+    if (navStack.length <= 1) {
+      navGroupEl.style.display = "none";
+      return;
+    }
+    navGroupEl.style.display = "inline-flex";
+    backBtn.disabled = navIdx <= 0;
+    fwdBtn.disabled = navIdx >= navStack.length - 1;
+    const prevLabel = navIdx > 0 ? navStack[navIdx - 1].slice(0, 24) : "";
+    const nextLabel = navIdx < navStack.length - 1 ? navStack[navIdx + 1].slice(0, 24) : "";
+    backBtn.title = prevLabel ? `返回上一个：${prevLabel} (Alt+←)` : "返回上一个 (Alt+←)";
+    fwdBtn.title = nextLabel ? `前进下一个：${nextLabel} (Alt+→)` : "前进下一个 (Alt+→)";
+  }
+
+  function pushNavHistory(text) {
+    const t = text.trim();
+    if (!t) return;
+    if (navIdx >= 0 && navStack[navIdx] === t) return;
+    navStack.splice(navIdx + 1);
+    navStack.push(t);
+    if (navStack.length > 30) {
+      navStack.shift();
+    }
+    navIdx = navStack.length - 1;
+    updateNavUi();
+  }
+
+  function navigateHistory(delta) {
+    const next = navIdx + delta;
+    if (next < 0 || next >= navStack.length) return;
+    navIdx = next;
+    updateNavUi();
+    manualHeight = false;
+    srcEl.value = navStack[navIdx];
+    autoFitInput();
+    doTranslate(false, true);
+  }
+
   const syncMiniPrefs = () =>
     invoke("get_config")
       .then((c) => {
         if (!c) return;
-        if (c.window_geometry && c.window_geometry.mini) {
+        miniFollowCursor = !!c.mini_follow_cursor;
+        if (miniFollowCursor) {
+          userResizedWin = false;
+        } else if (c.window_geometry && c.window_geometry.mini) {
           userResizedWin = true;
         }
         hideFailedServices = !!c.hide_failed_services;
@@ -278,9 +330,10 @@ export function mountMini() {
     scheduleFitWindow();
   }
 
-  async function doTranslate(bypassCache = false) {
+  async function doTranslate(bypassCache = false, skipNavPush = false) {
     const text = srcEl.value.trim();
     if (!text) return;
+    if (!skipNavPush) pushNavHistory(text);
     try {
       const meta = await invoke("start_translate", {
         text,
@@ -386,6 +439,9 @@ export function mountMini() {
 
   listen("set-query", (e) => {
     manualHeight = false;
+    if (miniFollowCursor) {
+      userResizedWin = false;
+    }
     srcEl.value = e.payload || "";
     requestAnimationFrame(() => {
       autoFitInput();
@@ -433,10 +489,19 @@ export function mountMini() {
       if (!pinned) {
         setTimeout(() => invoke("hide_window", { label: "mini" }), 180);
       }
+    } else if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      navigateHistory(-1);
+    } else if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && ev.key === "ArrowRight") {
+      ev.preventDefault();
+      navigateHistory(1);
     } else if (ev.key === "Escape" && document.activeElement !== srcEl) {
       invoke("hide_window", { label: "mini" });
     }
   });
+
+  backBtn.onclick = () => navigateHistory(-1);
+  fwdBtn.onclick = () => navigateHistory(1);
 
   // Double-click any word inside results/examples for instant recursive lookup
   resultsEl.addEventListener("dblclick", (ev) => {
