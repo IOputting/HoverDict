@@ -7,7 +7,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use super::{parse_hotkey, InputAction, ListenerConfig, LISTENER_CFG_VER};
+use super::{
+    is_hotkey_recording, parse_hotkey, pure_modifier_hotkey, InputAction, ListenerConfig,
+    LISTENER_CFG_VER,
+};
 const EV_KEY: u16 = 0x01;
 const EV_REL: u16 = 0x02;
 const EV_ABS: u16 = 0x03;
@@ -151,6 +154,9 @@ where
             let mut hover_triggered = false;
             let mut hover_none_armed = true;
             let mut hover_none_moved: i32 = 0;
+            let mut sel_mod_down = false;
+            let mut sel_mod_contaminated = false;
+            let mut sel_mod_since: Option<Instant> = None;
             let mut last_fire: HashMap<String, Instant> = HashMap::new();
             let mut snap = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut local_ver = LISTENER_CFG_VER.load(Ordering::Acquire);
@@ -181,12 +187,22 @@ where
                     local_ver = cur_ver;
                 }
 
+                let recording = is_hotkey_recording();
+                if recording {
+                    hover_since = None;
+                    hover_contaminated = true;
+                    hover_triggered = false;
+                    sel_mod_down = false;
+                    sel_mod_contaminated = true;
+                    sel_mod_since = None;
+                }
+
                 // Trigger hover OCR ONLY when:
                 // 1) ONLY the single hover modifier key is held (pressed.len() == 1, no other key!)
                 // 2) No other key or click has occurred since pressing it (!hover_contaminated)
                 // 3) Modifier held alone >= 260ms (completely avoids Ctrl+C / Ctrl+V / Ctrl+S!)
                 // 4) Mouse has been hovering stationary >= hover_delay_ms
-                if snap.enable_hover_lookup && snap.hover_modifier == "none" {
+                if !recording && snap.enable_hover_lookup && snap.hover_modifier == "none" {
                     if hover_none_armed
                         && !btn_down
                         && pressed.is_empty()
@@ -197,7 +213,8 @@ where
                         hover_none_moved = 0;
                         on_event(InputAction::HoverTrigger);
                     }
-                } else if snap.enable_hover_lookup
+                } else if !recording
+                    && snap.enable_hover_lookup
                     && hover_since.is_some()
                     && !hover_contaminated
                     && !hover_triggered
@@ -293,11 +310,14 @@ where
                                 last_abs_y = None;
                                 down_at = now;
                                 hover_contaminated = true;
-                                on_event(InputAction::OutsideClick);
+                                sel_mod_contaminated = true;
+                                if !recording {
+                                    on_event(InputAction::OutsideClick);
+                                }
                             } else if ev.value == KEY_RELEASE && btn_down {
                                 btn_down = false;
                                 let elapsed = now.duration_since(down_at).as_secs_f32();
-                                if snap.enable_mouse_selection {
+                                if !recording && snap.enable_mouse_selection {
                                     let is_quick_click = moved_px < 14 && elapsed < 0.45;
                                     let within_dbl =
                                         now.duration_since(last_click_at).as_secs_f32() <= 0.48;
@@ -335,16 +355,29 @@ where
                         }
 
                         if ev.value == KEY_PRESS {
+                            pressed.insert(ev.code);
+                            if recording {
+                                continue;
+                            }
                             if ev.code == KEY_ESC {
                                 on_event(InputAction::Dismiss);
                             }
-                            pressed.insert(ev.code);
                             let mods = active_mods(&pressed);
                             let is_pure_hover_mod = mods.len() == 1 && mods[0] == snap.hover_modifier;
+                            let sel_single_mod = snap
+                                .hotkeys
+                                .get("translate_selection")
+                                .and_then(|s| pure_modifier_hotkey(s));
+                            let is_pure_sel_mod = sel_single_mod
+                                .map(|m| mods.len() == 1 && mods[0] == m && pressed.len() == 1 && !btn_down)
+                                .unwrap_or(false);
 
                             let mut matched_hotkey = false;
                             for (action, spec) in &snap.hotkeys {
                                 let (hmods, hkey) = parse_hotkey(spec);
+                                if hkey.is_empty() {
+                                    continue;
+                                }
                                 if key_to_evdev(&hkey) == Some(ev.code) && hmods == mods {
                                     matched_hotkey = true;
                                     let ok = last_fire
@@ -366,9 +399,19 @@ where
                                 } else if !is_pure_hover_mod {
                                     hover_contaminated = true;
                                 }
+                                if is_pure_sel_mod && !sel_mod_down {
+                                    sel_mod_down = true;
+                                    sel_mod_contaminated = false;
+                                    sel_mod_since = Some(now);
+                                } else if !is_pure_sel_mod {
+                                    sel_mod_contaminated = true;
+                                }
                             } else {
                                 if hover_since.is_some() {
                                     hover_contaminated = true;
+                                }
+                                if sel_mod_down {
+                                    sel_mod_contaminated = true;
                                 }
                                 if !matched_hotkey {
                                     on_event(InputAction::Dismiss);
@@ -376,15 +419,38 @@ where
                             }
                         } else if ev.value == KEY_RELEASE {
                             pressed.remove(&ev.code);
+                            if recording {
+                                continue;
+                            }
                             let mods = active_mods(&pressed);
                             let is_pure_hover_mod = mods.len() == 1 && mods[0] == snap.hover_modifier;
-                            if is_modifier_code(ev.code) && !is_pure_hover_mod {
-                                if hover_triggered {
-                                    on_event(InputAction::HoverRelease);
+                            if is_modifier_code(ev.code) {
+                                if sel_mod_down && pressed.is_empty() && !btn_down {
+                                    let short_tap = sel_mod_since
+                                        .map(|t| now.duration_since(t).as_millis() <= 650)
+                                        .unwrap_or(false);
+                                    if !sel_mod_contaminated && !hover_triggered && short_tap {
+                                        let ok = last_fire
+                                            .get("translate_selection")
+                                            .map(|t| now.duration_since(*t).as_millis() > 350)
+                                            .unwrap_or(true);
+                                        if ok {
+                                            last_fire.insert("translate_selection".into(), now);
+                                            on_event(InputAction::SelectionHotkeyTap);
+                                        }
+                                    }
+                                    sel_mod_down = false;
+                                    sel_mod_contaminated = false;
+                                    sel_mod_since = None;
                                 }
-                                hover_since = None;
-                                hover_contaminated = false;
-                                hover_triggered = false;
+                                if !is_pure_hover_mod {
+                                    if hover_triggered {
+                                        on_event(InputAction::HoverRelease);
+                                    }
+                                    hover_since = None;
+                                    hover_contaminated = false;
+                                    hover_triggered = false;
+                                }
                             }
                         }
                     }

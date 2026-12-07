@@ -307,6 +307,7 @@ pub fn read_with_copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
 }
 
 /// Used by the explicit "translate_selection" hotkey: passive read -> copy fallback -> clipboard.
+#[allow(dead_code)]
 pub fn read_selection_or_clipboard(ctx: Option<&TargetCtx>) -> String {
     if let Some(txt) = read_with_copy_fallback(ctx) {
         if !txt.is_empty() {

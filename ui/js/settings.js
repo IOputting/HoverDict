@@ -117,6 +117,20 @@ export async function mountSettings() {
     return cfg.enable_mouse_selection_popup ? "both" : "hotkey";
   }
 
+  function setRecording(flag) {
+    invoke("set_hotkey_recording", { recording: !!flag }).catch(() => {});
+  }
+
+  window.addEventListener("blur", () => setRecording(false));
+
+  function modKeyName(ev) {
+    if (ev.key === "Control") return "Ctrl";
+    if (ev.key === "Alt") return "Alt";
+    if (ev.key === "Shift") return "Shift";
+    if (ev.key === "Meta") return "Super";
+    return null;
+  }
+
   function formatKeyEvent(ev) {
     const modOnly = new Set(["Control", "Shift", "Alt", "Meta"]);
     if (modOnly.has(ev.key)) return null;
@@ -155,11 +169,21 @@ export async function mountSettings() {
   function bindHotkeyRecorders(container) {
     container.querySelectorAll("input[data-hk]").forEach((el) => {
       const hkKey = el.dataset.hk;
+      const allowSingleMod = hkKey === "translate_selection";
+      let pendingSingleMod = null;
+
       el.addEventListener("focus", () => {
+        pendingSingleMod = null;
+        setRecording(true);
         el.classList.add("recording");
-        el.placeholder = "请按下快捷键 (Esc 取消)";
+        el.value = "";
+        el.placeholder = allowSingleMod
+          ? "请按下单键(如 Ctrl)或组合键 (Esc 取消)"
+          : "请按下快捷键 (Esc 取消)";
       });
       el.addEventListener("blur", () => {
+        pendingSingleMod = null;
+        setRecording(false);
         el.classList.remove("recording");
         el.placeholder = "点击录入快捷键";
         el.value = cfg.hotkeys[hkKey] || "";
@@ -168,20 +192,51 @@ export async function mountSettings() {
         ev.preventDefault();
         ev.stopPropagation();
         if (ev.key === "Escape") {
+          pendingSingleMod = null;
           el.blur();
           return;
         }
         if ((ev.key === "Backspace" || ev.key === "Delete") && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && !ev.metaKey) {
+          pendingSingleMod = null;
           cfg.hotkeys[hkKey] = "";
           el.value = "";
           autoSave(true);
           el.blur();
           return;
         }
+        const mName = modKeyName(ev);
+        if (mName) {
+          if (allowSingleMod) {
+            const activeCount = [ev.ctrlKey, ev.altKey, ev.shiftKey, ev.metaKey].filter(Boolean).length;
+            if (activeCount === 1) {
+              pendingSingleMod = mName;
+              el.value = `${mName}（松开确认，或继续按键组合）`;
+            } else {
+              pendingSingleMod = null;
+              el.value = "";
+            }
+          }
+          return;
+        }
+        pendingSingleMod = null;
         const spec = formatKeyEvent(ev);
         if (spec) {
           cfg.hotkeys[hkKey] = spec;
           el.value = spec;
+          autoSave(true);
+          el.blur();
+        }
+      });
+      el.addEventListener("keyup", (ev) => {
+        if (!allowSingleMod || !pendingSingleMod) return;
+        const mName = modKeyName(ev);
+        if (mName && mName === pendingSingleMod) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const chosen = pendingSingleMod;
+          pendingSingleMod = null;
+          cfg.hotkeys[hkKey] = chosen;
+          el.value = chosen;
           autoSave(true);
           el.blur();
         }
@@ -240,6 +295,7 @@ export async function mountSettings() {
 
     root.querySelectorAll(".nav-item").forEach((b) => {
       b.onclick = () => {
+        setRecording(false);
         tab = b.dataset.tab;
         render();
       };
@@ -655,7 +711,7 @@ export async function mountSettings() {
               <input id="hk-pop-hide" type="number" min="500" max="15000" step="200" value="${cfg.pop_auto_hide_ms || 2000}" class="text-input" />
             </div>
           </div>
-          <div class="muted">划词或双击选中文字后，可按所选方式点击「译」图标或直接按下划词翻译快捷键即可翻译。</div>
+          <div class="muted">划词或双击选中文字后，点击「译」图标或按下划词翻译快捷键即可翻译；快捷键支持单个修饰键（如 Ctrl / Alt / Shift）或组合键，与悬停取词触发键相同时优先响应划词翻译。</div>
         </div>
 
         <div class="settings-section">
@@ -792,7 +848,7 @@ export async function mountSettings() {
       const selHkOn = selMode === "hotkey" || selMode === "both";
       const hkDefs = [
         ["toggle_mini", "显示 / 隐藏翻译窗口"],
-        ["translate_selection", "划词 / 剪贴板翻译"],
+        ["translate_selection", "划词与双击翻译"],
         ["ocr_translate", "OCR 截图翻译"],
         ["ocr_silent", "静默 OCR 仅复制"],
       ];
@@ -808,7 +864,7 @@ export async function mountSettings() {
               return renderHotkeyRow(k, lbl, extra);
             })
             .join("")}
-          <div class="muted">点击输入框后直接按下目标组合键即可录入（支持 Ctrl / Alt / Shift / Super + 字母、数字或 F1–F12），按 Backspace 或右侧 × 可清空。</div>
+          <div class="muted">录入快捷键时会自动暂停其他快捷键与悬停取词；「划词与双击翻译」支持单个修饰键（如 Ctrl）或组合键，其他项支持修饰键 + 字母/数字或 F1–F12，按 Backspace 或右侧 × 清空。</div>
         </div>
       `;
       bindHotkeyRecorders(pane);

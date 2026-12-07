@@ -3,7 +3,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use super::{parse_hotkey, InputAction, ListenerConfig, LISTENER_CFG_VER};
+use super::{
+    is_hotkey_recording, parse_hotkey, pure_modifier_hotkey, InputAction, ListenerConfig,
+    LISTENER_CFG_VER,
+};
 fn key_to_vk(key: &str) -> Option<i32> {
     if key.len() == 1 {
         let b = key.as_bytes()[0];
@@ -72,6 +75,9 @@ where
             let mut hover_triggered = false;
             let mut hover_none_armed = true;
             let mut hover_none_anchor = (0i32, 0i32);
+            let mut sel_mod_down = false;
+            let mut sel_mod_contaminated = false;
+            let mut sel_mod_since: Option<Instant> = None;
             let mut snap = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut local_ver = LISTENER_CFG_VER.load(Ordering::Acquire);
 
@@ -96,6 +102,20 @@ where
                 let lbtn = is_down(VK_LBUTTON as i32);
                 let rbtn = is_down(VK_RBUTTON as i32);
                 let esc = is_down(VK_ESCAPE as i32);
+
+                if is_hotkey_recording() {
+                    prev_lbtn = lbtn;
+                    prev_rbtn = rbtn;
+                    prev_esc = esc;
+                    hover_since = None;
+                    hover_contaminated = true;
+                    hover_triggered = false;
+                    sel_mod_down = false;
+                    sel_mod_contaminated = true;
+                    sel_mod_since = None;
+                    active_hotkeys = snap.hotkeys.keys().cloned().collect();
+                    continue;
+                }
 
                 if lbtn && !prev_lbtn {
                     down_pos = (pt.x, pt.y);
@@ -184,6 +204,9 @@ where
                 // Global hotkeys (edge-triggered: holding down the combo never re-fires until released)
                 for (action, spec) in &snap.hotkeys {
                     let (hmods, hkey) = parse_hotkey(spec);
+                    if hkey.is_empty() {
+                        continue;
+                    }
                     let pressed_now = key_to_vk(&hkey)
                         .map(|vk| hmods == mods && is_down(vk))
                         .unwrap_or(false);
@@ -206,10 +229,54 @@ where
 
                 // Pure modifier hover (or modifier="none" for pure stationary hover)
                 let any_other_key = (0x30..=0x5A).any(is_down)
+                    || (0x70..=0x7B).any(is_down)
                     || is_down(0x20)
                     || is_down(0x0D)
                     || is_down(0x09)
                     || esc;
+
+                // Single-modifier selection translation hotkey (e.g. "Ctrl" / "Alt" / "Shift")
+                let sel_single_mod = snap
+                    .hotkeys
+                    .get("translate_selection")
+                    .and_then(|s| pure_modifier_hotkey(s));
+                if let Some(target_mod) = sel_single_mod {
+                    let pure_sel_mod = !lbtn && !rbtn && mods.len() == 1 && mods[0] == target_mod;
+                    if pure_sel_mod {
+                        if !sel_mod_down {
+                            sel_mod_down = true;
+                            sel_mod_contaminated = any_other_key;
+                            sel_mod_since = Some(now);
+                        } else if any_other_key {
+                            sel_mod_contaminated = true;
+                        }
+                    } else if sel_mod_down {
+                        if mods.is_empty() && !lbtn && !rbtn && !any_other_key {
+                            let short_tap = sel_mod_since
+                                .map(|t| now.duration_since(t).as_millis() <= 650)
+                                .unwrap_or(false);
+                            if !sel_mod_contaminated && !hover_triggered && short_tap {
+                                let ok = last_fire
+                                    .get("translate_selection")
+                                    .map(|t| now.duration_since(*t).as_millis() > 350)
+                                    .unwrap_or(true);
+                                if ok {
+                                    last_fire.insert("translate_selection".into(), now);
+                                    on_event(InputAction::SelectionHotkeyTap);
+                                }
+                            }
+                            sel_mod_down = false;
+                            sel_mod_contaminated = false;
+                            sel_mod_since = None;
+                        } else {
+                            sel_mod_contaminated = true;
+                        }
+                    }
+                } else {
+                    sel_mod_down = false;
+                    sel_mod_contaminated = false;
+                    sel_mod_since = None;
+                }
                 if snap.enable_hover_lookup && snap.hover_modifier == "none" {
                     if lbtn || rbtn || !mods.is_empty() || any_other_key {
                         hover_none_armed = false;

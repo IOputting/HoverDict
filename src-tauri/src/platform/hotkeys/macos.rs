@@ -3,7 +3,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use super::{parse_hotkey, InputAction, ListenerConfig, LISTENER_CFG_VER};
+use super::{
+    is_hotkey_recording, parse_hotkey, pure_modifier_hotkey, InputAction, ListenerConfig,
+    LISTENER_CFG_VER,
+};
 fn key_to_macos_code(key: &str) -> Option<u16> {
     Some(match key {
         "a" => 0, "s" => 1, "d" => 2, "f" => 3, "h" => 4, "g" => 5, "z" => 6, "x" => 7,
@@ -67,6 +70,9 @@ where
             let mut hover_triggered = false;
             let mut hover_none_armed = true;
             let mut hover_none_anchor = (0i32, 0i32);
+            let mut sel_mod_down = false;
+            let mut sel_mod_contaminated = false;
+            let mut sel_mod_since: Option<Instant> = None;
             let mut snap = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut local_ver = LISTENER_CFG_VER.load(Ordering::Acquire);
 
@@ -82,6 +88,20 @@ where
                 let lbtn = btn_state(COMBINED, 0);
                 let rbtn = btn_state(COMBINED, 1);
                 let esc = key_state(COMBINED, 53);
+
+                if is_hotkey_recording() {
+                    prev_lbtn = lbtn;
+                    prev_rbtn = rbtn;
+                    prev_esc = esc;
+                    hover_since = None;
+                    hover_contaminated = true;
+                    hover_triggered = false;
+                    sel_mod_down = false;
+                    sel_mod_contaminated = true;
+                    sel_mod_since = None;
+                    active_hotkeys = snap.hotkeys.keys().cloned().collect();
+                    continue;
+                }
                 let cur = crate::platform::cursor::query_pointer_fast().unwrap_or((0, 0));
                 if (cur.0 - prev_pos.0).abs() + (cur.1 - prev_pos.1).abs() > 2 {
                     last_mouse_move = now;
@@ -138,6 +158,9 @@ where
                 // Global hotkeys (edge-triggered: holding down the combo never re-fires until released)
                 for (action, spec) in &snap.hotkeys {
                     let (hmods, hkey) = parse_hotkey(spec);
+                    if hkey.is_empty() {
+                        continue;
+                    }
                     let pressed_now = key_to_macos_code(&hkey)
                         .map(|kc| hmods == mods && key_state(COMBINED, kc))
                         .unwrap_or(false);
@@ -158,7 +181,53 @@ where
                     }
                 }
 
-                let any_other_key = (0u16..=53).any(|kc| key_state(COMBINED, kc));
+                let any_other_key = (0u16..=53).any(|kc| key_state(COMBINED, kc))
+                    || [96u16, 97, 98, 99, 100, 101, 103, 109, 111, 118, 120, 122]
+                        .iter()
+                        .any(|&kc| key_state(COMBINED, kc));
+
+                // Single-modifier selection translation hotkey (e.g. "Ctrl" / "Alt" / "Shift")
+                let sel_single_mod = snap
+                    .hotkeys
+                    .get("translate_selection")
+                    .and_then(|s| pure_modifier_hotkey(s));
+                if let Some(target_mod) = sel_single_mod {
+                    let pure_sel_mod = !lbtn && !rbtn && mods.len() == 1 && mods[0] == target_mod;
+                    if pure_sel_mod {
+                        if !sel_mod_down {
+                            sel_mod_down = true;
+                            sel_mod_contaminated = any_other_key;
+                            sel_mod_since = Some(now);
+                        } else if any_other_key {
+                            sel_mod_contaminated = true;
+                        }
+                    } else if sel_mod_down {
+                        if mods.is_empty() && !lbtn && !rbtn && !any_other_key {
+                            let short_tap = sel_mod_since
+                                .map(|t| now.duration_since(t).as_millis() <= 650)
+                                .unwrap_or(false);
+                            if !sel_mod_contaminated && !hover_triggered && short_tap {
+                                let ok = last_fire
+                                    .get("translate_selection")
+                                    .map(|t| now.duration_since(*t).as_millis() > 350)
+                                    .unwrap_or(true);
+                                if ok {
+                                    last_fire.insert("translate_selection".into(), now);
+                                    on_event(InputAction::SelectionHotkeyTap);
+                                }
+                            }
+                            sel_mod_down = false;
+                            sel_mod_contaminated = false;
+                            sel_mod_since = None;
+                        } else {
+                            sel_mod_contaminated = true;
+                        }
+                    }
+                } else {
+                    sel_mod_down = false;
+                    sel_mod_contaminated = false;
+                    sel_mod_since = None;
+                }
                 if snap.enable_hover_lookup && snap.hover_modifier == "none" {
                     if lbtn || rbtn || !mods.is_empty() || any_other_key {
                         hover_none_armed = false;

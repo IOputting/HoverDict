@@ -24,11 +24,13 @@ use crate::core::config::AppConfig;
 use crate::core::sync::LockExt;
 use crate::flows::{
     handle_action, handle_dismiss, handle_hover_trigger, handle_outside_click,
-    handle_selection_gesture,
+    handle_selection_gesture, handle_selection_hotkey_tap,
 };
 #[cfg(target_os = "linux")]
 use crate::platform::hotkeys::{has_evdev_access, sync_gnome_hotkeys};
-use crate::platform::hotkeys::{start_input_listener, InputAction, ListenerConfig};
+use crate::platform::hotkeys::{
+    set_hotkey_recording, start_input_listener, InputAction, ListenerConfig,
+};
 use crate::platform::ipc;
 use crate::platform::screencast::SilentCapturer;
 #[cfg(target_os = "linux")]
@@ -120,7 +122,7 @@ fn main() {
 
     let listener_cfg = Arc::new(Mutex::new(ListenerConfig {
         hotkeys: cfg.effective_hotkeys(),
-        enable_mouse_selection: cfg.selection_popup_enabled(),
+        enable_mouse_selection: cfg.selection_popup_enabled() || cfg.selection_hotkey_enabled(),
         enable_hover_lookup: cfg.enable_hover_lookup,
         hover_modifier: cfg.hover_lookup_modifier.clone(),
         hover_delay_ms: cfg.hover_lookup_delay_ms,
@@ -167,6 +169,7 @@ fn main() {
             commands::resize_mini_height,
             commands::set_mini_pinned,
             commands::set_hover_card_hovered,
+            commands::set_hotkey_recording,
             commands::get_snip_image,
             commands::show_snip_window,
             commands::finish_snip,
@@ -199,6 +202,9 @@ fn main() {
                         return;
                     }
                     api.prevent_close();
+                    if label == "settings" {
+                        set_hotkey_recording(false);
+                    }
                     if label == "mini" {
                         let st = win.app_handle().state::<AppState>();
                         if let Some(wv) = win.app_handle().get_webview_window("mini") {
@@ -220,6 +226,9 @@ fn main() {
                     }
                 }
                 WindowEvent::Focused(false) => {
+                    if label == "settings" {
+                        set_hotkey_recording(false);
+                    }
                     if label == "mini" {
                         let st = win.app_handle().state::<AppState>();
                         let pinned = st.mini_pinned.load(Ordering::SeqCst);
@@ -263,7 +272,7 @@ fn main() {
 
             let m_mini = MenuItem::with_id(app, "show_mini", "显示翻译窗口", true, None::<&str>)?;
             let m_sel =
-                MenuItem::with_id(app, "translate_selection", "翻译选中 / 剪贴板", true, None::<&str>)?;
+                MenuItem::with_id(app, "translate_selection", "翻译选中文字", true, None::<&str>)?;
             let m_ocr = MenuItem::with_id(app, "ocr_translate", "OCR 截图翻译", true, None::<&str>)?;
             let m_set = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
             let m_quit = MenuItem::with_id(app, "quit", "退出 HoverDict", true, None::<&str>)?;
@@ -318,6 +327,7 @@ fn main() {
                 let app_c = h_ev.clone();
                 match ev {
                     InputAction::Hotkey(act) => handle_action(&app_c, &act, None),
+                    InputAction::SelectionHotkeyTap => handle_selection_hotkey_tap(app_c),
                     InputAction::SelectionGesture {
                         is_multi_click,
                         started_on_text,
@@ -512,6 +522,9 @@ mod tests {
         hk.insert("ocr_translate".into(), "Ctrl+Alt+T".into());
         let conflicts = check_hotkey_conflicts(&hk);
         assert!(conflicts.iter().any(|c| c.contains("重复")));
+        assert_eq!(crate::platform::hotkeys::pure_modifier_hotkey("Ctrl"), Some("ctrl"));
+        assert_eq!(crate::platform::hotkeys::pure_modifier_hotkey("Alt"), Some("alt"));
+        assert_eq!(crate::platform::hotkeys::pure_modifier_hotkey("Ctrl+D"), None);
     }
 
     #[test]

@@ -4,24 +4,72 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::core::lang::{detect_language, resolve_target_language};
 use crate::core::sync::LockExt;
+use crate::core::text::truncate_chars;
 use crate::platform::cursor::probe_exact_cursor;
+use crate::platform::hotkeys::pure_modifier_hotkey;
 use crate::platform::ocr::{ocr_word_at_crop_with_hints, HoverOcrHints};
 use crate::platform::selection;
 use crate::platform::tts::speak_start;
-use crate::state::AppState;
-use crate::window::{clamp_pos_for_app, show_popup_at};
+use crate::state::{AppState, PendingSelection, MAX_SELECTION_CHARS};
+use crate::window::{clamp_pos_for_app, query_in_mini, show_popup_at};
 pub fn handle_hover_trigger(app_c: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let st = app_c.state::<AppState>();
         if st.ocr_capturing.load(Ordering::SeqCst) {
             return;
         }
-        let is_none_mode = st
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .hover_lookup_modifier
-            == "none";
+        let (is_none_mode, sel_takes_priority) = {
+            let cfg = st.config.lock_safe();
+            let sel_same_mod = cfg.selection_hotkey_enabled()
+                && cfg
+                    .hotkeys
+                    .get("translate_selection")
+                    .and_then(|s| pure_modifier_hotkey(s))
+                    == Some(cfg.hover_lookup_modifier.as_str());
+            (cfg.hover_lookup_modifier == "none", sel_same_mod)
+        };
+
+        // When the selection-translation hotkey is the same single modifier as hover lookup
+        // (e.g. both are Ctrl), active text selection takes priority over hover OCR.
+        if sel_takes_priority {
+            let pending_txt = {
+                let mut guard = st.pending_selection.lock_safe();
+                match &*guard {
+                    PendingSelection::Ready { text, at }
+                        if at.elapsed() < Duration::from_secs(15) && !text.is_empty() =>
+                    {
+                        let t = text.clone();
+                        *guard = PendingSelection::None;
+                        Some(t)
+                    }
+                    _ => None,
+                }
+            };
+            let selected = if let Some(t) = pending_txt {
+                st.last_primary_text.lock_safe().clear();
+                Some(t)
+            } else {
+                tokio::task::spawn_blocking(|| {
+                    let ctx = selection::capture_target_ctx(None);
+                    selection::read_passive(Some(&ctx))
+                })
+                .await
+                .ok()
+                .flatten()
+                .filter(|t| !t.is_empty())
+            };
+            if let Some(txt) = selected {
+                let app_pop = app_c.clone();
+                let _ = app_c.run_on_main_thread(move || {
+                    if let Some(w) = app_pop.get_webview_window("pop") {
+                        let _ = w.hide();
+                    }
+                });
+                let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
+                query_in_mini(&app_c, &query);
+                return;
+            }
+        }
 
         let Some((x, y, sw, sh)) = tokio::task::spawn_blocking(probe_exact_cursor)
             .await

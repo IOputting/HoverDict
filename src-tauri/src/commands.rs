@@ -11,7 +11,8 @@ use crate::core::text::truncate_chars;
 use crate::flows::run_ocr_flow;
 use crate::platform::clipboard::write_clipboard;
 use crate::platform::hotkeys::{
-    check_hotkey_conflicts, notify_listener_config_changed, sync_gnome_hotkeys,
+    check_hotkey_conflicts, notify_listener_config_changed, set_hotkey_recording as set_hk_rec,
+    sync_gnome_hotkeys,
 };
 use crate::platform::selection;
 use crate::platform::tts::speak_toggle;
@@ -85,7 +86,8 @@ pub async fn save_config(
     {
         let mut lc = state.listener_cfg.lock_safe();
         lc.hotkeys = effective_hk.clone();
-        lc.enable_mouse_selection = new_cfg.selection_popup_enabled();
+        lc.enable_mouse_selection =
+            new_cfg.selection_popup_enabled() || new_cfg.selection_hotkey_enabled();
         lc.enable_hover_lookup = new_cfg.enable_hover_lookup;
         lc.hover_modifier = new_cfg.hover_lookup_modifier.clone();
         lc.hover_delay_ms = new_cfg.hover_lookup_delay_ms;
@@ -308,6 +310,11 @@ pub fn set_mini_pinned(state: State<'_, AppState>, pinned: bool) {
 #[tauri::command]
 pub fn set_hover_card_hovered(state: State<'_, AppState>, hovered: bool) {
     state.hover_card_hovered.store(hovered, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub fn set_hotkey_recording(recording: bool) {
+    set_hk_rec(recording);
 }
 
 #[tauri::command]

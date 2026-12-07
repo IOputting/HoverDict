@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(target_os = "linux")]
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[cfg(target_os = "linux")]
 use super::which;
@@ -25,14 +25,27 @@ pub use macos::start_input_listener;
 pub use windows::start_input_listener;
 
 pub(crate) static LISTENER_CFG_VER: AtomicU64 = AtomicU64::new(1);
+static HOTKEY_RECORDING: AtomicBool = AtomicBool::new(false);
 
 /// Signal the input listener threads that ListenerConfig has been updated.
 pub fn notify_listener_config_changed() {
     LISTENER_CFG_VER.fetch_add(1, Ordering::Release);
 }
+
+/// Temporarily pause global hotkeys, selection gestures, and hover lookup while the user
+/// is recording a new shortcut in the Settings window.
+pub fn set_hotkey_recording(recording: bool) {
+    HOTKEY_RECORDING.store(recording, Ordering::SeqCst);
+}
+
+pub fn is_hotkey_recording() -> bool {
+    HOTKEY_RECORDING.load(Ordering::Acquire)
+}
+
 #[derive(Debug, Clone)]
 pub enum InputAction {
     Hotkey(String),
+    SelectionHotkeyTap,
     SelectionGesture {
         is_multi_click: bool,
         started_on_text: bool,
@@ -83,6 +96,17 @@ pub fn parse_hotkey(spec: &str) -> (Vec<&'static str>, String) {
     }
     mods.sort_unstable();
     (mods, key)
+}
+
+/// Returns `Some("ctrl" | "alt" | "shift" | "super")` if `spec` is a single bare modifier key
+/// (e.g. `"Ctrl"` or `"Alt"`), otherwise `None`.
+pub fn pure_modifier_hotkey(spec: &str) -> Option<&'static str> {
+    let (mods, key) = parse_hotkey(spec);
+    if mods.len() == 1 && key.is_empty() {
+        Some(mods[0])
+    } else {
+        None
+    }
 }
 
 pub fn to_gnome_accel(spec: &str) -> String {
@@ -208,7 +232,7 @@ pub fn sync_gnome_hotkeys(hotkeys: &HashMap<String, String>, bin_path: &str) -> 
 
     let mut count = 0usize;
     for (action, spec) in hotkeys {
-        if spec.trim().is_empty() {
+        if spec.trim().is_empty() || pure_modifier_hotkey(spec).is_some() {
             continue;
         }
         let path = format!("{base_path}/hoverdict-{action}/");

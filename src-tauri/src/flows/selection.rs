@@ -65,10 +65,12 @@ pub fn handle_selection_gesture(
                 text,
                 at: Instant::now(),
             };
-            if let Ok(Some((x, y, sw, sh))) = pos_res {
-                let (px, py) = clamp_pos_for_app(&app_c, x + 4, y + 6, 36, 36, sw, sh);
-                show_popup_at(&app_c, "pop", px, py);
-                let _ = app_c.emit_to("pop", "pop-show", ());
+            if st.config.lock_safe().selection_popup_enabled() {
+                if let Ok(Some((x, y, sw, sh))) = pos_res {
+                    let (px, py) = clamp_pos_for_app(&app_c, x + 4, y + 6, 36, 36, sw, sh);
+                    show_popup_at(&app_c, "pop", px, py);
+                    let _ = app_c.emit_to("pop", "pop-show", ());
+                }
             }
         }
 
@@ -168,9 +170,11 @@ pub fn handle_selection_gesture(
                 }
             }
 
-            let (px, py) = clamp_pos_for_app(&app_c, x + 4, y + 6, 36, 36, sw, sh);
-            show_popup_at(&app_c, "pop", px, py);
-            let _ = app_c.emit_to("pop", "pop-show", ());
+            if st.config.lock_safe().selection_popup_enabled() {
+                let (px, py) = clamp_pos_for_app(&app_c, x + 4, y + 6, 36, 36, sw, sh);
+                show_popup_at(&app_c, "pop", px, py);
+                let _ = app_c.emit_to("pop", "pop-show", ());
+            }
         }
     });
 }
