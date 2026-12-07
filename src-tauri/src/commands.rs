@@ -5,7 +5,6 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalSize, State};
 
 use crate::core::cache::PENDING_SELECTION_TTL;
 use crate::core::config::{AppConfig, ServiceConfig};
-use crate::core::history::{self, HistoryItem};
 use crate::core::lang::{detect_language, lang_label, resolve_target_language};
 use crate::core::sync::LockExt;
 use crate::core::text::{
@@ -21,8 +20,7 @@ use crate::platform::selection;
 use crate::platform::tts::speak_toggle;
 use crate::platform::{desktop_env, send_notification, sync_autostart};
 use crate::services::{
-    builtin_service_catalog, is_ai_service, resolve_service_icon, FetchedIcon, ServiceMeta,
-    TranslationResult,
+    builtin_service_catalog, resolve_service_icon, FetchedIcon, ServiceMeta, TranslationResult,
 };
 use crate::state::{
     AppState, LogInfo, PendingSelection, QueryMeta, SaveConfigResponse, ServiceCardInit, ThemeInfo,
@@ -158,11 +156,10 @@ fn spawn_service_translation(
     from_lang: String,
     to_lang: String,
     bypass_cache: bool,
-    ai_mode: Option<String>,
 ) {
     tauri::async_runtime::spawn(async move {
         let res = engine
-            .translate_one_with_mode(
+            .translate_one(
                 query_id,
                 &sid,
                 &cfg,
@@ -170,28 +167,11 @@ fn spawn_service_translation(
                 &from_lang,
                 &to_lang,
                 bypass_cache,
-                ai_mode.as_deref(),
                 |partial| {
                     let _ = app.emit_to("mini", "translate-result", partial.clone());
                 },
             )
             .await;
-        if res.error.is_none() {
-            let summary = if !res.translated_text.trim().is_empty() {
-                res.translated_text.clone()
-            } else if let Some(first) = res.parts.first() {
-                first.means.join("；")
-            } else {
-                String::new()
-            };
-            if !summary.is_empty() {
-                let t_c = txt.clone();
-                let to_c = to_lang.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    history::update_summary(&t_c, &to_c, &summary);
-                });
-            }
-        }
         let _ = app.emit_to("mini", "translate-result", res);
     });
 }
@@ -204,7 +184,6 @@ pub async fn start_translate(
     from_lang: String,
     to_lang: String,
     bypass_cache: bool,
-    ai_mode: Option<String>,
 ) -> Result<QueryMeta, String> {
     let mut cleaned = text.trim().to_string();
     if cleaned.is_empty() {
@@ -228,15 +207,6 @@ pub async fn start_translate(
     };
     let resolved_to = resolve_target_language(&detected, &to_lang);
 
-    {
-        let txt_h = cleaned.clone();
-        let det_h = detected.clone();
-        let tgt_h = resolved_to.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            history::record_query(&txt_h, &det_h, &tgt_h);
-        });
-    }
-
     let all_enabled: Vec<String> = cfg
         .service_order
         .iter()
@@ -245,18 +215,12 @@ pub async fn start_translate(
         .collect();
 
     let is_word = is_single_word_query(&cleaned);
-    let mode_norm = ai_mode.as_deref().unwrap_or("translate");
-    let ai_only_mode = mode_norm != "translate" && !mode_norm.is_empty();
-
     let mut filtered_ids: Vec<String> = all_enabled
         .iter()
         .filter(|id| {
             let Some(scfg) = cfg.services.get(*id) else {
                 return false;
             };
-            if ai_only_mode {
-                return is_ai_service(id, scfg);
-            }
             if is_word {
                 scfg.query_word
             } else {
@@ -282,7 +246,6 @@ pub async fn start_translate(
                 },
                 icon: resolve_service_icon(id, &scfg),
                 auto_translate: scfg.auto_translate,
-                is_ai: is_ai_service(id, &scfg),
             }
         })
         .collect();
@@ -301,7 +264,6 @@ pub async fn start_translate(
             from_lang.clone(),
             resolved_to.clone(),
             bypass_cache,
-            ai_mode.clone(),
         );
     }
 
@@ -326,7 +288,6 @@ pub async fn translate_single_service(
     from_lang: String,
     to_lang: String,
     bypass_cache: bool,
-    ai_mode: Option<String>,
 ) -> Result<(), String> {
     let cleaned = text.trim().to_string();
     if cleaned.is_empty() {
@@ -349,41 +310,8 @@ pub async fn translate_single_service(
         from_lang,
         resolved_to,
         bypass_cache,
-        ai_mode,
     );
     Ok(())
-}
-
-#[tauri::command]
-pub fn get_history() -> Vec<HistoryItem> {
-    history::list_history()
-}
-
-#[tauri::command]
-pub fn toggle_favorite(id: String) -> Vec<HistoryItem> {
-    history::toggle_favorite(&id)
-}
-
-#[tauri::command]
-pub fn delete_history_item(id: String) -> Vec<HistoryItem> {
-    history::delete_item(&id)
-}
-
-#[tauri::command]
-pub fn clear_history(keep_favorites: bool) -> Vec<HistoryItem> {
-    history::clear_history(keep_favorites)
-}
-
-#[tauri::command]
-pub async fn export_vocabulary(format: String, favorites_only: bool) -> String {
-    let exported = tokio::task::spawn_blocking(move || history::export_items(&format, favorites_only))
-        .await
-        .unwrap_or_default();
-    if !exported.is_empty() {
-        let copy_str = exported.clone();
-        let _ = tokio::task::spawn_blocking(move || write_clipboard(&copy_str)).await;
-    }
-    exported
 }
 
 #[tauri::command]

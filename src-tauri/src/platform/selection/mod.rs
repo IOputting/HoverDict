@@ -9,7 +9,6 @@
 use std::time::Instant;
 
 use crate::core::text::sanitize_extracted_text;
-use crate::platform::clipboard::read_clipboard;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -304,17 +303,6 @@ pub fn read_with_copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
         }
     }
     probe_copy_fallback(ctx)
-}
-
-/// Used by the explicit "translate_selection" hotkey: passive read -> copy fallback -> clipboard.
-#[allow(dead_code)]
-pub fn read_selection_or_clipboard(ctx: Option<&TargetCtx>) -> String {
-    if let Some(txt) = read_with_copy_fallback(ctx) {
-        if !txt.is_empty() {
-            return txt;
-        }
-    }
-    sanitize_extracted_text(&read_clipboard())
 }
 
 #[cfg(test)]

@@ -338,7 +338,7 @@ export async function mountSettings() {
           <label class="check-row"><input type="checkbox" id="s-auto-copy" ${cfg.auto_copy_translation ? "checked" : ""} /> 翻译完成后自动复制首个译文到剪贴板</label>
           <label class="check-row"><input type="checkbox" id="s-hide-failed" ${cfg.hide_failed_services ? "checked" : ""} /> 自动隐藏出错或未收录词条的翻译服务</label>
           <label class="check-row"><input type="checkbox" id="s-prio-ready" ${cfg.prioritize_ready_results ? "checked" : ""} /> 优先展示先返回的结果（按默认优先级动态顶序）</label>
-          <div class="muted">默认自动识别中英互译，支持在翻译窗口随时切换任意语种或 AI 润色/纠错模式。</div>
+          <div class="muted">默认自动识别中英互译，支持在翻译窗口随时切换任意语种。</div>
         </div>
       `;
       document.getElementById("s-theme").onchange = (e) => {

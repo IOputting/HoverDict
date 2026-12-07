@@ -77,7 +77,6 @@ pub struct ServiceCardInit {
     pub service_name: String,
     pub icon: String,
     pub auto_translate: bool,
-    pub is_ai: bool,
 }
 
 #[derive(Serialize, Clone)]

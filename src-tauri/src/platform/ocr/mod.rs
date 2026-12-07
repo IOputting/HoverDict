@@ -23,8 +23,8 @@ use macos::{get_macos_ocr_helper, run_macos_ocr, run_macos_ocr_boxes};
 #[cfg(target_os = "macos")]
 use preprocess::encode_rgb_png_scaled;
 use preprocess::{
-    binarize_crop_adaptive, encode_png, extract_white_text_mask, pad_white, preprocess_crop,
-    preprocess_crop_around,
+    binarize_crop_adaptive, encode_png, extract_color_contrast_crop, extract_white_text_mask,
+    pad_white, preprocess_crop, preprocess_crop_around,
 };
 use tesseract::{
     parse_tsv, run_tesseract, run_tesseract_lang, tesseract_available, tesseract_default_lang,
@@ -137,9 +137,16 @@ pub fn ocr_word_at_crop_with_hints(
                 return select_best_candidate(&candidates, hints).or(Some(early));
             }
 
-            // Phase 2: Low-contrast / wallpaper / dark-mode fallback passes in parallel
+            // Phase 2: Low-contrast / colored syntax / tiny font / dark-mode fallback passes in parallel
             if let Some((ref strip, sry)) = strip_opt {
                 std::thread::scope(|s| {
+                    let h_cc = s.spawn(|| {
+                        let cc = extract_color_contrast_crop(strip, 3, rel_x, sry);
+                        collect_hits(run_windows_ocr_boxes_gray(&cc, 3), rel_x, sry, 10, 24)
+                    });
+                    let h_rgb3 = s.spawn(|| {
+                        collect_hits(run_windows_ocr_boxes_rgb(strip, 3), rel_x, sry, 10, 22)
+                    });
                     let h_wm3 = s.spawn(|| {
                         let wm = extract_white_text_mask(strip, 3);
                         collect_hits(run_windows_ocr_boxes_gray(&wm, 3), rel_x, sry, 10, 22)
@@ -153,7 +160,7 @@ pub fn ocr_word_at_crop_with_hints(
                         collect_hits(run_windows_ocr_boxes_gray(&bin, 2), rel_x, sry, 10, 14)
                     });
 
-                    for h in [h_wm3, h_wm2, h_bin] {
+                    for h in [h_cc, h_rgb3, h_wm3, h_wm2, h_bin] {
                         if let Ok(mut list) = h.join() {
                             candidates.append(&mut list);
                         }
@@ -225,6 +232,12 @@ pub fn ocr_word_at_crop_with_hints(
 
         if let Some((ref strip, sry)) = strip_opt {
             std::thread::scope(|s| {
+                let h_cc = s.spawn(|| {
+                    let cc = extract_color_contrast_crop(strip, mac_scale.max(2), rel_x, sry);
+                    let cc_png = encode_png(&cc);
+                    run_macos_ocr_boxes(&cc_png, cc.width(), cc.height(), mac_scale.max(2) as i32)
+                        .and_then(|b| hit_test_candidate(&b, rel_x, sry, strip_tol, 22))
+                });
                 let h_wm = s.spawn(|| {
                     let white_mask = extract_white_text_mask(strip, mac_scale);
                     let wm_png = encode_png(&white_mask);
@@ -237,7 +250,7 @@ pub fn ocr_word_at_crop_with_hints(
                     run_macos_ocr_boxes(&bin_png, bin_strip.width(), bin_strip.height(), mac_scale_i)
                         .and_then(|b| hit_test_candidate(&b, rel_x, sry, strip_tol, 14))
                 });
-                for h in [h_wm, h_bin] {
+                for h in [h_cc, h_wm, h_bin] {
                     if let Ok(Some(c)) = h.join() {
                         candidates.push(c);
                     }
@@ -333,8 +346,19 @@ pub fn ocr_word_at_crop_with_hints(
             return select_best_candidate(&candidates, hints).or(Some(early));
         }
 
-        // Phase 2: adaptive binarization + white-text mask + sparse full-crop (--psm 11)
+        // Phase 2: color-distance contrast + adaptive binarization + white-text mask + sparse full-crop (--psm 11)
         std::thread::scope(|s| {
+            let h_cc = s.spawn(|| {
+                let (strip, sry) = strip_opt.as_ref()?;
+                let cc = pad_white(
+                    &extract_color_contrast_crop(strip, tess_scale, rel_x, *sry),
+                    PAD,
+                );
+                let cc_png = encode_png(&cc);
+                let tsv_cc = run_tesseract_lang(&cc_png, def_lang, "6", true)?;
+                let boxes_cc = parse_tsv(&tsv_cc, tess_scale_i, PAD as i32, 15.0);
+                hit_test_candidate(&boxes_cc, rel_x, *sry, tess_tol, 24)
+            });
             let h_bin = s.spawn(|| {
                 let (strip, sry) = strip_opt.as_ref()?;
                 let bin = pad_white(&binarize_crop_adaptive(strip, tess_scale), PAD);
@@ -371,7 +395,7 @@ pub fn ocr_word_at_crop_with_hints(
                 hit_test_candidate(&boxes, rel_x, rel_y, full_tol, 20)
             });
 
-            for h in [h_bin, h_wm, h_full_eng, h_full_def] {
+            for h in [h_cc, h_bin, h_wm, h_full_eng, h_full_def] {
                 if let Ok(Some(c)) = h.join() {
                     candidates.push(c);
                 }
@@ -811,5 +835,52 @@ mod tests {
                   m ust be available tO non-logged-in users. You ca n test th is by trying tO visit your file in an\n\
                   i ncogn itO window in your browser. 阡 he 《 Q 旦 g 旦旦 tO see.";
         assert!(score_ocr_text(en) > score_ocr_text(zh));
+    }
+
+    #[test]
+    fn hit_test_prefers_strictly_containing_long_word_over_nearby_short_word() {
+        let boxes = vec![
+            OcrBox {
+                text: "in".into(),
+                x: 88,
+                y: 50,
+                w: 10,
+                h: 16,
+            },
+            OcrBox {
+                text: "configuration".into(),
+                x: 102,
+                y: 50,
+                w: 118,
+                h: 16,
+            },
+        ];
+        // Cursor at x=106 is strictly inside "configuration" (102..220) and outside "in" (88..98),
+        // even though it is closer to the center of "in" (93) than "configuration" (161).
+        assert_eq!(hit_test(&boxes, 106, 58, 10), Some("configuration".into()));
+    }
+
+    #[test]
+    fn hit_test_picks_exact_camelcase_subword() {
+        let boxes = vec![OcrBox {
+            text: "hoverLookupDelay".into(),
+            x: 10,
+            y: 20,
+            w: 160,
+            h: 16,
+        }];
+        assert_eq!(hit_test(&boxes, 85, 28, 8), Some("Lookup".into()));
+    }
+
+    #[test]
+    fn color_contrast_separates_isoluminant_colored_text() {
+        // Blue stroke on dark gray background with similar luminance
+        let mut img = RgbImage::from_pixel(40, 20, image::Rgb([70, 70, 70]));
+        for x in 12..28 {
+            img.put_pixel(x, 10, image::Rgb([40, 80, 210]));
+        }
+        let cc = extract_color_contrast_crop(&img, 1, 20, 10);
+        assert!(cc.get_pixel(20, 10).0[0] < 40);
+        assert!(cc.get_pixel(2, 2).0[0] > 230);
     }
 }

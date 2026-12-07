@@ -131,6 +131,55 @@ pub(super) fn refine_word(b: &OcrBox, rel_x: i32) -> String {
             }
         }
     }
+    // 3. camelCase / PascalCase code identifiers (e.g. "hoverLookupDelay"):
+    //    pick the exact sub-word under rel_x so hovering over code hits the right word.
+    if chars.len() >= 5
+        && chars.iter().all(|c| c.is_ascii_alphanumeric())
+        && chars
+            .windows(2)
+            .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+    {
+        let mut segs: Vec<(usize, usize, String)> = Vec::new();
+        let mut start = 0usize;
+        for i in 1..chars.len() {
+            let prev = chars[i - 1];
+            let cur = chars[i];
+            let next = chars.get(i + 1).copied();
+            let boundary = (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
+                || (prev.is_ascii_uppercase()
+                    && cur.is_ascii_uppercase()
+                    && next.map(|n| n.is_ascii_lowercase()).unwrap_or(false));
+            if boundary && i > start {
+                let s: String = chars[start..i].iter().collect();
+                if s.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2 {
+                    segs.push((start, i, s));
+                }
+                start = i;
+            }
+        }
+        if chars.len() > start {
+            let s: String = chars[start..].iter().collect();
+            if s.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2 {
+                segs.push((start, chars.len(), s));
+            }
+        }
+        if segs.len() >= 2 {
+            let ratio = ((rel_x - b.x) as f32 / b.w.max(1) as f32).clamp(0.0, 0.999);
+            let target_idx = (ratio * chars.len() as f32) as usize;
+            if let Some((_, _, hit)) = segs
+                .iter()
+                .find(|(s, e, _)| target_idx >= *s && target_idx < *e)
+                .or_else(|| {
+                    segs.iter().min_by_key(|(s, e, _)| {
+                        let mid = (*s + *e) / 2;
+                        mid.abs_diff(target_idx)
+                    })
+                })
+            {
+                return hit.clone();
+            }
+        }
+    }
     b.text.clone()
 }
 
@@ -156,21 +205,20 @@ pub(super) fn keys_equivalent(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    // Treat leading 'l' vs 'i' confusion (common when zh-Hans OCR reads English "Internet" as "lnternet")
-    // as the same vote bucket for ASCII words of length >= 4.
-    if a.len() == b.len()
-        && a.len() >= 4
-        && a.is_ascii()
-        && b.is_ascii()
-        && a[1..] == b[1..]
-    {
+    if !a.is_ascii() || !b.is_ascii() || a.len().min(b.len()) < 4 {
+        return false;
+    }
+    // Treat leading 'l' vs 'i' confusion (e.g. "lnternet" vs "internet")
+    if a.len() == b.len() && a[1..] == b[1..] {
         let ab = a.as_bytes()[0];
         let bb = b.as_bytes()[0];
         if (ab == b'i' && bb == b'l') || (ab == b'l' && bb == b'i') {
             return true;
         }
     }
-    false
+    // Treat classic OCR glyph confusions ('rn' <-> 'm', '0' <-> 'o') as the same vote bucket
+    let canon = |s: &str| s.replace("rn", "m").replace('0', "o");
+    canon(a) == canon(b)
 }
 
 pub(super) fn levenshtein_ascii_ci(a: &str, b: &str) -> usize {
@@ -451,9 +499,16 @@ pub(super) fn hit_test_candidate(
         })
         .collect();
     if let Some(best) = direct.into_iter().min_by_key(|b| {
-        let dx = (b.x + b.w / 2 - rel_x) as i64;
-        let dy = (b.y + b.h / 2 - rel_y) as i64;
-        dx * dx + dy * dy
+        let inside = rel_x >= b.x
+            && rel_x <= b.x + b.w
+            && rel_y >= b.y
+            && rel_y <= b.y + b.h;
+        // Distance to nearest point on the box (0 when cursor is inside the box).
+        // Weight vertical distance 3x higher so we never jump to an adjacent line.
+        let edge_dx = (b.x - rel_x).max(0).max(rel_x - (b.x + b.w)) as i64;
+        let edge_dy = (b.y - rel_y).max(0).max(rel_y - (b.y + b.h)) as i64;
+        let area = (b.w.max(1) as i64) * (b.h.max(1) as i64);
+        (!inside, edge_dy * 3 + edge_dx, area)
     }) {
         let mut word = clean_word_token(&refine_word(best, rel_x));
         // Tesseract `chi_sim` emits one CJK character per TSV box. When the cursor lands on

@@ -13,24 +13,28 @@ pub(super) fn preprocess_crop_around(rgb: &RgbImage, scale: u32, focus_x: i32, f
     let x1 = (focus_x + 75).clamp(0, w - 1) as u32;
     let y0 = (focus_y - 18).clamp(0, h - 1) as u32;
     let y1 = (focus_y + 18).clamp(0, h - 1) as u32;
+    let mut local_vals: Vec<u8> = Vec::with_capacity(((x1 - x0 + 1) * (y1 - y0 + 1)) as usize);
     let mut local_sum: u64 = 0;
-    let mut local_cnt: u64 = 0;
     for y in y0..=y1 {
         for x in x0..=x1 {
-            local_sum += gray.get_pixel(x, y).0[0] as u64;
-            local_cnt += 1;
+            let v = gray.get_pixel(x, y).0[0];
+            local_sum += v as u64;
+            local_vals.push(v);
         }
     }
-    let mean = local_sum as f64 / local_cnt.max(1) as f64;
+    let mean = local_sum as f64 / local_vals.len().max(1) as f64;
     if mean < 128.0 {
         imageops::invert(&mut gray);
+        for v in &mut local_vals {
+            *v = 255 - *v;
+        }
     }
-    // Simple contrast stretch
-    let (mut min_v, mut max_v) = (255u8, 0u8);
-    for p in gray.pixels() {
-        min_v = min_v.min(p.0[0]);
-        max_v = max_v.max(p.0[0]);
-    }
+    // Local 2nd-98th percentile contrast stretch around the cursor so bright icons
+    // or dark borders elsewhere in the crop never suppress low-contrast text.
+    local_vals.sort_unstable();
+    let n = local_vals.len();
+    let min_v = if n >= 20 { local_vals[n / 50] } else { *local_vals.first().unwrap_or(&0) };
+    let max_v = if n >= 20 { local_vals[n - 1 - n / 50] } else { *local_vals.last().unwrap_or(&255) };
     if max_v > min_v + 10 {
         let range = (max_v - min_v) as f32;
         for p in gray.pixels_mut() {
@@ -39,14 +43,96 @@ pub(super) fn preprocess_crop_around(rgb: &RgbImage, scale: u32, focus_x: i32, f
         }
     }
     if scale > 1 {
-        imageops::resize(
+        let scaled = imageops::resize(
             &gray,
             gray.width() * scale,
             gray.height() * scale,
             imageops::FilterType::Lanczos3,
-        )
+        );
+        imageops::unsharpen(&scaled, 0.9, 2)
     } else {
         gray
+    }
+}
+
+/// Extract colored/syntax-highlighted text (e.g. blue links or red/green/orange code tokens
+/// on dark or light themes where luminance contrast is low) by measuring per-pixel RGB distance
+/// from the local dominant background color around the cursor.
+pub(super) fn extract_color_contrast_crop(
+    rgb: &RgbImage,
+    scale: u32,
+    focus_x: i32,
+    focus_y: i32,
+) -> GrayImage {
+    let (w, h) = rgb.dimensions();
+    if w == 0 || h == 0 {
+        return GrayImage::new(0, 0);
+    }
+    let x0 = (focus_x - 90).clamp(0, w as i32 - 1) as u32;
+    let x1 = (focus_x + 90).clamp(0, w as i32 - 1) as u32;
+    let y0 = (focus_y - 20).clamp(0, h as i32 - 1) as u32;
+    let y1 = (focus_y + 20).clamp(0, h as i32 - 1) as u32;
+
+    let cap = ((x1 - x0 + 1) * (y1 - y0 + 1)) as usize;
+    let mut rs = Vec::with_capacity(cap);
+    let mut gs = Vec::with_capacity(cap);
+    let mut bs = Vec::with_capacity(cap);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let px = rgb.get_pixel(x, y).0;
+            rs.push(px[0]);
+            gs.push(px[1]);
+            bs.push(px[2]);
+        }
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = rs.len() / 2;
+    let bg_r = rs.get(mid).copied().unwrap_or(255) as i32;
+    let bg_g = gs.get(mid).copied().unwrap_or(255) as i32;
+    let bg_b = bs.get(mid).copied().unwrap_or(255) as i32;
+
+    // Compute local max color distance (98th percentile) to normalize ink cleanly.
+    let mut local_dists = Vec::with_capacity(cap);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let px = rgb.get_pixel(x, y).0;
+            let dr = px[0] as i32 - bg_r;
+            let dg = px[1] as i32 - bg_g;
+            let db = px[2] as i32 - bg_b;
+            let d = ((dr * dr + dg * dg + db * db) as f32).sqrt();
+            local_dists.push(d);
+        }
+    }
+    local_dists.sort_by(|a, b| a.total_cmp(b));
+    let p98 = local_dists
+        .get(local_dists.len().saturating_sub(1 + local_dists.len() / 50))
+        .copied()
+        .unwrap_or(80.0)
+        .max(36.0);
+
+    let mut out = GrayImage::new(w, h);
+    for (x, y, px) in rgb.enumerate_pixels() {
+        let dr = px.0[0] as i32 - bg_r;
+        let dg = px.0[1] as i32 - bg_g;
+        let db = px.0[2] as i32 - bg_b;
+        let d = ((dr * dr + dg * dg + db * db) as f32).sqrt();
+        // Suppress tiny background noise (<= 10), map strong color contrast to black ink (0).
+        let norm = ((d - 10.0).max(0.0) / (p98 - 10.0).max(1.0)).clamp(0.0, 1.0);
+        let v = (255.0 * (1.0 - norm)).round() as u8;
+        out.put_pixel(x, y, Luma([v]));
+    }
+    if scale > 1 {
+        let scaled = imageops::resize(
+            &out,
+            w * scale,
+            h * scale,
+            imageops::FilterType::Lanczos3,
+        );
+        imageops::unsharpen(&scaled, 0.9, 2)
+    } else {
+        out
     }
 }
 

@@ -71,20 +71,7 @@ impl SseLineParser {
 
 pub const DEFAULT_SYSTEM_PROMPT: &str = "你是专业翻译助手。请将用户输入精准、自然地翻译为{target_lang}。保留原有段落格式与代码，只输出译文，不要附加任何解释或引号。";
 
-fn ai_mode_prompt(ai_mode: Option<&str>) -> Option<&'static str> {
-    match ai_mode.unwrap_or("translate") {
-        "polish" => Some("你是专业文字润色专家。请使用{target_lang}对用户输入进行润色，使其表达更自然、地道、清晰流畅，保留原意，只输出润色后的结果。"),
-        "grammar" => Some("你是专业语言校对助手。请检查并修正用户输入中的语法、拼写与用词错误，先给出修正后的完整文本，再使用{target_lang}简要列出主要修改点。"),
-        "explain" => Some("你是专业词典与语言教师。请使用{target_lang}详细解析用户输入的词句，包括核心释义、常见用法与语境说明，并给出 2 个地道双语例句。"),
-        "summarize" => Some("你是专业文本提炼助手。请使用{target_lang}对用户输入进行简明扼要的要点总结，保留核心信息。"),
-        _ => None,
-    }
-}
-
-fn build_system_prompt(custom_prompt: &str, target_name: &str, ai_mode: Option<&str>) -> String {
-    if let Some(mode_tpl) = ai_mode_prompt(ai_mode) {
-        return mode_tpl.replace("{target_lang}", target_name);
-    }
+fn build_system_prompt(custom_prompt: &str, target_name: &str) -> String {
     let trimmed = custom_prompt.trim();
     if trimmed.is_empty() {
         return DEFAULT_SYSTEM_PROMPT.replace("{target_lang}", target_name);
@@ -152,7 +139,6 @@ pub async fn translate_stream<F>(
     text: &str,
     _from_lang: &str,
     to_lang: &str,
-    ai_mode: Option<&str>,
     on_stream: &F,
 ) -> TranslationResult
 where
@@ -167,7 +153,7 @@ where
     }
 
     let target_name = lang_label(to_lang);
-    let system_prompt = build_system_prompt(&scfg.prompt, target_name, ai_mode);
+    let system_prompt = build_system_prompt(&scfg.prompt, target_name);
 
     let payload = serde_json::json!({
         "model": model,
@@ -331,16 +317,15 @@ mod tests {
 
     #[test]
     fn custom_prompt_replaces_placeholder_or_appends_target() {
-        assert!(build_system_prompt("", "中文", None).contains("中文"));
+        assert!(build_system_prompt("", "中文").contains("中文"));
         assert_eq!(
-            build_system_prompt("Translate to {target_lang} concisely.", "英文", None),
+            build_system_prompt("Translate to {target_lang} concisely.", "英文"),
             "Translate to 英文 concisely."
         );
         assert_eq!(
-            build_system_prompt("学术风格翻译", "中文", None),
+            build_system_prompt("学术风格翻译", "中文"),
             "学术风格翻译\n\n目标语言：中文"
         );
-        assert!(build_system_prompt("", "英文", Some("polish")).contains("润色"));
     }
 
     #[test]

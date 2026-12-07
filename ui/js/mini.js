@@ -10,16 +10,8 @@ export function mountMini() {
         <img src="app-icon.png" alt="" />
         <span>HoverDict</span>
         <button id="detected-badge" class="badge badge-btn" title="点击切换翻译语种">中英自动</button>
-        <select id="ai-mode" class="select-compact" style="display:none;" title="AI 处理模式">
-          <option value="translate">翻译</option>
-          <option value="polish">AI 润色</option>
-          <option value="grammar">语法纠错</option>
-          <option value="explain">词汇详解</option>
-          <option value="summarize">要点总结</option>
-        </select>
       </div>
       <div class="toolbar">
-        <button class="icon-btn" id="btn-history" title="查询历史与生词本">${SVG.history}</button>
         <button class="icon-btn" id="btn-pin" title="置顶锁定（开启后失焦不自动关闭）">${SVG.pin}</button>
         <button class="icon-btn" id="btn-settings" title="设置">${SVG.settings}</button>
       </div>
@@ -37,7 +29,6 @@ export function mountMini() {
             <div class="input-actions">
               <button class="icon-btn" id="btn-speak-src" title="朗读 / 停止">${SVG.volume}</button>
               <button class="icon-btn" id="btn-copy-src" title="复制原文">${SVG.copy}</button>
-              <button class="icon-btn" id="btn-unwrap" title="去除 PDF 句中断行并翻译">${SVG.unwrap}</button>
               <button class="icon-btn" id="btn-ocr" title="OCR 截图翻译">${SVG.ocr}</button>
               <button class="icon-btn" id="btn-clear" title="清空">${SVG.clear}</button>
             </div>
@@ -47,7 +38,6 @@ export function mountMini() {
       </div>
       <div class="splitter" id="splitter" title="拖动调整原文区域高度"></div>
       <div id="results" class="results-list"></div>
-      <div id="history-panel" class="history-panel" style="display:none;"></div>
     </div>
   `;
 
@@ -58,10 +48,7 @@ export function mountMini() {
   const fromEl = document.getElementById("from-lang");
   const toEl = document.getElementById("to-lang");
   const badgeEl = document.getElementById("detected-badge");
-  const aiModeEl = document.getElementById("ai-mode");
   const resultsEl = document.getElementById("results");
-  const historyPanelEl = document.getElementById("history-panel");
-  const historyBtn = document.getElementById("btn-history");
 
   let manualHeight = false;
   let userResizedWin = false;
@@ -70,13 +57,7 @@ export function mountMini() {
   let autoCopyTranslation = false;
   let lastAutoWinAt = 0;
   let fitWinTimer = null;
-  let historyOpen = false;
-  let historyItems = [];
-  let historyTab = "all";
-  let historyFilter = "";
-  let historyStatus = "";
 
-  const AI_BUILTIN_IDS = new Set(["deepseek", "openai", "gemini", "ollama"]);
   const syncMiniPrefs = () =>
     invoke("get_config")
       .then((c) => {
@@ -87,15 +68,6 @@ export function mountMini() {
         hideFailedServices = !!c.hide_failed_services;
         prioritizeReadyResults = !!c.prioritize_ready_results;
         autoCopyTranslation = !!c.auto_copy_translation;
-        const hasAi = Object.entries(c.services || {}).some(
-          ([id, s]) =>
-            s &&
-            s.enabled &&
-            (AI_BUILTIN_IDS.has(id) ||
-              (!s.builtin && !(s.endpoint || "").toLowerCase().includes("deepl")))
-        );
-        aiModeEl.style.display = hasAi ? "inline-block" : "none";
-        if (!hasAi) aiModeEl.value = "translate";
       })
       .catch(() => {});
   syncMiniPrefs();
@@ -168,146 +140,6 @@ export function mountMini() {
   const cardMap = new Map();
   const pendingResults = new Map();
 
-  function setHistoryOpen(open) {
-    historyOpen = open;
-    historyBtn.classList.toggle("active", open);
-    inputPane.style.display = open ? "none" : "";
-    splitter.style.display = open ? "none" : "";
-    resultsEl.style.display = open ? "none" : "";
-    historyPanelEl.style.display = open ? "flex" : "none";
-    if (open) {
-      historyStatus = "";
-      invoke("get_history")
-        .then((items) => {
-          historyItems = items || [];
-          renderHistory();
-        })
-        .catch(() => {});
-    }
-  }
-
-  function renderHistory() {
-    const q = historyFilter.trim().toLowerCase();
-    const list = historyItems.filter((it) => {
-      if (historyTab === "fav" && !it.favorite) return false;
-      if (!q) return true;
-      return (
-        (it.text || "").toLowerCase().includes(q) ||
-        (it.summary || "").toLowerCase().includes(q)
-      );
-    });
-    historyPanelEl.innerHTML = `
-      <div class="history-head">
-        <div class="history-tabs">
-          <button class="history-tab ${historyTab === "all" ? "active" : ""}" data-htab="all">全部 (${historyItems.length})</button>
-          <button class="history-tab ${historyTab === "fav" ? "active" : ""}" data-htab="fav">收藏 (${historyItems.filter((x) => x.favorite).length})</button>
-        </div>
-        <input id="h-search" class="text-input" style="padding:4px 8px;font-size:var(--fs-xs);" value="${esc(historyFilter)}" placeholder="搜索历史或生词…" />
-      </div>
-      <div class="history-list">
-        ${
-          list.length
-            ? list
-                .map(
-                  (it) => `
-          <div class="history-item" data-hid="${esc(it.id)}">
-            <div class="history-item-body">
-              <div class="history-src">${esc(it.text)}</div>
-              ${it.summary ? `<div class="history-sum">${esc(it.summary)}</div>` : ""}
-            </div>
-            <button class="icon-btn ${it.favorite ? "fav-on" : ""}" data-hact="fav" data-hid="${esc(it.id)}" title="${it.favorite ? "取消收藏" : "加入生词本"}">${it.favorite ? SVG.starFilled : SVG.star}</button>
-            <button class="icon-btn" data-hact="del" data-hid="${esc(it.id)}" title="删除">${SVG.clear}</button>
-          </div>
-        `
-                )
-                .join("")
-            : `<div class="muted" style="padding:16px;text-align:center;">${historyTab === "fav" ? "暂无收藏的生词" : "暂无查询历史"}</div>`
-        }
-      </div>
-      <div class="history-foot">
-        <button class="btn" id="h-exp-md" style="padding:4px 9px;font-size:var(--fs-xs);">复制 Markdown</button>
-        <button class="btn" id="h-exp-anki" style="padding:4px 9px;font-size:var(--fs-xs);">复制 Anki (TSV)</button>
-        <button class="btn btn-danger" id="h-clear" style="padding:4px 9px;font-size:var(--fs-xs);margin-left:auto;">清空非收藏</button>
-      </div>
-      ${historyStatus ? `<div class="muted" style="color:#22c55e;">${esc(historyStatus)}</div>` : ""}
-    `;
-    historyPanelEl.querySelectorAll("[data-htab]").forEach((b) => {
-      b.onclick = () => {
-        historyTab = b.dataset.htab;
-        renderHistory();
-      };
-    });
-    const hs = document.getElementById("h-search");
-    if (hs) {
-      hs.oninput = (e) => {
-        historyFilter = e.target.value;
-        renderHistory();
-        const el2 = document.getElementById("h-search");
-        if (el2) {
-          el2.focus();
-          el2.setSelectionRange(el2.value.length, el2.value.length);
-        }
-      };
-    }
-    historyPanelEl.querySelectorAll(".history-item").forEach((row) => {
-      row.onclick = (ev) => {
-        const btn = ev.target.closest("button[data-hact]");
-        if (btn) {
-          ev.stopPropagation();
-          const id = btn.dataset.hid;
-          if (btn.dataset.hact === "fav") {
-            invoke("toggle_favorite", { id })
-              .then((items) => {
-                historyItems = items || [];
-                renderHistory();
-              })
-              .catch(() => {});
-          } else if (btn.dataset.hact === "del") {
-            invoke("delete_history_item", { id })
-              .then((items) => {
-                historyItems = items || [];
-                renderHistory();
-              })
-              .catch(() => {});
-          }
-          return;
-        }
-        const item = historyItems.find((x) => x.id === row.dataset.hid);
-        if (item) {
-          setHistoryOpen(false);
-          srcEl.value = item.text;
-          autoFitInput();
-          doTranslate();
-        }
-      };
-    });
-    document.getElementById("h-exp-md").onclick = () => {
-      invoke("export_vocabulary", { format: "markdown", favoritesOnly: historyTab === "fav" })
-        .then((out) => {
-          historyStatus = out ? "✓ 已复制 Markdown 到剪贴板" : "没有可导出的条目";
-          renderHistory();
-        })
-        .catch(() => {});
-    };
-    document.getElementById("h-exp-anki").onclick = () => {
-      invoke("export_vocabulary", { format: "anki", favoritesOnly: historyTab === "fav" })
-        .then((out) => {
-          historyStatus = out ? "✓ 已复制 Anki TSV 到剪贴板" : "没有可导出的条目";
-          renderHistory();
-        })
-        .catch(() => {});
-    };
-    document.getElementById("h-clear").onclick = () => {
-      invoke("clear_history", { keepFavorites: true })
-        .then((items) => {
-          historyItems = items || [];
-          historyStatus = "✓ 已清空非收藏历史";
-          renderHistory();
-        })
-        .catch(() => {});
-    };
-  }
-
   function triggerSingleService(card, serviceId, bypassCache = false) {
     if (!currentQueryText) return;
     card.classList.remove("collapsed");
@@ -329,7 +161,6 @@ export function mountMini() {
       fromLang: fromEl.value,
       toLang: toEl.value,
       bypassCache,
-      aiMode: aiModeEl.value || "translate",
     }).catch(() => {});
   }
 
@@ -450,14 +281,12 @@ export function mountMini() {
   async function doTranslate(bypassCache = false) {
     const text = srcEl.value.trim();
     if (!text) return;
-    if (historyOpen) setHistoryOpen(false);
     try {
       const meta = await invoke("start_translate", {
         text,
         fromLang: fromEl.value,
         toLang: toEl.value,
         bypassCache,
-        aiMode: aiModeEl.value || "translate",
       });
       currentQid = meta.query_id;
       currentQueryText = meta.query_text || text;
@@ -575,21 +404,6 @@ export function mountMini() {
   });
 
   document.getElementById("btn-go").onclick = () => doTranslate();
-  aiModeEl.onchange = () => {
-    if (srcEl.value.trim()) doTranslate();
-  };
-  historyBtn.onclick = () => setHistoryOpen(!historyOpen);
-  document.getElementById("btn-unwrap").onclick = () => {
-    const raw = srcEl.value;
-    if (!raw.trim()) return;
-    const cleaned = raw
-      .replace(/\r\n/g, "\n")
-      .replace(/([A-Za-z])-\n([a-z])/g, "$1$2")
-      .replace(/([^\n])\n(?!\n|[-*•·]\s|\d{1,3}[.)]\s)/g, "$1 ");
-    srcEl.value = cleaned.replace(/[ \t]{2,}/g, " ").trim();
-    autoFitInput();
-    doTranslate();
-  };
   const langDrawer = document.getElementById("lang-drawer");
   badgeEl.onclick = () => {
     const open = langDrawer.style.display === "none";
