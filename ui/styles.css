@@ -606,7 +606,7 @@ html.transparent-mode, body.transparent-mode {
 .hover-body {
   font-size: var(--fs-sm);
   line-height: 1.5;
-  max-height: 100px;
+  max-height: 220px;
   overflow-y: auto;
   user-select: text;
 }

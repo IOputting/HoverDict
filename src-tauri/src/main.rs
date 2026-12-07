@@ -168,6 +168,7 @@ fn main() {
             commands::open_window,
             commands::hide_window,
             commands::resize_mini_height,
+            commands::resize_hover_height,
             commands::set_mini_pinned,
             commands::set_hover_card_hovered,
             commands::set_hotkey_recording,

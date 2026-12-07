@@ -403,6 +403,53 @@ export function mountMini() {
     }
   });
 
+  // Ctrl/Cmd + 1..9: copy N-th visible translation card and hide mini (unless pinned)
+  window.addEventListener("keydown", (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && /^[1-9]$/.test(ev.key)) {
+      const idx = Number(ev.key) - 1;
+      const visibleCards = Array.from(resultsEl.children).filter(
+        (c) => c.style.display !== "none" && c.dataset.collapsed !== "1" && c._data
+      );
+      const card = visibleCards[idx];
+      if (!card) return;
+      const d = card._data;
+      const copyVal =
+        (d.translated_text || "").trim() ||
+        (d.parts && d.parts.length
+          ? d.parts.map((pt) => `${pt.pos ? pt.pos + " " : ""}${pt.means.join("；")}`).join("\n")
+          : "");
+      if (!copyVal) return;
+      ev.preventDefault();
+      invoke("copy_text", { text: copyVal });
+      const btn = card.querySelector('button[data-act="copy"]');
+      if (btn) {
+        btn.innerHTML = SVG.check;
+        btn.style.color = "#22c55e";
+        setTimeout(() => {
+          btn.innerHTML = SVG.copy;
+          btn.style.color = "";
+        }, 900);
+      }
+      if (!pinned) {
+        setTimeout(() => invoke("hide_window", { label: "mini" }), 180);
+      }
+    } else if (ev.key === "Escape" && document.activeElement !== srcEl) {
+      invoke("hide_window", { label: "mini" });
+    }
+  });
+
+  // Double-click any word inside results/examples for instant recursive lookup
+  resultsEl.addEventListener("dblclick", (ev) => {
+    if (ev.target.closest("button")) return;
+    const sel = (window.getSelection()?.toString() || "").trim();
+    if (!sel || sel.includes("\n") || sel.length > 48) return;
+    if (sel.toLowerCase() === srcEl.value.trim().toLowerCase()) return;
+    manualHeight = false;
+    srcEl.value = sel;
+    autoFitInput();
+    doTranslate();
+  });
+
   document.getElementById("btn-go").onclick = () => doTranslate();
   const langDrawer = document.getElementById("lang-drawer");
   badgeEl.onclick = () => {

@@ -27,6 +27,15 @@ export function mountHover() {
     }, ms);
   };
 
+  const fitHoverHeight = () => {
+    requestAnimationFrame(() => {
+      const card = root.querySelector(".hover-card");
+      if (!card) return;
+      const desired = Math.max(56, Math.min(320, Math.ceil(card.offsetHeight) + 8));
+      invoke("resize_hover_height", { height: desired }).catch(() => {});
+    });
+  };
+
   const setHovered = (v) => {
     if (hovered === v) return;
     hovered = v;
@@ -69,6 +78,7 @@ export function mountHover() {
           </div>
         </div>
       `;
+      fitHoverHeight();
       return;
     }
 
@@ -89,6 +99,7 @@ export function mountHover() {
       `;
       document.getElementById("auth-cancel").onclick = () => invoke("hide_window", { label: "hover" });
       document.getElementById("auth-ok").onclick = () => invoke("authorize_screencast");
+      fitHoverHeight();
       return;
     }
 
@@ -100,6 +111,7 @@ export function mountHover() {
           </div>
         </div>
       `;
+      fitHoverHeight();
       hideTimer = setTimeout(() => invoke("hide_window", { label: "hover" }), 1100);
       return;
     }
@@ -113,6 +125,7 @@ export function mountHover() {
           </div>
         </div>
       `;
+      fitHoverHeight();
       hideTimer = setTimeout(() => {
         if (currentState === "loading") {
           currentState = "miss";
@@ -172,13 +185,27 @@ export function mountHover() {
       `;
       document.getElementById("hv-spk").onclick = () =>
         invoke("speak_text", { text: p.word, lang: r.detected_lang || "en", audioUrl });
-      document.getElementById("hv-cp").onclick = () =>
-        invoke("copy_text", { text: r.translated_text || p.word });
+      const cpBtn = document.getElementById("hv-cp");
+      cpBtn.onclick = () => {
+        const copyVal =
+          (r.translated_text || "").trim() ||
+          (r.parts && r.parts.length
+            ? r.parts.map((pt) => `${pt.pos ? pt.pos + " " : ""}${pt.means.join("；")}`).join("\n")
+            : p.word);
+        invoke("copy_text", { text: copyVal });
+        cpBtn.innerHTML = SVG.check;
+        cpBtn.style.color = "#22c55e";
+        setTimeout(() => {
+          cpBtn.innerHTML = SVG.copy;
+          cpBtn.style.color = "";
+        }, 1100);
+      };
       document.getElementById("hv-open").onclick = () => {
         invoke("hide_window", { label: "hover" });
         invoke("open_window", { label: "mini", query: p.word });
       };
       document.getElementById("hv-x").onclick = () => invoke("hide_window", { label: "hover" });
+      fitHoverHeight();
       if (!hovered) {
         scheduleAutoHide(autoHideMs);
       }

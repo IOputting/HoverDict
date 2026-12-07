@@ -304,6 +304,8 @@ pub struct AppConfig {
     pub keep_hover_cache: bool,
     pub screencast_restore_token: String,
     pub mini_auto_hide: bool,
+    #[serde(default)]
+    pub mini_follow_cursor: bool,
     pub hide_failed_services: bool,
     pub prioritize_ready_results: bool,
     #[serde(default)]
@@ -344,6 +346,7 @@ impl Default for AppConfig {
             keep_hover_cache: false,
             screencast_restore_token: String::new(),
             mini_auto_hide: true,
+            mini_follow_cursor: false,
             hide_failed_services: false,
             prioritize_ready_results: false,
             auto_remove_line_breaks: false,

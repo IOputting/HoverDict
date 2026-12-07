@@ -22,6 +22,11 @@ fn player_slot() -> &'static Mutex<Option<ActivePlayback>> {
 /// Returns true if we stopped an active playback matching `same_key` (toggle-off).
 /// Never blocks the caller waiting for child process termination.
 fn stop_current(same_key: Option<&str>) -> bool {
+    #[cfg(target_os = "windows")]
+    let mci_matched = win_mci::stop_if_playing(same_key);
+    #[cfg(not(target_os = "windows"))]
+    let mci_matched = false;
+
     let active_opt = {
         let mut guard = player_slot().lock().unwrap_or_else(|e| e.into_inner());
         guard.take()
@@ -33,12 +38,137 @@ fn stop_current(same_key: Option<&str>) -> bool {
             let _ = active.child.kill();
             let _ = active.child.wait();
         });
-        return matched;
+        return matched || mci_matched;
     }
-    false
+    mci_matched
+}
+
+#[cfg(target_os = "windows")]
+mod win_mci {
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::{self, Sender};
+    use std::sync::OnceLock;
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn mciSendStringW(
+            lpsz_command: *const u16,
+            lpsz_return: *mut u16,
+            cch_return: u32,
+            hwnd_callback: isize,
+        ) -> u32;
+    }
+
+    enum MciReq {
+        Play {
+            path: PathBuf,
+            key: String,
+            reply: mpsc::SyncSender<bool>,
+        },
+        Stop {
+            same_key: Option<String>,
+            reply: mpsc::SyncSender<bool>,
+        },
+    }
+
+    fn send_mci(cmd: &str) -> (u32, String) {
+        let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut ret = [0u16; 128];
+        let code = unsafe { mciSendStringW(wide.as_ptr(), ret.as_mut_ptr(), ret.len() as u32, 0) };
+        let len = ret.iter().position(|&c| c == 0).unwrap_or(0);
+        let text = String::from_utf16_lossy(&ret[..len]).trim().to_lowercase();
+        (code, text)
+    }
+
+    fn worker() -> &'static Sender<MciReq> {
+        static TX: OnceLock<Sender<MciReq>> = OnceLock::new();
+        TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<MciReq>();
+            let _ = std::thread::Builder::new()
+                .name("hoverdict-win-mci".into())
+                .spawn(move || {
+                    let mut current_key = String::new();
+                    while let Ok(req) = rx.recv() {
+                        match req {
+                            MciReq::Stop { same_key, reply } => {
+                                let (code, mode) = send_mci("status hoverdict_tts mode");
+                                let playing = code == 0 && mode == "playing";
+                                let matched = playing
+                                    && same_key
+                                        .as_deref()
+                                        .map(|k| k == current_key)
+                                        .unwrap_or(false);
+                                let _ = send_mci("stop hoverdict_tts");
+                                let _ = send_mci("close hoverdict_tts");
+                                current_key.clear();
+                                let _ = reply.send(matched);
+                            }
+                            MciReq::Play { path, key, reply } => {
+                                let _ = send_mci("stop hoverdict_tts");
+                                let _ = send_mci("close hoverdict_tts");
+                                let p = path.to_string_lossy().replace('"', "");
+                                let open_cmd =
+                                    format!("open \"{p}\" type mpegvideo alias hoverdict_tts");
+                                let (c1, _) = send_mci(&open_cmd);
+                                let ok = if c1 == 0 {
+                                    let (c2, _) = send_mci("play hoverdict_tts");
+                                    if c2 == 0 {
+                                        current_key = key;
+                                        true
+                                    } else {
+                                        let _ = send_mci("close hoverdict_tts");
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                let _ = reply.send(ok);
+                            }
+                        }
+                    }
+                });
+            tx
+        })
+    }
+
+    pub fn stop_if_playing(same_key: Option<&str>) -> bool {
+        let (reply, rx) = mpsc::sync_channel(1);
+        if worker()
+            .send(MciReq::Stop {
+                same_key: same_key.map(|s| s.to_string()),
+                reply,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.recv_timeout(std::time::Duration::from_millis(250))
+            .unwrap_or(false)
+    }
+
+    pub fn play(path: &Path, key: String) -> bool {
+        let (reply, rx) = mpsc::sync_channel(1);
+        if worker()
+            .send(MciReq::Play {
+                path: path.to_path_buf(),
+                key,
+                reply,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.recv_timeout(std::time::Duration::from_millis(600))
+            .unwrap_or(false)
+    }
 }
 
 fn spawn_audio_player(path: &std::path::Path, key: String) -> bool {
+    #[cfg(target_os = "windows")]
+    if win_mci::play(path, key.clone()) {
+        return true;
+    }
+
     let child = {
         #[cfg(target_os = "macos")]
         {
@@ -78,33 +208,7 @@ fn spawn_audio_player(path: &std::path::Path, key: String) -> bool {
                 }
                 cmd.spawn().ok()
             } else {
-                #[cfg(target_os = "windows")]
-                {
-                    use std::os::windows::process::CommandExt;
-                    let p = path.to_string_lossy().replace('\'', "''");
-                    let ps = format!(
-                        "Add-Type -AssemblyName presentationCore; \
-                         $m = New-Object System.Windows.Media.MediaPlayer; \
-                         $m.Open([Uri]'{p}'); $m.Play(); \
-                         for ($i = 0; $i -lt 30 -and -not $m.NaturalDuration.HasTimeSpan; $i++) {{ Start-Sleep -Milliseconds 100 }}; \
-                         if ($m.NaturalDuration.HasTimeSpan) {{ \
-                           while ($m.Position -lt $m.NaturalDuration.TimeSpan) {{ Start-Sleep -Milliseconds 100 }} \
-                         }} else {{ Start-Sleep -Milliseconds 1500 }}; \
-                         $m.Close()"
-                    );
-                    Command::new("powershell")
-                        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-                        .creation_flags(0x08000000)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                        .ok()
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    None
-                }
+                None
             }
         }
     };

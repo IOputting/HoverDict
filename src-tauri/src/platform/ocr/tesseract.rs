@@ -1,7 +1,10 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use super::word_hit::{clean_word_token, OcrBox};
+
+const TESSERACT_TIMEOUT: Duration = Duration::from_millis(2500);
 pub(super) fn tesseract_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {
@@ -69,12 +72,39 @@ pub(super) fn run_tesseract_lang(png_bytes: &[u8], lang: &str, psm: &str, tsv: b
         cmd.creation_flags(0x08000000);
     }
     let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(png_bytes);
     }
-    let out = child.wait_with_output().ok()?;
-    if out.status.success() {
-        Some(String::from_utf8_lossy(&out.stdout).to_string())
+    let deadline = Instant::now() + TESSERACT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let buf = reader.join().unwrap_or_default();
+    if status.map(|s| s.success()).unwrap_or(false) {
+        Some(String::from_utf8_lossy(&buf).to_string())
     } else {
         None
     }

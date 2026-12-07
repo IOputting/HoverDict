@@ -491,12 +491,16 @@ impl SilentCapturer {
     }
 
     fn schedule_idle_stop(&self) {
+        self.schedule_idle_stop_after(PIPEWIRE_IDLE_TIMEOUT);
+    }
+
+    fn schedule_idle_stop_after(&self, delay: std::time::Duration) {
         let state_idle = self.state.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(PIPEWIRE_IDLE_TIMEOUT).await;
+            tokio::time::sleep(delay).await;
             let taken = {
                 let mut g = state_idle.lock_safe();
-                if !g.streams.is_empty() && g.last_used.elapsed() >= PIPEWIRE_IDLE_TIMEOUT {
+                if !g.streams.is_empty() && g.last_used.elapsed() >= delay {
                     let streams: Vec<PwStream> = g.streams.drain(..).collect();
                     let conn = g.dbus_conn.take();
                     let sp = g.session_path.take();
@@ -639,8 +643,10 @@ impl SilentCapturer {
         .ok()
         .flatten();
 
+        // Hover OCR: keep the PipeWire stream warm for 2s so rapid consecutive word hovers
+        // stay instant (~40ms), then automatically tear it down once idle.
         if !self.restore_token().is_empty() {
-            self.release_if_restorable().await;
+            self.schedule_idle_stop_after(std::time::Duration::from_secs(2));
         } else if res.is_some() {
             self.schedule_idle_stop();
         }

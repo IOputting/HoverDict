@@ -6,6 +6,7 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
 
 use crate::core::config::AppConfig;
 use crate::core::sync::LockExt;
+use crate::platform::cursor::probe_exact_cursor;
 use crate::platform::detect_system_dark_mode;
 use crate::platform::tts::stop_speaking;
 use crate::state::AppState;
@@ -297,6 +298,19 @@ pub fn save_window_geom(
 pub fn show_managed_window(app: &AppHandle, label: &str) {
     let app_c = app.clone();
     let lbl = label.to_string();
+    let follow_cursor = lbl == "mini"
+        && app
+            .state::<AppState>()
+            .config
+            .try_lock()
+            .map(|c| c.mini_follow_cursor)
+            .unwrap_or(false);
+    let cursor_opt = if follow_cursor {
+        probe_exact_cursor()
+    } else {
+        None
+    };
+
     let _ = app.run_on_main_thread(move || {
         if let Some(win) = app_c.get_webview_window(&lbl) {
             let state = app_c.state::<AppState>();
@@ -315,11 +329,24 @@ pub fn show_managed_window(app: &AppHandle, label: &str) {
             } else {
                 None
             };
-            if let Some(geom) = saved_mini {
+            let target_geom = if lbl == "mini" {
+                if let Some((cx, cy, sw, sh)) = cursor_opt {
+                    let (w, h) = saved_mini
+                        .map(|g| (g[2].clamp(240, 2560), g[3].clamp(160, 2000)))
+                        .unwrap_or((440, 380));
+                    let (px, py) = clamp_pos_for_app(&app_c, cx + 14, cy + 16, w, h, sw, sh);
+                    Some([px, py, w, h])
+                } else {
+                    saved_mini
+                }
+            } else {
+                None
+            };
+            if let Some(geom) = target_geom {
                 apply_geometry(&win, geom);
             }
             let _ = win.show();
-            if let Some(geom) = saved_mini {
+            if let Some(geom) = target_geom {
                 apply_geometry(&win, geom);
             }
             let _ = win.set_focus();

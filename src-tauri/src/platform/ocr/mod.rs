@@ -292,15 +292,24 @@ pub fn ocr_word_at_crop_with_hints(
         let tess_scale: u32 = if dpi_mult >= 2 { 2 } else { 3 };
         let tess_scale_i = tess_scale as i32;
 
+        // Pre-encode tight & strip PNGs once so `eng` and `chi_sim+eng` share the exact same
+        // preprocessed bytes instead of doing duplicate Lanczos/unsharp/PNG work.
+        let tight_png: Option<(Vec<u8>, i32, i32)> = tight_opt.as_ref().map(|(sub, rx, ry)| {
+            let proc_img = pad_white(&preprocess_crop_around(sub, tess_scale, *rx, *ry), PAD);
+            (encode_png(&proc_img), *rx, *ry)
+        });
+        let strip_png: Option<(Vec<u8>, i32)> = strip_opt.as_ref().map(|(strip, sry)| {
+            let proc2 = pad_white(&preprocess_crop_around(strip, tess_scale, rel_x, *sry), PAD);
+            (encode_png(&proc2), *sry)
+        });
+
         // Phase 1: fast tight single-line (--psm 7) + medium strip (--psm 6) in parallel.
         // Pure-`eng` passes require higher confidence (>= 45) so they never hallucinate
         // low-confidence ASCII words over Chinese text; `chi_sim+eng` gets priority weight.
         std::thread::scope(|s| {
             let h_tight_eng = s.spawn(|| {
-                let (sub, rx, ry) = tight_opt.as_ref()?;
-                let proc_img = pad_white(&preprocess_crop_around(sub, tess_scale, *rx, *ry), PAD);
-                let png = encode_png(&proc_img);
-                let tsv = run_tesseract_lang(&png, "eng", "7", true)?;
+                let (png, rx, ry) = tight_png.as_ref()?;
+                let tsv = run_tesseract_lang(png, "eng", "7", true)?;
                 let boxes = parse_tsv(&tsv, tess_scale_i, PAD as i32, 45.0);
                 hit_test_candidate(&boxes, *rx, *ry, tess_tol, 20)
             });
@@ -308,18 +317,14 @@ pub fn ocr_word_at_crop_with_hints(
                 if def_lang == "eng" {
                     return None;
                 }
-                let (sub, rx, ry) = tight_opt.as_ref()?;
-                let proc_img = pad_white(&preprocess_crop_around(sub, tess_scale, *rx, *ry), PAD);
-                let png = encode_png(&proc_img);
-                let tsv = run_tesseract_lang(&png, def_lang, "7", true)?;
+                let (png, rx, ry) = tight_png.as_ref()?;
+                let tsv = run_tesseract_lang(png, def_lang, "7", true)?;
                 let boxes = parse_tsv(&tsv, tess_scale_i, PAD as i32, 15.0);
                 hit_test_candidate(&boxes, *rx, *ry, tess_tol, 24)
             });
             let h_strip_eng = s.spawn(|| {
-                let (strip, sry) = strip_opt.as_ref()?;
-                let proc2 = pad_white(&preprocess_crop_around(strip, tess_scale, rel_x, *sry), PAD);
-                let png2 = encode_png(&proc2);
-                let tsv2 = run_tesseract_lang(&png2, "eng", "6", true)?;
+                let (png2, sry) = strip_png.as_ref()?;
+                let tsv2 = run_tesseract_lang(png2, "eng", "6", true)?;
                 let boxes2 = parse_tsv(&tsv2, tess_scale_i, PAD as i32, 45.0);
                 hit_test_candidate(&boxes2, rel_x, *sry, tess_tol, 18)
             });
@@ -327,10 +332,8 @@ pub fn ocr_word_at_crop_with_hints(
                 if def_lang == "eng" {
                     return None;
                 }
-                let (strip, sry) = strip_opt.as_ref()?;
-                let proc2 = pad_white(&preprocess_crop_around(strip, tess_scale, rel_x, *sry), PAD);
-                let png2 = encode_png(&proc2);
-                let tsv2 = run_tesseract_lang(&png2, def_lang, "6", true)?;
+                let (png2, sry) = strip_png.as_ref()?;
+                let tsv2 = run_tesseract_lang(png2, def_lang, "6", true)?;
                 let boxes2 = parse_tsv(&tsv2, tess_scale_i, PAD as i32, 15.0);
                 hit_test_candidate(&boxes2, rel_x, *sry, tess_tol, 22)
             });
@@ -347,6 +350,11 @@ pub fn ocr_word_at_crop_with_hints(
         }
 
         // Phase 2: color-distance contrast + adaptive binarization + white-text mask + sparse full-crop (--psm 11)
+        let full_scale: u32 = if dpi_mult >= 2 { 1 } else { 2 };
+        let full_png = encode_png(&pad_white(
+            &preprocess_crop_around(crop, full_scale, rel_x, rel_y),
+            PAD,
+        ));
         std::thread::scope(|s| {
             let h_cc = s.spawn(|| {
                 let (strip, sry) = strip_opt.as_ref()?;
@@ -376,22 +384,16 @@ pub fn ocr_word_at_crop_with_hints(
                 hit_test_candidate(&boxes_wm, rel_x, *sry, tess_tol, 18)
             });
             let h_full_eng = s.spawn(|| {
-                let scale = if dpi_mult >= 2 { 1 } else { 2 };
-                let proc1 = pad_white(&preprocess_crop_around(crop, scale, rel_x, rel_y), PAD);
-                let png1 = encode_png(&proc1);
-                let tsv = run_tesseract_lang(&png1, "eng", "11", true)?;
-                let boxes = parse_tsv(&tsv, scale as i32, PAD as i32, 45.0);
+                let tsv = run_tesseract_lang(&full_png, "eng", "11", true)?;
+                let boxes = parse_tsv(&tsv, full_scale as i32, PAD as i32, 45.0);
                 hit_test_candidate(&boxes, rel_x, rel_y, full_tol, 16)
             });
             let h_full_def = s.spawn(|| {
                 if def_lang == "eng" {
                     return None;
                 }
-                let scale = if dpi_mult >= 2 { 1 } else { 2 };
-                let proc1 = pad_white(&preprocess_crop_around(crop, scale, rel_x, rel_y), PAD);
-                let png1 = encode_png(&proc1);
-                let tsv = run_tesseract_lang(&png1, def_lang, "11", true)?;
-                let boxes = parse_tsv(&tsv, scale as i32, PAD as i32, 15.0);
+                let tsv = run_tesseract_lang(&full_png, def_lang, "11", true)?;
+                let boxes = parse_tsv(&tsv, full_scale as i32, PAD as i32, 15.0);
                 hit_test_candidate(&boxes, rel_x, rel_y, full_tol, 20)
             });
 

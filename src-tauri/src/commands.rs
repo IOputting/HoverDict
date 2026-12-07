@@ -391,6 +391,28 @@ pub async fn resize_mini_height(app: AppHandle, height: u32) {
 }
 
 #[tauri::command]
+pub async fn resize_hover_height(app: AppHandle, height: u32) {
+    let clamped = height.clamp(56, 320);
+    let app_c = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_c.get_webview_window("hover") {
+            #[cfg(target_os = "linux")]
+            {
+                let _ = win.set_size(PhysicalSize::new(320, clamped));
+                if let Ok(gtk_win) = win.gtk_window() {
+                    use gtk::prelude::GtkWindowExt;
+                    gtk_win.resize(320, clamped as i32);
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = win.set_size(tauri::LogicalSize::new(320.0, clamped as f64));
+            }
+        }
+    });
+}
+
+#[tauri::command]
 pub fn set_mini_pinned(state: State<'_, AppState>, pinned: bool) {
     state.mini_pinned.store(pinned, Ordering::SeqCst);
 }

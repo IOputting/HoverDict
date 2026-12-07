@@ -342,6 +342,7 @@ export async function mountSettings() {
           <label class="check-row"><input type="checkbox" id="s-autostart" ${cfg.auto_start ? "checked" : ""} /> 开机自动启动</label>
           <label class="check-row"><input type="checkbox" id="s-hidden" ${cfg.start_hidden ? "checked" : ""} /> 静默启动（启动时隐藏到系统托盘）</label>
           <label class="check-row"><input type="checkbox" id="s-auto-hide" ${cfg.mini_auto_hide !== false ? "checked" : ""} /> 翻译窗口失焦后自动隐藏（置顶锁定时除外）</label>
+          <label class="check-row"><input type="checkbox" id="s-follow-cursor" ${cfg.mini_follow_cursor ? "checked" : ""} /> 翻译窗口弹出时跟随鼠标位置</label>
           <label class="check-row"><input type="checkbox" id="s-stop-tts" ${cfg.stop_tts_on_hide !== false ? "checked" : ""} /> 窗口失焦或关闭时自动停止朗读</label>
         </div>
 
@@ -378,6 +379,10 @@ export async function mountSettings() {
       };
       document.getElementById("s-auto-hide").onchange = (e) => {
         cfg.mini_auto_hide = e.target.checked;
+        autoSave(true);
+      };
+      document.getElementById("s-follow-cursor").onchange = (e) => {
+        cfg.mini_follow_cursor = e.target.checked;
         autoSave(true);
       };
       document.getElementById("s-stop-tts").onchange = (e) => {
