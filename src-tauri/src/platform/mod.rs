@@ -276,3 +276,119 @@ pub fn sync_autostart(enabled: bool, exe_path: &str, start_hidden: bool) {
         }
     }
 }
+
+/// Return the lowercase process/application name of the currently focused window, if available.
+pub fn active_app_name() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId,
+        };
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return None;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 {
+                return None;
+            }
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut buf = vec![0u16; 512];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
+            CloseHandle(handle);
+            if ok == 0 || size == 0 {
+                return None;
+            }
+            let full = String::from_utf16_lossy(&buf[..size as usize]);
+            let file = std::path::Path::new(&full)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&full);
+            let norm = file.trim().to_lowercase();
+            if norm.is_empty() {
+                None
+            } else {
+                Some(norm)
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if which("xdotool") {
+            if let Ok(out) = Command::new("xdotool")
+                .args(["getactivewindow", "getwindowpid"])
+                .output()
+            {
+                if out.status.success() {
+                    let pid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !pid.is_empty() {
+                        if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+                            let norm = comm.trim().to_lowercase();
+                            if !norm.is_empty() {
+                                return Some(norm);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if which("hyprctl") {
+            if let Ok(out) = Command::new("hyprctl").args(["activewindow", "-j"]).output() {
+                if out.status.success() {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                        if let Some(cls) = v.get("class").and_then(|c| c.as_str()) {
+                            let norm = cls.trim().to_lowercase();
+                            if !norm.is_empty() {
+                                return Some(norm);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("osascript")
+            .args([
+                "-e",
+                "tell application \"System Events\" to get name of first application process whose frontmost is true",
+            ])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let norm = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
+            if !norm.is_empty() {
+                return Some(norm);
+            }
+        }
+        None
+    }
+}
+
+/// Returns true if `blacklist` is non-empty and the current foreground app matches any entry.
+pub fn is_app_blacklisted(blacklist: &[String]) -> bool {
+    if blacklist.is_empty() {
+        return false;
+    }
+    let Some(app) = active_app_name() else {
+        return false;
+    };
+    blacklist.iter().any(|entry| {
+        let e = entry.trim().to_lowercase();
+        !e.is_empty() && (app == e || app.contains(&e))
+    })
+}

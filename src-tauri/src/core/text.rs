@@ -20,6 +20,188 @@ pub fn sanitize_extracted_text(s: &str) -> String {
     out.trim().to_string()
 }
 
+fn is_cjk(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x4E00..=0x9FFF).contains(&cp)
+        || (0x3400..=0x4DBF).contains(&cp)
+        || (0x3040..=0x30FF).contains(&cp)
+        || (0xAC00..=0xD7AF).contains(&cp)
+        || (0x3000..=0x303F).contains(&cp)
+        || (0xFF00..=0xFFEF).contains(&cp)
+}
+
+/// Remove spurious hard line breaks commonly produced when copying from PDFs,
+/// while preserving paragraph blank lines (`\n\n`) and bullet/numbered list items.
+pub fn remove_pdf_line_breaks(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    if lines.len() <= 1 {
+        return normalized;
+    }
+
+    let mut out = String::with_capacity(normalized.len());
+    let mut prev_blank = false;
+
+    for (i, raw_line) in lines.iter().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !out.is_empty() && !prev_blank {
+                out.push_str("\n\n");
+            }
+            prev_blank = true;
+            continue;
+        }
+        if out.is_empty() || prev_blank {
+            out.push_str(trimmed);
+            prev_blank = false;
+            continue;
+        }
+
+        // Preserve explicit bullet / numbered list lines
+        let is_list_item = trimmed.starts_with("- ")
+            || trimmed.starts_with("* ")
+            || trimmed.starts_with("• ")
+            || trimmed.starts_with("· ")
+            || {
+                let mut chars = trimmed.chars().peekable();
+                let mut digits = 0usize;
+                while chars.peek().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                    chars.next();
+                    digits += 1;
+                }
+                digits > 0
+                    && digits <= 3
+                    && matches!(chars.next(), Some('.' | ')'))
+                    && matches!(chars.next(), Some(' '))
+            };
+
+        if is_list_item {
+            out.push('\n');
+            out.push_str(trimmed);
+            continue;
+        }
+
+        // Join hyphenated English line breaks: "transla-\ntion" -> "translation"
+        if out.ends_with('-') {
+            let before_hyphen = out[..out.len() - 1].chars().last();
+            let next_first = trimmed.chars().next();
+            if before_hyphen.map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+                && next_first.map(|c| c.is_ascii_lowercase()).unwrap_or(false)
+            {
+                out.pop();
+                out.push_str(trimmed);
+                continue;
+            }
+        }
+
+        let prev_last = out.chars().last();
+        let next_first = trimmed.chars().next();
+        if i > 0 {
+            let cjk_join = prev_last.map(is_cjk).unwrap_or(false)
+                && next_first.map(is_cjk).unwrap_or(false);
+            if !cjk_join {
+                out.push(' ');
+            }
+        }
+        out.push_str(trimmed);
+    }
+
+    out.trim().to_string()
+}
+
+/// Split a single code identifier (`camelCase`, `PascalCase`, `snake_case`, `kebab-case`,
+/// `SCREAMING_SNAKE`) into space-separated words for cleaner translation.
+/// Returns `None` if `text` is not a splittable identifier.
+pub fn split_code_identifier(text: &str) -> Option<String> {
+    let s = text.trim();
+    if s.len() < 3 || s.len() > 96 || s.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    // Skip URLs/numbers/pure punctuation
+    if !s.chars().any(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+
+    let has_sep = s.contains('_') || s.contains('-');
+    let chars: Vec<char> = s.chars().collect();
+    let mut has_camel = false;
+    for w in chars.windows(2) {
+        if (w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+            || (w[0].is_ascii_alphabetic() && w[1].is_ascii_digit())
+            || (w[0].is_ascii_digit() && w[1].is_ascii_alphabetic())
+        {
+            has_camel = true;
+            break;
+        }
+    }
+    if !has_sep && !has_camel {
+        return None;
+    }
+
+    // Do not split ordinary hyphenated English words like "well-known" or "e-mail" unless
+    // there are >= 2 hyphens or underscores or camelCase transitions.
+    if !has_camel && !s.contains('_') && s.matches('-').count() == 1 {
+        return None;
+    }
+
+    let mut out = String::with_capacity(s.len() + 8);
+    for i in 0..chars.len() {
+        let c = chars[i];
+        if c == '_' || c == '-' {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            continue;
+        }
+        if i > 0 && !out.is_empty() && !out.ends_with(' ') {
+            let prev = chars[i - 1];
+            let next = chars.get(i + 1).copied();
+            let boundary = (prev.is_ascii_lowercase() && c.is_ascii_uppercase())
+                || (prev.is_ascii_uppercase()
+                    && c.is_ascii_uppercase()
+                    && next.map(|n| n.is_ascii_lowercase()).unwrap_or(false))
+                || (prev.is_ascii_alphabetic() && c.is_ascii_digit())
+                || (prev.is_ascii_digit() && c.is_ascii_alphabetic());
+            if boundary {
+                out.push(' ');
+            }
+        }
+        out.push(c);
+    }
+    let cleaned = out.trim().to_string();
+    if cleaned.contains(' ') && cleaned != s {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+/// Heuristic: returns true when `text` looks like a single word or short dictionary headword
+/// rather than a multi-word sentence/paragraph.
+pub fn is_single_word_query(text: &str) -> bool {
+    let s = text.trim();
+    if s.is_empty() || s.contains('\n') {
+        return false;
+    }
+    let words: Vec<&str> = s.split_whitespace().collect();
+    if words.len() > 2 {
+        return false;
+    }
+    let char_count = s.chars().count();
+    let has_cjk = s.chars().any(is_cjk);
+    if has_cjk {
+        char_count <= 4 && !s.chars().any(|c| matches!(c, '。' | '，' | '？' | '！' | '；'))
+    } else {
+        words.len() == 1 && char_count <= 32 && !s.chars().any(|c| matches!(c, '.' | ',' | '?' | '!' | ';'))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -37,5 +219,44 @@ mod tests {
         let raw = "  Hello\u{FFFC} world\u{200B}\u{00A0}test\u{FEFF}\u{00AD}  ";
         assert_eq!(sanitize_extracted_text(raw), "Hello world test");
         assert_eq!(sanitize_extracted_text("\u{FFFC}\u{FFFC}"), "");
+    }
+
+    #[test]
+    fn pdf_line_break_removal_preserves_paragraphs_and_hyphens() {
+        assert_eq!(
+            remove_pdf_line_breaks("Hello world\nthis is a transla-\ntion test.\n\nSecond\nparagraph."),
+            "Hello world this is a translation test.\n\nSecond paragraph."
+        );
+        assert_eq!(
+            remove_pdf_line_breaks("这是一段被\n强制换行的\n中文文本"),
+            "这是一段被强制换行的中文文本"
+        );
+    }
+
+    #[test]
+    fn code_identifier_splitting() {
+        assert_eq!(
+            split_code_identifier("hoverLookupDelayMs").as_deref(),
+            Some("hover Lookup Delay Ms")
+        );
+        assert_eq!(
+            split_code_identifier("HTTPServerConfig").as_deref(),
+            Some("HTTP Server Config")
+        );
+        assert_eq!(
+            split_code_identifier("auto_remove_line_breaks").as_deref(),
+            Some("auto remove line breaks")
+        );
+        assert_eq!(split_code_identifier("well-known"), None);
+        assert_eq!(split_code_identifier("hello"), None);
+        assert_eq!(split_code_identifier("hello world"), None);
+    }
+
+    #[test]
+    fn single_word_detection() {
+        assert!(is_single_word_query("serendipity"));
+        assert!(is_single_word_query("苹果"));
+        assert!(!is_single_word_query("Hello world, how are you?"));
+        assert!(!is_single_word_query("今天天气真不错。"));
     }
 }

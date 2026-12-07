@@ -27,6 +27,17 @@ pub fn handle_selection_gesture(
         if st.ocr_capturing.load(Ordering::SeqCst) {
             return;
         }
+        let blacklist = st.config.lock_safe().app_blacklist.clone();
+        if !blacklist.is_empty() {
+            let blocked = tokio::task::spawn_blocking(move || {
+                crate::platform::is_app_blacklisted(&blacklist)
+            })
+            .await
+            .unwrap_or(false);
+            if blocked {
+                return;
+            }
+        }
 
         #[cfg(target_os = "linux")]
         {

@@ -332,10 +332,13 @@ export async function mountSettings() {
         </div>
 
         <div class="settings-section">
-          <div class="section-title">结果显示</div>
+          <div class="section-title">文本处理与结果显示</div>
+          <label class="check-row"><input type="checkbox" id="s-unwrap" ${cfg.auto_remove_line_breaks ? "checked" : ""} /> PDF 自动去除句中断行（保留段落空行与列表）</label>
+          <label class="check-row"><input type="checkbox" id="s-split-id" ${cfg.auto_split_code_identifier !== false ? "checked" : ""} /> 自动拆分代码标识符（如 camelCase / snake_case）</label>
+          <label class="check-row"><input type="checkbox" id="s-auto-copy" ${cfg.auto_copy_translation ? "checked" : ""} /> 翻译完成后自动复制首个译文到剪贴板</label>
           <label class="check-row"><input type="checkbox" id="s-hide-failed" ${cfg.hide_failed_services ? "checked" : ""} /> 自动隐藏出错或未收录词条的翻译服务</label>
           <label class="check-row"><input type="checkbox" id="s-prio-ready" ${cfg.prioritize_ready_results ? "checked" : ""} /> 优先展示先返回的结果（按默认优先级动态顶序）</label>
-          <div class="muted">默认自动识别中英互译，支持在翻译窗口随时切换任意语种。</div>
+          <div class="muted">默认自动识别中英互译，支持在翻译窗口随时切换任意语种或 AI 润色/纠错模式。</div>
         </div>
       `;
       document.getElementById("s-theme").onchange = (e) => {
@@ -368,6 +371,18 @@ export async function mountSettings() {
         cfg.stop_tts_on_hide = e.target.checked;
         autoSave(true);
       };
+      document.getElementById("s-unwrap").onchange = (e) => {
+        cfg.auto_remove_line_breaks = e.target.checked;
+        autoSave(true);
+      };
+      document.getElementById("s-split-id").onchange = (e) => {
+        cfg.auto_split_code_identifier = e.target.checked;
+        autoSave(true);
+      };
+      document.getElementById("s-auto-copy").onchange = (e) => {
+        cfg.auto_copy_translation = e.target.checked;
+        autoSave(true);
+      };
       document.getElementById("s-hide-failed").onchange = (e) => {
         cfg.hide_failed_services = e.target.checked;
         autoSave(true);
@@ -393,7 +408,7 @@ export async function mountSettings() {
               <span class="svc-grip">⋮⋮</span>
               <img src="${esc(ic)}" onerror="this.src='icons/CustomOpenAI.png'" draggable="false" />
               <span class="svc-item-name">${esc(s.name || sid)}</span>
-              <span class="svc-dot ${s.enabled ? "on" : ""}"></span>
+              <span class="svc-dot ${s.enabled ? (s.auto_translate === false ? "manual" : "on") : ""}" title="${s.enabled ? (s.auto_translate === false ? "已启用（点击展开再翻译）" : "已启用（自动翻译）") : "未启用"}"></span>
             </div>
           `;
         })
@@ -416,6 +431,13 @@ export async function mountSettings() {
                 <span style="font-weight:700;font-size:var(--fs-lg);">${esc(scfg.name || selectedSvc)}</span>
               </div>
               <label class="check-row"><input type="checkbox" id="svc-en" ${scfg.enabled ? "checked" : ""} /> 启用此服务</label>
+              <div class="sub-group ${scfg.enabled ? "" : "is-disabled"}" style="gap:7px;">
+                <label class="check-row"><input type="checkbox" id="svc-auto" ${scfg.auto_translate !== false ? "checked" : ""} /> 自动翻译（关闭后折叠显示，点击卡片再触发翻译）</label>
+                <div class="check-inline-group">
+                  <label class="check-row"><input type="checkbox" id="svc-word" ${scfg.query_word !== false ? "checked" : ""} /> 单词查询</label>
+                  <label class="check-row"><input type="checkbox" id="svc-sent" ${scfg.query_sentence !== false ? "checked" : ""} /> 句子 / 段落翻译</label>
+                </div>
+              </div>
               ${meta && meta.description ? `<div class="muted">${esc(meta.description)}</div>` : ""}
               ${
                 isDeepL
@@ -560,6 +582,19 @@ export async function mountSettings() {
         render();
         autoSave(true);
       };
+      document.getElementById("svc-auto").onchange = (e) => {
+        scfg.auto_translate = e.target.checked;
+        render();
+        autoSave(true);
+      };
+      document.getElementById("svc-word").onchange = (e) => {
+        scfg.query_word = e.target.checked;
+        autoSave(true);
+      };
+      document.getElementById("svc-sent").onchange = (e) => {
+        scfg.query_sentence = e.target.checked;
+        autoSave(true);
+      };
       if (isDeepL) {
         document.getElementById("svc-key").oninput = (e) => {
           scfg.api_key = e.target.value;
@@ -623,6 +658,9 @@ export async function mountSettings() {
         const sid = "custom_" + Math.random().toString(36).slice(2, 8);
         cfg.services[sid] = {
           enabled: true,
+          auto_translate: true,
+          query_word: true,
+          query_sentence: true,
           builtin: false,
           name: "自定义 AI",
           endpoint: "https://api.openai.com/v1/chat/completions",
@@ -770,6 +808,12 @@ export async function mountSettings() {
               : ""
           }
         </div>
+
+        <div class="settings-section">
+          <div class="section-title">应用黑名单（禁用自动取词）</div>
+          <textarea class="prompt-input" id="hk-blacklist" style="min-height:56px;" placeholder="每行或用逗号输入要屏蔽的程序名（不区分大小写），例如：keepass, mstsc, cs2">${esc((cfg.app_blacklist || []).join(", "))}</textarea>
+          <div class="muted">当上述程序处于前台时，自动暂停划词弹出与鼠标悬停取词，避免打扰。</div>
+        </div>
       `;
 
       pane.querySelectorAll("button[data-sel-mode]").forEach((btn) => {
@@ -818,6 +862,16 @@ export async function mountSettings() {
         cfg.hover_auto_hide_ms = Math.max(800, Math.min(30000, v));
         autoSave(true);
       };
+      const blEl = document.getElementById("hk-blacklist");
+      if (blEl) {
+        blEl.oninput = (e) => {
+          cfg.app_blacklist = e.target.value
+            .split(/[\n,，]+/)
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean);
+          autoSave(false);
+        };
+      }
       const reauthBtn = document.getElementById("hk-reauth-sc");
       if (reauthBtn) {
         reauthBtn.onclick = async () => {

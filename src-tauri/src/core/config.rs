@@ -107,10 +107,20 @@ pub fn runtime_socket_path() -> PathBuf {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServiceConfig {
     pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_translate: bool,
+    #[serde(default = "default_true")]
+    pub query_word: bool,
+    #[serde(default = "default_true")]
+    pub query_sentence: bool,
     pub builtin: bool,
     pub name: String,
     pub endpoint: String,
@@ -124,6 +134,9 @@ impl Default for ServiceConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            auto_translate: true,
+            query_word: true,
+            query_sentence: true,
             builtin: false,
             name: String::new(),
             endpoint: String::new(),
@@ -281,6 +294,14 @@ pub struct AppConfig {
     pub mini_auto_hide: bool,
     pub hide_failed_services: bool,
     pub prioritize_ready_results: bool,
+    #[serde(default)]
+    pub auto_remove_line_breaks: bool,
+    #[serde(default = "default_true")]
+    pub auto_split_code_identifier: bool,
+    #[serde(default)]
+    pub auto_copy_translation: bool,
+    #[serde(default)]
+    pub app_blacklist: Vec<String>,
     pub proxy_mode: String, // "system" | "custom" | "none"
     pub proxy_url: String,
     pub hotkeys: HashMap<String, String>,
@@ -313,6 +334,10 @@ impl Default for AppConfig {
             mini_auto_hide: true,
             hide_failed_services: false,
             prioritize_ready_results: false,
+            auto_remove_line_breaks: false,
+            auto_split_code_identifier: true,
+            auto_copy_translation: false,
+            app_blacklist: Vec::new(),
             proxy_mode: "system".into(),
             proxy_url: String::new(),
             hotkeys: default_hotkeys(),
@@ -407,6 +432,14 @@ impl AppConfig {
             };
         }
         self.enable_mouse_selection_popup = self.selection_popup_enabled();
+        let mut bl: Vec<String> = Vec::new();
+        for item in &self.app_blacklist {
+            let norm = item.trim().to_lowercase();
+            if !norm.is_empty() && !bl.contains(&norm) {
+                bl.push(norm);
+            }
+        }
+        self.app_blacklist = bl;
     }
 
     pub fn selection_popup_enabled(&self) -> bool {

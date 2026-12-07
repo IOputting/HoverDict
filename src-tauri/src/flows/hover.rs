@@ -18,6 +18,17 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
         if st.ocr_capturing.load(Ordering::SeqCst) {
             return;
         }
+        let blacklist = st.config.lock_safe().app_blacklist.clone();
+        if !blacklist.is_empty() {
+            let blocked = tokio::task::spawn_blocking(move || {
+                crate::platform::is_app_blacklisted(&blacklist)
+            })
+            .await
+            .unwrap_or(false);
+            if blocked {
+                return;
+            }
+        }
         let (is_none_mode, sel_takes_priority) = {
             let cfg = st.config.lock_safe();
             let sel_same_mod = cfg.selection_hotkey_enabled()

@@ -143,6 +143,13 @@ pub fn builtin_service_catalog() -> Vec<ServiceMeta> {
     BUILTIN_CATALOG.to_vec()
 }
 
+pub fn is_ai_service(service_id: &str, scfg: &ServiceConfig) -> bool {
+    if let Some(meta) = BUILTIN_CATALOG.iter().find(|m| m.id == service_id) {
+        return meta.is_ai;
+    }
+    !scfg.builtin && !scfg.endpoint.to_lowercase().contains("deepl")
+}
+
 const KNOWN_ICONS: &[(&str, &str)] = &[
     ("deepseek", "icons/DeepSeek.png"),
     ("openai", "icons/OpenAI.png"),
@@ -532,6 +539,36 @@ impl ServiceEngine {
     where
         F: Fn(&TranslationResult) + Send + Sync,
     {
+        self.translate_one_with_mode(
+            query_id,
+            service_id,
+            cfg,
+            text,
+            from_lang,
+            to_lang,
+            bypass_cache,
+            None,
+            on_stream,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn translate_one_with_mode<F>(
+        &self,
+        query_id: u64,
+        service_id: &str,
+        cfg: &AppConfig,
+        text: &str,
+        from_lang: &str,
+        to_lang: &str,
+        bypass_cache: bool,
+        ai_mode: Option<&str>,
+        on_stream: F,
+    ) -> TranslationResult
+    where
+        F: Fn(&TranslationResult) + Send + Sync,
+    {
         let scfg = cfg.services.get(service_id).cloned().unwrap_or_default();
         let name = if scfg.name.is_empty() {
             service_id.to_string()
@@ -539,9 +576,10 @@ impl ServiceEngine {
             scfg.name.clone()
         };
         let icon = resolve_service_icon(service_id, &scfg);
+        let mode_tag = ai_mode.unwrap_or("translate");
         let cache_key = CacheKey {
             service_id: service_id.to_string(),
-            config_fingerprint: service_config_fingerprint(&scfg),
+            config_fingerprint: format!("{}|{mode_tag}", service_config_fingerprint(&scfg)),
             text: text.to_string(),
             from_lang: from_lang.to_string(),
             to_lang: to_lang.to_string(),
@@ -579,6 +617,7 @@ impl ServiceEngine {
                         text,
                         from_lang,
                         to_lang,
+                        ai_mode,
                         &on_stream,
                     )
                     .await

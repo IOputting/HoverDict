@@ -63,6 +63,7 @@ pub struct ThemeInfo {
 #[derive(Serialize, Clone)]
 pub struct QueryMeta {
     pub query_id: u64,
+    pub query_text: String,
     pub detected_lang: String,
     pub detected_label: String,
     pub target_lang: String,
@@ -75,6 +76,8 @@ pub struct ServiceCardInit {
     pub service_id: String,
     pub service_name: String,
     pub icon: String,
+    pub auto_translate: bool,
+    pub is_ai: bool,
 }
 
 #[derive(Serialize, Clone)]
