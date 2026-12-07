@@ -4,10 +4,10 @@ use std::fs;
 use std::path::PathBuf;
 
 pub const BUILTIN_SERVICES: [&str; 11] = [
+    "bing_dict",
     "youdao",
     "google",
     "bing",
-    "bing_dict",
     "freedict",
     "mymemory",
     "deepl",
@@ -150,19 +150,34 @@ impl Default for ServiceConfig {
 
 pub fn default_hotkeys() -> HashMap<String, String> {
     HashMap::from([
-        ("toggle_mini".into(), "Ctrl+Alt+T".into()),
-        ("translate_selection".into(), "Ctrl+Alt+D".into()),
-        ("ocr_translate".into(), "Ctrl+Alt+S".into()),
-        ("ocr_silent".into(), "Ctrl+Alt+Shift+S".into()),
+        ("toggle_mini".into(), "Ctrl+Alt+N".into()),
+        ("translate_selection".into(), "Ctrl".into()),
+        ("ocr_translate".into(), "Ctrl+Shift+Z".into()),
+        ("ocr_silent".into(), "Ctrl+Alt+Z".into()),
     ])
 }
 
 pub fn default_services() -> HashMap<String, ServiceConfig> {
     HashMap::from([
         (
+            "bing_dict".into(),
+            ServiceConfig {
+                enabled: true,
+                auto_translate: true,
+                query_word: true,
+                query_sentence: false,
+                builtin: true,
+                name: "Bing 词典".into(),
+                ..Default::default()
+            },
+        ),
+        (
             "youdao".into(),
             ServiceConfig {
                 enabled: true,
+                auto_translate: true,
+                query_word: true,
+                query_sentence: true,
                 builtin: true,
                 name: "有道词典".into(),
                 ..Default::default()
@@ -172,6 +187,9 @@ pub fn default_services() -> HashMap<String, ServiceConfig> {
             "google".into(),
             ServiceConfig {
                 enabled: true,
+                auto_translate: true,
+                query_word: false,
+                query_sentence: true,
                 builtin: true,
                 name: "Google 翻译".into(),
                 ..Default::default()
@@ -181,17 +199,11 @@ pub fn default_services() -> HashMap<String, ServiceConfig> {
             "bing".into(),
             ServiceConfig {
                 enabled: true,
+                auto_translate: false,
+                query_word: false,
+                query_sentence: true,
                 builtin: true,
                 name: "Bing 翻译".into(),
-                ..Default::default()
-            },
-        ),
-        (
-            "bing_dict".into(),
-            ServiceConfig {
-                enabled: false,
-                builtin: true,
-                name: "Bing 词典".into(),
                 ..Default::default()
             },
         ),

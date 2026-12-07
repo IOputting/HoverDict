@@ -406,6 +406,13 @@ pub fn set_hotkey_recording(recording: bool) {
 }
 
 #[tauri::command]
+pub async fn list_running_apps() -> Vec<String> {
+    tokio::task::spawn_blocking(crate::platform::list_running_apps)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
 pub async fn get_snip_image(
     state: State<'_, AppState>,
     index: Option<usize>,

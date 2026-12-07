@@ -25,7 +25,21 @@ export async function mountSettings() {
   let updateMsg = justUpdated ? `✓ 已成功更新至 v${justUpdated}` : "";
   let updateMsgColor = justUpdated ? "#22c55e" : "";
   let logMsg = "";
+  let runningApps = [];
+  let runningAppsLoaded = false;
   const root = document.getElementById("app");
+
+  function refreshRunningApps() {
+    invoke("list_running_apps")
+      .then((apps) => {
+        runningApps = Array.isArray(apps) ? apps : [];
+        runningAppsLoaded = true;
+        if (tab === "capture") render();
+      })
+      .catch(() => {
+        runningAppsLoaded = true;
+      });
+  }
 
   listen("updated-notice", (e) => {
     const ver = e.payload || appVersion;
@@ -333,12 +347,11 @@ export async function mountSettings() {
 
         <div class="settings-section">
           <div class="section-title">文本处理与结果显示</div>
-          <label class="check-row"><input type="checkbox" id="s-unwrap" ${cfg.auto_remove_line_breaks ? "checked" : ""} /> PDF 自动去除句中断行（保留段落空行与列表）</label>
-          <label class="check-row"><input type="checkbox" id="s-split-id" ${cfg.auto_split_code_identifier !== false ? "checked" : ""} /> 自动拆分代码标识符（如 camelCase / snake_case）</label>
-          <label class="check-row"><input type="checkbox" id="s-auto-copy" ${cfg.auto_copy_translation ? "checked" : ""} /> 翻译完成后自动复制首个译文到剪贴板</label>
-          <label class="check-row"><input type="checkbox" id="s-hide-failed" ${cfg.hide_failed_services ? "checked" : ""} /> 自动隐藏出错或未收录词条的翻译服务</label>
-          <label class="check-row"><input type="checkbox" id="s-prio-ready" ${cfg.prioritize_ready_results ? "checked" : ""} /> 优先展示先返回的结果（按默认优先级动态顶序）</label>
-          <div class="muted">默认自动识别中英互译，支持在翻译窗口随时切换任意语种。</div>
+          <label class="check-row"><input type="checkbox" id="s-unwrap" ${cfg.auto_remove_line_breaks ? "checked" : ""} /> PDF 自动去除句中断行</label>
+          <label class="check-row"><input type="checkbox" id="s-split-id" ${cfg.auto_split_code_identifier !== false ? "checked" : ""} /> 自动拆分代码标识符（camelCase / snake_case）</label>
+          <label class="check-row"><input type="checkbox" id="s-auto-copy" ${cfg.auto_copy_translation ? "checked" : ""} /> 翻译完成后自动复制首个译文</label>
+          <label class="check-row"><input type="checkbox" id="s-hide-failed" ${cfg.hide_failed_services ? "checked" : ""} /> 自动隐藏出错或未收录词条的服务</label>
+          <label class="check-row"><input type="checkbox" id="s-prio-ready" ${cfg.prioritize_ready_results ? "checked" : ""} /> 优先展示先返回的结果</label>
         </div>
       `;
       document.getElementById("s-theme").onchange = (e) => {
@@ -469,12 +482,12 @@ export async function mountSettings() {
               `
                       : ""
               }
-              <div style="display:flex;gap:8px;margin-top:2px;flex-wrap:wrap;">
+              <div class="svc-action-bar">
                 <button class="btn" id="svc-test">测试连接</button>
                 ${!isBuiltin ? `<button class="btn" id="svc-fetch-icon">获取图标</button>` : ""}
                 ${!isBuiltin ? `<button class="btn btn-danger" id="svc-del">删除</button>` : ""}
+                <span class="svc-test-inline" id="svc-test-out"></span>
               </div>
-              <div class="muted" id="svc-test-out"></div>
             </div>
           </div>
         </div>
@@ -689,6 +702,7 @@ export async function mountSettings() {
         const out = document.getElementById("svc-test-out");
         out.style.color = "";
         out.textContent = "测试中…";
+        out.scrollIntoView({ block: "nearest" });
         if (!isBuiltin && !scfg.icon_url && scfg.endpoint) {
           tryFetchCustomIcon(selectedSvc, false);
         }
@@ -699,18 +713,23 @@ export async function mountSettings() {
           );
           if (r.error || !hasResult) {
             out.style.color = "var(--danger)";
-            out.textContent = `失败：${r.error || "接口未返回有效翻译结果"}`;
+            out.textContent = `失败：${r.error || "无有效结果"}`;
           } else {
             const preview = (r.translated_text || "").trim() || r.parts[0]?.means?.[0] || "";
             out.style.color = "#22c55e";
-            out.textContent = `✓ 成功 (${r.timing_ms} ms)：hello → ${preview}`;
+            out.textContent = `✓ ${r.timing_ms}ms · hello → ${preview}`;
           }
+          out.scrollIntoView({ block: "nearest" });
         } catch (err) {
           out.style.color = "var(--danger)";
           out.textContent = `失败：${err}`;
+          out.scrollIntoView({ block: "nearest" });
         }
       };
     } else if (tab === "capture") {
+      if (!runningAppsLoaded) refreshRunningApps();
+      const bl = Array.isArray(cfg.app_blacklist) ? cfg.app_blacklist : [];
+      const availApps = runningApps.filter((a) => !bl.includes(a));
       const selMode = getSelectionMode();
       const popupOn = selMode === "popup" || selMode === "both";
       const hkOn = selMode === "hotkey" || selMode === "both";
@@ -810,9 +829,30 @@ export async function mountSettings() {
         </div>
 
         <div class="settings-section">
-          <div class="section-title">应用黑名单（禁用自动取词）</div>
-          <textarea class="prompt-input" id="hk-blacklist" style="min-height:56px;" placeholder="每行或用逗号输入要屏蔽的程序名（不区分大小写），例如：keepass, mstsc, cs2">${esc((cfg.app_blacklist || []).join(", "))}</textarea>
-          <div class="muted">当上述程序处于前台时，自动暂停划词弹出与鼠标悬停取词，避免打扰。</div>
+          <div class="section-header">
+            <div class="section-title">应用黑名单</div>
+            <button type="button" class="link-btn" id="hk-bl-refresh">刷新应用列表</button>
+          </div>
+          <div class="form-row">
+            <select id="hk-bl-pick" class="select">
+              <option value="">${runningAppsLoaded ? (availApps.length ? "选择运行中的应用加入黑名单…" : "暂无可添加的运行中应用") : "正在获取运行中的应用…"}</option>
+              ${availApps.map((a) => `<option value="${esc(a)}">${esc(a)}</option>`).join("")}
+            </select>
+          </div>
+          <div class="form-row">
+            <input id="hk-bl-manual" class="text-input" placeholder="或手动输入程序名后回车（如 keepass、cs2）" />
+            <button type="button" class="btn" id="hk-bl-add">添加</button>
+          </div>
+          ${
+            bl.length
+              ? `<div class="chip-list">${bl
+                  .map(
+                    (a) =>
+                      `<span class="app-chip"><span>${esc(a)}</span><button type="button" data-bl-rm="${esc(a)}" title="移除">×</button></span>`
+                  )
+                  .join("")}</div>`
+              : `<div class="muted">未添加黑名单应用（前台命中时自动暂停划词与悬停取词）。</div>`
+          }
         </div>
       `;
 
@@ -862,16 +902,40 @@ export async function mountSettings() {
         cfg.hover_auto_hide_ms = Math.max(800, Math.min(30000, v));
         autoSave(true);
       };
-      const blEl = document.getElementById("hk-blacklist");
-      if (blEl) {
-        blEl.oninput = (e) => {
-          cfg.app_blacklist = e.target.value
-            .split(/[\n,，]+/)
-            .map((s) => s.trim().toLowerCase())
-            .filter(Boolean);
-          autoSave(false);
+      const addBlacklistApp = (raw) => {
+        const name = String(raw || "").trim().toLowerCase();
+        if (!name) return;
+        if (!Array.isArray(cfg.app_blacklist)) cfg.app_blacklist = [];
+        if (!cfg.app_blacklist.includes(name)) {
+          cfg.app_blacklist.push(name);
+          render();
+          autoSave(true);
+        }
+      };
+      document.getElementById("hk-bl-refresh").onclick = () => {
+        runningAppsLoaded = false;
+        render();
+        refreshRunningApps();
+      };
+      document.getElementById("hk-bl-pick").onchange = (e) => {
+        if (e.target.value) addBlacklistApp(e.target.value);
+      };
+      const blManual = document.getElementById("hk-bl-manual");
+      document.getElementById("hk-bl-add").onclick = () => addBlacklistApp(blManual.value);
+      blManual.onkeydown = (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          addBlacklistApp(blManual.value);
+        }
+      };
+      pane.querySelectorAll("button[data-bl-rm]").forEach((btn) => {
+        btn.onclick = () => {
+          const target = btn.dataset.blRm;
+          cfg.app_blacklist = (cfg.app_blacklist || []).filter((x) => x !== target);
+          render();
+          autoSave(true);
         };
-      }
+      });
       const reauthBtn = document.getElementById("hk-reauth-sc");
       if (reauthBtn) {
         reauthBtn.onclick = async () => {
@@ -908,20 +972,33 @@ export async function mountSettings() {
       ];
       pane.innerHTML = `
         <div class="settings-section">
-          <div class="section-title">全局快捷键</div>
+          <div class="section-header">
+            <div class="section-title">全局快捷键</div>
+            <button type="button" class="link-btn" id="hk-reset-defaults">恢复推荐预设</button>
+          </div>
           ${hkDefs
             .map(([k, lbl]) => {
               const extra =
                 k === "translate_selection" && !selHkOn
-                  ? `<div class="muted">当前划词触发方式未启用快捷键，可前往 <button type="button" class="link-btn" id="jump-capture">取词设置</button> 切换为「仅快捷键」或「图标 + 快捷键」。</div>`
+                  ? `<div class="muted">当前划词触发方式未启用快捷键，可前往 <button type="button" class="link-btn" id="jump-capture">取词设置</button> 开启。</div>`
                   : "";
               return renderHotkeyRow(k, lbl, extra);
             })
             .join("")}
-          <div class="muted">录入快捷键时会自动暂停其他快捷键与悬停取词；「划词与双击翻译」支持单个修饰键（如 Ctrl）或组合键，其他项支持修饰键 + 字母/数字或 F1–F12，按 Backspace 或右侧 × 清空。</div>
+          <div class="muted">点击输入框按键录入（录入时自动暂停取词）；「划词与双击翻译」支持单修饰键（如 Ctrl）。</div>
         </div>
       `;
       bindHotkeyRecorders(pane);
+      document.getElementById("hk-reset-defaults").onclick = () => {
+        cfg.hotkeys = {
+          toggle_mini: "Ctrl+Alt+N",
+          translate_selection: "Ctrl",
+          ocr_translate: "Ctrl+Shift+Z",
+          ocr_silent: "Ctrl+Alt+Z",
+        };
+        render();
+        autoSave(true);
+      };
       const jumpBtn = document.getElementById("jump-capture");
       if (jumpBtn) {
         jumpBtn.onclick = () => {
@@ -966,13 +1043,12 @@ export async function mountSettings() {
             </div>
           </div>
           ${updateMsg ? `<div class="muted" style="${updateMsgColor ? `color:${updateMsgColor};font-weight:500;` : ""}">${esc(updateMsg)}</div>` : ""}
-          <label class="check-row"><input type="checkbox" id="s-auto-update" ${cfg.auto_update ? "checked" : ""} /> 启动时自动检查并静默更新到最新版本</label>
-          <div class="muted">支持 SHA-256 校验；先检查是否有新版本，再一键下载替换并在重启后提示更新结果。</div>
+          <label class="check-row"><input type="checkbox" id="s-auto-update" ${cfg.auto_update ? "checked" : ""} /> 启动时自动检查并静默更新</label>
         </div>
 
         <div class="settings-section">
           <div class="section-title">诊断日志</div>
-          <label class="check-row"><input type="checkbox" id="s-debug-log" ${cfg.enable_debug_log ? "checked" : ""} /> 启用本地诊断日志（用于排查 OCR / 更新 / 接口问题）</label>
+          <label class="check-row"><input type="checkbox" id="s-debug-log" ${cfg.enable_debug_log ? "checked" : ""} /> 启用本地诊断日志</label>
           <div class="form-row">
             <span class="muted" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(logInfo.path)}">${esc(logInfo.path)} (${kb})</span>
             <button class="btn" id="s-copy-log-path">复制路径</button>

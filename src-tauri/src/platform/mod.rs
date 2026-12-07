@@ -392,3 +392,176 @@ pub fn is_app_blacklisted(blacklist: &[String]) -> bool {
         !e.is_empty() && (app == e || app.contains(&e))
     })
 }
+
+/// Return a sorted, deduplicated list of currently running GUI application names
+/// so the user can pick apps directly into the blacklist in Settings.
+pub fn list_running_apps() -> Vec<String> {
+    let mut set = std::collections::BTreeSet::<String>::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
+        };
+
+        unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+            if IsWindowVisible(hwnd) == 0 || GetWindowTextLengthW(hwnd) == 0 {
+                return 1;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 {
+                return 1;
+            }
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return 1;
+            }
+            let mut buf = [0u16; 512];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
+            CloseHandle(handle);
+            if ok != 0 && size > 0 {
+                let full = String::from_utf16_lossy(&buf[..size as usize]);
+                let name = std::path::Path::new(&full)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&full)
+                    .trim()
+                    .to_lowercase();
+                if !name.is_empty()
+                    && !matches!(
+                        name.as_str(),
+                        "hoverdict"
+                            | "applicationframehost"
+                            | "textinputhost"
+                            | "shellexperiencehost"
+                            | "searchhost"
+                            | "startmenuexperiencehost"
+                            | "systemsettings"
+                            | "lockapp"
+                    )
+                {
+                    let out = &mut *(lparam as *mut std::collections::BTreeSet<String>);
+                    out.insert(name);
+                }
+            }
+            1
+        }
+
+        unsafe {
+            EnumWindows(Some(enum_cb), (&mut set as *mut _) as LPARAM);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let ignore_prefix = [
+            "hoverdict",
+            "gnome-shell",
+            "xdg-desktop-portal",
+            "ibus-",
+            "fcitx",
+            "pipewire",
+            "wireplumber",
+            "dbus-",
+            "systemd",
+            "gvfs",
+            "at-spi",
+            "gsd-",
+            "evolution-",
+            "mutter",
+            "kwin",
+            "plasmashell",
+            "polkit",
+        ];
+        let keep_name = |raw: &str| -> Option<String> {
+            let norm = raw.trim().to_lowercase();
+            if norm.is_empty() || norm.len() > 48 {
+                return None;
+            }
+            if ignore_prefix.iter().any(|p| norm.starts_with(p)) {
+                return None;
+            }
+            Some(norm)
+        };
+
+        if which("hyprctl") {
+            if let Ok(out) = Command::new("hyprctl").args(["clients", "-j"]).output() {
+                if out.status.success() {
+                    if let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout) {
+                        for item in arr {
+                            if let Some(cls) = item.get("class").and_then(|c| c.as_str()) {
+                                if let Some(n) = keep_name(cls) {
+                                    set.insert(n);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if set.is_empty() && which("wmctrl") {
+            if let Ok(out) = Command::new("wmctrl").args(["-lx"]).output() {
+                if out.status.success() {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        if let Some(cls) = line.split_whitespace().nth(2) {
+                            let app = cls.split('.').next().unwrap_or(cls);
+                            if let Some(n) = keep_name(app) {
+                                set.insert(n);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if set.is_empty() {
+            if let Ok(entries) = std::fs::read_dir("/proc") {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name();
+                    let s = fname.to_string_lossy();
+                    if !s.chars().all(|c| c.is_ascii_digit()) {
+                        continue;
+                    }
+                    let base = entry.path();
+                    if let Ok(env_bytes) = std::fs::read(base.join("environ")) {
+                        let env_str = String::from_utf8_lossy(&env_bytes);
+                        if env_str.contains("DISPLAY=") || env_str.contains("WAYLAND_DISPLAY=") {
+                            if let Ok(comm) = std::fs::read_to_string(base.join("comm")) {
+                                if let Some(n) = keep_name(&comm) {
+                                    set.insert(n);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("osascript")
+            .args([
+                "-e",
+                "tell application \"System Events\" to get name of every application process whose background only is false",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                for part in String::from_utf8_lossy(&out.stdout).split(',') {
+                    let norm = part.trim().to_lowercase();
+                    if !norm.is_empty() && norm != "hoverdict" && norm != "finder" {
+                        set.insert(norm);
+                    }
+                }
+            }
+        }
+    }
+
+    set.into_iter().collect()
+}

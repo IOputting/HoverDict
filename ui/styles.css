@@ -1017,6 +1017,51 @@ html.transparent-mode, body.transparent-mode {
   gap: 14px;
   flex-wrap: wrap;
 }
+.svc-action-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.svc-test-inline {
+  flex: 1;
+  min-width: 140px;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  word-break: break-word;
+  line-height: 1.4;
+}
+.chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.app-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 99px;
+  background: var(--badge-bg);
+  color: var(--accent);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+}
+.app-chip button {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 1px;
+  opacity: 0.75;
+}
+.app-chip button:hover {
+  opacity: 1;
+  color: var(--danger);
+}
 .svc-detail {
   flex: 1;
   min-width: 0;

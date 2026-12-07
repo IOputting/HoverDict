@@ -171,6 +171,7 @@ fn main() {
             commands::set_mini_pinned,
             commands::set_hover_card_hovered,
             commands::set_hotkey_recording,
+            commands::list_running_apps,
             commands::get_snip_image,
             commands::show_snip_window,
             commands::finish_snip,

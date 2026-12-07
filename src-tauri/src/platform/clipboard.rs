@@ -49,22 +49,8 @@ pub(crate) fn run_read(cmd: &str, args: &[&str]) -> String {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 pub fn read_clipboard() -> String {
-    #[cfg(target_os = "linux")]
-    {
-        if is_wayland() {
-            let txt = run_read("wl-paste", &["--no-newline"]);
-            if !txt.is_empty() {
-                return txt;
-            }
-        }
-        let txt = run_read("xclip", &["-o", "-selection", "clipboard"]);
-        if !txt.is_empty() {
-            return txt;
-        }
-        run_read("xsel", &["-o", "-b"])
-    }
-
     #[cfg(target_os = "macos")]
     {
         run_read("pbpaste", &[])
