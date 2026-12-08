@@ -21,29 +21,33 @@ fn compute_selection_rect(
         let dy = (y1 - y0).abs();
         if dy >= 24 {
             // Multi-line selection (e.g. dragging from top-left to bottom-left of a paragraph):
-            // never collapse width to |x1 - x0|; use the container width or estimate from text.
-            let ry = y0.min(y1) - 16;
-            let rh = (dy + 40).clamp(56, 720);
+            // only adopt UIA container_rect when it tightly brackets the drag span.
+            let ry = (y0.min(y1) - 10).max(0);
+            let rh = (dy + 28).clamp(48, 680);
+            let min_x = x0.min(x1);
+            let max_x = x0.max(x1);
             if let Some([cx, _, cw, _]) = container_rect {
-                let left = cx.min(x0.min(x1) - 6).max(0);
-                let width = cw.max(dx + 24).clamp(320, 1180);
-                return Some([left, ry.max(0), width, rh]);
+                if cw <= 960 && cx <= min_x + 24 && cx + cw >= max_x - 24 {
+                    let left = cx.max(0);
+                    let width = cw.max(dx + 16).clamp(240, 960);
+                    return Some([left, ry, width, rh]);
+                }
             }
             let max_line_chars = text
                 .lines()
                 .map(|l| l.chars().count())
                 .max()
                 .unwrap_or(text.chars().count()) as i32;
-            let est_w = (max_line_chars * 9 + 40).clamp(420, 920);
-            let rx = (x0.min(x1) - 8).max(0);
-            return Some([rx, ry.max(0), dx.max(est_w).clamp(320, 1100), rh]);
+            let est_w = (max_line_chars * 8 + 32).clamp(320, 860);
+            let rx = (min_x - 4).max(0);
+            return Some([rx, ry, dx.max(est_w).clamp(280, 960), rh]);
         }
         if dx >= 10 {
-            let rx = x0.min(x1) - 6;
-            let ry = y0.min(y1) - 14;
-            let rw = (dx + 20).clamp(150, 960);
-            let rh = (dy + 34).clamp(44, 220);
-            return Some([rx.max(0), ry.max(0), rw, rh]);
+            let rx = (x0.min(x1) - 4).max(0);
+            let ry = (y0.min(y1) - 10).max(0);
+            let rw = (dx + 12).clamp(120, 960);
+            let rh = (dy + 26).clamp(32, 160);
+            return Some([rx, ry, rw, rh]);
         }
     }
     let (cx, cy) = drag_span

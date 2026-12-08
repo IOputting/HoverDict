@@ -453,21 +453,19 @@ fn format_translation_text(res: &crate::services::TranslationResult) -> Option<S
     if !res.translated_text.trim().is_empty() {
         return Some(res.translated_text.trim().to_string());
     }
+    // For in-place overlays, extract only the first concise meaning rather than multi-line dict definitions.
     if !res.parts.is_empty() {
-        let s = res
-            .parts
-            .iter()
-            .map(|p| {
-                if p.pos.is_empty() {
-                    p.means.join("；")
-                } else {
-                    format!("{} {}", p.pos, p.means.join("；"))
+        for p in &res.parts {
+            for m in &p.means {
+                let first = m
+                    .split(['；', ';', '，', ','])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !first.is_empty() {
+                    return Some(first.to_string());
                 }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if !s.trim().is_empty() {
-            return Some(s);
+            }
         }
     }
     None
@@ -475,6 +473,8 @@ fn format_translation_text(res: &crate::services::TranslationResult) -> Option<S
 
 /// Race up to 3 enabled matching services concurrently and return the FIRST valid translation
 /// so in-place overlays feel as fast as (or faster than) the main translation window.
+/// Prioritizes machine translators over dictionary-only services so single-word UI labels
+/// render as concise translations instead of verbose dictionary entries.
 async fn translate_fastest_race(
     engine: std::sync::Arc<crate::services::ServiceEngine>,
     cfg: crate::core::config::AppConfig,
@@ -483,22 +483,51 @@ async fn translate_fastest_race(
     target: String,
 ) -> (String, Option<String>) {
     let is_word = is_single_word_query(&text);
+    let is_dict_only = |id: &str| matches!(id, "bing_dict" | "freedict");
+
     let mut candidates: Vec<String> = cfg
         .service_order
         .iter()
         .filter(|id| {
-            cfg.services
-                .get(*id)
-                .map(|s| {
-                    s.enabled
-                        && s.auto_translate
-                        && if is_word { s.query_word } else { s.query_sentence }
-                })
-                .unwrap_or(false)
+            !is_dict_only(id)
+                && cfg
+                    .services
+                    .get(*id)
+                    .map(|s| s.enabled && s.auto_translate)
+                    .unwrap_or(false)
         })
         .take(3)
         .cloned()
         .collect();
+    if candidates.is_empty() {
+        candidates = cfg
+            .service_order
+            .iter()
+            .filter(|id| {
+                !is_dict_only(id)
+                    && cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false)
+            })
+            .take(3)
+            .cloned()
+            .collect();
+    }
+    if candidates.is_empty() {
+        candidates = cfg
+            .service_order
+            .iter()
+            .filter(|id| {
+                cfg.services
+                    .get(*id)
+                    .map(|s| {
+                        s.enabled
+                            && if is_word { s.query_word } else { s.query_sentence }
+                    })
+                    .unwrap_or(false)
+            })
+            .take(3)
+            .cloned()
+            .collect();
+    }
     if candidates.is_empty() {
         candidates = cfg
             .service_order
@@ -572,7 +601,7 @@ async fn run_ocr_blocks_overlay(
     let mut work_items: Vec<(usize, String, String, String, String, bool)> =
         Vec::with_capacity(blocks.len());
 
-    for (idx, b) in blocks.iter().take(16).enumerate() {
+    for (idx, b) in blocks.iter().take(40).enumerate() {
         let (bg, fg, dark) = rgb_opt
             .as_ref()
             .map(|rgb| sample_subrect_border_color(rgb, b.x, b.y, b.w, b.h))
@@ -580,11 +609,11 @@ async fn run_ocr_blocks_overlay(
 
         // Expand each block slightly (2-4px) so original glyph edges never peek out
         let pad_x = (4.0 / iw).min(0.02);
-        let pad_y = (3.0 / ih).min(0.02);
-        let nx = ((b.x as f64 / iw) - pad_x).clamp(0.0, 0.98);
-        let ny = ((b.y as f64 / ih) - pad_y).clamp(0.0, 0.98);
-        let nw = ((b.w as f64 / iw) + pad_x * 2.0).clamp(0.04, 1.0 - nx);
-        let nh = ((b.h as f64 / ih) + pad_y * 2.0).clamp(0.04, 1.0 - ny);
+        let pad_y = (2.5 / ih).min(0.015);
+        let nx = ((b.x as f64 / iw) - pad_x).clamp(0.0, 0.985);
+        let ny = ((b.y as f64 / ih) - pad_y).clamp(0.0, 0.985);
+        let nw = ((b.w as f64 / iw) + pad_x * 2.0).clamp(0.02, 1.0 - nx);
+        let nh = ((b.h as f64 / ih) + pad_y * 2.0).clamp(0.015, 1.0 - ny);
 
         let cleaned = if cfg.auto_remove_line_breaks && b.text.contains('\n') {
             remove_pdf_line_breaks(&b.text)
@@ -623,13 +652,19 @@ async fn run_ocr_blocks_overlay(
         }),
     );
 
-    // Translate every block concurrently and stream each block's result into the overlay immediately!
+    // Translate blocks concurrently (bounded to 6 in-flight) and stream each result immediately.
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
     let mut futs = Vec::with_capacity(work_items.len());
     for (idx, text, target, _, _, _) in work_items {
         let app_c = app.clone();
         let eng = st.engine.clone();
         let c = cfg.clone();
+        let sem_c = sem.clone();
         futs.push(async move {
+            let _permit = sem_c.acquire().await.ok();
+            if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
+                return (idx, String::new());
+            }
             let (translated, err) = translate_fastest_race(eng, c, seq, text, target).await;
             if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
                 return (idx, String::new());
@@ -673,7 +708,7 @@ pub async fn show_selection_overlay(
         .flatten();
     let (rx, ry, rw, rh, sw, sh) = if let Some([x, y, w, h]) = rect_opt {
         let (sw, sh) = cursor.map(|(_, _, sw, sh)| (sw, sh)).unwrap_or((1920, 1080));
-        (x, y, w.clamp(160, 1200), h.clamp(44, 760), sw, sh)
+        (x, y, w.clamp(120, 1200), h.clamp(32, 760), sw, sh)
     } else if let Some((cx, cy, sw, sh)) = cursor {
         let est_w = ((text.chars().count() as i32) * 10 + 48).clamp(180, 520);
         let est_h = if text.contains('\n') || text.chars().count() > 60 {

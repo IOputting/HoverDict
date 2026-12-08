@@ -569,14 +569,14 @@ pub fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
         for b in accs.iter_mut().rev() {
             let gap_y = line.y - b.bottom;
             let ref_h = b.last_line_h.max(line.h).max(12);
-            let y_close = gap_y >= -(ref_h / 2) && gap_y <= (ref_h * 75) / 100;
+            let y_close = gap_y >= -(ref_h / 2) && gap_y <= (ref_h * 60) / 100;
             if !y_close {
                 continue;
             }
             let x_overlap = line_right.min(b.right) - line.x.max(b.x);
             let left_aligned = (line.x - b.x).abs() <= (ref_h * 2).max(40);
             let similar_h =
-                line.h * 10 <= b.last_line_h * 17 && b.last_line_h * 10 <= line.h * 17;
+                line.h * 100 <= b.last_line_h * 135 && b.last_line_h * 100 <= line.h * 135;
             if similar_h && (left_aligned || x_overlap > 0) && x_overlap > -(ref_h * 2) {
                 let prev_cjk = b.text.chars().last().map(is_cjk).unwrap_or(false);
                 let next_cjk = line.text.chars().next().map(is_cjk).unwrap_or(false);

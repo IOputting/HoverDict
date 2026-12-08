@@ -219,6 +219,7 @@ pub fn is_non_text_foreground() -> bool {
 
 /// Return the bounding rectangle `[x, y, w, h]` of the UI element containing the current selection
 /// (used to compute full-width multi-line selection overlays without cutting off paragraphs).
+#[cfg(not(target_os = "linux"))]
 pub fn read_selection_container_rect(ctx: Option<&TargetCtx>) -> Option<[i32; 4]> {
     #[cfg(target_os = "windows")]
     {

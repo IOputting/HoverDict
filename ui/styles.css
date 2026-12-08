@@ -634,13 +634,17 @@ html.transparent-mode, body.transparent-mode {
 }
 .overlay-block {
   position: absolute;
-  padding: 2px 5px;
+  padding: 1px 4px;
   border-radius: 4px;
   overflow-y: auto;
   overflow-x: hidden;
+  scrollbar-width: none;
   display: flex;
   align-items: flex-start;
   transition: opacity 0.1s ease;
+}
+.overlay-block::-webkit-scrollbar {
+  display: none;
 }
 .overlay-stage.peeking .overlay-block {
   opacity: 0 !important;
@@ -648,7 +652,7 @@ html.transparent-mode, body.transparent-mode {
 }
 .overlay-block-text {
   width: 100%;
-  line-height: 1.38;
+  line-height: 1.3;
   white-space: pre-wrap;
   word-break: break-word;
   user-select: text;

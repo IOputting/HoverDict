@@ -245,30 +245,37 @@ pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) {
     let app_c = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(win) = app_c.get_webview_window("overlay") {
-            let w = rw.clamp(120, 1600);
-            let h = rh.clamp(38, 900);
+            let w = rw.clamp(40, 7680);
+            let h = rh.clamp(24, 4320);
             #[cfg(target_os = "macos")]
             {
-                let _ = win.set_size(tauri::LogicalSize::new(w as f64, h as f64));
                 let _ = win.set_position(tauri::LogicalPosition::new(rx as f64, ry as f64));
+                let _ = win.set_size(tauri::LogicalSize::new(w as f64, h as f64));
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = win.set_size(PhysicalSize::new(w as u32, h as u32));
+                // Set position BEFORE size so Windows/Linux resolves the target monitor's DPI first.
                 let _ = win.set_position(PhysicalPosition::new(rx, ry));
+                let _ = win.set_size(PhysicalSize::new(w as u32, h as u32));
             }
             let _ = win.show();
             #[cfg(target_os = "macos")]
-            let _ = win.set_position(tauri::LogicalPosition::new(rx as f64, ry as f64));
+            {
+                let _ = win.set_position(tauri::LogicalPosition::new(rx as f64, ry as f64));
+                let _ = win.set_size(tauri::LogicalSize::new(w as f64, h as f64));
+            }
             #[cfg(not(target_os = "macos"))]
-            let _ = win.set_position(PhysicalPosition::new(rx, ry));
+            {
+                let _ = win.set_position(PhysicalPosition::new(rx, ry));
+                let _ = win.set_size(PhysicalSize::new(w as u32, h as u32));
+            }
             #[cfg(target_os = "linux")]
             if let Ok(gtk_win) = win.gtk_window() {
                 let sf = target_monitor_scale(&app_c, &win, rx, ry);
                 let lx = (rx as f64 / sf).round() as i32;
                 let ly = (ry as f64 / sf).round() as i32;
-                let lw = ((w as f64 / sf).round() as i32).max(120);
-                let lh = ((h as f64 / sf).round() as i32).max(38);
+                let lw = ((w as f64 / sf).round() as i32).max(40);
+                let lh = ((h as f64 / sf).round() as i32).max(24);
                 gtk_win.set_size_request(lw, lh);
                 gtk_win.resize(lw, lh);
                 gtk_win.move_(lx, ly);

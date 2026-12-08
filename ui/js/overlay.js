@@ -12,10 +12,10 @@ export function mountOverlay() {
   function fitBlockFont(blockEl, textEl) {
     if (!blockEl || !textEl) return;
     const h = blockEl.clientHeight;
-    let size = h < 34 ? 13 : 15;
+    let size = h < 28 ? 12 : (h < 40 ? 13.5 : 15);
     textEl.style.fontSize = `${size}px`;
-    const maxH = Math.max(16, h - 4);
-    while (size > 10 && textEl.scrollHeight > maxH) {
+    const maxH = Math.max(12, h - 2);
+    while (size > 9 && textEl.scrollHeight > maxH) {
       size -= 0.5;
       textEl.style.fontSize = `${size}px`;
     }
