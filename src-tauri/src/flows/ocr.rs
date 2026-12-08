@@ -103,7 +103,133 @@ pub fn destroy_all_snip_windows(app: &AppHandle) {
 }
 
 #[cfg(target_os = "linux")]
+pub fn present_snip_window(w: &tauri::WebviewWindow, geom: Option<crate::state::SnipGeom>) {
+    if let Some(g) = geom {
+        let sf = g.scale.max(0.5);
+        let lx = (g.x as f64 / sf).round() as i32;
+        let ly = (g.y as f64 / sf).round() as i32;
+        let lw = ((g.w as f64 / sf).round() as i32).max(320);
+        let lh = ((g.h as f64 / sf).round() as i32).max(200);
+        let _ = w.set_position(tauri::PhysicalPosition::new(g.x, g.y));
+        let _ = w.set_size(tauri::PhysicalSize::new(
+            g.w.max(320) as u32,
+            g.h.max(200) as u32,
+        ));
+        if let Ok(gtk_win) = w.gtk_window() {
+            use gdk::prelude::MonitorExt;
+            use gtk::prelude::GtkWindowExt;
+            gtk_win.move_(lx, ly);
+            gtk_win.resize(lw, lh);
+            let _ = w.show();
+            // Pin fullscreen to the exact GDK monitor matching (lx, ly, lw, lh) so multi-monitor
+            // GNOME Wayland never fullscreens both snip windows on the same display.
+            let mut pinned = false;
+            if let Some(display) = gdk::Display::default() {
+                let n = display.n_monitors();
+                let target_cx = lx + lw / 2;
+                let target_cy = ly + lh / 2;
+                let mut best_idx: Option<i32> = None;
+                let mut best_dist = i64::MAX;
+                for i in 0..n {
+                    if let Some(mon) = display.monitor(i) {
+                        let geo = mon.geometry();
+                        let mx = geo.x();
+                        let my = geo.y();
+                        let mw = geo.width();
+                        let mh = geo.height();
+                        if target_cx >= mx
+                            && target_cx < mx + mw
+                            && target_cy >= my
+                            && target_cy < my + mh
+                        {
+                            best_idx = Some(i);
+                            break;
+                        }
+                        let dx = (target_cx - (mx + mw / 2)) as i64;
+                        let dy = (target_cy - (my + mh / 2)) as i64;
+                        let dist = dx * dx + dy * dy;
+                        if dist < best_dist {
+                            best_dist = dist;
+                            best_idx = Some(i);
+                        }
+                    }
+                }
+                if let (Some(mon_idx), Some(screen)) = (best_idx, gtk_win.screen()) {
+                    gtk_win.fullscreen_on_monitor(&screen, mon_idx);
+                    pinned = true;
+                }
+            }
+            if !pinned {
+                let _ = w.set_fullscreen(true);
+            }
+            if g.has_cursor {
+                let _ = w.set_focus();
+            }
+            return;
+        }
+    }
+    let _ = w.show();
+    let _ = w.set_fullscreen(true);
+    if geom.map(|g| g.has_cursor).unwrap_or(false) {
+        let _ = w.set_focus();
+    }
+}
+
+/// Resolve a PipeWire monitor stream `(mx, my, mw, mh)` into the exact Tauri/XWayland
+/// physical monitor rectangle `(phys_x, phys_y, phys_w, phys_h, scale)` so snip placement
+/// and subsequent in-place overlay coordinates match 1:1 across multi-monitor & HiDPI setups.
+#[cfg(target_os = "linux")]
+fn resolve_pw_monitor_phys(
+    app: &AppHandle,
+    mx: i32,
+    my: i32,
+    mw: i32,
+    mh: i32,
+    frame_w: u32,
+    frame_h: u32,
+) -> (i32, i32, i32, i32, f64) {
+    if let Ok(monitors) = app.available_monitors() {
+        if !monitors.is_empty() {
+            let mut best: Option<(i64, i32, i32, i32, i32, f64)> = None;
+            for m in &monitors {
+                let p = m.position();
+                let s = m.size();
+                let sf = m.scale_factor().max(0.5);
+                let px = p.x;
+                let py = p.y;
+                let pw = s.width as i32;
+                let ph = s.height as i32;
+                // Compare PipeWire geom against both physical (scale=1) and logical (pos/sf, size/sf)
+                let d_phys = (px - mx).abs() as i64
+                    + (py - my).abs() as i64
+                    + (pw - mw).abs() as i64
+                    + (ph - mh).abs() as i64;
+                let lx = (px as f64 / sf).round() as i32;
+                let ly = (py as f64 / sf).round() as i32;
+                let lw = (pw as f64 / sf).round() as i32;
+                let lh = (ph as f64 / sf).round() as i32;
+                let d_log = (lx - mx).abs() as i64
+                    + (ly - my).abs() as i64
+                    + (lw - mw).abs() as i64
+                    + (lh - mh).abs() as i64;
+                // Also reward matching the captured framebuffer dimensions
+                let d_frame = (pw - frame_w as i32).abs() as i64 + (ph - frame_h as i32).abs() as i64;
+                let score = d_phys.min(d_log) * 4 + d_frame;
+                if best.map(|b| score < b.0).unwrap_or(true) {
+                    best = Some((score, px, py, pw, ph, sf));
+                }
+            }
+            if let Some((_, px, py, pw, ph, sf)) = best {
+                return (px, py, pw, ph, sf);
+            }
+        }
+    }
+    (mx, my, mw.max(1), mh.max(1), 1.0)
+}
+
+#[cfg(target_os = "linux")]
 async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<CapturedArea>> {
+    static SNIP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let st = app.state::<AppState>();
     let (cx, cy, sw, sh) = tokio::task::spawn_blocking(probe_exact_cursor)
         .await
@@ -137,48 +263,85 @@ async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<CapturedAre
         return None;
     }
 
-    let geoms: Vec<(String, i32, i32, i32, i32, bool)> = frames
+    let seq = SNIP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut geoms: Vec<(String, crate::state::SnipGeom)> = frames
         .iter()
         .enumerate()
-        .map(|(idx, (_, mx, my, mw, mh))| {
-            let has_cursor = cx >= *mx && cx < *mx + *mw && cy >= *my && cy < *my + *mh;
-            (format!("snip-{idx}"), *mx, *my, *mw, *mh, has_cursor)
+        .map(|(idx, (frame, mx, my, mw, mh))| {
+            let (px, py, pw, ph, sf) =
+                resolve_pw_monitor_phys(app, *mx, *my, *mw, *mh, frame.width(), frame.height());
+            let has_cursor = cx >= px && cx < px + pw && cy >= py && cy < py + ph;
+            (
+                format!("snip-{seq}-{idx}"),
+                crate::state::SnipGeom {
+                    x: px,
+                    y: py,
+                    w: pw,
+                    h: ph,
+                    scale: sf,
+                    has_cursor,
+                },
+            )
         })
         .collect();
+    if !geoms.iter().any(|(_, g)| g.has_cursor) {
+        if let Some((_, first)) = geoms.first_mut() {
+            first.has_cursor = true;
+        }
+    }
 
     *st.snip_data_urls.lock_safe() = data_urls;
     {
         let mut gmap = st.snip_geoms.lock_safe();
         gmap.clear();
-        for (lbl, mx, my, mw, mh, _) in &geoms {
-            gmap.insert(lbl.clone(), [*mx, *my, *mw, *mh]);
+        for (lbl, g) in &geoms {
+            gmap.insert(lbl.clone(), *g);
         }
     }
 
     let (tx, rx) = tokio::sync::oneshot::channel();
     *st.snip_tx.lock_safe() = Some(tx);
 
+    let (built_tx, built_rx) = tokio::sync::oneshot::channel::<usize>();
     let app_w = app.clone();
     let geoms_c = geoms.clone();
     let _ = app.run_on_main_thread(move || {
         destroy_all_snip_windows(&app_w);
-        for (idx, (lbl, mon_x, mon_y, mon_w, mon_h, has_cursor)) in geoms_c.iter().enumerate() {
-            let _ = tauri::WebviewWindowBuilder::new(
+        let mut built_count = 0usize;
+        for (lbl, g) in &geoms_c {
+            let sf = g.scale.max(0.5);
+            let lx = g.x as f64 / sf;
+            let ly = g.y as f64 / sf;
+            let lw = (g.w as f64 / sf).max(320.0);
+            let lh = (g.h as f64 / sf).max(200.0);
+            if tauri::WebviewWindowBuilder::new(
                 &app_w,
                 lbl,
-                tauri::WebviewUrl::App(format!("index.html#snip-{idx}").into()),
+                tauri::WebviewUrl::App(format!("index.html#{lbl}").into()),
             )
             .title("HoverDict Snip")
-            .position(*mon_x as f64, *mon_y as f64)
-            .inner_size((*mon_w).max(320) as f64, (*mon_h).max(200) as f64)
+            .position(lx, ly)
+            .inner_size(lw, lh)
             .decorations(false)
             .always_on_top(true)
             .skip_taskbar(true)
-            .focused(*has_cursor)
+            .focused(g.has_cursor)
             .visible(false)
-            .build();
+            .build()
+            .is_ok()
+            {
+                built_count += 1;
+            }
         }
+        let _ = built_tx.send(built_count);
     });
+
+    if built_rx.await.unwrap_or(0) == 0 {
+        st.snip_tx.lock_safe().take();
+        st.snip_data_urls.lock_safe().clear();
+        st.snip_geoms.lock_safe().clear();
+        return None;
+    }
 
     let app_fb = app.clone();
     let geoms_fb = geoms.clone();
@@ -186,15 +349,10 @@ async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<CapturedAre
         tokio::time::sleep(Duration::from_millis(280)).await;
         let app_fb2 = app_fb.clone();
         let _ = app_fb.run_on_main_thread(move || {
-            for (lbl, mon_x, mon_y, _, _, has_cursor) in &geoms_fb {
+            for (lbl, g) in &geoms_fb {
                 if let Some(w) = app_fb2.get_webview_window(lbl) {
                     if !w.is_visible().unwrap_or(false) {
-                        let _ = w.set_position(tauri::PhysicalPosition::new(*mon_x, *mon_y));
-                        let _ = w.show();
-                        let _ = w.set_fullscreen(true);
-                        if *has_cursor {
-                            let _ = w.set_focus();
-                        }
+                        present_snip_window(&w, Some(*g));
                     }
                 }
             }
@@ -217,7 +375,10 @@ async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<CapturedAre
     let Some((mon_idx, [x0, y0, x1, y1])) = selection else {
         return Some(None);
     };
-    let Some((frame, mx, my, mw, mh)) = frames.into_iter().nth(mon_idx) else {
+    let Some((_, g)) = geoms.get(mon_idx) else {
+        return Some(None);
+    };
+    let Some((frame, _, _, _, _)) = frames.into_iter().nth(mon_idx) else {
         return Some(None);
     };
     let fw = frame.width();
@@ -229,10 +390,10 @@ async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<CapturedAre
     if px1 <= px0 + 6 || py1 <= py0 + 6 {
         return Some(None);
     }
-    let rx = mx + (x0.clamp(0.0, 1.0) * mw as f64).round() as i32;
-    let ry = my + (y0.clamp(0.0, 1.0) * mh as f64).round() as i32;
-    let rw = ((x1.clamp(0.0, 1.0) - x0.clamp(0.0, 1.0)) * mw as f64).round() as i32;
-    let rh = ((y1.clamp(0.0, 1.0) - y0.clamp(0.0, 1.0)) * mh as f64).round() as i32;
+    let rx = g.x + (x0.clamp(0.0, 1.0) * g.w as f64).round() as i32;
+    let ry = g.y + (y0.clamp(0.0, 1.0) * g.h as f64).round() as i32;
+    let rw = ((x1.clamp(0.0, 1.0) - x0.clamp(0.0, 1.0)) * g.w as f64).round() as i32;
+    let rh = ((y1.clamp(0.0, 1.0) - y0.clamp(0.0, 1.0)) * g.h as f64).round() as i32;
     let out = std::env::temp_dir().join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
     let out_c = out.clone();
     let ok = tokio::task::spawn_blocking(move || {
@@ -251,6 +412,20 @@ async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<CapturedAre
     }
 }
 
+struct OcrCaptureGuard(AppHandle);
+impl Drop for OcrCaptureGuard {
+    fn drop(&mut self) {
+        let app_clear = self.0.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            app_clear
+                .state::<AppState>()
+                .ocr_capturing
+                .store(false, Ordering::SeqCst);
+        });
+    }
+}
+
 pub fn run_ocr_flow(app: AppHandle, silent: bool) {
     if app
         .state::<AppState>()
@@ -262,6 +437,7 @@ pub fn run_ocr_flow(app: AppHandle, silent: bool) {
     }
 
     tauri::async_runtime::spawn(async move {
+        let _capture_guard = OcrCaptureGuard(app.clone());
         let (tx_hid, rx_hid) = tokio::sync::oneshot::channel::<bool>();
         let app_hide = app.clone();
         let _ = app.run_on_main_thread(move || {
@@ -307,14 +483,7 @@ pub fn run_ocr_flow(app: AppHandle, silent: bool) {
             }
         };
 
-        let app_clear = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            app_clear
-                .state::<AppState>()
-                .ocr_capturing
-                .store(false, Ordering::SeqCst);
-        });
+        drop(_capture_guard);
 
         let Some(captured) = path_opt else {
             return;
@@ -408,24 +577,72 @@ pub fn run_ocr_flow(app: AppHandle, silent: bool) {
     });
 }
 
-fn format_translation_text(res: &crate::services::TranslationResult) -> Option<String> {
+fn strip_leading_pos_tag(s: &str) -> (&str, bool) {
+    let t = s.trim();
+    const POS_TAGS: &[&str] = &[
+        "n.", "v.", "vt.", "vi.", "adj.", "adv.", "prep.", "conj.", "pron.", "art.", "num.",
+        "int.", "aux.", "abbr.", "pl.", "det.", "a.",
+    ];
+    let lower = t.to_ascii_lowercase();
+    for tag in POS_TAGS {
+        if lower.starts_with(tag) {
+            let rest = t[tag.len()..].trim_start();
+            if !rest.is_empty() {
+                return (rest, true);
+            }
+        }
+    }
+    (t, false)
+}
+
+fn extract_concise_word_meaning(raw: &str) -> String {
+    let (without_pos, _) = strip_leading_pos_tag(raw);
+    for seg in without_pos.split(['\n', '；', ';', '，', ',', '、']) {
+        let mut s = seg.trim();
+        // Strip leading/trailing parenthetical notes like "（标牌用语）" or "（suggestion 的复数）"
+        while s.starts_with('（') || s.starts_with('(') {
+            if let Some(end) = s.find(['）', ')']) {
+                s = s[end + s[end..].chars().next().map(|c| c.len_utf8()).unwrap_or(1)..].trim();
+            } else {
+                break;
+            }
+        }
+        if let Some(idx) = s.find(['（', '(']) {
+            let before = s[..idx].trim();
+            if !before.is_empty() {
+                s = before;
+            }
+        }
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    without_pos.trim().to_string()
+}
+
+fn format_translation_text(source: &str, res: &crate::services::TranslationResult) -> Option<String> {
     if res.error.is_some() {
         return None;
     }
+    let is_word = is_single_word_query(source);
     if !res.translated_text.trim().is_empty() {
-        return Some(res.translated_text.trim().to_string());
+        let raw = res.translated_text.trim();
+        let (_, has_pos) = strip_leading_pos_tag(raw);
+        if is_word || has_pos {
+            let concise = extract_concise_word_meaning(raw);
+            if !concise.is_empty() {
+                return Some(concise);
+            }
+        }
+        return Some(raw.to_string());
     }
     // For in-place overlays, extract only the first concise meaning rather than multi-line dict definitions.
     if !res.parts.is_empty() {
         for p in &res.parts {
             for m in &p.means {
-                let first = m
-                    .split(['；', ';', '，', ','])
-                    .next()
-                    .unwrap_or("")
-                    .trim();
+                let first = extract_concise_word_meaning(m);
                 if !first.is_empty() {
-                    return Some(first.to_string());
+                    return Some(first);
                 }
             }
         }
@@ -435,7 +652,7 @@ fn format_translation_text(res: &crate::services::TranslationResult) -> Option<S
 
 /// Race up to 3 enabled matching services concurrently and return the FIRST valid translation
 /// so in-place overlays feel as fast as (or faster than) the main translation window.
-/// Prioritizes machine translators over dictionary-only services so single-word UI labels
+/// Prioritizes machine translators over dictionary services so single-word UI labels
 /// render as concise translations instead of verbose dictionary entries.
 async fn translate_fastest_race(
     engine: std::sync::Arc<crate::services::ServiceEngine>,
@@ -446,12 +663,13 @@ async fn translate_fastest_race(
 ) -> (String, Option<String>) {
     let is_word = is_single_word_query(&text);
     let is_dict_only = |id: &str| matches!(id, "bing_dict" | "freedict");
+    let is_dict_like = |id: &str| matches!(id, "bing_dict" | "freedict" | "youdao");
 
     let mut candidates: Vec<String> = cfg
         .service_order
         .iter()
         .filter(|id| {
-            !is_dict_only(id)
+            !(if is_word { is_dict_like(id) } else { is_dict_only(id) })
                 && cfg
                     .services
                     .get(*id)
@@ -461,6 +679,22 @@ async fn translate_fastest_race(
         .take(3)
         .cloned()
         .collect();
+    if candidates.is_empty() {
+        candidates = cfg
+            .service_order
+            .iter()
+            .filter(|id| {
+                !is_dict_only(id)
+                    && cfg
+                        .services
+                        .get(*id)
+                        .map(|s| s.enabled && s.auto_translate)
+                        .unwrap_or(false)
+            })
+            .take(3)
+            .cloned()
+            .collect();
+    }
     if candidates.is_empty() {
         candidates = cfg
             .service_order
@@ -516,7 +750,7 @@ async fn translate_fastest_race(
             let res = eng
                 .translate_one(seq, &sid, &c, &t, "auto", &tgt, false, |_| {})
                 .await;
-            let msg = match format_translation_text(&res) {
+            let msg = match format_translation_text(&t, &res) {
                 Some(ok) => Ok(ok),
                 None => Err(res.error.unwrap_or_else(|| "翻译失败".into())),
             };
@@ -631,6 +865,7 @@ async fn run_ocr_blocks_overlay(
         "overlay-state",
         serde_json::json!({
             "state": "blocks",
+            "seq": seq,
             "dark": overall_dark,
             "original": full_original,
             "content": {
@@ -728,8 +963,13 @@ async fn run_ocr_blocks_overlay(
                     .filter(|l| !l.is_empty())
                     .collect();
                 if lines.len() == items.len() {
-                    for ((idx, _), line) in items.into_iter().zip(lines.into_iter()) {
-                        let line_s = line.to_string();
+                    for ((idx, src), line) in items.into_iter().zip(lines.into_iter()) {
+                        let (_, has_pos) = strip_leading_pos_tag(line);
+                        let line_s = if is_single_word_query(&src) || has_pos {
+                            extract_concise_word_meaning(line)
+                        } else {
+                            line.to_string()
+                        };
                         let _ = app_c.emit_to(
                             "overlay",
                             "overlay-block-update",
@@ -833,7 +1073,7 @@ pub async fn show_selection_overlay(
     st.overlay_pinned.store(false, Ordering::SeqCst);
     let cfg = std::sync::Arc::new(st.config.lock_safe().clone());
 
-    // Sample background color quickly on Windows/macOS (skip Wayland portal spin-up if cold)
+    // Sample background color quickly (skip Wayland portal spin-up only if unauthorized)
     let fallback_colors = || {
         if resolve_dark(&cfg) {
             ("#1a1e28".to_string(), "#f1f5f9".to_string(), true)
@@ -841,7 +1081,7 @@ pub async fn show_selection_overlay(
             ("#ffffff".to_string(), "#0f172a".to_string(), false)
         }
     };
-    let (bg, fg, dark) = if !cfg!(target_os = "linux") {
+    let (bg, fg, dark) = if !st.capturer.needs_wayland_auth() {
         if let Some((crop, _, _, _, _)) = st
             .capturer
             .capture_region(rx, ry, rw.min(280), rh.min(140), sw, sh)
@@ -867,6 +1107,7 @@ pub async fn show_selection_overlay(
         "overlay-state",
         serde_json::json!({
             "state": "blocks",
+            "seq": seq,
             "dark": dark,
             "original": cleaned,
             "content": {
@@ -913,5 +1154,23 @@ pub async fn show_selection_overlay(
             "error": err,
         }),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concise_word_meaning_strips_pos_and_extra_defs() {
+        assert_eq!(
+            extract_concise_word_meaning(
+                "n. 建议；提议；意见（suggestion 的复数）；（标牌用语）意见箱"
+            ),
+            "建议"
+        );
+        assert_eq!(extract_concise_word_meaning("adv. 容易地，轻易地"), "容易地");
+        assert_eq!(extract_concise_word_meaning("v. 较高；偏高"), "较高");
+        assert_eq!(extract_concise_word_meaning("（美）地铁；地下通道"), "地铁");
+    }
 }
 

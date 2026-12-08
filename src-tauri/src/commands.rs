@@ -484,20 +484,21 @@ pub async fn show_snip_window(
     let app_c = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(w) = app_c.get_webview_window(&lbl) {
-            if let Some([mx, my, mw, mh]) = geom {
-                let _ = w.set_position(tauri::PhysicalPosition::new(mx, my));
-                let _ = w.set_size(PhysicalSize::new(mw.max(320) as u32, mh.max(200) as u32));
-                #[cfg(target_os = "linux")]
-                if let Ok(gtk_win) = w.gtk_window() {
-                    use gtk::prelude::GtkWindowExt;
-                    gtk_win.move_(mx, my);
-                    gtk_win.resize(mw.max(320), mh.max(200));
-                }
+            #[cfg(target_os = "linux")]
+            {
+                crate::flows::present_snip_window(&w, geom);
             }
-            let _ = w.show();
-            let _ = w.set_fullscreen(true);
-            if lbl == "snip-0" {
-                let _ = w.set_focus();
+            #[cfg(not(target_os = "linux"))]
+            {
+                if let Some(g) = geom {
+                    let _ = w.set_position(tauri::PhysicalPosition::new(g.x, g.y));
+                    let _ = w.set_size(PhysicalSize::new(g.w.max(320) as u32, g.h.max(200) as u32));
+                }
+                let _ = w.show();
+                let _ = w.set_fullscreen(true);
+                if geom.map(|g| g.has_cursor).unwrap_or(false) {
+                    let _ = w.set_focus();
+                }
             }
         }
     });
@@ -588,8 +589,13 @@ pub async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) -> R
     };
 
     if !txt.is_empty() {
+        #[cfg(not(target_os = "linux"))]
         state.last_primary_text.lock_safe().clear();
         let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
+        #[cfg(target_os = "linux")]
+        {
+            *state.last_primary_text.lock_safe() = query.clone();
+        }
         if state.config.lock_safe().selection_overlay_replace {
             crate::flows::show_selection_overlay(&app, query, sel_rect).await;
         } else {

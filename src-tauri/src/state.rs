@@ -30,6 +30,16 @@ impl PendingSelection {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct SnipGeom {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub scale: f64,
+    pub has_cursor: bool,
+}
+
 pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub engine: Arc<ServiceEngine>,
@@ -49,7 +59,7 @@ pub struct AppState {
     pub pending_selection: Mutex<PendingSelection>,
     pub last_primary_text: Mutex<String>,
     pub snip_data_urls: Mutex<Vec<String>>,
-    pub snip_geoms: Mutex<HashMap<String, [i32; 4]>>,
+    pub snip_geoms: Mutex<HashMap<String, SnipGeom>>,
     pub snip_tx: Mutex<Option<tokio::sync::oneshot::Sender<Option<(usize, [f64; 4])>>>>,
     pub just_updated_version: Mutex<Option<String>>,
     pub exe_path: String,

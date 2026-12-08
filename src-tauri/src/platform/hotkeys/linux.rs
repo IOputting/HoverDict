@@ -20,6 +20,7 @@ const ABS_MT_POSITION_X: u16 = 0x35;
 const ABS_MT_POSITION_Y: u16 = 0x36;
 const KEY_RELEASE: i32 = 0;
 const KEY_PRESS: i32 = 1;
+const KEY_REPEAT: i32 = 2;
 
 const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
@@ -28,6 +29,7 @@ const REL_X: u16 = 0x00;
 const REL_Y: u16 = 0x01;
 const REL_WHEEL: u16 = 0x08;
 const KEY_ESC: u16 = 1;
+const KEY_SPACE: u16 = 57;
 
 const KEY_LEFTCTRL: u16 = 29;
 const KEY_RIGHTCTRL: u16 = 97;
@@ -93,6 +95,45 @@ fn active_mods(pressed: &HashSet<u16>) -> Vec<&'static str> {
     mods
 }
 
+struct EvdevDevice {
+    name: String,
+    file: File,
+    pressed: HashMap<u16, Instant>,
+}
+
+fn scan_evdev_devices(existing_names: &HashSet<String>) -> Vec<EvdevDevice> {
+    let mut added = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/dev/input") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("event") && !existing_names.contains(&name) {
+                if let Ok(file) = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(entry.path())
+                {
+                    added.push(EvdevDevice {
+                        name,
+                        file,
+                        pressed: HashMap::new(),
+                    });
+                }
+            }
+        }
+    }
+    added
+}
+
+fn rebuild_pressed(devices: &[EvdevDevice]) -> HashSet<u16> {
+    let mut all = HashSet::new();
+    for d in devices {
+        for &code in d.pressed.keys() {
+            all.insert(code);
+        }
+    }
+    all
+}
+
 pub fn start_input_listener<F>(cfg: Arc<Mutex<ListenerConfig>>, on_event: F)
 where
     F: Fn(InputAction) + Send + 'static,
@@ -100,22 +141,8 @@ where
     std::thread::Builder::new()
         .name("hoverdict-evdev".into())
         .spawn(move || {
-            let mut files: Vec<File> = Vec::new();
-            if let Ok(entries) = std::fs::read_dir("/dev/input") {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if name.starts_with("event") {
-                        if let Ok(f) = std::fs::OpenOptions::new()
-                            .read(true)
-                            .custom_flags(libc::O_NONBLOCK)
-                            .open(entry.path())
-                        {
-                            files.push(f);
-                        }
-                    }
-                }
-            }
-            if files.is_empty() {
+            let mut devices = scan_evdev_devices(&HashSet::new());
+            if devices.is_empty() {
                 // Zero-privilege fallback when user is not in the `input` group:
                 // poll PRIMARY selection changes so text selection popup still works out of the box!
                 let mut last_sel =
@@ -149,6 +176,7 @@ where
             let mut down_at = Instant::now();
             let mut last_click_at = Instant::now() - std::time::Duration::from_secs(10);
             let mut last_mouse_move = Instant::now() - std::time::Duration::from_secs(10);
+            let mut last_dev_scan = Instant::now();
             let mut click_count: u8 = 0;
             let mut hover_since: Option<Instant> = None;
             let mut hover_contaminated = false;
@@ -158,16 +186,17 @@ where
             let mut sel_mod_down = false;
             let mut sel_mod_contaminated = false;
             let mut sel_mod_since: Option<Instant> = None;
+            let mut was_recording = false;
             let mut last_fire: HashMap<String, Instant> = HashMap::new();
             let mut snap = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut local_ver = LISTENER_CFG_VER.load(Ordering::Acquire);
 
             let ev_size = std::mem::size_of::<InputEvent>();
             let mut raw_buf = vec![0u8; ev_size * 32];
-            let mut pollfds: Vec<libc::pollfd> = files
+            let mut pollfds: Vec<libc::pollfd> = devices
                 .iter()
-                .map(|f| libc::pollfd {
-                    fd: f.as_raw_fd(),
+                .map(|d| libc::pollfd {
+                    fd: d.file.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 })
@@ -178,7 +207,12 @@ where
                     p.revents = 0;
                 }
 
-                let ret = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 40) };
+                let ret = if pollfds.is_empty() {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    0
+                } else {
+                    unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 40) }
+                };
                 if ret < 0 {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                     continue;
@@ -191,14 +225,41 @@ where
                     local_ver = cur_ver;
                 }
 
+                // Prune any stale non-modifier keys (e.g. missed KEY_RELEASE across suspend/device reset)
+                // so a stuck key never permanently breaks global hotkeys or hover triggers.
+                let mut pruned = false;
+                for dev in &mut devices {
+                    let before = dev.pressed.len();
+                    dev.pressed.retain(|&code, ts| {
+                        if is_modifier_code(code) {
+                            now.duration_since(*ts).as_secs() < 60
+                        } else {
+                            now.duration_since(*ts).as_secs() < 15
+                        }
+                    });
+                    if dev.pressed.len() != before {
+                        pruned = true;
+                    }
+                }
+                if pruned {
+                    pressed = rebuild_pressed(&devices);
+                }
+
                 let recording = is_hotkey_recording();
                 if recording {
+                    was_recording = true;
                     hover_since = None;
                     hover_contaminated = true;
                     hover_triggered = false;
                     sel_mod_down = false;
                     sel_mod_contaminated = true;
                     sel_mod_since = None;
+                } else if was_recording {
+                    was_recording = false;
+                    for dev in &mut devices {
+                        dev.pressed.clear();
+                    }
+                    pressed.clear();
                 }
 
                 // Trigger hover OCR ONLY when:
@@ -232,12 +293,21 @@ where
                     on_event(InputAction::HoverTrigger);
                 }
 
+                let mut dead_indices: Vec<usize> = Vec::new();
                 for (idx, pfd) in pollfds.iter().enumerate() {
+                    if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                        dead_indices.push(idx);
+                        continue;
+                    }
                     if (pfd.revents & libc::POLLIN) == 0 {
                         continue;
                     }
-                    let n = match files[idx].read(&mut raw_buf) {
+                    let n = match devices[idx].file.read(&mut raw_buf) {
                         Ok(n) if n >= ev_size => n,
+                        Err(e) if e.raw_os_error() == Some(libc::ENODEV) => {
+                            dead_indices.push(idx);
+                            continue;
+                        }
                         _ => continue,
                     };
                     let mut off = 0;
@@ -250,10 +320,15 @@ where
                         if ev.ev_type == EV_ABS {
                             if ev.code == ABS_X || ev.code == ABS_MT_POSITION_X {
                                 if let Some(prev) = last_abs_x {
-                                    let d = (ev.value - prev).abs();
+                                    let raw_d = ev.value - prev;
+                                    let d = raw_d.abs();
                                     if d > 2 && d < 4000 {
                                         last_mouse_move = now;
                                         let scaled = (d / 4).max(1);
+                                        crate::platform::cursor::record_evdev_motion(
+                                            (raw_d / 4) as i64,
+                                            0,
+                                        );
                                         hover_none_moved = hover_none_moved.saturating_add(scaled);
                                         if hover_none_moved >= 5 {
                                             hover_none_armed = true;
@@ -266,10 +341,15 @@ where
                                 last_abs_x = Some(ev.value);
                             } else if ev.code == ABS_Y || ev.code == ABS_MT_POSITION_Y {
                                 if let Some(prev) = last_abs_y {
-                                    let d = (ev.value - prev).abs();
+                                    let raw_d = ev.value - prev;
+                                    let d = raw_d.abs();
                                     if d > 2 && d < 4000 {
                                         last_mouse_move = now;
                                         let scaled = (d / 4).max(1);
+                                        crate::platform::cursor::record_evdev_motion(
+                                            0,
+                                            (raw_d / 4) as i64,
+                                        );
                                         hover_none_moved = hover_none_moved.saturating_add(scaled);
                                         if hover_none_moved >= 5 {
                                             hover_none_armed = true;
@@ -285,6 +365,11 @@ where
                         }
                         if ev.ev_type == EV_REL {
                             if ev.code == REL_X || ev.code == REL_Y {
+                                if ev.code == REL_X {
+                                    crate::platform::cursor::record_evdev_motion(ev.value as i64, 0);
+                                } else {
+                                    crate::platform::cursor::record_evdev_motion(0, ev.value as i64);
+                                }
                                 if ev.value.abs() > 1 {
                                     last_mouse_move = now;
                                     hover_none_moved = hover_none_moved.saturating_add(ev.value.abs());
@@ -366,7 +451,15 @@ where
                             continue;
                         }
 
+                        if ev.value == KEY_REPEAT {
+                            if let Some(ts) = devices[idx].pressed.get_mut(&ev.code) {
+                                *ts = now;
+                            }
+                            continue;
+                        }
+
                         if ev.value == KEY_PRESS {
+                            devices[idx].pressed.insert(ev.code, now);
                             pressed.insert(ev.code);
                             if recording {
                                 continue;
@@ -425,14 +518,20 @@ where
                                 if sel_mod_down {
                                     sel_mod_contaminated = true;
                                 }
-                                if !matched_hotkey {
+                                if ev.code == KEY_SPACE && mods.is_empty() && !matched_hotkey {
+                                    on_event(InputAction::OverlayPeek(true));
+                                } else if !matched_hotkey {
                                     on_event(InputAction::Dismiss);
                                 }
                             }
                         } else if ev.value == KEY_RELEASE {
-                            pressed.remove(&ev.code);
+                            devices[idx].pressed.remove(&ev.code);
+                            pressed = rebuild_pressed(&devices);
                             if recording {
                                 continue;
+                            }
+                            if ev.code == KEY_SPACE {
+                                on_event(InputAction::OverlayPeek(false));
                             }
                             let mods = active_mods(&pressed);
                             let is_pure_hover_mod = mods.len() == 1 && mods[0] == snap.hover_modifier;
@@ -466,6 +565,40 @@ where
                             }
                         }
                     }
+                }
+
+                // Drop disconnected devices & periodically scan for hot-plugged / reconnected keyboards & mice.
+                let mut devices_changed = false;
+                if !dead_indices.is_empty() {
+                    dead_indices.sort_unstable();
+                    dead_indices.dedup();
+                    for idx in dead_indices.into_iter().rev() {
+                        if idx < devices.len() {
+                            devices.remove(idx);
+                            devices_changed = true;
+                        }
+                    }
+                }
+                if devices_changed || now.duration_since(last_dev_scan).as_secs() >= 4 {
+                    last_dev_scan = now;
+                    let existing: HashSet<String> =
+                        devices.iter().map(|d| d.name.clone()).collect();
+                    let added = scan_evdev_devices(&existing);
+                    if !added.is_empty() {
+                        devices.extend(added);
+                        devices_changed = true;
+                    }
+                }
+                if devices_changed {
+                    pressed = rebuild_pressed(&devices);
+                    pollfds = devices
+                        .iter()
+                        .map(|d| libc::pollfd {
+                            fd: d.file.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        })
+                        .collect();
                 }
             }
         })

@@ -59,6 +59,7 @@ where
             let mut prev_lbtn = false;
             let mut prev_rbtn = false;
             let mut prev_esc = false;
+            let mut prev_space = false;
             let mut down_pos = (0i32, 0i32);
             let mut last_click_pos = (0i32, 0i32);
             let mut down_on_text = false;
@@ -102,11 +103,13 @@ where
                 let lbtn = is_down(VK_LBUTTON as i32);
                 let rbtn = is_down(VK_RBUTTON as i32);
                 let esc = is_down(VK_ESCAPE as i32);
+                let space = is_down(0x20);
 
                 if is_hotkey_recording() {
                     prev_lbtn = lbtn;
                     prev_rbtn = rbtn;
                     prev_esc = esc;
+                    prev_space = space;
                     hover_since = None;
                     hover_contaminated = true;
                     hover_triggered = false;
@@ -201,6 +204,13 @@ where
                     mods.push("super");
                 }
                 mods.sort_unstable();
+
+                if space && !prev_space && mods.is_empty() {
+                    on_event(InputAction::OverlayPeek(true));
+                } else if !space && prev_space {
+                    on_event(InputAction::OverlayPeek(false));
+                }
+                prev_space = space;
 
                 // Global hotkeys (edge-triggered: holding down the combo never re-fires until released)
                 for (action, spec) in &snap.hotkeys {

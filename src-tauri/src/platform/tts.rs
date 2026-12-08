@@ -223,6 +223,15 @@ fn spawn_audio_player(path: &std::path::Path, key: String) -> bool {
                     cmd.creation_flags(0x08000000);
                 }
                 cmd.spawn().ok()
+            } else if cfg!(target_os = "linux") && which("gst-play-1.0") {
+                Command::new("gst-play-1.0")
+                    .arg("--quiet")
+                    .arg(path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok()
             } else {
                 None
             }

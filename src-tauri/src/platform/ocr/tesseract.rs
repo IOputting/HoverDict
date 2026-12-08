@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use super::word_hit::{clean_word_token, OcrBox};
 use super::OcrBlock;
 
-const TESSERACT_TIMEOUT: Duration = Duration::from_millis(2500);
+const TESSERACT_HOVER_TIMEOUT: Duration = Duration::from_millis(2500);
+const TESSERACT_REGION_TIMEOUT: Duration = Duration::from_millis(15000);
 pub(super) fn tesseract_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {
@@ -54,7 +55,13 @@ pub(super) fn tesseract_default_lang() -> &'static str {
     })
 }
 
-pub(super) fn run_tesseract_lang(png_bytes: &[u8], lang: &str, psm: &str, tsv: bool) -> Option<String> {
+pub(super) fn run_tesseract_lang_timeout(
+    png_bytes: &[u8],
+    lang: &str,
+    psm: &str,
+    tsv: bool,
+    timeout: Duration,
+) -> Option<String> {
     if !tesseract_available() {
         return None;
     }
@@ -84,7 +91,7 @@ pub(super) fn run_tesseract_lang(png_bytes: &[u8], lang: &str, psm: &str, tsv: b
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(png_bytes);
     }
-    let deadline = Instant::now() + TESSERACT_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
@@ -111,8 +118,18 @@ pub(super) fn run_tesseract_lang(png_bytes: &[u8], lang: &str, psm: &str, tsv: b
     }
 }
 
-pub(super) fn run_tesseract(png_bytes: &[u8], psm: &str, tsv: bool) -> Option<String> {
-    run_tesseract_lang(png_bytes, tesseract_default_lang(), psm, tsv)
+pub(super) fn run_tesseract_lang(png_bytes: &[u8], lang: &str, psm: &str, tsv: bool) -> Option<String> {
+    run_tesseract_lang_timeout(png_bytes, lang, psm, tsv, TESSERACT_HOVER_TIMEOUT)
+}
+
+pub(super) fn run_tesseract_region(png_bytes: &[u8], psm: &str, tsv: bool) -> Option<String> {
+    run_tesseract_lang_timeout(
+        png_bytes,
+        tesseract_default_lang(),
+        psm,
+        tsv,
+        TESSERACT_REGION_TIMEOUT,
+    )
 }
 
 pub(super) fn parse_tsv(tsv: &str, scale: i32, pad: i32, min_conf: f32) -> Vec<OcrBox> {
@@ -155,53 +172,133 @@ pub(super) fn parse_tsv(tsv: &str, scale: i32, pad: i32, min_conf: f32) -> Vec<O
 
 pub(super) fn parse_tsv_lines(tsv: &str, scale: f32, pad: i32) -> Vec<OcrBlock> {
     use std::collections::BTreeMap;
-    let mut lines: BTreeMap<(i32, i32, i32), (Vec<String>, i32, i32, i32, i32)> = BTreeMap::new();
+    struct WordSpan {
+        text: String,
+        conf: f32,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+    }
+    let has_cjk = |s: &str| s.chars().any(super::word_hit::is_cjk);
+    let mut lines: BTreeMap<(i32, i32, i32), Vec<WordSpan>> = BTreeMap::new();
     for line in tsv.lines().skip(1) {
         let cols: Vec<&str> = line.split('\t').collect();
         if cols.len() < 12 {
             continue;
         }
         let conf: f32 = cols[10].parse().unwrap_or(-1.0);
-        if conf < 15.0 {
-            continue;
-        }
         let text = cols[11].trim();
         if text.is_empty() {
+            continue;
+        }
+        // Reject very low-confidence noise (especially photo/icon artifacts)
+        let min_c = if has_cjk(text) { 18.0 } else { 25.0 };
+        if conf < min_c {
             continue;
         }
         let blk: i32 = cols[2].parse().unwrap_or(0);
         let par: i32 = cols[3].parse().unwrap_or(0);
         let ln: i32 = cols[4].parse().unwrap_or(0);
-        let left: i32 = (cols[6].parse::<i32>().unwrap_or(0) - pad).max(0);
-        let top: i32 = (cols[7].parse::<i32>().unwrap_or(0) - pad).max(0);
+        let raw_left: i32 = cols[6].parse().unwrap_or(0);
+        let raw_top: i32 = cols[7].parse().unwrap_or(0);
         let width: i32 = cols[8].parse().unwrap_or(0);
         let height: i32 = cols[9].parse().unwrap_or(0);
         if width <= 0 || height <= 0 {
             continue;
         }
+        let left = (raw_left - pad).max(0);
+        let top = (raw_top - pad).max(0);
+        let right = (raw_left + width - pad).max(left + 1);
+        let bottom = (raw_top + height - pad).max(top + 1);
         let x0 = (left as f32 / scale).floor() as i32;
         let y0 = (top as f32 / scale).floor() as i32;
-        let x1 = ((left + width) as f32 / scale).ceil() as i32;
-        let y1 = ((top + height) as f32 / scale).ceil() as i32;
-        let entry = lines
-            .entry((blk, par, ln))
-            .or_insert_with(|| (Vec::new(), x0, y0, x1, y1));
-        entry.0.push(text.to_string());
-        entry.1 = entry.1.min(x0);
-        entry.2 = entry.2.min(y0);
-        entry.3 = entry.3.max(x1);
-        entry.4 = entry.4.max(y1);
+        let x1 = (right as f32 / scale).ceil().max((x0 + 1) as f32) as i32;
+        let y1 = (bottom as f32 / scale).ceil().max((y0 + 1) as f32) as i32;
+        lines.entry((blk, par, ln)).or_default().push(WordSpan {
+            text: text.to_string(),
+            conf,
+            x0,
+            y0,
+            x1,
+            y1,
+        });
     }
-    lines
-        .into_values()
-        .map(|(words, x0, y0, x1, y1)| OcrBlock {
-            text: words.join(" "),
-            x: x0,
-            y: y0,
-            w: (x1 - x0).max(1),
-            h: (y1 - y0).max(1),
-        })
-        .collect()
+
+    let push_if_valid = |out: &mut Vec<OcrBlock>,
+                         words: &[String],
+                         conf_sum: f32,
+                         bx0: i32,
+                         by0: i32,
+                         bx1: i32,
+                         by1: i32| {
+        if words.is_empty() {
+            return;
+        }
+        let joined = words.join(" ");
+        let avg_conf = conf_sum / (words.len() as f32);
+        let alpha_cnt = joined.chars().filter(|c| c.is_alphabetic()).count();
+        if alpha_cnt == 0 {
+            return;
+        }
+        // Drop isolated 1-2 char low-confidence photo/icon artifacts (e.g. "Le", "a", "上" over photos)
+        if words.len() == 1 && joined.chars().count() <= 2 && avg_conf < 58.0 {
+            return;
+        }
+        out.push(OcrBlock {
+            text: joined,
+            x: bx0,
+            y: by0,
+            w: (bx1 - bx0).max(1),
+            h: (by1 - by0).max(1),
+        });
+    };
+
+    // Split any line that spans across a wide horizontal blank gap (e.g. two columns,
+    // key-value tables, or side-by-side UI buttons) into independent OcrBlocks.
+    let mut out = Vec::new();
+    for mut words in lines.into_values() {
+        words.sort_by_key(|w| w.x0);
+        let mut cur_words: Vec<String> = Vec::new();
+        let mut conf_sum = 0.0f32;
+        let mut bx0 = 0i32;
+        let mut by0 = 0i32;
+        let mut bx1 = 0i32;
+        let mut by1 = 0i32;
+        for w in words {
+            if cur_words.is_empty() {
+                bx0 = w.x0;
+                by0 = w.y0;
+                bx1 = w.x1;
+                by1 = w.y1;
+                conf_sum = w.conf;
+                cur_words.push(w.text);
+                continue;
+            }
+            let cur_h = (by1 - by0).max(w.y1 - w.y0).max(12);
+            let gap_x = w.x0 - bx1;
+            let split_thresh = ((cur_h as f32) * 2.6).round() as i32;
+            if gap_x > split_thresh.max(40) {
+                push_if_valid(&mut out, &cur_words, conf_sum, bx0, by0, bx1, by1);
+                cur_words.clear();
+                bx0 = w.x0;
+                by0 = w.y0;
+                bx1 = w.x1;
+                by1 = w.y1;
+                conf_sum = w.conf;
+                cur_words.push(w.text);
+            } else {
+                bx0 = bx0.min(w.x0);
+                by0 = by0.min(w.y0);
+                bx1 = bx1.max(w.x1);
+                by1 = by1.max(w.y1);
+                conf_sum += w.conf;
+                cur_words.push(w.text);
+            }
+        }
+        push_if_valid(&mut out, &cur_words, conf_sum, bx0, by0, bx1, by1);
+    }
+    out
 }
 
 

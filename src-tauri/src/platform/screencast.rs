@@ -126,6 +126,7 @@ fn sample_to_rgb(sample: &gst::Sample) -> Option<RgbImage> {
 
 pub struct SilentCapturer {
     state: Arc<Mutex<PwState>>,
+    session_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl SilentCapturer {
@@ -140,6 +141,7 @@ impl SilentCapturer {
                 restore_token,
                 missing_monitor_auth: false,
             })),
+            session_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -468,27 +470,46 @@ impl SilentCapturer {
     }
 
     async fn ensure_session_started(&self) -> Option<()> {
+        let _guard = self.session_lock.lock().await;
         let needs_start = {
             let g = self.state.lock_safe();
             g.streams.is_empty() && !g.restore_token.is_empty()
         };
         if needs_start {
-            match self.start_portal_session().await {
-                Ok(new_tok) => {
-                    if !new_tok.is_empty() {
-                        let mut cfg = crate::core::config::AppConfig::load();
-                        if cfg.screencast_restore_token != new_tok {
-                            cfg.screencast_restore_token = new_tok;
-                            let _ = cfg.save();
+            let mut last_err = String::new();
+            for attempt in 0..2 {
+                match self.start_portal_session().await {
+                    Ok(new_tok) => {
+                        if !new_tok.is_empty() {
+                            let mut cfg = crate::core::config::AppConfig::load();
+                            if cfg.screencast_restore_token != new_tok {
+                                cfg.screencast_restore_token = new_tok;
+                                let _ = cfg.save();
+                            }
+                        }
+                        return Some(());
+                    }
+                    Err(e) => {
+                        last_err = e;
+                        if last_err.contains("Portal rejected") {
+                            break;
+                        }
+                        if attempt == 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(220)).await;
                         }
                     }
                 }
-                Err(e) => {
-                    eprintln!("[HoverDict] PipeWire auto-restore failed: {e}");
-                    self.clear_restore_token();
-                    return None;
-                }
             }
+            crate::core::log::warn(
+                "screencast",
+                &format!("PipeWire auto-restore failed: {last_err}"),
+            );
+            // Only clear restore_token if the portal explicitly rejected it;
+            // transient D-Bus/PipeWire hiccups must NOT permanently break Wayland OCR overlay!
+            if last_err.contains("Portal rejected") {
+                self.clear_restore_token();
+            }
+            return None;
         }
         Some(())
     }
@@ -529,6 +550,7 @@ impl SilentCapturer {
     /// re-entry next time, so GNOME/KDE never keeps the screen-sharing indicator
     /// active after OCR/screenshot is already done.
     pub async fn release_if_restorable(&self) {
+        let _guard = self.session_lock.lock().await;
         let taken = {
             let mut g = self.state.lock_safe();
             if g.streams.is_empty() || g.restore_token.is_empty() {
@@ -705,42 +727,60 @@ impl SilentCapturer {
                     .collect()
             };
 
-            let mut out = Vec::with_capacity(targets.len());
-            for (idx, appsink, has_cached, mx, my, mw, mh) in targets {
-                let initial_wait = if has_cached {
-                    gst::ClockTime::from_mseconds(40)
-                } else {
-                    gst::ClockTime::from_mseconds(1200)
-                };
-                let mut latest = appsink.try_pull_sample(initial_wait);
-                for _ in 0..3 {
-                    match appsink.try_pull_sample(gst::ClockTime::from_mseconds(5)) {
-                        Some(newer) => latest = Some(newer),
-                        None => break,
+            let mut results: Vec<Option<(RgbImage, i32, i32, i32, i32)>> =
+                vec![None; targets.len()];
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(targets.len());
+                for (slot, (idx, appsink, has_cached, mx, my, mw, mh)) in
+                    targets.into_iter().enumerate()
+                {
+                    let state_c = state.clone();
+                    handles.push((
+                        slot,
+                        s.spawn(move || {
+                            let initial_wait = if has_cached {
+                                gst::ClockTime::from_mseconds(60)
+                            } else {
+                                gst::ClockTime::from_mseconds(2200)
+                            };
+                            let mut latest = appsink.try_pull_sample(initial_wait);
+                            for _ in 0..3 {
+                                match appsink.try_pull_sample(gst::ClockTime::from_mseconds(5)) {
+                                    Some(newer) => latest = Some(newer),
+                                    None => break,
+                                }
+                            }
+                            let img_opt = if let Some(sample) = latest {
+                                if let Some(img) = sample_to_rgb(&sample) {
+                                    let mut g = state_c.lock_safe();
+                                    g.last_used = Instant::now();
+                                    if let Some(st) = g.streams.get_mut(idx) {
+                                        st.last_frame = Some(img.clone());
+                                    }
+                                    Some(img)
+                                } else {
+                                    let g = state_c.lock_safe();
+                                    g.streams.get(idx).and_then(|st| st.last_frame.clone())
+                                }
+                            } else {
+                                let g = state_c.lock_safe();
+                                g.streams.get(idx).and_then(|st| st.last_frame.clone())
+                            };
+                            img_opt.map(|img| {
+                                let out_w = if mw > 0 { mw } else { img.width() as i32 };
+                                let out_h = if mh > 0 { mh } else { img.height() as i32 };
+                                (img, mx, my, out_w, out_h)
+                            })
+                        }),
+                    ));
+                }
+                for (slot, h) in handles {
+                    if let Ok(item) = h.join() {
+                        results[slot] = item;
                     }
                 }
-                let img_opt = if let Some(sample) = latest {
-                    if let Some(img) = sample_to_rgb(&sample) {
-                        let mut g = state.lock_safe();
-                        g.last_used = Instant::now();
-                        if let Some(s) = g.streams.get_mut(idx) {
-                            s.last_frame = Some(img.clone());
-                        }
-                        Some(img)
-                    } else {
-                        let g = state.lock_safe();
-                        g.streams.get(idx).and_then(|s| s.last_frame.clone())
-                    }
-                } else {
-                    let g = state.lock_safe();
-                    g.streams.get(idx).and_then(|s| s.last_frame.clone())
-                };
-                if let Some(img) = img_opt {
-                    let out_w = if mw > 0 { mw } else { img.width() as i32 };
-                    let out_h = if mh > 0 { mh } else { img.height() as i32 };
-                    out.push((img, mx, my, out_w, out_h));
-                }
-            }
+            });
+            let out: Vec<_> = results.into_iter().flatten().collect();
             if out.is_empty() {
                 None
             } else {

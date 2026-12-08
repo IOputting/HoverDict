@@ -4,10 +4,30 @@
 mod imp {
     use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
     use std::ptr;
+    use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::OnceLock;
     use std::time::Duration;
 
     use crate::platform::is_wayland;
+
+    static EVDEV_MOTION_X: AtomicI64 = AtomicI64::new(0);
+    static EVDEV_MOTION_Y: AtomicI64 = AtomicI64::new(0);
+
+    pub fn record_evdev_motion(dx: i64, dy: i64) {
+        if dx != 0 {
+            EVDEV_MOTION_X.fetch_add(dx, Ordering::Relaxed);
+        }
+        if dy != 0 {
+            EVDEV_MOTION_Y.fetch_add(dy, Ordering::Relaxed);
+        }
+    }
+
+    pub fn evdev_motion_snapshot() -> (i64, i64) {
+        (
+            EVDEV_MOTION_X.load(Ordering::Relaxed),
+            EVDEV_MOTION_Y.load(Ordering::Relaxed),
+        )
+    }
 
 #[repr(C)]
 struct XRRMonitorInfo {
@@ -483,4 +503,6 @@ mod imp {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub use imp::{evdev_motion_snapshot, record_evdev_motion};
 pub use imp::{probe_exact_cursor, query_pointer_fast};

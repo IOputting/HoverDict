@@ -184,7 +184,7 @@ fn hover_word_store() -> &'static Mutex<HashMap<String, TranslationResult>> {
     })
 }
 
-const HOVER_WORD_CACHE_CAP: usize = 2000;
+const HOVER_WORD_CACHE_CAP: usize = 20000;
 
 pub fn get_hover_word_cache(
     service_id: &str,

@@ -247,13 +247,19 @@ pub struct OverlayLayout {
     pub tools_pos: &'static str,
 }
 
-fn overlay_monitor_bounds(app: &AppHandle, cx: i32, cy: i32) -> (i32, i32, i32, i32, f64) {
+fn overlay_monitor_bounds(app: &AppHandle, cx: i32, cy: i32) -> (i32, i32, i32, i32, f64, bool) {
     if let Ok(monitors) = app.available_monitors() {
         if !monitors.is_empty() {
-            let bounds_of = |m: &tauri::Monitor| -> (i32, i32, i32, i32, f64) {
+            let primary_pos = app
+                .primary_monitor()
+                .ok()
+                .flatten()
+                .map(|m| *m.position());
+            let bounds_of = |m: &tauri::Monitor| -> (i32, i32, i32, i32, f64, bool) {
                 let p = m.position();
                 let s = m.size();
                 let sf = m.scale_factor().max(0.5);
+                let is_primary = primary_pos.map(|pp| pp.x == p.x && pp.y == p.y).unwrap_or(false);
                 #[cfg(target_os = "macos")]
                 {
                     (
@@ -262,22 +268,23 @@ fn overlay_monitor_bounds(app: &AppHandle, cx: i32, cy: i32) -> (i32, i32, i32, 
                         (s.width as f64 / sf).round() as i32,
                         (s.height as f64 / sf).round() as i32,
                         1.0,
+                        is_primary,
                     )
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    (p.x, p.y, s.width as i32, s.height as i32, sf)
+                    (p.x, p.y, s.width as i32, s.height as i32, sf, is_primary)
                 }
             };
             let picked = monitors
                 .iter()
                 .find(|m| {
-                    let (mx, my, mw, mh, _) = bounds_of(m);
+                    let (mx, my, mw, mh, _, _) = bounds_of(m);
                     cx >= mx && cx < mx + mw && cy >= my && cy < my + mh
                 })
                 .or_else(|| {
                     monitors.iter().min_by_key(|m| {
-                        let (mx, my, mw, mh, _) = bounds_of(m);
+                        let (mx, my, mw, mh, _, _) = bounds_of(m);
                         let dx = (cx - (mx + mw / 2)) as i64;
                         let dy = (cy - (my + mh / 2)) as i64;
                         dx * dx + dy * dy
@@ -288,7 +295,7 @@ fn overlay_monitor_bounds(app: &AppHandle, cx: i32, cy: i32) -> (i32, i32, i32, 
             }
         }
     }
-    (0, 0, 7680, 4320, 1.0)
+    (0, 0, 7680, 4320, 1.0, true)
 }
 
 pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) -> OverlayLayout {
@@ -297,15 +304,22 @@ pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) ->
     }
     let cw = rw.clamp(40, 7680);
     let ch = rh.clamp(24, 4320);
-    let (mon_x, mon_y, mon_w, mon_h, coord_scale) =
+    let (mon_x, mon_y, mon_w, mon_h, coord_scale, is_primary) =
         overlay_monitor_bounds(app, rx + cw / 2, ry + ch / 2);
 
     // Reserve a transparent toolbar gutter above (or below) the text region so the
     // floating action buttons never clip on small regions and never cover original text.
+    // On Linux primary monitor, keep the top gutter clear of GNOME's top bar (~36px) so
+    // Mutter never clamps the window downward and offsets every translation block!
     let gutter_h = (32.0 * coord_scale).round() as i32;
     let min_win_w = (156.0 * coord_scale).round() as i32;
+    let top_safe = if cfg!(target_os = "linux") && is_primary {
+        mon_y + (36.0 * coord_scale).round() as i32
+    } else {
+        mon_y
+    };
 
-    let (win_y, win_h, tools_pos) = if ry - gutter_h >= mon_y {
+    let (win_y, win_h, tools_pos) = if ry - gutter_h >= top_safe {
         (ry - gutter_h, ch + gutter_h, "top")
     } else if ry + ch + gutter_h <= mon_y + mon_h {
         (ry, ch + gutter_h, "bottom")
@@ -332,6 +346,7 @@ pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) ->
         tools_pos,
     };
 
+    let ov_seq = app.state::<AppState>().overlay_seq.load(Ordering::SeqCst);
     let app_c = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(win) = app_c.get_webview_window("overlay") {
@@ -366,12 +381,45 @@ pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) ->
                 let ly = (win_y as f64 / sf).round() as i32;
                 let lw = ((w as f64 / sf).round() as i32).max(40);
                 let lh = ((h as f64 / sf).round() as i32).max(24);
-                gtk_win.set_size_request(lw, lh);
+                gtk_win.set_size_request(-1, -1);
+                gtk_win.set_default_size(lw, lh);
                 gtk_win.resize(lw, lh);
                 gtk_win.move_(lx, ly);
             }
         }
     });
+    #[cfg(target_os = "linux")]
+    {
+        let app_c2 = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let app_c3 = app_c2.clone();
+            let _ = app_c2.run_on_main_thread(move || {
+                if app_c3.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != ov_seq {
+                    return;
+                }
+                if let Some(win) = app_c3.get_webview_window("overlay") {
+                    if win.is_visible().unwrap_or(false) {
+                        let w = win_w.clamp(40, 7680);
+                        let h = win_h.clamp(24, 4320);
+                        let _ = win.set_position(PhysicalPosition::new(win_x, win_y));
+                        let _ = win.set_size(PhysicalSize::new(w as u32, h as u32));
+                        if let Ok(gtk_win) = win.gtk_window() {
+                            let sf = target_monitor_scale(&app_c3, &win, win_x, win_y);
+                            let lx = (win_x as f64 / sf).round() as i32;
+                            let ly = (win_y as f64 / sf).round() as i32;
+                            let lw = ((w as f64 / sf).round() as i32).max(40);
+                            let lh = ((h as f64 / sf).round() as i32).max(24);
+                            gtk_win.resize(lw, lh);
+                            gtk_win.move_(lx, ly);
+                        }
+                    }
+                }
+            });
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = ov_seq;
     layout
 }
 

@@ -53,6 +53,7 @@ pub enum InputAction {
     },
     HoverTrigger,
     HoverRelease,
+    OverlayPeek(bool),
     OutsideClick,
     Dismiss,
 }

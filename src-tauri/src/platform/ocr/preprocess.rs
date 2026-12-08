@@ -136,8 +136,71 @@ pub(super) fn extract_color_contrast_crop(
     }
 }
 
+/// Full-region OCR preprocessing using O(W*H) integral-image polarity-aware local contrast
+/// normalization. Handles mixed dark/light UI regions (e.g. dark navbars + light gray web
+/// text next to dark photos) where global Otsu thresholding turns gray text invisible, while
+/// preserving glyph anti-aliasing for high Tesseract accuracy.
 pub(super) fn preprocess_crop(rgb: &RgbImage, scale: u32) -> GrayImage {
-    preprocess_crop_around(rgb, scale, (rgb.width() / 2) as i32, (rgb.height() / 2) as i32)
+    let gray0 = imageops::grayscale(rgb);
+    let scale_u = scale.max(1);
+    let gray = if scale_u > 1 {
+        imageops::resize(
+            &gray0,
+            gray0.width() * scale_u,
+            gray0.height() * scale_u,
+            imageops::FilterType::Lanczos3,
+        )
+    } else {
+        gray0
+    };
+    let w = gray.width() as usize;
+    let h = gray.height() as usize;
+    if w == 0 || h == 0 {
+        return gray;
+    }
+
+    // Build 1-padded integral image (summed-area table) of size (w + 1) x (h + 1)
+    let stride = w + 1;
+    let mut sat = vec![0u64; stride * (h + 1)];
+    for y in 0..h {
+        let mut row_sum = 0u64;
+        for x in 0..w {
+            row_sum += gray.get_pixel(x as u32, y as u32).0[0] as u64;
+            sat[(y + 1) * stride + (x + 1)] = sat[y * stride + (x + 1)] + row_sum;
+        }
+    }
+
+    let radius = (9 * scale_u) as isize;
+    let mut out = GrayImage::new(w as u32, h as u32);
+    for y in 0..h {
+        let y0 = (y as isize - radius).max(0) as usize;
+        let y1 = (y as isize + radius + 1).min(h as isize) as usize;
+        for x in 0..w {
+            let x0 = (x as isize - radius).max(0) as usize;
+            let x1 = (x as isize + radius + 1).min(w as isize) as usize;
+            let area = ((x1 - x0) * (y1 - y0)).max(1) as u64;
+            let sum = sat[y1 * stride + x1] + sat[y0 * stride + x0]
+                - sat[y0 * stride + x1]
+                - sat[y1 * stride + x0];
+            let local_mean = (sum / area) as i32;
+            let v = gray.get_pixel(x as u32, y as u32).0[0] as i32;
+            // Polarity-aware: white text on dark bg OR dark/gray text on light bg -> black ink on white
+            let diff = if local_mean < 128 {
+                v - local_mean
+            } else {
+                local_mean - v
+            };
+            let px = if diff <= 6 {
+                255u8
+            } else if diff >= 60 {
+                0u8
+            } else {
+                (((60 - diff) * 255) / 54) as u8
+            };
+            out.put_pixel(x as u32, y as u32, Luma([px]));
+        }
+    }
+    out
 }
 
 pub(super) fn encode_png(gray: &GrayImage) -> Vec<u8> {

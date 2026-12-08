@@ -190,36 +190,78 @@ pub(super) mod win_ocr {
         let mut out = Vec::new();
         for i in 0..lines.Size().unwrap_or(0) {
             let Ok(line) = lines.GetAt(i) else { continue };
-            let text = line
-                .Text()
-                .map(|t| t.to_string().trim().to_string())
-                .unwrap_or_default();
-            if text.is_empty() {
-                continue;
-            }
             let Ok(words) = line.Words() else { continue };
-            let mut min_x = f32::MAX;
-            let mut min_y = f32::MAX;
-            let mut max_x = f32::MIN;
-            let mut max_y = f32::MIN;
+            let mut spans: Vec<(String, i32, i32, i32, i32)> = Vec::new();
             for j in 0..words.Size().unwrap_or(0) {
                 let Ok(w) = words.GetAt(j) else { continue };
                 let Ok(r) = w.BoundingRect() else { continue };
                 if r.Width <= 0.0 || r.Height <= 0.0 {
                     continue;
                 }
-                min_x = min_x.min(r.X);
-                min_y = min_y.min(r.Y);
-                max_x = max_x.max(r.X + r.Width);
-                max_y = max_y.max(r.Y + r.Height);
+                let txt = w
+                    .Text()
+                    .map(|t| t.to_string().trim().to_string())
+                    .unwrap_or_default();
+                if txt.is_empty() {
+                    continue;
+                }
+                let x0 = (r.X / scale_x).floor() as i32;
+                let y0 = (r.Y / scale_y).floor() as i32;
+                let x1 = ((r.X + r.Width) / scale_x).ceil().max((x0 + 1) as f32) as i32;
+                let y1 = ((r.Y + r.Height) / scale_y).ceil().max((y0 + 1) as f32) as i32;
+                spans.push((txt, x0, y0, x1, y1));
             }
-            if min_x < max_x && min_y < max_y {
+            if spans.is_empty() {
+                continue;
+            }
+            spans.sort_by_key(|s| s.1);
+            // Split WinRT lines that span across wide horizontal gaps (multi-column / buttons)
+            let mut cur_words: Vec<String> = Vec::new();
+            let mut bx0 = 0i32;
+            let mut by0 = 0i32;
+            let mut bx1 = 0i32;
+            let mut by1 = 0i32;
+            for (txt, x0, y0, x1, y1) in spans {
+                if cur_words.is_empty() {
+                    bx0 = x0;
+                    by0 = y0;
+                    bx1 = x1;
+                    by1 = y1;
+                    cur_words.push(txt);
+                    continue;
+                }
+                let cur_h = (by1 - by0).max(y1 - y0).max(12);
+                let gap_x = x0 - bx1;
+                let split_thresh = ((cur_h as f32) * 2.6).round() as i32;
+                if gap_x > split_thresh.max(40) {
+                    out.push(OcrBlock {
+                        text: cur_words.join(" "),
+                        x: bx0,
+                        y: by0,
+                        w: (bx1 - bx0).max(1),
+                        h: (by1 - by0).max(1),
+                    });
+                    cur_words.clear();
+                    bx0 = x0;
+                    by0 = y0;
+                    bx1 = x1;
+                    by1 = y1;
+                    cur_words.push(txt);
+                } else {
+                    bx0 = bx0.min(x0);
+                    by0 = by0.min(y0);
+                    bx1 = bx1.max(x1);
+                    by1 = by1.max(y1);
+                    cur_words.push(txt);
+                }
+            }
+            if !cur_words.is_empty() {
                 out.push(OcrBlock {
-                    text,
-                    x: (min_x / scale_x).floor() as i32,
-                    y: (min_y / scale_y).floor() as i32,
-                    w: ((max_x - min_x) / scale_x).ceil().max(1.0) as i32,
-                    h: ((max_y - min_y) / scale_y).ceil().max(1.0) as i32,
+                    text: cur_words.join(" "),
+                    x: bx0,
+                    y: by0,
+                    w: (bx1 - bx0).max(1),
+                    h: (by1 - by0).max(1),
                 });
             }
         }

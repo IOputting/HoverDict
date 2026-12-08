@@ -8,18 +8,29 @@ export function mountOverlay() {
   let pinned = false;
   let lastOriginal = "";
   let blockTexts = [];
+  let currentSeq = 0;
 
   function fitBlockFont(blockEl, textEl) {
     if (!blockEl || !textEl) return;
     const h = blockEl.clientHeight;
-    let size = h < 28 ? 12 : (h < 40 ? 13.5 : 15);
+    if (h <= 0) return;
+    let size = h < 24 ? 11.5 : (h < 32 ? 12.5 : (h < 42 ? 13.5 : 15));
     textEl.style.fontSize = `${size}px`;
-    const maxH = Math.max(12, h - 2);
-    while (size > 9 && textEl.scrollHeight > maxH) {
+    const maxH = Math.max(11, h - 2);
+    while (size > 8.5 && textEl.scrollHeight > maxH) {
       size -= 0.5;
       textEl.style.fontSize = `${size}px`;
     }
   }
+
+  function refitAllBlocks() {
+    root.querySelectorAll(".overlay-block").forEach((blockEl) => {
+      const idx = blockEl.getAttribute("data-bidx");
+      const textEl = root.querySelector(`.overlay-block-text[data-btxt="${idx}"]`);
+      if (textEl) fitBlockFont(blockEl, textEl);
+    });
+  }
+  window.addEventListener("resize", () => requestAnimationFrame(refitAllBlocks));
 
   function closeOverlay() {
     pinned = false;
@@ -36,6 +47,7 @@ export function mountOverlay() {
     if (p.state !== "blocks") return;
 
     pinned = false;
+    currentSeq = Number(p.seq) || 0;
     lastOriginal = p.original || "";
     const blocks = Array.isArray(p.blocks) ? p.blocks : [];
     blockTexts = new Array(blocks.length).fill("");
@@ -125,6 +137,7 @@ export function mountOverlay() {
 
   listen("overlay-block-update", (e) => {
     const p = e.payload || {};
+    if (currentSeq && p.seq && Number(p.seq) !== currentSeq) return;
     const idx = Number(p.idx);
     if (!Number.isInteger(idx) || idx < 0 || idx >= blockTexts.length) return;
     const blockEl = root.querySelector(`.overlay-block[data-bidx="${idx}"]`);
@@ -138,6 +151,11 @@ export function mountOverlay() {
       textEl.textContent = text;
     }
     requestAnimationFrame(() => fitBlockFont(blockEl, textEl));
+  });
+
+  listen("overlay-peek", (e) => {
+    const stage = document.getElementById("ov-stage");
+    if (stage) stage.classList.toggle("peeking", !!e.payload);
   });
 
   window.addEventListener("keydown", (e) => {

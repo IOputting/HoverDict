@@ -27,7 +27,7 @@ use preprocess::{
     pad_white, preprocess_crop, preprocess_crop_around,
 };
 use tesseract::{
-    parse_tsv, parse_tsv_lines, run_tesseract, run_tesseract_lang, tesseract_available,
+    parse_tsv, parse_tsv_lines, run_tesseract_lang, run_tesseract_region, tesseract_available,
     tesseract_default_lang,
 };
 #[cfg(target_os = "windows")]
@@ -542,6 +542,38 @@ pub struct OcrBlock {
     pub h: i32,
 }
 
+fn starts_with_list_marker(s: &str) -> bool {
+    let t = s.trim_start();
+    let mut chars = t.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if matches!(
+        first,
+        '•' | '·' | '▪' | '▫' | '▸' | '►' | '◦' | '○' | '●' | '☐' | '☑' | '✓' | '✔' | '✗' | '✘'
+    ) {
+        return true;
+    }
+    if matches!(first, '-' | '*' | '+') && chars.next().map(|c| c == ' ').unwrap_or(false) {
+        return true;
+    }
+    // Numbered or lettered option prefix like "1. ", "2) ", "(1) ", "A. "
+    if first.is_ascii_digit() {
+        let rest = t.trim_start_matches(|c: char| c.is_ascii_digit());
+        if rest.starts_with(". ") || rest.starts_with(") ") || rest.starts_with("、") {
+            return true;
+        }
+    }
+    if first == '(' {
+        let after = &t[1..];
+        let digits = after.trim_start_matches(|c: char| c.is_ascii_digit());
+        if digits.len() < after.len() && digits.starts_with(')') {
+            return true;
+        }
+    }
+    false
+}
+
 /// Group OCR text lines into visual paragraphs / UI sections / options based on
 /// vertical spacing, horizontal alignment, and font height similarity.
 fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
@@ -558,40 +590,76 @@ fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
         right: i32,
         bottom: i32,
         last_line_h: i32,
+        last_line_w: i32,
+        line_count: usize,
     }
 
     let mut accs: Vec<AccBlock> = Vec::new();
     for line in lines {
         let line_right = line.x + line.w;
         let line_bottom = line.y + line.h;
+        let line_is_list = starts_with_list_marker(&line.text);
         let mut merged = false;
 
         // Try to attach to the most recent compatible block above
-        for b in accs.iter_mut().rev() {
-            let gap_y = line.y - b.bottom;
-            let ref_h = b.last_line_h.max(line.h).max(12);
-            let y_close = gap_y >= -(ref_h / 2) && gap_y <= (ref_h * 60) / 100;
-            if !y_close {
-                continue;
-            }
-            let x_overlap = line_right.min(b.right) - line.x.max(b.x);
-            let left_aligned = (line.x - b.x).abs() <= (ref_h * 2).max(40);
-            let similar_h =
-                line.h * 100 <= b.last_line_h * 135 && b.last_line_h * 100 <= line.h * 135;
-            if similar_h && (left_aligned || x_overlap > 0) && x_overlap > -(ref_h * 2) {
-                let prev_cjk = b.text.chars().last().map(is_cjk).unwrap_or(false);
-                let next_cjk = line.text.chars().next().map(is_cjk).unwrap_or(false);
-                if !(prev_cjk && next_cjk) {
-                    b.text.push(' ');
+        if !line_is_list {
+            for b in accs.iter_mut().rev() {
+                let gap_y = line.y - b.bottom;
+                let ref_h = b.last_line_h.max(line.h).max(12);
+                // Reject lines that significantly overlap vertically (same horizontal row / columns)
+                // and lines separated by more than ~55% of line height.
+                let y_close = gap_y >= -(ref_h / 4) && gap_y <= (ref_h * 55) / 100;
+                if !y_close {
+                    continue;
                 }
-                b.text.push_str(line.text.trim());
-                b.x = b.x.min(line.x);
-                b.y = b.y.min(line.y);
-                b.right = b.right.max(line_right);
-                b.bottom = b.bottom.max(line_bottom);
-                b.last_line_h = line.h;
-                merged = true;
-                break;
+                let x_overlap = line_right.min(b.right) - line.x.max(b.x);
+                if x_overlap <= 0 {
+                    continue;
+                }
+                let left_aligned = (line.x - b.x).abs() <= ((ref_h * 3) / 2).max(24);
+                let similar_h =
+                    line.h * 100 <= b.last_line_h * 130 && b.last_line_h * 100 <= line.h * 130;
+                if !similar_h {
+                    continue;
+                }
+                // Keep short standalone vertical UI labels / menu items separate (e.g. "File" / "Edit")
+                let both_short_labels = b.line_count == 1
+                    && b.last_line_w < ref_h * 6
+                    && line.w < ref_h * 6
+                    && gap_y > (ref_h * 25) / 100;
+                if both_short_labels {
+                    continue;
+                }
+                // Respect paragraph breaks when the previous line clearly ended a sentence early
+                let prev_ended_short = b.line_count >= 2
+                    && b.last_line_w * 100 < (b.right - b.x) * 72
+                    && b.text
+                        .trim_end()
+                        .ends_with(['.', '!', '?', '。', '！', '？'])
+                    && gap_y > (ref_h * 25) / 100;
+                if prev_ended_short {
+                    continue;
+                }
+                // Require left-alignment OR substantial horizontal overlap (>= 40% of the narrower line)
+                let min_w = line.w.min(b.right - b.x).max(1);
+                let strong_overlap = x_overlap * 100 >= min_w * 40;
+                if left_aligned || strong_overlap {
+                    let prev_cjk = b.text.chars().last().map(is_cjk).unwrap_or(false);
+                    let next_cjk = line.text.chars().next().map(is_cjk).unwrap_or(false);
+                    if !(prev_cjk && next_cjk) {
+                        b.text.push(' ');
+                    }
+                    b.text.push_str(line.text.trim());
+                    b.x = b.x.min(line.x);
+                    b.y = b.y.min(line.y);
+                    b.right = b.right.max(line_right);
+                    b.bottom = b.bottom.max(line_bottom);
+                    b.last_line_h = line.h;
+                    b.last_line_w = line.w;
+                    b.line_count += 1;
+                    merged = true;
+                    break;
+                }
             }
         }
         if !merged {
@@ -602,11 +670,14 @@ fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
                 right: line_right,
                 bottom: line_bottom,
                 last_line_h: line.h,
+                last_line_w: line.w,
+                line_count: 1,
             });
         }
     }
 
-    accs.into_iter()
+    let mut out: Vec<OcrBlock> = accs
+        .into_iter()
         .map(|b| OcrBlock {
             text: clean_ocr_text(&b.text),
             x: b.x,
@@ -615,7 +686,9 @@ fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
             h: (b.bottom - b.y).max(1),
         })
         .filter(|b| !b.text.is_empty())
-        .collect()
+        .collect();
+    out.sort_by_key(|b| (b.y, b.x));
+    out
 }
 
 /// Perform OCR on an image file and return `(full_text, visual_blocks, img_w, img_h)`
@@ -649,17 +722,27 @@ pub fn ocr_image_blocks(path: &PathBuf) -> Result<(String, Vec<OcrBlock>, u32, u
 
     let img = image::open(path).map_err(|e| e.to_string())?.to_rgb8();
     let (ow, oh) = img.dimensions();
-    let scale = if ow.min(oh) < 220 {
+    // Upscale 1x screen captures so small 11-13px UI/web fonts reach ~24-30px glyph height
+    // that Tesseract 5 expects, while capping huge 4K captures to avoid excessive memory/time.
+    let scale = if ow.min(oh) < 180 && ow.max(oh) < 1000 {
         3
-    } else if ow.min(oh) < 600 {
+    } else if ow.max(oh) <= 1900 && ow.min(oh) < 1200 {
         2
     } else {
         1
     };
     let gray = pad_white(&preprocess_crop(&img, scale), 12);
-    let tsv = run_tesseract(&encode_png(&gray), "6", true)
-        .ok_or_else(|| "Tesseract OCR 失败，请确认已安装 tesseract-ocr".to_string())?;
-    let lines = parse_tsv_lines(&tsv, scale as f32, 12);
+    let png = encode_png(&gray);
+    // Prefer --psm 3 (automatic page segmentation) so multi-column layouts, tables, and
+    // UI dialogs stay cleanly separated; fall back to --psm 6 if --psm 3 finds no lines.
+    let mut lines = run_tesseract_region(&png, "3", true)
+        .map(|tsv| parse_tsv_lines(&tsv, scale as f32, 12))
+        .unwrap_or_default();
+    if lines.is_empty() {
+        let tsv = run_tesseract_region(&png, "6", true)
+            .ok_or_else(|| "Tesseract OCR 失败，请确认已安装 tesseract-ocr".to_string())?;
+        lines = parse_tsv_lines(&tsv, scale as f32, 12);
+    }
     let blocks = group_lines_into_blocks(lines);
     let full = blocks
         .iter()
@@ -681,15 +764,21 @@ pub fn ocr_image_file(path: &PathBuf) -> Result<String, String> {
     }
 
     let img = image::open(path).map_err(|e| e.to_string())?.to_rgb8();
-    let scale = if img.width().min(img.height()) < 220 {
+    let (ow, oh) = img.dimensions();
+    // Upscale 1x screen captures so small 11-13px UI/web fonts reach ~24-30px glyph height
+    // that Tesseract 5 expects, while capping huge 4K captures to avoid excessive memory/time.
+    let scale = if ow.min(oh) < 180 && ow.max(oh) < 1000 {
         3
-    } else if img.width().min(img.height()) < 600 {
+    } else if ow.max(oh) <= 1900 && ow.min(oh) < 1200 {
         2
     } else {
         1
     };
     let gray = pad_white(&preprocess_crop(&img, scale), 12);
-    let raw = run_tesseract(&encode_png(&gray), "6", false)
+    let png = encode_png(&gray);
+    let raw = run_tesseract_region(&png, "3", false)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| run_tesseract_region(&png, "6", false))
         .ok_or_else(|| "Tesseract OCR 失败，请确认已安装 tesseract-ocr".to_string())?;
     Ok(clean_ocr_text(&raw))
 }
@@ -1049,5 +1138,41 @@ mod tests {
         assert_eq!(blocks[0].text, "Because you joined r/FPGA What do you guys do at work?");
         assert_eq!(blocks[1].text, "Because you joined r/GeminiAI");
         assert_eq!(blocks[2].text, "Show updates");
+    }
+
+    #[test]
+    fn parse_tsv_lines_splits_wide_horizontal_gaps() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                   5\t1\t1\t1\t1\t1\t22\t22\t60\t16\t95\tCancel\n\
+                   5\t1\t1\t1\t1\t2\t240\t22\t70\t16\t95\tConfirm\n";
+        let blocks = parse_tsv_lines(tsv, 1.0, 12);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].text, "Cancel");
+        assert_eq!(blocks[0].x, 10);
+        assert_eq!(blocks[1].text, "Confirm");
+        assert_eq!(blocks[1].x, 228);
+    }
+
+    #[test]
+    fn group_lines_keeps_list_items_and_columns_separate() {
+        let lines = vec![
+            OcrBlock { text: "• First option".into(), x: 20, y: 10, w: 120, h: 16 },
+            OcrBlock { text: "• Second option".into(), x: 20, y: 30, w: 130, h: 16 },
+            OcrBlock { text: "Left col".into(), x: 20, y: 80, w: 70, h: 16 },
+            OcrBlock { text: "Right col".into(), x: 220, y: 82, w: 80, h: 16 },
+        ];
+        let blocks = group_lines_into_blocks(lines);
+        assert_eq!(blocks.len(), 4);
+    }
+
+    #[test]
+    fn group_lines_keeps_short_vertical_menu_labels_separate() {
+        let lines = vec![
+            OcrBlock { text: "File".into(), x: 10, y: 10, w: 32, h: 16 },
+            OcrBlock { text: "Edit".into(), x: 10, y: 33, w: 34, h: 16 },
+            OcrBlock { text: "View".into(), x: 10, y: 56, w: 38, h: 16 },
+        ];
+        let blocks = group_lines_into_blocks(lines);
+        assert_eq!(blocks.len(), 3);
     }
 }

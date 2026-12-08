@@ -3,12 +3,14 @@ mod ocr;
 mod selection;
 
 pub use hover::handle_hover_trigger;
+#[cfg(target_os = "linux")]
+pub use ocr::present_snip_window;
 pub use ocr::{run_ocr_flow, show_selection_overlay};
 pub use selection::handle_selection_gesture;
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::core::sync::LockExt;
 use crate::core::text::truncate_chars;
@@ -49,7 +51,12 @@ async fn run_translate_selection(app_c: AppHandle, allow_copy_fallback: bool) {
     };
 
     let (txt, sel_rect) = if let Some((t, r)) = cached_pending {
+        #[cfg(not(target_os = "linux"))]
         st.last_primary_text.lock_safe().clear();
+        #[cfg(target_os = "linux")]
+        {
+            *st.last_primary_text.lock_safe() = t.clone();
+        }
         (t, r)
     } else {
         let t = tokio::task::spawn_blocking(move || {
@@ -62,6 +69,24 @@ async fn run_translate_selection(app_c: AppHandle, allow_copy_fallback: bool) {
         })
         .await
         .unwrap_or_default();
+        // On Linux, a bare single-modifier tap (`allow_copy_fallback == false`) must NOT
+        // re-trigger on a stale PRIMARY selection that was already consumed or seen earlier.
+        #[cfg(target_os = "linux")]
+        let t = if !allow_copy_fallback && !t.is_empty() {
+            let norm = truncate_chars(&t, MAX_SELECTION_CHARS);
+            let mut prev = st.last_primary_text.lock_safe();
+            if *prev == norm {
+                String::new()
+            } else {
+                *prev = norm.clone();
+                norm
+            }
+        } else {
+            if !t.is_empty() {
+                *st.last_primary_text.lock_safe() = truncate_chars(&t, MAX_SELECTION_CHARS);
+            }
+            t
+        };
         (t, None)
     };
     if !txt.is_empty() {
@@ -234,6 +259,32 @@ pub fn handle_outside_click(app_c: AppHandle) {
                 }
             }
         });
+    });
+}
+
+pub fn handle_overlay_peek(app_c: AppHandle, peeking: bool) {
+    let app_m = app_c.clone();
+    let _ = app_c.run_on_main_thread(move || {
+        let ov_visible = app_m
+            .get_webview_window("overlay")
+            .map(|w| w.is_visible().unwrap_or(false))
+            .unwrap_or(false);
+        if ov_visible {
+            let _ = app_m.emit_to("overlay", "overlay-peek", peeking);
+            return;
+        }
+        // When overlay is not visible, pressing Space behaves like normal Dismiss for pop/hover.
+        if peeking {
+            let st = app_m.state::<AppState>();
+            st.hover_card_hovered.store(false, Ordering::SeqCst);
+            for label in ["pop", "hover"] {
+                if let Some(w) = app_m.get_webview_window(label) {
+                    if w.is_visible().unwrap_or(false) {
+                        let _ = w.hide();
+                    }
+                }
+            }
+        }
     });
 }
 

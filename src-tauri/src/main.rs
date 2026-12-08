@@ -24,7 +24,7 @@ use crate::core::config::AppConfig;
 use crate::core::sync::LockExt;
 use crate::flows::{
     handle_action, handle_dismiss, handle_hover_trigger, handle_outside_click,
-    handle_selection_gesture, handle_selection_hotkey_tap,
+    handle_overlay_peek, handle_selection_gesture, handle_selection_hotkey_tap,
 };
 #[cfg(target_os = "linux")]
 use crate::platform::hotkeys::{has_evdev_access, sync_gnome_hotkeys};
@@ -343,6 +343,7 @@ fn main() {
                     InputAction::HoverRelease => {
                         let _ = app_c.emit_to("hover", "hover-release", ());
                     }
+                    InputAction::OverlayPeek(peeking) => handle_overlay_peek(app_c, peeking),
                     InputAction::OutsideClick => handle_outside_click(app_c),
                     InputAction::Dismiss => handle_dismiss(app_c),
                 }

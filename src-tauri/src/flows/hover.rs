@@ -44,6 +44,13 @@ fn spawn_hover_move_watcher(
         // Brief grace period so initial card placement settles.
         tokio::time::sleep(Duration::from_millis(80)).await;
         let mut min_dist: Option<f64> = None;
+        #[cfg(target_os = "linux")]
+        let (base_mx, base_my) = crate::platform::cursor::evdev_motion_snapshot();
+        #[cfg(target_os = "linux")]
+        let init_x11 = tokio::task::spawn_blocking(query_pointer_fast)
+            .await
+            .ok()
+            .flatten();
 
         loop {
             let st = app.state::<AppState>();
@@ -79,10 +86,39 @@ fn spawn_hover_move_watcher(
                 continue;
             }
 
-            let cur = tokio::task::spawn_blocking(query_pointer_fast)
-                .await
-                .ok()
-                .flatten();
+            let cur = {
+                #[cfg(target_os = "linux")]
+                {
+                    if crate::platform::is_wayland() {
+                        let (mx, my) = crate::platform::cursor::evdev_motion_snapshot();
+                        let dx = (mx - base_mx) as i32;
+                        let dy = (my - base_my) as i32;
+                        let x11_cur = tokio::task::spawn_blocking(query_pointer_fast)
+                            .await
+                            .ok()
+                            .flatten();
+                        if dx != 0 || dy != 0 {
+                            Some((origin.0 + dx, origin.1 + dy))
+                        } else if x11_cur != init_x11 {
+                            x11_cur
+                        } else {
+                            Some(origin)
+                        }
+                    } else {
+                        tokio::task::spawn_blocking(query_pointer_fast)
+                            .await
+                            .ok()
+                            .flatten()
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    tokio::task::spawn_blocking(query_pointer_fast)
+                        .await
+                        .ok()
+                        .flatten()
+                }
+            };
             if let Some((cx, cy)) = cur {
                 let dist_now =
                     rect_distance(cx, cy, card_rect.0, card_rect.1, card_rect.2, card_rect.3);
@@ -170,18 +206,40 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
                 }
             };
             let selected = if let Some((t, r)) = pending_txt {
+                #[cfg(not(target_os = "linux"))]
                 st.last_primary_text.lock_safe().clear();
+                #[cfg(target_os = "linux")]
+                {
+                    *st.last_primary_text.lock_safe() = t.clone();
+                }
                 Some((t, r))
             } else {
-                tokio::task::spawn_blocking(|| {
+                let raw = tokio::task::spawn_blocking(|| {
                     let ctx = selection::capture_target_ctx(None);
                     selection::read_passive(Some(&ctx))
                 })
                 .await
                 .ok()
                 .flatten()
-                .filter(|t| !t.is_empty())
-                .map(|t| (t, None))
+                .filter(|t| !t.is_empty());
+
+                // On Linux (Wayland/X11), PRIMARY selection persists indefinitely even after
+                // deselecting or switching windows. Only treat it as a fresh selection during
+                // hover when it actually changed from `last_primary_text` (e.g. keyboard Shift+Arrow);
+                // otherwise proceed with normal hover OCR instead of popping up a phantom overlay!
+                #[cfg(target_os = "linux")]
+                let raw = raw.and_then(|t| {
+                    let norm = truncate_chars(&t, MAX_SELECTION_CHARS);
+                    let mut prev = st.last_primary_text.lock_safe();
+                    if *prev == norm {
+                        None
+                    } else {
+                        *prev = norm.clone();
+                        Some(norm)
+                    }
+                });
+
+                raw.map(|t| (t, None))
             };
             if let Some((txt, sel_rect)) = selected {
                 let app_pop = app_c.clone();
@@ -375,15 +433,6 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
             return;
         };
 
-        if is_none_mode || used_uia_direct {
-            show_popup_at(&app_c, "hover", hx, hy);
-        }
-        let _ = app_c.emit_to(
-            "hover",
-            "hover-state",
-            serde_json::json!({"state": "loading", "word": word}),
-        );
-
         let cfg = st.config.lock_safe().clone();
         let detected = detect_language(&word);
         let target = resolve_target_language(detected, "auto");
@@ -406,6 +455,17 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
         } else {
             None
         };
+
+        if is_none_mode || used_uia_direct {
+            show_popup_at(&app_c, "hover", hx, hy);
+        }
+        if cached_opt.is_none() {
+            let _ = app_c.emit_to(
+                "hover",
+                "hover-state",
+                serde_json::json!({"state": "loading", "word": word}),
+            );
+        }
         let mut res = match cached_opt {
             Some(cached) => cached,
             None => {

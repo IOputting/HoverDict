@@ -1,7 +1,8 @@
 import { invoke, ROUTE } from "./shared.js";
 
 export async function mountSnip() {
-  const monitorIdx = ROUTE.startsWith("snip-") ? Math.max(0, Number(ROUTE.slice(5)) || 0) : 0;
+  const parts = ROUTE.startsWith("snip-") ? ROUTE.split("-") : [];
+  const monitorIdx = parts.length >= 2 ? Math.max(0, Number(parts[parts.length - 1]) || 0) : 0;
   const snipLabel = ROUTE.startsWith("snip-") ? ROUTE : "snip-0";
   const dataUrl = await invoke("get_snip_image", { index: monitorIdx });
   if (!dataUrl) {

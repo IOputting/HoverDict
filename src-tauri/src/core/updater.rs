@@ -6,6 +6,8 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const BUILD_COMMIT: &str = env!("HOVERDICT_BUILD_COMMIT");
 pub const BUILD_EPOCH: &str = env!("HOVERDICT_BUILD_EPOCH");
 const RELEASE_API_URL: &str = "https://api.github.com/repos/IOputting/HoverDict/releases/latest";
+const RELEASE_WEB_LATEST_URL: &str = "https://github.com/IOputting/HoverDict/releases/latest";
+const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/IOputting/HoverDict/releases/download";
 
 #[derive(Serialize, Clone, Debug)]
 pub struct CheckUpdateResult {
@@ -436,28 +438,91 @@ fn stage_and_schedule_replace(
     Ok(())
 }
 
+fn extract_tag_from_release_url(url: &str) -> Option<String> {
+    let idx = url.find("/releases/tag/")?;
+    let rest = &url[idx + "/releases/tag/".len()..];
+    let tag = rest.split(['?', '#', '/']).next()?.trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+/// Fallback when `api.github.com` returns 403/429 (unauthenticated IP rate limit, common on
+/// shared proxies/VPNs): follow `github.com/.../releases/latest` redirect (no API rate limit)
+/// and derive deterministic release asset URLs from the resolved tag.
+async fn fetch_release_via_web_redirect(
+    http: &reqwest::Client,
+    asset_name: &str,
+) -> Result<GhRelease, String> {
+    let resp = http
+        .get(RELEASE_WEB_LATEST_URL)
+        .header("User-Agent", format!("HoverDict/{CURRENT_VERSION}"))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("请求 GitHub Releases 页面失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("检查更新失败 (HTTP {})", resp.status().as_u16()));
+    }
+    let final_url = resp.url().as_str().to_string();
+    let tag = extract_tag_from_release_url(&final_url)
+        .ok_or_else(|| "无法从 GitHub Releases 页面解析最新版本号".to_string())?;
+    let mk_asset = |name: &str| GhAsset {
+        name: name.to_string(),
+        browser_download_url: format!("{RELEASE_DOWNLOAD_BASE}/{tag}/{name}"),
+        updated_at: String::new(),
+    };
+    let assets = vec![
+        mk_asset(asset_name),
+        mk_asset("SHA256SUMS.txt"),
+        mk_asset("BUILD_COMMIT.txt"),
+    ];
+    Ok(GhRelease {
+        tag_name: tag,
+        assets,
+    })
+}
+
 /// Step 1: Check GitHub Releases without downloading the binary yet.
 pub async fn check_for_update(http: &reqwest::Client) -> Result<CheckUpdateResult, String> {
     let asset_name = expected_asset_name()
         .ok_or_else(|| "当前系统架构暂不支持自动更新，请前往 Releases 页面手动下载".to_string())?;
 
-    let resp = http
+    let api_res = http
         .get(RELEASE_API_URL)
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", format!("HoverDict/{CURRENT_VERSION}"))
         .timeout(Duration::from_secs(15))
         .send()
-        .await
-        .map_err(|e| format!("请求 GitHub Releases 失败: {e}"))?;
+        .await;
 
-    if !resp.status().is_success() {
-        return Err(format!("检查更新失败 (HTTP {})", resp.status().as_u16()));
-    }
-
-    let release: GhRelease = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析 Release 信息失败: {e}"))?;
+    let release: GhRelease = match api_res {
+        Ok(resp) if resp.status().is_success() => resp
+            .json()
+            .await
+            .map_err(|e| format!("解析 Release 信息失败: {e}"))?,
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            crate::core::log::warn(
+                "updater",
+                &format!("GitHub API returned HTTP {status}, falling back to web redirect"),
+            );
+            fetch_release_via_web_redirect(http, asset_name)
+                .await
+                .map_err(|_| format!("检查更新失败 (HTTP {status})"))?
+        }
+        Err(api_err) => {
+            crate::core::log::warn(
+                "updater",
+                &format!("GitHub API request failed ({api_err}), falling back to web redirect"),
+            );
+            fetch_release_via_web_redirect(http, asset_name)
+                .await
+                .map_err(|_| format!("请求 GitHub Releases 失败: {api_err}"))?
+        }
+    };
 
     let latest_version = release
         .tag_name
@@ -733,6 +798,22 @@ mod tests {
         assert_eq!(
             find_expected_sha256(sums, "HoverDict-windows-x86_64.zip").as_deref(),
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+    }
+
+    #[test]
+    fn test_extract_tag_from_release_url() {
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/IOputting/HoverDict/releases/tag/v0.1.34").as_deref(),
+            Some("v0.1.34")
+        );
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/IOputting/HoverDict/releases/tag/v0.2.0?foo=1").as_deref(),
+            Some("v0.2.0")
+        );
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/IOputting/HoverDict/releases"),
+            None
         );
     }
 }
