@@ -301,6 +301,8 @@ pub struct AppConfig {
     pub hover_lookup_delay_ms: u64,
     pub pop_auto_hide_ms: u64,
     pub hover_auto_hide_ms: u64,
+    #[serde(default)]
+    pub hover_hide_on_move: bool,
     pub keep_hover_cache: bool,
     pub screencast_restore_token: String,
     pub mini_auto_hide: bool,
@@ -347,6 +349,7 @@ impl Default for AppConfig {
             hover_lookup_delay_ms: 350,
             pop_auto_hide_ms: 2000,
             hover_auto_hide_ms: 3500,
+            hover_hide_on_move: false,
             keep_hover_cache: false,
             screencast_restore_token: String::new(),
             mini_auto_hide: true,

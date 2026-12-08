@@ -822,6 +822,7 @@ export async function mountSettings() {
               </div>
             </div>
             <label class="check-row"><input type="checkbox" id="hk-hov-spk" ${cfg.hover_auto_speak !== false ? "checked" : ""} /> 悬浮取词时自动朗读识别到的单词</label>
+            <label class="check-row"><input type="checkbox" id="hk-hov-move" ${cfg.hover_hide_on_move ? "checked" : ""} /> 移动鼠标时自动隐藏悬浮窗（朝向卡片移动时保持显示）</label>
             <label class="check-row"><input type="checkbox" id="hk-hov-cache" ${cfg.keep_hover_cache ? "checked" : ""} /> 永久保留悬浮取词的单词翻译与音频缓存（不自动清理）</label>
             <div class="muted">选择修饰键时仅单独按住且鼠标静止满该时长才触发（不误触 Ctrl+C 等组合键）；选择「无」则鼠标静止悬停即可自动取词。</div>
           </div>
@@ -897,6 +898,10 @@ export async function mountSettings() {
       };
       document.getElementById("hk-hov-spk").onchange = (e) => {
         cfg.hover_auto_speak = e.target.checked;
+        autoSave(true);
+      };
+      document.getElementById("hk-hov-move").onchange = (e) => {
+        cfg.hover_hide_on_move = e.target.checked;
         autoSave(true);
       };
       document.getElementById("hk-hov-cache").onchange = (e) => {

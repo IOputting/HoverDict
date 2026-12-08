@@ -505,13 +505,14 @@ async fn translate_fastest_race(
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<String, String>>(candidates.len().max(1));
     let total = candidates.len();
+    let mut handles: Vec<tauri::async_runtime::JoinHandle<()>> = Vec::with_capacity(total);
     for sid in candidates {
         let eng = engine.clone();
         let c = cfg.clone();
         let t = text.clone();
         let tgt = target.clone();
         let tx_c = tx.clone();
-        tauri::async_runtime::spawn(async move {
+        handles.push(tauri::async_runtime::spawn(async move {
             let res = eng
                 .translate_one(seq, &sid, &c, &t, "auto", &tgt, false, |_| {})
                 .await;
@@ -520,7 +521,7 @@ async fn translate_fastest_race(
                 None => Err(res.error.unwrap_or_else(|| "翻译失败".into())),
             };
             let _ = tx_c.send(msg).await;
-        });
+        }));
     }
     drop(tx);
 
@@ -528,15 +529,28 @@ async fn translate_fastest_race(
     let mut last_err: Option<String> = None;
     for _ in 0..total {
         match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(Ok(translated))) => return (translated, None),
+            Ok(Some(Ok(translated))) => {
+                // Immediately cancel losing racers so we don't trigger API 429 rate limits.
+                for h in handles {
+                    h.abort();
+                }
+                return (translated, None);
+            }
             Ok(Some(Err(e))) => last_err = Some(e),
             _ => break,
         }
+    }
+    for h in handles {
+        h.abort();
     }
     (
         last_err.clone().unwrap_or_else(|| "翻译超时".into()),
         last_err.or_else(|| Some("翻译超时".into())),
     )
+}
+
+fn has_translatable_chars(s: &str) -> bool {
+    s.chars().any(|c| c.is_alphabetic())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -560,11 +574,19 @@ async fn run_ocr_blocks_overlay(
     let iw = img_w.max(1) as f64;
     let ih = img_h.max(1) as f64;
 
-    let mut styled_blocks: Vec<serde_json::Value> = Vec::with_capacity(blocks.len());
-    let mut work_items: Vec<(usize, String, String, String, String, bool)> =
-        Vec::with_capacity(blocks.len());
+    let mut styled_blocks: Vec<serde_json::Value> = Vec::new();
+    let mut work_items: Vec<(usize, String, String, bool)> = Vec::new();
 
-    for (idx, b) in blocks.iter().take(40).enumerate() {
+    for b in blocks.iter().take(80) {
+        let cleaned = if cfg.auto_remove_line_breaks && b.text.contains('\n') {
+            remove_pdf_line_breaks(&b.text)
+        } else {
+            b.text.trim().to_string()
+        };
+        if !has_translatable_chars(&cleaned) {
+            continue;
+        }
+        let idx = work_items.len();
         let (bg, fg, dark) = rgb_opt
             .as_ref()
             .map(|rgb| sample_subrect_border_color(rgb, b.x, b.y, b.w, b.h))
@@ -578,11 +600,6 @@ async fn run_ocr_blocks_overlay(
         let nw = ((b.w as f64 / iw) + pad_x * 2.0).clamp(0.02, 1.0 - nx);
         let nh = ((b.h as f64 / ih) + pad_y * 2.0).clamp(0.015, 1.0 - ny);
 
-        let cleaned = if cfg.auto_remove_line_breaks && b.text.contains('\n') {
-            remove_pdf_line_breaks(&b.text)
-        } else {
-            b.text.trim().to_string()
-        };
         let detected = detect_language(&cleaned);
         let target = resolve_target_language(detected, "auto");
 
@@ -599,10 +616,15 @@ async fn run_ocr_blocks_overlay(
             "text": "",
             "loading": true,
         }));
-        work_items.push((idx, cleaned, target, bg, fg, dark));
+        work_items.push((idx, cleaned, target, dark));
     }
 
-    let overall_dark = work_items.first().map(|w| w.5).unwrap_or(false);
+    if work_items.is_empty() {
+        query_in_mini(app, &full_original);
+        return;
+    }
+
+    let overall_dark = work_items.first().map(|w| w.3).unwrap_or(false);
     let layout = show_overlay_rect(app, rx, ry, rw, rh);
     let _ = app.emit_to(
         "overlay",
@@ -622,39 +644,146 @@ async fn run_ocr_blocks_overlay(
         }),
     );
 
-    // Translate blocks concurrently (bounded to 6 in-flight) and stream each result immediately.
-    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
-    let mut futs = Vec::with_capacity(work_items.len());
-    for (idx, text, target, _, _, _) in work_items {
+    // Group contiguous blocks sharing the same target language into batches (up to 10 blocks / 1100 chars)
+    // to reduce HTTP requests by ~10x and prevent API 429 rate-limits from halting translation halfway.
+    let mut batches: Vec<(String, Vec<(usize, String)>)> = Vec::new();
+    for (idx, text, target, _) in work_items {
+        let single_line = text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let need_new = match batches.last() {
+            None => true,
+            Some((last_tgt, items)) => {
+                *last_tgt != target
+                    || items.len() >= 10
+                    || items.iter().map(|(_, s)| s.chars().count() + 1).sum::<usize>()
+                        + single_line.chars().count()
+                        > 1100
+            }
+        };
+        if need_new {
+            batches.push((target, vec![(idx, single_line)]));
+        } else if let Some((_, items)) = batches.last_mut() {
+            items.push((idx, single_line));
+        }
+    }
+
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+    let mut futs = Vec::with_capacity(batches.len());
+    for (target, items) in batches {
         let app_c = app.clone();
         let eng = st.engine.clone();
         let c = cfg.clone();
         let sem_c = sem.clone();
         futs.push(async move {
-            let _permit = sem_c.acquire().await.ok();
-            if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
-                return (idx, String::new());
+            let mut results: Vec<(usize, String)> = Vec::with_capacity(items.len());
+            if items.len() == 1 {
+                let _permit = sem_c.acquire().await.ok();
+                if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
+                    return results;
+                }
+                let (idx, text) = items.into_iter().next().unwrap();
+                let (translated, err) = translate_fastest_race(eng, c, seq, text, target).await;
+                if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
+                    return results;
+                }
+                let _ = app_c.emit_to(
+                    "overlay",
+                    "overlay-block-update",
+                    serde_json::json!({
+                        "seq": seq,
+                        "idx": idx,
+                        "text": translated,
+                        "error": err,
+                    }),
+                );
+                if err.is_none() {
+                    results.push((idx, translated));
+                }
+                return results;
             }
-            let (translated, err) = translate_fastest_race(eng, c, seq, text, target).await;
+
+            let joined = items
+                .iter()
+                .map(|(_, s)| s.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let batch_res = {
+                let _permit = sem_c.acquire().await.ok();
+                if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
+                    return results;
+                }
+                translate_fastest_race(eng.clone(), c.clone(), seq, joined, target.clone()).await
+            };
             if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
-                return (idx, String::new());
+                return results;
             }
-            let _ = app_c.emit_to(
-                "overlay",
-                "overlay-block-update",
-                serde_json::json!({
-                    "seq": seq,
-                    "idx": idx,
-                    "text": translated,
-                    "error": err,
-                }),
-            );
-            (idx, translated)
+
+            if batch_res.1.is_none() {
+                let lines: Vec<&str> = batch_res
+                    .0
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if lines.len() == items.len() {
+                    for ((idx, _), line) in items.into_iter().zip(lines.into_iter()) {
+                        let line_s = line.to_string();
+                        let _ = app_c.emit_to(
+                            "overlay",
+                            "overlay-block-update",
+                            serde_json::json!({
+                                "seq": seq,
+                                "idx": idx,
+                                "text": line_s,
+                                "error": serde_json::Value::Null,
+                            }),
+                        );
+                        results.push((idx, line_s));
+                    }
+                    return results;
+                }
+            }
+
+            // Fallback: translate each block in this batch individually with gentle pacing.
+            for (idx, text) in items {
+                let _permit = sem_c.acquire().await.ok();
+                if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
+                    break;
+                }
+                let (translated, err) =
+                    translate_fastest_race(eng.clone(), c.clone(), seq, text, target.clone()).await;
+                if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
+                    break;
+                }
+                let _ = app_c.emit_to(
+                    "overlay",
+                    "overlay-block-update",
+                    serde_json::json!({
+                        "seq": seq,
+                        "idx": idx,
+                        "text": translated,
+                        "error": err,
+                    }),
+                );
+                if err.is_none() {
+                    results.push((idx, translated));
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+            results
         });
     }
-    let done = futures_util::future::join_all(futs).await;
+    let done: Vec<(usize, String)> = futures_util::future::join_all(futs)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
     if cfg.auto_copy_translation && st.overlay_seq.load(Ordering::SeqCst) == seq {
-        let all_txt = done
+        let mut sorted = done;
+        sorted.sort_by_key(|(idx, _)| *idx);
+        let all_txt = sorted
             .into_iter()
             .filter(|(_, t)| !t.is_empty())
             .map(|(_, t)| t)

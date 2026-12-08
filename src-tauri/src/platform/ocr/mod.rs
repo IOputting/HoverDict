@@ -141,7 +141,7 @@ pub fn ocr_word_at_crop_with_hints(
                 return select_best_candidate(&candidates, hints).or(Some(early));
             }
 
-            // Phase 2: Low-contrast / colored syntax / tiny font / dark-mode fallback passes in parallel
+            // Phase 2: Low-contrast / colored syntax / tiny or oversized font / dark-mode fallback passes in parallel
             if let Some((ref strip, sry)) = strip_opt {
                 std::thread::scope(|s| {
                     let h_cc = s.spawn(|| {
@@ -150,6 +150,9 @@ pub fn ocr_word_at_crop_with_hints(
                     });
                     let h_rgb3 = s.spawn(|| {
                         collect_hits(run_windows_ocr_boxes_rgb(strip, 3), rel_x, sry, 10, 22)
+                    });
+                    let h_full1 = s.spawn(|| {
+                        collect_hits(run_windows_ocr_boxes_rgb(crop, 1), rel_x, rel_y, 12, 18)
                     });
                     let h_wm3 = s.spawn(|| {
                         let wm = extract_white_text_mask(strip, 3);
@@ -164,7 +167,7 @@ pub fn ocr_word_at_crop_with_hints(
                         collect_hits(run_windows_ocr_boxes_gray(&bin, 2), rel_x, sry, 10, 14)
                     });
 
-                    for h in [h_cc, h_rgb3, h_wm3, h_wm2, h_bin] {
+                    for h in [h_cc, h_rgb3, h_full1, h_wm3, h_wm2, h_bin] {
                         if let Ok(mut list) = h.join() {
                             candidates.append(&mut list);
                         }

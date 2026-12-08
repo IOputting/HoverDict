@@ -5,13 +5,125 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::core::lang::{detect_language, resolve_target_language};
 use crate::core::sync::LockExt;
 use crate::core::text::truncate_chars;
-use crate::platform::cursor::probe_exact_cursor;
+use crate::platform::cursor::{probe_exact_cursor, query_pointer_fast};
 use crate::platform::hotkeys::pure_modifier_hotkey;
 use crate::platform::ocr::{ocr_word_at_crop_with_hints, HoverOcrHints};
 use crate::platform::selection;
 use crate::platform::tts::speak_start;
 use crate::state::{AppState, PendingSelection, MAX_SELECTION_CHARS};
-use crate::window::{clamp_pos_for_app, query_in_mini, show_popup_at};
+use crate::window::{clamp_pos_for_app, maybe_stop_tts, query_in_mini, show_popup_at};
+
+/// Euclidean distance from point `(px, py)` to rectangle `[rx, ry, rx+rw, ry+rh]` (`0.0` if inside).
+fn rect_distance(px: i32, py: i32, rx: i32, ry: i32, rw: i32, rh: i32) -> f64 {
+    let dx = if px < rx {
+        (rx - px) as f64
+    } else if px > rx + rw {
+        (px - (rx + rw)) as f64
+    } else {
+        0.0
+    };
+    let dy = if py < ry {
+        (ry - py) as f64
+    } else if py > ry + rh {
+        (py - (ry + rh)) as f64
+    } else {
+        0.0
+    };
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Watch cursor movement after a hover result card is shown and hide immediately when
+/// the user moves away from the card (while keeping it visible when moving toward the card).
+fn spawn_hover_move_watcher(
+    app: AppHandle,
+    gen: u64,
+    origin: (i32, i32),
+    fallback_pos: (i32, i32),
+) {
+    tauri::async_runtime::spawn(async move {
+        // Brief grace period so initial card placement settles.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mut min_dist: Option<f64> = None;
+
+        loop {
+            let st = app.state::<AppState>();
+            if st.hover_seq.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let card_rect = {
+                let Some(hw) = app.get_webview_window("hover") else {
+                    return;
+                };
+                if !hw.is_visible().unwrap_or(false) {
+                    return;
+                }
+                match (hw.outer_position(), hw.outer_size()) {
+                    (Ok(pos), Ok(sz)) => {
+                        #[cfg(target_os = "macos")]
+                        let sf = hw.scale_factor().unwrap_or(1.0).max(0.5);
+                        #[cfg(not(target_os = "macos"))]
+                        let sf = 1.0f64;
+                        (
+                            (pos.x as f64 / sf).round() as i32,
+                            (pos.y as f64 / sf).round() as i32,
+                            ((sz.width as f64 / sf).round() as i32).max(120),
+                            ((sz.height as f64 / sf).round() as i32).max(40),
+                        )
+                    }
+                    _ => (fallback_pos.0, fallback_pos.1, 320, 180),
+                }
+            };
+            if st.hover_card_hovered.load(Ordering::SeqCst) {
+                min_dist = Some(0.0);
+                tokio::time::sleep(Duration::from_millis(45)).await;
+                continue;
+            }
+
+            let cur = tokio::task::spawn_blocking(query_pointer_fast)
+                .await
+                .ok()
+                .flatten();
+            if let Some((cx, cy)) = cur {
+                let dist_now =
+                    rect_distance(cx, cy, card_rect.0, card_rect.1, card_rect.2, card_rect.3);
+                let origin_dist = *min_dist.get_or_insert_with(|| {
+                    rect_distance(
+                        origin.0,
+                        origin.1,
+                        card_rect.0,
+                        card_rect.1,
+                        card_rect.2,
+                        card_rect.3,
+                    )
+                });
+                let moved =
+                    (((cx - origin.0) as f64).powi(2) + ((cy - origin.1) as f64).powi(2)).sqrt();
+
+                if dist_now <= 12.0 {
+                    min_dist = Some(0.0);
+                } else if moved > 10.0 {
+                    if dist_now < origin_dist {
+                        // Moving toward the hover card: update closest approach and keep open.
+                        min_dist = Some(dist_now);
+                    } else if dist_now > origin_dist + 18.0 {
+                        // Moved away from the hover card: hide immediately.
+                        st.hover_seq.fetch_add(1, Ordering::SeqCst);
+                        maybe_stop_tts(&app);
+                        let app_h = app.clone();
+                        let _ = app.run_on_main_thread(move || {
+                            if let Some(w) = app_h.get_webview_window("hover") {
+                                let _ = w.hide();
+                            }
+                        });
+                        return;
+                    }
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(35)).await;
+        }
+    });
+}
 pub fn handle_hover_trigger(app_c: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let st = app_c.state::<AppState>();
@@ -179,7 +291,7 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
 
             let crop_opt = st
                 .capturer
-                .capture_region(x - 210, y - 60, 420, 150, sw, sh)
+                .capture_region(x - 240, y - 65, 480, 160, sw, sh)
                 .await;
             if st.hover_seq.load(Ordering::SeqCst) != gen {
                 return;
@@ -381,6 +493,9 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
             "hover-state",
             serde_json::json!({"state": "result", "word": word, "result": res}),
         );
+        if cfg.hover_hide_on_move {
+            spawn_hover_move_watcher(app_c.clone(), gen, (x, y), (hx, hy));
+        }
     });
 }
 
