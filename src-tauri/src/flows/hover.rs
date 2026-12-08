@@ -108,7 +108,7 @@ fn spawn_hover_move_watcher(
                     } else if dist_now > origin_dist + 18.0 {
                         // Moved away from the hover card: hide immediately.
                         st.hover_seq.fetch_add(1, Ordering::SeqCst);
-                        maybe_stop_tts(&app);
+                        maybe_stop_tts(&st);
                         let app_h = app.clone();
                         let _ = app.run_on_main_thread(move || {
                             if let Some(w) = app_h.get_webview_window("hover") {
