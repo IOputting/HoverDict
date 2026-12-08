@@ -6,16 +6,17 @@ export function mountOverlay() {
   const root = document.getElementById("app");
 
   let pinned = false;
-  let lastText = "";
   let lastOriginal = "";
+  let blockTexts = [];
 
-  function fitFontSize(box, textEl) {
-    if (!box || !textEl) return;
-    let size = 16;
+  function fitBlockFont(blockEl, textEl) {
+    if (!blockEl || !textEl) return;
+    const h = blockEl.clientHeight;
+    let size = h < 34 ? 13 : 15;
     textEl.style.fontSize = `${size}px`;
-    const maxH = box.clientHeight - 10;
-    while (size > 11 && textEl.scrollHeight > maxH) {
-      size -= 1;
+    const maxH = Math.max(16, h - 4);
+    while (size > 10 && textEl.scrollHeight > maxH) {
+      size -= 0.5;
       textEl.style.fontSize = `${size}px`;
     }
   }
@@ -26,99 +27,111 @@ export function mountOverlay() {
     invoke("hide_window", { label: "overlay" }).catch(() => {});
   }
 
+  function getAllTranslatedText() {
+    return blockTexts.filter((t) => t && t.trim()).join("\n");
+  }
+
   listen("overlay-state", (e) => {
     const p = e.payload || {};
-    const bg = p.bg || "#ffffff";
-    const fg = p.fg || "#0f172a";
-    const borderColor = p.dark ? "rgba(255,255,255,0.16)" : "rgba(15,23,42,0.14)";
-    const toolsBg = p.dark ? "rgba(15,23,42,0.88)" : "rgba(255,255,255,0.92)";
-    if (p.original != null) lastOriginal = p.original;
-    if (p.text != null) lastText = p.text;
+    if (p.state !== "blocks") return;
 
-    if (p.state === "loading") {
-      pinned = false;
-      root.innerHTML = `
-        <div class="overlay-box" id="ov-box" style="background:${esc(bg)};color:${esc(fg)};border-color:${borderColor};">
-          <div class="overlay-loading">${SVG.reticle}<span>翻译中…</span></div>
+    pinned = false;
+    lastOriginal = p.original || "";
+    const blocks = Array.isArray(p.blocks) ? p.blocks : [];
+    blockTexts = new Array(blocks.length).fill("");
+    const dark = !!p.dark;
+    const borderColor = dark ? "rgba(255,255,255,0.16)" : "rgba(15,23,42,0.14)";
+    const toolsBg = dark ? "rgba(15,23,42,0.92)" : "rgba(255,255,255,0.95)";
+    const toolsFg = dark ? "#f1f5f9" : "#0f172a";
+
+    const blocksHtml = blocks
+      .map(
+        (b, i) => `
+      <div
+        class="overlay-block"
+        data-bidx="${i}"
+        style="left:${(b.x * 100).toFixed(3)}%;top:${(b.y * 100).toFixed(3)}%;width:${(b.w * 100).toFixed(3)}%;height:${(b.h * 100).toFixed(3)}%;background:${esc(b.bg || "#ffffff")};color:${esc(b.fg || "#0f172a")};"
+      >
+        <div class="overlay-block-text" data-btxt="${i}"><span class="overlay-dot">…</span></div>
+      </div>
+    `
+      )
+      .join("");
+
+    root.innerHTML = `
+      <div class="overlay-stage" id="ov-stage" title="右键关闭 · 悬停右上角可透视原文/复制/固定">
+        ${blocksHtml}
+        <div class="overlay-tools" style="background:${toolsBg};color:${toolsFg};border-color:${borderColor};">
+          <button class="icon-btn" id="ov-peek" title="按住完全隐藏译文以查看原文">${SVG.eye}</button>
+          <button class="icon-btn" id="ov-copy" title="复制全部译文">${SVG.copy}</button>
+          <button class="icon-btn" id="ov-open" title="在翻译窗口打开">${SVG.expand}</button>
+          <button class="icon-btn" id="ov-pin" title="固定贴片">${SVG.pin}</button>
+          <button class="icon-btn" id="ov-close" title="关闭 (右键 / Esc)">${SVG.clear}</button>
         </div>
-      `;
-      const box = document.getElementById("ov-box");
-      if (box) {
-        box.oncontextmenu = (ev) => {
-          ev.preventDefault();
-          closeOverlay();
-        };
-      }
-      return;
-    }
+      </div>
+    `;
 
-    if (p.state === "result") {
-      root.innerHTML = `
-        <div class="overlay-box" id="ov-box" style="background:${esc(bg)};color:${esc(fg)};border-color:${borderColor};" title="右键关闭 · 悬停右上角可透视原文/复制/固定">
-          <div class="overlay-tools" style="background:${toolsBg};border-color:${borderColor};">
-            <button class="icon-btn" id="ov-peek" title="按住透视原文">${SVG.eye}</button>
-            <button class="icon-btn" id="ov-copy" title="复制译文">${SVG.copy}</button>
-            <button class="icon-btn" id="ov-open" title="在翻译窗口打开">${SVG.expand}</button>
-            <button class="icon-btn ${pinned ? "active" : ""}" id="ov-pin" title="固定贴片">${SVG.pin}</button>
-            <button class="icon-btn" id="ov-close" title="关闭 (右键 / Esc)">${SVG.clear}</button>
-          </div>
-          <div class="overlay-text" id="ov-text">${esc(p.text || "")}</div>
-        </div>
-      `;
+    const stage = document.getElementById("ov-stage");
+    stage.oncontextmenu = (ev) => {
+      ev.preventDefault();
+      closeOverlay();
+    };
 
-      const box = document.getElementById("ov-box");
-      const textEl = document.getElementById("ov-text");
-      requestAnimationFrame(() => fitFontSize(box, textEl));
+    const peekBtn = document.getElementById("ov-peek");
+    const setPeek = (on) => stage.classList.toggle("peeking", on);
+    peekBtn.onpointerdown = (ev) => {
+      ev.stopPropagation();
+      setPeek(true);
+      peekBtn.setPointerCapture(ev.pointerId);
+    };
+    peekBtn.onpointerup = () => setPeek(false);
+    peekBtn.onpointercancel = () => setPeek(false);
 
-      box.oncontextmenu = (ev) => {
-        ev.preventDefault();
-        closeOverlay();
-      };
+    const copyBtn = document.getElementById("ov-copy");
+    copyBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      const txt = getAllTranslatedText();
+      if (!txt) return;
+      invoke("copy_text", { text: txt });
+      copyBtn.innerHTML = SVG.check;
+      copyBtn.style.color = "#22c55e";
+      setTimeout(() => {
+        copyBtn.innerHTML = SVG.copy;
+        copyBtn.style.color = "";
+      }, 1100);
+    };
 
-      const peekBtn = document.getElementById("ov-peek");
-      const setPeek = (on) => {
-        box.style.opacity = on ? "0.12" : "1";
-      };
-      peekBtn.onpointerdown = (ev) => {
-        ev.stopPropagation();
-        setPeek(true);
-        peekBtn.setPointerCapture(ev.pointerId);
-      };
-      peekBtn.onpointerup = () => setPeek(false);
-      peekBtn.onpointercancel = () => setPeek(false);
+    document.getElementById("ov-open").onclick = (ev) => {
+      ev.stopPropagation();
+      const q = lastOriginal || getAllTranslatedText();
+      closeOverlay();
+      if (q) invoke("open_window", { label: "mini", query: q });
+    };
 
-      const copyBtn = document.getElementById("ov-copy");
-      copyBtn.onclick = (ev) => {
-        ev.stopPropagation();
-        if (!lastText) return;
-        invoke("copy_text", { text: lastText });
-        copyBtn.innerHTML = SVG.check;
-        copyBtn.style.color = "#22c55e";
-        setTimeout(() => {
-          copyBtn.innerHTML = SVG.copy;
-          copyBtn.style.color = "";
-        }, 1100);
-      };
+    const pinBtn = document.getElementById("ov-pin");
+    pinBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      pinned = !pinned;
+      pinBtn.classList.toggle("active", pinned);
+      invoke("set_overlay_pinned", { pinned }).catch(() => {});
+    };
 
-      document.getElementById("ov-open").onclick = (ev) => {
-        ev.stopPropagation();
-        const q = lastOriginal || lastText;
-        closeOverlay();
-        if (q) invoke("open_window", { label: "mini", query: q });
-      };
+    document.getElementById("ov-close").onclick = (ev) => {
+      ev.stopPropagation();
+      closeOverlay();
+    };
+  });
 
-      const pinBtn = document.getElementById("ov-pin");
-      pinBtn.onclick = (ev) => {
-        ev.stopPropagation();
-        pinned = !pinned;
-        pinBtn.classList.toggle("active", pinned);
-        invoke("set_overlay_pinned", { pinned }).catch(() => {});
-      };
-
-      document.getElementById("ov-close").onclick = (ev) => {
-        ev.stopPropagation();
-        closeOverlay();
-      };
-    }
+  listen("overlay-block-update", (e) => {
+    const p = e.payload || {};
+    const idx = Number(p.idx);
+    if (!Number.isInteger(idx) || idx < 0) return;
+    const text = p.text || "";
+    blockTexts[idx] = text;
+    const blockEl = root.querySelector(`.overlay-block[data-bidx="${idx}"]`);
+    const textEl = root.querySelector(`.overlay-block-text[data-btxt="${idx}"]`);
+    if (!blockEl || !textEl) return;
+    textEl.textContent = text;
+    requestAnimationFrame(() => fitBlockFont(blockEl, textEl));
   });
 }

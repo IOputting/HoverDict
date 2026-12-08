@@ -186,6 +186,10 @@ enum UiaRequest {
         cursor: Option<(i32, i32)>,
         reply: mpsc::SyncSender<PassiveSelection>,
     },
+    SelectionBounds {
+        cursor: Option<(i32, i32)>,
+        reply: mpsc::SyncSender<Option<[i32; 4]>>,
+    },
     HoverElement {
         x: i32,
         y: i32,
@@ -213,6 +217,12 @@ fn uia_worker() -> &'static mpsc::Sender<UiaRequest> {
                                 .as_ref()
                                 .map(|u| query_uia_selection(u, cursor))
                                 .unwrap_or(PassiveSelection::Unavailable);
+                            let _ = reply.try_send(result);
+                        }
+                        UiaRequest::SelectionBounds { cursor, reply } => {
+                            let result = uia
+                                .as_ref()
+                                .and_then(|u| query_uia_selection_bounds(u, cursor));
                             let _ = reply.try_send(result);
                         }
                         UiaRequest::HoverElement { x, y, reply } => {
@@ -272,6 +282,50 @@ pub fn read_hover_uia(x: i32, y: i32) -> HoverUiaResult {
     reply_rx
         .recv_timeout(Duration::from_millis(120))
         .unwrap_or_default()
+}
+
+fn query_uia_selection_bounds(uia: &IUIAutomation, cursor: Option<(i32, i32)>) -> Option<[i32; 4]> {
+    let rect_of = |elem: &IUIAutomationElement| -> Option<[i32; 4]> {
+        let r = unsafe { elem.CurrentBoundingRectangle().ok()? };
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w >= 40 && w <= 2400 && h >= 12 && h <= 1600 {
+            Some([r.left, r.top, w, h])
+        } else {
+            None
+        }
+    };
+    if let Some((x, y)) = cursor {
+        if let Ok(elem) = unsafe { uia.ElementFromPoint(POINT { x, y }) } {
+            if let Some(r) = rect_of(&elem) {
+                return Some(r);
+            }
+        }
+    }
+    if let Ok(elem) = unsafe { uia.GetFocusedElement() } {
+        if let Some(r) = rect_of(&elem) {
+            return Some(r);
+        }
+    }
+    None
+}
+
+pub fn read_selection_container_rect(ctx: Option<&TargetCtx>) -> Option<[i32; 4]> {
+    let cursor = ctx.and_then(|c| c.cursor);
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    if uia_worker()
+        .send(UiaRequest::SelectionBounds {
+            cursor,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        return None;
+    }
+    reply_rx
+        .recv_timeout(Duration::from_millis(80))
+        .ok()
+        .flatten()
 }
 
 fn query_uia_selection(uia: &IUIAutomation, cursor: Option<(i32, i32)>) -> PassiveSelection {

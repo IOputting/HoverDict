@@ -3,6 +3,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::word_hit::{clean_word_token, OcrBox};
+use super::OcrBlock;
 
 const TESSERACT_TIMEOUT: Duration = Duration::from_millis(2500);
 pub(super) fn tesseract_available() -> bool {
@@ -150,6 +151,57 @@ pub(super) fn parse_tsv(tsv: &str, scale: i32, pad: i32, min_conf: f32) -> Vec<O
         });
     }
     boxes
+}
+
+pub(super) fn parse_tsv_lines(tsv: &str, scale: f32, pad: i32) -> Vec<OcrBlock> {
+    use std::collections::BTreeMap;
+    let mut lines: BTreeMap<(i32, i32, i32), (Vec<String>, i32, i32, i32, i32)> = BTreeMap::new();
+    for line in tsv.lines().skip(1) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 12 {
+            continue;
+        }
+        let conf: f32 = cols[10].parse().unwrap_or(-1.0);
+        if conf < 15.0 {
+            continue;
+        }
+        let text = cols[11].trim();
+        if text.is_empty() {
+            continue;
+        }
+        let blk: i32 = cols[2].parse().unwrap_or(0);
+        let par: i32 = cols[3].parse().unwrap_or(0);
+        let ln: i32 = cols[4].parse().unwrap_or(0);
+        let left: i32 = (cols[6].parse::<i32>().unwrap_or(0) - pad).max(0);
+        let top: i32 = (cols[7].parse::<i32>().unwrap_or(0) - pad).max(0);
+        let width: i32 = cols[8].parse().unwrap_or(0);
+        let height: i32 = cols[9].parse().unwrap_or(0);
+        if width <= 0 || height <= 0 {
+            continue;
+        }
+        let x0 = (left as f32 / scale).floor() as i32;
+        let y0 = (top as f32 / scale).floor() as i32;
+        let x1 = ((left + width) as f32 / scale).ceil() as i32;
+        let y1 = ((top + height) as f32 / scale).ceil() as i32;
+        let entry = lines
+            .entry((blk, par, ln))
+            .or_insert_with(|| (Vec::new(), x0, y0, x1, y1));
+        entry.0.push(text.to_string());
+        entry.1 = entry.1.min(x0);
+        entry.2 = entry.2.min(y0);
+        entry.3 = entry.3.max(x1);
+        entry.4 = entry.4.max(y1);
+    }
+    lines
+        .into_values()
+        .map(|(words, x0, y0, x1, y1)| OcrBlock {
+            text: words.join(" "),
+            x: x0,
+            y: y0,
+            w: (x1 - x0).max(1),
+            h: (y1 - y0).max(1),
+        })
+        .collect()
 }
 
 

@@ -19,7 +19,7 @@ use std::process::Command;
 pub use word_hit::HoverOcrHints;
 
 #[cfg(target_os = "macos")]
-use macos::{get_macos_ocr_helper, run_macos_ocr, run_macos_ocr_boxes};
+use macos::{get_macos_ocr_helper, run_macos_ocr, run_macos_ocr_boxes, run_macos_ocr_lines};
 #[cfg(target_os = "macos")]
 use preprocess::encode_rgb_png_scaled;
 use preprocess::{
@@ -27,10 +27,14 @@ use preprocess::{
     pad_white, preprocess_crop, preprocess_crop_around,
 };
 use tesseract::{
-    parse_tsv, run_tesseract, run_tesseract_lang, tesseract_available, tesseract_default_lang,
+    parse_tsv, parse_tsv_lines, run_tesseract, run_tesseract_lang, tesseract_available,
+    tesseract_default_lang,
 };
 #[cfg(target_os = "windows")]
-use windows::{run_windows_ocr, run_windows_ocr_boxes_gray, run_windows_ocr_boxes_rgb, win_ocr, win_snip};
+use windows::{
+    run_windows_ocr, run_windows_ocr_boxes_gray, run_windows_ocr_boxes_rgb, run_windows_ocr_lines,
+    win_ocr, win_snip,
+};
 #[cfg(any(target_os = "windows", test))]
 use word_hit::{hit_test_below_icon, is_strong_hit, OcrBox};
 #[cfg(test)]
@@ -528,6 +532,142 @@ fn looks_garbled_latin(text: &str) -> bool {
 }
 
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrBlock {
+    pub text: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// Group OCR text lines into visual paragraphs / UI sections / options based on
+/// vertical spacing, horizontal alignment, and font height similarity.
+pub fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
+    lines.retain(|l| !l.text.trim().is_empty() && l.w > 0 && l.h > 0);
+    if lines.len() <= 1 {
+        return lines;
+    }
+    lines.sort_by_key(|l| (l.y, l.x));
+
+    struct AccBlock {
+        text: String,
+        x: i32,
+        y: i32,
+        right: i32,
+        bottom: i32,
+        last_line_h: i32,
+    }
+
+    let mut accs: Vec<AccBlock> = Vec::new();
+    for line in lines {
+        let line_right = line.x + line.w;
+        let line_bottom = line.y + line.h;
+        let mut merged = false;
+
+        // Try to attach to the most recent compatible block above
+        for b in accs.iter_mut().rev() {
+            let gap_y = line.y - b.bottom;
+            let ref_h = b.last_line_h.max(line.h).max(12);
+            let y_close = gap_y >= -(ref_h / 2) && gap_y <= (ref_h * 75) / 100;
+            if !y_close {
+                continue;
+            }
+            let x_overlap = line_right.min(b.right) - line.x.max(b.x);
+            let left_aligned = (line.x - b.x).abs() <= (ref_h * 2).max(40);
+            let similar_h =
+                line.h * 10 <= b.last_line_h * 17 && b.last_line_h * 10 <= line.h * 17;
+            if similar_h && (left_aligned || x_overlap > 0) && x_overlap > -(ref_h * 2) {
+                let prev_cjk = b.text.chars().last().map(is_cjk).unwrap_or(false);
+                let next_cjk = line.text.chars().next().map(is_cjk).unwrap_or(false);
+                if !(prev_cjk && next_cjk) {
+                    b.text.push(' ');
+                }
+                b.text.push_str(line.text.trim());
+                b.x = b.x.min(line.x);
+                b.y = b.y.min(line.y);
+                b.right = b.right.max(line_right);
+                b.bottom = b.bottom.max(line_bottom);
+                b.last_line_h = line.h;
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            accs.push(AccBlock {
+                text: line.text.trim().to_string(),
+                x: line.x,
+                y: line.y,
+                right: line_right,
+                bottom: line_bottom,
+                last_line_h: line.h,
+            });
+        }
+    }
+
+    accs.into_iter()
+        .map(|b| OcrBlock {
+            text: clean_ocr_text(&b.text),
+            x: b.x,
+            y: b.y,
+            w: (b.right - b.x).max(1),
+            h: (b.bottom - b.y).max(1),
+        })
+        .filter(|b| !b.text.is_empty())
+        .collect()
+}
+
+/// Perform OCR on an image file and return `(full_text, visual_blocks, img_w, img_h)`
+/// so in-place overlay translation can replace each paragraph/option/section individually.
+pub fn ocr_image_blocks(path: &PathBuf) -> Result<(String, Vec<OcrBlock>, u32, u32), String> {
+    #[cfg(target_os = "windows")]
+    if let Some((lines, w, h)) = run_windows_ocr_lines(path) {
+        let blocks = group_lines_into_blocks(lines);
+        if !blocks.is_empty() {
+            let full = blocks
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Ok((full, blocks, w, h));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Some((lines, w, h)) = run_macos_ocr_lines(path) {
+        let blocks = group_lines_into_blocks(lines);
+        if !blocks.is_empty() {
+            let full = blocks
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Ok((full, blocks, w, h));
+        }
+    }
+
+    let img = image::open(path).map_err(|e| e.to_string())?.to_rgb8();
+    let (ow, oh) = img.dimensions();
+    let scale = if ow.min(oh) < 220 {
+        3
+    } else if ow.min(oh) < 600 {
+        2
+    } else {
+        1
+    };
+    let gray = pad_white(&preprocess_crop(&img, scale), 12);
+    let tsv = run_tesseract(&encode_png(&gray), "6", true)
+        .ok_or_else(|| "Tesseract OCR 失败，请确认已安装 tesseract-ocr".to_string())?;
+    let lines = parse_tsv_lines(&tsv, scale as f32, 12);
+    let blocks = group_lines_into_blocks(lines);
+    let full = blocks
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok((full, blocks, ow.max(1), oh.max(1)))
+}
+
 pub fn ocr_image_file(path: &PathBuf) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     if let Some(raw) = run_windows_ocr(path) {
@@ -893,5 +1033,20 @@ mod tests {
         let cc = extract_color_contrast_crop(&img, 1, 20, 10);
         assert!(cc.get_pixel(20, 10).0[0] < 40);
         assert!(cc.get_pixel(2, 2).0[0] > 230);
+    }
+
+    #[test]
+    fn group_lines_separates_cards_and_merges_paragraphs() {
+        let lines = vec![
+            OcrBlock { text: "Because you joined r/FPGA".into(), x: 60, y: 10, w: 180, h: 16 },
+            OcrBlock { text: "What do you guys do at work?".into(), x: 60, y: 30, w: 220, h: 16 },
+            OcrBlock { text: "Because you joined r/GeminiAI".into(), x: 60, y: 95, w: 200, h: 16 },
+            OcrBlock { text: "Show updates".into(), x: 60, y: 180, w: 90, h: 16 },
+        ];
+        let blocks = group_lines_into_blocks(lines);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].text, "Because you joined r/FPGA What do you guys do at work?");
+        assert_eq!(blocks[1].text, "Because you joined r/GeminiAI");
+        assert_eq!(blocks[2].text, "Show updates");
     }
 }

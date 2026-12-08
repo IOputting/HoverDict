@@ -3,11 +3,11 @@ use std::path::PathBuf;
 
 pub(super) use super::preprocess::{binarize_crop_adaptive, extract_white_text_mask};
 pub(super) use super::word_hit::{clean_word_token, is_cjk, OcrBox};
-pub(super) use super::{looks_garbled_latin, score_ocr_text};
+pub(super) use super::{looks_garbled_latin, score_ocr_text, OcrBlock};
 pub(super) mod win_ocr {
     use super::{
         binarize_crop_adaptive, clean_word_token, extract_white_text_mask, is_cjk,
-        looks_garbled_latin, score_ocr_text, OcrBox,
+        looks_garbled_latin, score_ocr_text, OcrBlock, OcrBox,
     };
     use std::path::PathBuf;
     use std::sync::OnceLock;
@@ -181,6 +181,99 @@ pub(super) mod win_ocr {
         }
 
         Some(best_res)
+    }
+
+    fn extract_line_blocks(res: &OcrResult, scale_x: f32, scale_y: f32) -> Vec<OcrBlock> {
+        let Ok(lines) = res.Lines() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for i in 0..lines.Size().unwrap_or(0) {
+            let Ok(line) = lines.GetAt(i) else { continue };
+            let text = line
+                .Text()
+                .map(|t| t.to_string().trim().to_string())
+                .unwrap_or_default();
+            if text.is_empty() {
+                continue;
+            }
+            let Ok(words) = line.Words() else { continue };
+            let mut min_x = f32::MAX;
+            let mut min_y = f32::MAX;
+            let mut max_x = f32::MIN;
+            let mut max_y = f32::MIN;
+            for j in 0..words.Size().unwrap_or(0) {
+                let Ok(w) = words.GetAt(j) else { continue };
+                let Ok(r) = w.BoundingRect() else { continue };
+                if r.Width <= 0.0 || r.Height <= 0.0 {
+                    continue;
+                }
+                min_x = min_x.min(r.X);
+                min_y = min_y.min(r.Y);
+                max_x = max_x.max(r.X + r.Width);
+                max_y = max_y.max(r.Y + r.Height);
+            }
+            if min_x < max_x && min_y < max_y {
+                out.push(OcrBlock {
+                    text,
+                    x: (min_x / scale_x).floor() as i32,
+                    y: (min_y / scale_y).floor() as i32,
+                    w: ((max_x - min_x) / scale_x).ceil().max(1.0) as i32,
+                    h: ((max_y - min_y) / scale_y).ceil().max(1.0) as i32,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn ocr_file_lines(path: &PathBuf) -> Option<(Vec<OcrBlock>, u32, u32)> {
+        let mut rgb = image::open(path).ok()?.to_rgb8();
+        let (ow, oh) = rgb.dimensions();
+        if ow == 0 || oh == 0 {
+            return None;
+        }
+        let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).min(4096);
+        if ow > max_dim || oh > max_dim {
+            let ratio = (max_dim as f32 / ow.max(oh) as f32).min(1.0);
+            let nw = ((ow as f32 * ratio).round() as u32).max(1);
+            let nh = ((oh as f32 * ratio).round() as u32).max(1);
+            rgb = image::imageops::resize(&rgb, nw, nh, image::imageops::FilterType::Lanczos3);
+        } else if ow * 2 <= max_dim && oh * 2 <= max_dim && (ow < 1400 || oh < 600) {
+            rgb = image::imageops::resize(&rgb, ow * 2, oh * 2, image::imageops::FilterType::Lanczos3);
+        }
+        let (rw, rh) = rgb.dimensions();
+        let sx = rw as f32 / ow as f32;
+        let sy = rh as f32 / oh as f32;
+
+        let rgba = image::DynamicImage::ImageRgb8(rgb.clone()).to_rgba8();
+        let mut best_res = recognize_rgba(&rgba, true);
+        let mut best_text = best_res.as_ref().map(ocr_result_text).unwrap_or_default();
+        let mut best_score = score_ocr_text(&best_text);
+
+        if best_text.is_empty() || looks_garbled_latin(&best_text) {
+            for candidate_gray in [
+                extract_white_text_mask(&rgb, 1),
+                binarize_crop_adaptive(&rgb, 1),
+            ] {
+                let c_rgba = image::DynamicImage::ImageLuma8(candidate_gray).to_rgba8();
+                if let Some(res) = recognize_rgba(&c_rgba, true) {
+                    let txt = ocr_result_text(&res);
+                    let sc = score_ocr_text(&txt);
+                    if !txt.is_empty() && sc > best_score {
+                        best_text = txt;
+                        best_score = sc;
+                        best_res = Some(res);
+                    }
+                }
+            }
+        }
+        let res = best_res?;
+        let lines = extract_line_blocks(&res, sx, sy);
+        if lines.is_empty() {
+            None
+        } else {
+            Some((lines, ow, oh))
+        }
     }
 
     pub fn ocr_file(path: &PathBuf) -> Option<String> {
@@ -365,6 +458,10 @@ pub(super) mod win_ocr {
 
 pub(super) fn run_windows_ocr(path: &PathBuf) -> Option<String> {
     win_ocr::ocr_file(path)
+}
+
+pub(super) fn run_windows_ocr_lines(path: &PathBuf) -> Option<(Vec<OcrBlock>, u32, u32)> {
+    win_ocr::ocr_file_lines(path)
 }
 
 pub(super) fn run_windows_ocr_boxes_rgb(rgb: &RgbImage, scale: u32) -> Vec<Vec<OcrBox>> {

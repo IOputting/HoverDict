@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use super::word_hit::{clean_word_token, OcrBox};
+use super::OcrBlock;
 const MACOS_OCR_HELPER_SRC: &str = r#"import Vision
 import AppKit
 import Foundation
@@ -22,6 +23,20 @@ try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])
 if mode == "text" {
     let lines = (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
     print(lines.joined(separator: "\n"))
+} else if mode == "lines" {
+    let W = Double(cg.width)
+    let H = Double(cg.height)
+    for obs in (req.results ?? []) {
+        guard let cand = obs.topCandidates(1).first else { continue }
+        let s = cand.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty { continue }
+        let rect = obs.boundingBox
+        let x = Int(rect.origin.x * W)
+        let y = Int((1.0 - rect.origin.y - rect.size.height) * H)
+        let w = Int(rect.size.width * W)
+        let h = Int(rect.size.height * H)
+        print("\(x)\t\(y)\t\(w)\t\(h)\t\(s)")
+    }
 } else if mode == "boxes" {
     let W = args.count >= 4 ? (Double(args[3]) ?? Double(cg.width)) : Double(cg.width)
     let H = args.count >= 5 ? (Double(args[4]) ?? Double(cg.height)) : Double(cg.height)
@@ -214,6 +229,46 @@ pub(super) fn run_macos_ocr_boxes(png_bytes: &[u8], img_w: u32, img_h: u32, scal
         None
     } else {
         Some(boxes)
+    }
+}
+
+pub(super) fn run_macos_ocr_lines(path: &PathBuf) -> Option<(Vec<OcrBlock>, u32, u32)> {
+    let helper = get_macos_ocr_helper()?;
+    let (ow, oh) = image::image_dimensions(path).ok()?;
+    let out = Command::new(helper).arg("lines").arg(path).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let cols: Vec<&str> = line.splitn(5, '\t').collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let text = cols[4].trim();
+        if text.is_empty() {
+            continue;
+        }
+        let x: i32 = cols[0].parse().unwrap_or(0);
+        let y: i32 = cols[1].parse().unwrap_or(0);
+        let w: i32 = cols[2].parse().unwrap_or(0);
+        let h: i32 = cols[3].parse().unwrap_or(0);
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        lines.push(OcrBlock {
+            text: text.to_string(),
+            x,
+            y,
+            w,
+            h,
+        });
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some((lines, ow, oh))
     }
 }
 

@@ -624,38 +624,44 @@ html.transparent-mode, body.transparent-mode {
   user-select: text;
 }
 
-/* In-place OCR Translation Overlay Patch */
-.overlay-box {
+/* In-place OCR / Selection Translation Overlay Patch (per-block transparent stage) */
+.overlay-stage {
   position: relative;
   width: 100%;
   height: 100%;
-  padding: 5px 8px;
-  border-radius: 6px;
-  border: 1px solid transparent;
+  background: transparent;
+  overflow: hidden;
+}
+.overlay-block {
+  position: absolute;
+  padding: 2px 5px;
+  border-radius: 4px;
   overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   align-items: flex-start;
-  transition: opacity 0.14s ease;
+  transition: opacity 0.1s ease;
 }
-.overlay-loading {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: var(--fs-xs);
-  opacity: 0.8;
-  margin: auto;
+.overlay-stage.peeking .overlay-block {
+  opacity: 0 !important;
+  pointer-events: none;
 }
-.overlay-text {
+.overlay-block-text {
   width: 100%;
-  line-height: 1.45;
+  line-height: 1.38;
   white-space: pre-wrap;
   word-break: break-word;
   user-select: text;
 }
+.overlay-dot {
+  opacity: 0.55;
+  font-size: 12px;
+}
 .overlay-tools {
   position: fixed;
-  top: 3px;
-  right: 3px;
+  top: 4px;
+  right: 4px;
+  z-index: 20;
   display: inline-flex;
   align-items: center;
   gap: 1px;
@@ -666,13 +672,15 @@ html.transparent-mode, body.transparent-mode {
   pointer-events: none;
   transition: opacity 0.14s ease;
 }
-.overlay-box:hover .overlay-tools {
-  opacity: 1;
+.overlay-stage:hover .overlay-tools,
+.overlay-stage.peeking .overlay-tools {
+  opacity: 0.92;
   pointer-events: auto;
 }
 .overlay-tools .icon-btn {
   width: 22px;
   height: 22px;
+  color: inherit;
 }
 .overlay-tools .icon-btn svg {
   width: 13px;

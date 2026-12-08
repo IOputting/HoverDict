@@ -217,6 +217,20 @@ pub fn is_non_text_foreground() -> bool {
     }
 }
 
+/// Return the bounding rectangle `[x, y, w, h]` of the UI element containing the current selection
+/// (used to compute full-width multi-line selection overlays without cutting off paragraphs).
+pub fn read_selection_container_rect(ctx: Option<&TargetCtx>) -> Option<[i32; 4]> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::read_selection_container_rect(ctx)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = ctx;
+        None
+    }
+}
+
 /// Snapshot the currently focused external window/process context before showing the 「译」 popup.
 pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
     #[cfg(target_os = "windows")]

@@ -13,16 +13,36 @@ use crate::window::{clamp_pos_for_app, show_popup_at};
 fn compute_selection_rect(
     drag_span: Option<[i32; 4]>,
     cursor: Option<(i32, i32)>,
+    container_rect: Option<[i32; 4]>,
     text: &str,
 ) -> Option<[i32; 4]> {
     if let Some([x0, y0, x1, y1]) = drag_span {
         let dx = (x1 - x0).abs();
         let dy = (y1 - y0).abs();
-        if dx >= 10 || dy >= 10 {
-            let rx = x0.min(x1) - 8;
+        if dy >= 24 {
+            // Multi-line selection (e.g. dragging from top-left to bottom-left of a paragraph):
+            // never collapse width to |x1 - x0|; use the container width or estimate from text.
             let ry = y0.min(y1) - 16;
-            let rw = (dx + 24).clamp(180, 720);
-            let rh = (dy + 34).clamp(48, 380);
+            let rh = (dy + 40).clamp(56, 720);
+            if let Some([cx, _, cw, _]) = container_rect {
+                let left = cx.min(x0.min(x1) - 6).max(0);
+                let width = cw.max(dx + 24).clamp(320, 1180);
+                return Some([left, ry.max(0), width, rh]);
+            }
+            let max_line_chars = text
+                .lines()
+                .map(|l| l.chars().count())
+                .max()
+                .unwrap_or(text.chars().count()) as i32;
+            let est_w = (max_line_chars * 9 + 40).clamp(420, 920);
+            let rx = (x0.min(x1) - 8).max(0);
+            return Some([rx, ry.max(0), dx.max(est_w).clamp(320, 1100), rh]);
+        }
+        if dx >= 10 {
+            let rx = x0.min(x1) - 6;
+            let ry = y0.min(y1) - 14;
+            let rw = (dx + 20).clamp(150, 960);
+            let rh = (dy + 34).clamp(44, 220);
             return Some([rx.max(0), ry.max(0), rw, rh]);
         }
     }
@@ -31,9 +51,9 @@ fn compute_selection_rect(
         .or(cursor)?;
     let est_w = ((text.chars().count() as i32) * 11 + 56).clamp(180, 440);
     let est_h = if text.contains('\n') || text.chars().count() > 60 {
-        104
+        112
     } else {
-        56
+        54
     };
     Some([(cx - est_w / 2).max(0), (cy - 20).max(0), est_w, est_h])
 }
@@ -102,7 +122,7 @@ pub fn handle_selection_gesture(
                 *prev = text.clone();
             }
             let cur_xy = pos_res.as_ref().ok().and_then(|o| o.map(|(x, y, _, _)| (x, y)));
-            let sel_rect = compute_selection_rect(drag_span, cur_xy, &text);
+            let sel_rect = compute_selection_rect(drag_span, cur_xy, None, &text);
             *st.pending_selection.lock_safe() = PendingSelection::Ready {
                 text,
                 at: Instant::now(),
@@ -173,7 +193,16 @@ pub fn handle_selection_gesture(
                     }
                     *prev = text.clone();
                     drop(prev);
-                    let sel_rect = compute_selection_rect(drag_span, Some((x, y)), &text);
+                    let container_rect = {
+                        let ctx_b = ctx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            selection::read_selection_container_rect(Some(&ctx_b))
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    };
+                    let sel_rect = compute_selection_rect(drag_span, Some((x, y)), container_rect, &text);
                     *st.pending_selection.lock_safe() = PendingSelection::Ready {
                         text,
                         at: Instant::now(),
@@ -201,7 +230,16 @@ pub fn handle_selection_gesture(
                         if let Some(raw_text) = probed.filter(|t| !t.is_empty()) {
                             let text = truncate_chars(&raw_text, MAX_SELECTION_CHARS);
                             *st.last_primary_text.lock_safe() = text.clone();
-                            let sel_rect = compute_selection_rect(drag_span, Some((x, y)), &text);
+                            let container_rect = {
+                                let ctx_b = ctx.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    selection::read_selection_container_rect(Some(&ctx_b))
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            };
+                            let sel_rect = compute_selection_rect(drag_span, Some((x, y)), container_rect, &text);
                             *st.pending_selection.lock_safe() = PendingSelection::Ready {
                                 text,
                                 at: Instant::now(),
