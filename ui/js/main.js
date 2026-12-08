@@ -2,10 +2,11 @@ import { invoke, listen, ROUTE, applyTheme } from "./shared.js";
 import { mountMini } from "./mini.js";
 import { mountPop } from "./pop.js";
 import { mountHover } from "./hover.js";
+import { mountOverlay } from "./overlay.js";
 import { mountSettings } from "./settings.js";
 import { mountSnip } from "./snip.js";
 
-if (["mini", "pop", "hover"].includes(ROUTE)) {
+if (["mini", "pop", "hover", "overlay"].includes(ROUTE)) {
   window.addEventListener(
     "pointerdown",
     () => {
@@ -24,6 +25,7 @@ async function boot() {
 
   if (ROUTE === "pop") return mountPop();
   if (ROUTE === "hover") return mountHover();
+  if (ROUTE === "overlay") return mountOverlay();
   if (ROUTE === "settings") return mountSettings();
   if (ROUTE === "snip" || ROUTE.startsWith("snip-")) return mountSnip();
   return mountMini();

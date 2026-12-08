@@ -834,6 +834,12 @@ export async function mountSettings() {
         </div>
 
         <div class="settings-section">
+          <div class="section-title">截图 OCR 展示</div>
+          <label class="check-row"><input type="checkbox" id="hk-ocr-overlay" ${cfg.ocr_overlay_replace ? "checked" : ""} /> 框选 OCR 翻译时直接在原位置贴片遮挡替换为译文</label>
+          <div class="muted">自动采样原区域背景色覆盖原文，支持悬停按住透视原文、复制、固定或右键/Esc 关闭；未勾选时在翻译窗口展示。</div>
+        </div>
+
+        <div class="settings-section">
           <div class="section-header">
             <div class="section-title">应用黑名单</div>
             <button type="button" class="link-btn" id="hk-bl-refresh">刷新应用列表</button>
@@ -905,6 +911,10 @@ export async function mountSettings() {
       document.getElementById("hk-hov-hide").onchange = (e) => {
         const v = Number(e.target.value) || 3500;
         cfg.hover_auto_hide_ms = Math.max(800, Math.min(30000, v));
+        autoSave(true);
+      };
+      document.getElementById("hk-ocr-overlay").onchange = (e) => {
+        cfg.ocr_overlay_replace = e.target.checked;
         autoSave(true);
       };
       const addBlacklistApp = (raw) => {

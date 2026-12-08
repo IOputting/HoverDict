@@ -624,6 +624,61 @@ html.transparent-mode, body.transparent-mode {
   user-select: text;
 }
 
+/* In-place OCR Translation Overlay Patch */
+.overlay-box {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  overflow-y: auto;
+  display: flex;
+  align-items: flex-start;
+  transition: opacity 0.14s ease;
+}
+.overlay-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-xs);
+  opacity: 0.8;
+  margin: auto;
+}
+.overlay-text {
+  width: 100%;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+.overlay-tools {
+  position: fixed;
+  top: 3px;
+  right: 3px;
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease;
+}
+.overlay-box:hover .overlay-tools {
+  opacity: 1;
+  pointer-events: auto;
+}
+.overlay-tools .icon-btn {
+  width: 22px;
+  height: 22px;
+}
+.overlay-tools .icon-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
 /* Settings */
 .settings-wrap {
   flex: 1;

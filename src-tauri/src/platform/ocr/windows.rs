@@ -542,7 +542,7 @@ pub(super) mod win_snip {
         }
     }
 
-    pub fn capture_area() -> Option<PathBuf> {
+    pub fn capture_area() -> Option<(PathBuf, [i32; 4])> {
         wait_modifiers_released();
 
         unsafe {
@@ -707,7 +707,7 @@ pub(super) mod win_snip {
             let out = std::env::temp_dir()
                 .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
             img.save(&out).ok()?;
-            Some(out)
+            Some((out, [vx + x0, vy + y0, x1 - x0, y1 - y0]))
         }
     }
 }

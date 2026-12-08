@@ -156,7 +156,10 @@ pub fn handle_outside_click(app_c: AppHandle) {
                 }
             }
 
-            for label in ["pop", "hover"] {
+            for label in ["pop", "hover", "overlay"] {
+                if label == "overlay" && st.overlay_pinned.load(Ordering::SeqCst) {
+                    continue;
+                }
                 let recent = clicks
                     .get(label)
                     .map(|t| now.duration_since(*t) < Duration::from_millis(220))
@@ -232,11 +235,12 @@ pub fn handle_outside_click(app_c: AppHandle) {
 pub fn handle_dismiss(app_c: AppHandle) {
     let app_m = app_c.clone();
     let _ = app_c.run_on_main_thread(move || {
-        app_m
-            .state::<AppState>()
-            .hover_card_hovered
-            .store(false, Ordering::SeqCst);
-        for label in ["pop", "hover"] {
+        let st = app_m.state::<AppState>();
+        st.hover_card_hovered.store(false, Ordering::SeqCst);
+        for label in ["pop", "hover", "overlay"] {
+            if label == "overlay" && st.overlay_pinned.load(Ordering::SeqCst) {
+                continue;
+            }
             if let Some(w) = app_m.get_webview_window(label) {
                 if w.is_visible().unwrap_or(false) {
                     let _ = w.hide();

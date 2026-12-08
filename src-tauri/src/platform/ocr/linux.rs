@@ -1,12 +1,24 @@
 use futures_util::StreamExt;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::process::Command;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
+use super::CapturedArea;
 use crate::platform::{desktop_env, is_wayland, which};
 
-pub(super) async fn capture_interactive_area() -> Option<PathBuf> {
+fn parse_slurp_rect(geom: &str) -> Option<[i32; 4]> {
+    let (pos, sz) = geom.split_once(' ')?;
+    let (xs, ys) = pos.split_once(',')?;
+    let (ws, hs) = sz.split_once('x')?;
+    Some([
+        xs.trim().parse().ok()?,
+        ys.trim().parse().ok()?,
+        ws.trim().parse().ok()?,
+        hs.trim().parse().ok()?,
+    ])
+}
+
+pub(super) async fn capture_interactive_area() -> Option<CapturedArea> {
         if is_wayland()
             && matches!(desktop_env().as_str(), "sway" | "hyprland")
             && which("grim")
@@ -15,6 +27,7 @@ pub(super) async fn capture_interactive_area() -> Option<PathBuf> {
             if let Ok(g) = Command::new("slurp").output() {
                 if g.status.success() {
                     let geom = String::from_utf8_lossy(&g.stdout).trim().to_string();
+                    let rect = parse_slurp_rect(&geom);
                     let out = std::env::temp_dir()
                         .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
                     if Command::new("grim")
@@ -23,7 +36,7 @@ pub(super) async fn capture_interactive_area() -> Option<PathBuf> {
                         .ok()?
                         .success()
                     {
-                        return Some(out);
+                        return Some(CapturedArea { path: out, rect });
                     }
                 }
             }
@@ -38,7 +51,7 @@ pub(super) async fn capture_interactive_area() -> Option<PathBuf> {
                 .ok()?
                 .success()
             {
-                return Some(out);
+                return Some(CapturedArea { path: out, rect: None });
             }
         }
 
@@ -58,7 +71,7 @@ pub(super) async fn capture_interactive_area() -> Option<PathBuf> {
             .await
             .unwrap_or(false);
             if ok && out.exists() {
-                return Some(out);
+                return Some(CapturedArea { path: out, rect: None });
             }
         }
 
@@ -77,7 +90,7 @@ pub(super) async fn capture_interactive_area() -> Option<PathBuf> {
             .await
             .unwrap_or(false);
             if ok && out.exists() {
-                return Some(out);
+                return Some(CapturedArea { path: out, rect: None });
             }
         }
 
@@ -131,5 +144,6 @@ pub(super) async fn capture_interactive_area() -> Option<PathBuf> {
                 .or_else(|| String::try_from(v.try_clone().ok()?).ok())
         })?;
         let parsed = url::Url::parse(&uri_str).ok()?;
-        parsed.to_file_path().ok()
+        let path = parsed.to_file_path().ok()?;
+        Some(CapturedArea { path, rect: None })
 }

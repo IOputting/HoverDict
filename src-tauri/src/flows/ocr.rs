@@ -1,14 +1,75 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
+use crate::core::lang::{detect_language, resolve_target_language};
+use crate::core::sync::LockExt;
+use crate::core::text::{is_single_word_query, remove_pdf_line_breaks};
 use crate::platform::clipboard::write_clipboard;
 #[cfg(target_os = "linux")]
 use crate::platform::cursor::probe_exact_cursor;
-use crate::platform::ocr::{capture_interactive_area, ocr_image_file};
+use crate::platform::ocr::{capture_interactive_area, ocr_image_file, CapturedArea};
 use crate::platform::send_notification;
 use crate::state::AppState;
-use crate::window::{hide_mini, query_in_mini};
+use crate::window::{hide_mini, query_in_mini, show_overlay_rect};
+
+/// Sample the 2px perimeter of a cropped screenshot to estimate the page/app background color
+/// so the in-place translation overlay blends naturally over the original text.
+fn sample_border_bg_color(path: &std::path::Path) -> (String, String, bool) {
+    let fallback = ("#ffffff".to_string(), "#0f172a".to_string(), false);
+    let Ok(img) = image::open(path) else {
+        return fallback;
+    };
+    let rgb = img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    if w == 0 || h == 0 {
+        return fallback;
+    }
+    let mut rs: Vec<u8> = Vec::new();
+    let mut gs: Vec<u8> = Vec::new();
+    let mut bs: Vec<u8> = Vec::new();
+    let step_x = (w / 60).max(1);
+    let step_y = (h / 40).max(1);
+    for y in [0, 1.min(h - 1), h.saturating_sub(2), h - 1] {
+        let mut x = 0;
+        while x < w {
+            let p = rgb.get_pixel(x, y).0;
+            rs.push(p[0]);
+            gs.push(p[1]);
+            bs.push(p[2]);
+            x += step_x;
+        }
+    }
+    for x in [0, 1.min(w - 1), w.saturating_sub(2), w - 1] {
+        let mut y = 0;
+        while y < h {
+            let p = rgb.get_pixel(x, y).0;
+            rs.push(p[0]);
+            gs.push(p[1]);
+            bs.push(p[2]);
+            y += step_y;
+        }
+    }
+    if rs.is_empty() {
+        return fallback;
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = rs.len() / 2;
+    let r = rs[mid];
+    let g = gs[mid];
+    let b = bs[mid];
+    let lum = (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000;
+    let is_dark = lum < 140;
+    let bg = format!("#{r:02x}{g:02x}{b:02x}");
+    let fg = if is_dark {
+        "#f1f5f9".to_string()
+    } else {
+        "#0f172a".to_string()
+    };
+    (bg, fg, is_dark)
+}
 #[cfg(target_os = "linux")]
 fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -50,7 +111,7 @@ pub fn destroy_all_snip_windows(app: &AppHandle) {
 }
 
 #[cfg(target_os = "linux")]
-async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<std::path::PathBuf>> {
+async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<CapturedArea>> {
     let st = app.state::<AppState>();
     let (cx, cy, sw, sh) = tokio::task::spawn_blocking(probe_exact_cursor)
         .await
@@ -170,7 +231,7 @@ async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<std::path::
     let Some((mon_idx, [x0, y0, x1, y1])) = selection else {
         return Some(None);
     };
-    let Some((frame, _, _, _, _)) = frames.into_iter().nth(mon_idx) else {
+    let Some((frame, mx, my, mw, mh)) = frames.into_iter().nth(mon_idx) else {
         return Some(None);
     };
     let fw = frame.width();
@@ -182,6 +243,10 @@ async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<std::path::
     if px1 <= px0 + 6 || py1 <= py0 + 6 {
         return Some(None);
     }
+    let rx = mx + (x0.clamp(0.0, 1.0) * mw as f64).round() as i32;
+    let ry = my + (y0.clamp(0.0, 1.0) * mh as f64).round() as i32;
+    let rw = ((x1.clamp(0.0, 1.0) - x0.clamp(0.0, 1.0)) * mw as f64).round() as i32;
+    let rh = ((y1.clamp(0.0, 1.0) - y0.clamp(0.0, 1.0)) * mh as f64).round() as i32;
     let out = std::env::temp_dir().join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
     let out_c = out.clone();
     let ok = tokio::task::spawn_blocking(move || {
@@ -191,7 +256,10 @@ async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<std::path::
     .await
     .unwrap_or(false);
     if ok && out.exists() {
-        Some(Some(out))
+        Some(Some(CapturedArea {
+            path: out,
+            rect: Some([rx, ry, rw.max(16), rh.max(16)]),
+        }))
     } else {
         Some(None)
     }
@@ -213,7 +281,7 @@ pub fn run_ocr_flow(app: AppHandle, silent: bool) {
         let _ = app.run_on_main_thread(move || {
             let st = app_hide.state::<AppState>();
             let mut hid_any = false;
-            for lbl in ["mini", "pop", "hover"] {
+            for lbl in ["mini", "pop", "hover", "overlay"] {
                 if let Some(w) = app_hide.get_webview_window(lbl) {
                     if w.is_visible().unwrap_or(false) {
                         hid_any = true;
@@ -262,19 +330,34 @@ pub fn run_ocr_flow(app: AppHandle, silent: bool) {
                 .store(false, Ordering::SeqCst);
         });
 
-        let Some(path) = path_opt else {
+        let Some(captured) = path_opt else {
             return;
         };
-        let res = tokio::task::spawn_blocking({
+        let path = captured.path;
+        let rect_opt = captured.rect;
+        let use_overlay = !silent
+            && rect_opt.is_some()
+            && app.state::<AppState>().config.lock_safe().ocr_overlay_replace;
+
+        let (ocr_res, bg_style) = tokio::task::spawn_blocking({
             let p = path.clone();
-            move || ocr_image_file(&p)
+            move || {
+                let style = if use_overlay {
+                    Some(sample_border_bg_color(&p))
+                } else {
+                    None
+                };
+                let ocr = ocr_image_file(&p);
+                (ocr, style)
+            }
         })
-        .await;
+        .await
+        .unwrap_or_else(|_| (Err("OCR 线程异常".into()), None));
 
         let _ = std::fs::remove_file(&path);
 
-        match res {
-            Ok(Ok(text)) if !text.trim().is_empty() => {
+        match ocr_res {
+            Ok(text) if !text.trim().is_empty() => {
                 crate::core::log::info(
                     "ocr",
                     &format!("interactive ok chars={} silent={silent}", text.chars().count()),
@@ -283,17 +366,170 @@ pub fn run_ocr_flow(app: AppHandle, silent: bool) {
                     write_clipboard(&text);
                     let preview: String = text.chars().take(60).collect();
                     send_notification("HoverDict OCR", &format!("已复制识别文字\n{preview}"));
+                } else if use_overlay {
+                    if let (Some([rx, ry, rw, rh]), Some((bg, fg, dark))) = (rect_opt, bg_style) {
+                        run_ocr_overlay_replace(&app, text, rx, ry, rw, rh, bg, fg, dark).await;
+                    } else {
+                        query_in_mini(&app, &text);
+                    }
                 } else {
                     query_in_mini(&app, &text);
                 }
             }
-            Ok(Ok(_)) => send_notification("HoverDict OCR", "未识别到文字"),
-            Ok(Err(e)) => {
+            Ok(_) => send_notification("HoverDict OCR", "未识别到文字"),
+            Err(e) => {
                 crate::core::log::warn("ocr", &e);
                 send_notification("HoverDict OCR", &e);
             }
-            Err(_) => {}
         }
     });
+}
+
+async fn run_ocr_overlay_replace(
+    app: &AppHandle,
+    raw_text: String,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    bg: String,
+    fg: String,
+    dark: bool,
+) {
+    let st = app.state::<AppState>();
+    let seq = st.overlay_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    st.overlay_pinned.store(false, Ordering::SeqCst);
+
+    let cfg = st.config.lock_safe().clone();
+    let cleaned = if cfg.auto_remove_line_breaks && raw_text.contains('\n') {
+        remove_pdf_line_breaks(&raw_text)
+    } else {
+        raw_text.trim().to_string()
+    };
+
+    show_overlay_rect(app, rx, ry, rw, rh);
+    let _ = app.emit_to(
+        "overlay",
+        "overlay-state",
+        serde_json::json!({
+            "state": "loading",
+            "bg": bg,
+            "fg": fg,
+            "dark": dark,
+            "original": cleaned,
+        }),
+    );
+
+    let detected = detect_language(&cleaned);
+    let target = resolve_target_language(detected, "auto");
+    let is_word = is_single_word_query(&cleaned);
+
+    let svc_id = cfg
+        .service_order
+        .iter()
+        .find(|id| {
+            cfg.services
+                .get(*id)
+                .map(|s| s.enabled && if is_word { s.query_word } else { s.query_sentence })
+                .unwrap_or(false)
+        })
+        .or_else(|| {
+            cfg.service_order
+                .iter()
+                .find(|id| cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false))
+        })
+        .cloned()
+        .unwrap_or_else(|| "google".into());
+
+    let app_stream = app.clone();
+    let bg_s = bg.clone();
+    let fg_s = fg.clone();
+    let orig_s = cleaned.clone();
+    let mut res = st
+        .engine
+        .translate_one(seq, &svc_id, &cfg, &cleaned, "auto", &target, false, move |partial| {
+            let _ = app_stream.emit_to(
+                "overlay",
+                "overlay-state",
+                serde_json::json!({
+                    "state": "result",
+                    "text": partial.translated_text,
+                    "original": orig_s,
+                    "bg": bg_s,
+                    "fg": fg_s,
+                    "dark": dark,
+                    "service_name": partial.service_name,
+                    "streaming": true,
+                }),
+            );
+        })
+        .await;
+
+    if st.overlay_seq.load(Ordering::SeqCst) != seq {
+        return;
+    }
+
+    if res.error.is_some() || (res.translated_text.trim().is_empty() && res.parts.is_empty()) {
+        if let Some(fb_id) = cfg
+            .service_order
+            .iter()
+            .find(|id| **id != svc_id && cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false))
+            .cloned()
+        {
+            let fb = st
+                .engine
+                .translate_one(seq, &fb_id, &cfg, &cleaned, "auto", &target, false, |_| {})
+                .await;
+            if fb.error.is_none() && (!fb.translated_text.trim().is_empty() || !fb.parts.is_empty())
+            {
+                res = fb;
+            }
+        }
+    }
+
+    if st.overlay_seq.load(Ordering::SeqCst) != seq {
+        return;
+    }
+
+    let final_text = if !res.translated_text.trim().is_empty() {
+        res.translated_text.trim().to_string()
+    } else if !res.parts.is_empty() {
+        res.parts
+            .iter()
+            .map(|p| {
+                if p.pos.is_empty() {
+                    p.means.join("；")
+                } else {
+                    format!("{} {}", p.pos, p.means.join("；"))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        res.error
+            .clone()
+            .unwrap_or_else(|| "翻译失败，请点击右上角打开翻译窗口重试".into())
+    };
+
+    if cfg.auto_copy_translation && res.error.is_none() && !final_text.is_empty() {
+        let cp = final_text.clone();
+        let _ = tokio::task::spawn_blocking(move || write_clipboard(&cp));
+    }
+
+    let _ = app.emit_to(
+        "overlay",
+        "overlay-state",
+        serde_json::json!({
+            "state": "result",
+            "text": final_text,
+            "original": cleaned,
+            "bg": bg,
+            "fg": fg,
+            "dark": dark,
+            "service_name": res.service_name,
+            "error": res.error,
+            "streaming": false,
+        }),
+    );
 }
 

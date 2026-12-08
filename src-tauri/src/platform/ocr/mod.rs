@@ -568,7 +568,12 @@ pub fn prewarm_ocr() {
 }
 
 
-pub async fn capture_interactive_area() -> Option<PathBuf> {
+pub struct CapturedArea {
+    pub path: PathBuf,
+    pub rect: Option<[i32; 4]>,
+}
+
+pub async fn capture_interactive_area() -> Option<CapturedArea> {
     #[cfg(target_os = "linux")]
     {
         linux::capture_interactive_area().await
@@ -586,7 +591,7 @@ pub async fn capture_interactive_area() -> Option<PathBuf> {
         .ok()?
         .ok()?;
         if status.success() && out.exists() {
-            Some(out)
+            Some(CapturedArea { path: out, rect: None })
         } else {
             None
         }
@@ -598,6 +603,10 @@ pub async fn capture_interactive_area() -> Option<PathBuf> {
             .await
             .ok()
             .flatten()
+            .map(|(path, rect)| CapturedArea {
+                path,
+                rect: Some(rect),
+            })
     }
 }
 

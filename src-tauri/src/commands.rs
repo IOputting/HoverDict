@@ -436,6 +436,11 @@ pub fn set_mini_pinned(state: State<'_, AppState>, pinned: bool) {
 }
 
 #[tauri::command]
+pub fn set_overlay_pinned(state: State<'_, AppState>, pinned: bool) {
+    state.overlay_pinned.store(pinned, Ordering::SeqCst);
+}
+
+#[tauri::command]
 pub fn set_hover_card_hovered(state: State<'_, AppState>, hovered: bool) {
     state.hover_card_hovered.store(hovered, Ordering::SeqCst);
 }

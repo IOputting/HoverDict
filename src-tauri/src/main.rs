@@ -135,8 +135,10 @@ fn main() {
         listener_cfg: listener_cfg.clone(),
         query_seq: AtomicU64::new(0),
         hover_seq: AtomicU64::new(0),
+        overlay_seq: AtomicU64::new(0),
         geom_save_gen: AtomicU64::new(0),
         mini_pinned: AtomicBool::new(false),
+        overlay_pinned: AtomicBool::new(false),
         hover_card_hovered: AtomicBool::new(false),
         ocr_capturing: AtomicBool::new(false),
         mini_shown_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
@@ -170,6 +172,7 @@ fn main() {
             commands::resize_mini_height,
             commands::resize_hover_height,
             commands::set_mini_pinned,
+            commands::set_overlay_pinned,
             commands::set_hover_card_hovered,
             commands::set_hotkey_recording,
             commands::list_running_apps,
@@ -267,7 +270,7 @@ fn main() {
         .setup(move |app| {
             let handle = app.handle().clone();
 
-            for lbl in ["pop", "hover"] {
+            for lbl in ["pop", "hover", "overlay"] {
                 if let Some(w) = app.get_webview_window(lbl) {
                     configure_popup_window(&w);
                 }

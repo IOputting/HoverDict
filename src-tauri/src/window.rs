@@ -238,6 +238,45 @@ pub fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
     }
 }
 
+pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) {
+    if let Ok(mut clicks) = app.state::<AppState>().internal_clicks.try_lock() {
+        clicks.insert("overlay".to_string(), Instant::now());
+    }
+    let app_c = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_c.get_webview_window("overlay") {
+            let w = rw.clamp(120, 1600);
+            let h = rh.clamp(38, 900);
+            #[cfg(target_os = "macos")]
+            {
+                let _ = win.set_size(tauri::LogicalSize::new(w as f64, h as f64));
+                let _ = win.set_position(tauri::LogicalPosition::new(rx as f64, ry as f64));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = win.set_size(PhysicalSize::new(w as u32, h as u32));
+                let _ = win.set_position(PhysicalPosition::new(rx, ry));
+            }
+            let _ = win.show();
+            #[cfg(target_os = "macos")]
+            let _ = win.set_position(tauri::LogicalPosition::new(rx as f64, ry as f64));
+            #[cfg(not(target_os = "macos"))]
+            let _ = win.set_position(PhysicalPosition::new(rx, ry));
+            #[cfg(target_os = "linux")]
+            if let Ok(gtk_win) = win.gtk_window() {
+                let sf = target_monitor_scale(&app_c, &win, rx, ry);
+                let lx = (rx as f64 / sf).round() as i32;
+                let ly = (ry as f64 / sf).round() as i32;
+                let lw = ((w as f64 / sf).round() as i32).max(120);
+                let lh = ((h as f64 / sf).round() as i32).max(38);
+                gtk_win.set_size_request(lw, lh);
+                gtk_win.resize(lw, lh);
+                gtk_win.move_(lx, ly);
+            }
+        }
+    });
+}
+
 pub fn apply_geometry(win: &tauri::WebviewWindow, geom: [i32; 4]) {
     let [x, y, w, h] = geom;
     let cw = w.clamp(240, 2560) as u32;
