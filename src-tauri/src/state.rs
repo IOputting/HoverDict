@@ -16,7 +16,11 @@ pub const MAX_SELECTION_CHARS: usize = 8000;
 #[allow(dead_code)]
 pub enum PendingSelection {
     None,
-    Ready { text: String, at: Instant },
+    Ready {
+        text: String,
+        at: Instant,
+        rect: Option<[i32; 4]>,
+    },
     Deferred { ctx: TargetCtx },
 }
 

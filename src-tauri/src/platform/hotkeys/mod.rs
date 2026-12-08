@@ -49,6 +49,7 @@ pub enum InputAction {
     SelectionGesture {
         is_multi_click: bool,
         started_on_text: bool,
+        drag_span: Option<[i32; 4]>,
     },
     HoverTrigger,
     HoverRelease,

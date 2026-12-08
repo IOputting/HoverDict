@@ -10,10 +10,39 @@ use crate::platform::selection::TargetCtx;
 use crate::platform::selection;
 use crate::state::{AppState, PendingSelection, MAX_SELECTION_CHARS};
 use crate::window::{clamp_pos_for_app, show_popup_at};
+fn compute_selection_rect(
+    drag_span: Option<[i32; 4]>,
+    cursor: Option<(i32, i32)>,
+    text: &str,
+) -> Option<[i32; 4]> {
+    if let Some([x0, y0, x1, y1]) = drag_span {
+        let dx = (x1 - x0).abs();
+        let dy = (y1 - y0).abs();
+        if dx >= 10 || dy >= 10 {
+            let rx = x0.min(x1) - 8;
+            let ry = y0.min(y1) - 16;
+            let rw = (dx + 24).clamp(180, 720);
+            let rh = (dy + 34).clamp(48, 380);
+            return Some([rx.max(0), ry.max(0), rw, rh]);
+        }
+    }
+    let (cx, cy) = drag_span
+        .map(|[_, _, x1, y1]| (x1, y1))
+        .or(cursor)?;
+    let est_w = ((text.chars().count() as i32) * 11 + 56).clamp(180, 440);
+    let est_h = if text.contains('\n') || text.chars().count() > 60 {
+        104
+    } else {
+        56
+    };
+    Some([(cx - est_w / 2).max(0), (cy - 20).max(0), est_w, est_h])
+}
+
 pub fn handle_selection_gesture(
     app_c: AppHandle,
     is_multi_click: bool,
     #[allow(unused_variables)] started_on_text: bool,
+    drag_span: Option<[i32; 4]>,
 ) {
     tauri::async_runtime::spawn(async move {
         for own in ["mini", "settings"] {
@@ -72,9 +101,12 @@ pub fn handle_selection_gesture(
                 }
                 *prev = text.clone();
             }
+            let cur_xy = pos_res.as_ref().ok().and_then(|o| o.map(|(x, y, _, _)| (x, y)));
+            let sel_rect = compute_selection_rect(drag_span, cur_xy, &text);
             *st.pending_selection.lock_safe() = PendingSelection::Ready {
                 text,
                 at: Instant::now(),
+                rect: sel_rect,
             };
             if st.config.lock_safe().selection_popup_enabled() {
                 if let Ok(Some((x, y, sw, sh))) = pos_res {
@@ -141,9 +173,11 @@ pub fn handle_selection_gesture(
                     }
                     *prev = text.clone();
                     drop(prev);
+                    let sel_rect = compute_selection_rect(drag_span, Some((x, y)), &text);
                     *st.pending_selection.lock_safe() = PendingSelection::Ready {
                         text,
                         at: Instant::now(),
+                        rect: sel_rect,
                     };
                 }
                 selection::PassiveSelection::Empty => {
@@ -167,9 +201,11 @@ pub fn handle_selection_gesture(
                         if let Some(raw_text) = probed.filter(|t| !t.is_empty()) {
                             let text = truncate_chars(&raw_text, MAX_SELECTION_CHARS);
                             *st.last_primary_text.lock_safe() = text.clone();
+                            let sel_rect = compute_selection_rect(drag_span, Some((x, y)), &text);
                             *st.pending_selection.lock_safe() = PendingSelection::Ready {
                                 text,
                                 at: Instant::now(),
+                                rect: sel_rect,
                             };
                         } else {
                             st.last_primary_text.lock_safe().clear();

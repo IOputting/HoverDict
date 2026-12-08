@@ -308,6 +308,8 @@ pub struct AppConfig {
     pub mini_follow_cursor: bool,
     #[serde(default)]
     pub ocr_overlay_replace: bool,
+    #[serde(default)]
+    pub selection_overlay_replace: bool,
     pub hide_failed_services: bool,
     pub prioritize_ready_results: bool,
     #[serde(default)]
@@ -350,6 +352,7 @@ impl Default for AppConfig {
             mini_auto_hide: true,
             mini_follow_cursor: false,
             ocr_overlay_replace: false,
+            selection_overlay_replace: false,
             hide_failed_services: false,
             prioritize_ready_results: false,
             auto_remove_line_breaks: false,

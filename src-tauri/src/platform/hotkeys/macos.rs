@@ -126,6 +126,7 @@ where
                         on_event(InputAction::SelectionGesture {
                             is_multi_click: is_dbl && dist < 10,
                             started_on_text: false,
+                            drag_span: Some([down_pos.0, down_pos.1, cur.0, cur.1]),
                         });
                     }
                 }

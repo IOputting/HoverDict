@@ -46,19 +46,20 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
             let pending_txt = {
                 let mut guard = st.pending_selection.lock_safe();
                 match &*guard {
-                    PendingSelection::Ready { text, at }
+                    PendingSelection::Ready { text, at, rect }
                         if at.elapsed() < Duration::from_secs(15) && !text.is_empty() =>
                     {
                         let t = text.clone();
+                        let r = *rect;
                         *guard = PendingSelection::None;
-                        Some(t)
+                        Some((t, r))
                     }
                     _ => None,
                 }
             };
-            let selected = if let Some(t) = pending_txt {
+            let selected = if let Some((t, r)) = pending_txt {
                 st.last_primary_text.lock_safe().clear();
-                Some(t)
+                Some((t, r))
             } else {
                 tokio::task::spawn_blocking(|| {
                     let ctx = selection::capture_target_ctx(None);
@@ -68,8 +69,9 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
                 .ok()
                 .flatten()
                 .filter(|t| !t.is_empty())
+                .map(|t| (t, None))
             };
-            if let Some(txt) = selected {
+            if let Some((txt, sel_rect)) = selected {
                 let app_pop = app_c.clone();
                 let _ = app_c.run_on_main_thread(move || {
                     if let Some(w) = app_pop.get_webview_window("pop") {
@@ -77,7 +79,11 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
                     }
                 });
                 let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
-                query_in_mini(&app_c, &query);
+                if st.config.lock_safe().selection_overlay_replace {
+                    crate::flows::show_selection_overlay(&app_c, query, sel_rect).await;
+                } else {
+                    query_in_mini(&app_c, &query);
+                }
                 return;
             }
         }

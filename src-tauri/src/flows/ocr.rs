@@ -8,19 +8,15 @@ use crate::core::text::{is_single_word_query, remove_pdf_line_breaks};
 use crate::platform::clipboard::write_clipboard;
 #[cfg(target_os = "linux")]
 use crate::platform::cursor::probe_exact_cursor;
-use crate::platform::ocr::{capture_interactive_area, ocr_image_file, CapturedArea};
+#[cfg(target_os = "linux")]
+use crate::platform::ocr::CapturedArea;
+use crate::platform::ocr::{capture_interactive_area, ocr_image_file};
 use crate::platform::send_notification;
 use crate::state::AppState;
-use crate::window::{hide_mini, query_in_mini, show_overlay_rect};
+use crate::window::{hide_mini, query_in_mini, resolve_dark, show_overlay_rect};
 
-/// Sample the 2px perimeter of a cropped screenshot to estimate the page/app background color
-/// so the in-place translation overlay blends naturally over the original text.
-fn sample_border_bg_color(path: &std::path::Path) -> (String, String, bool) {
+fn sample_rgb_border_color(rgb: &image::RgbImage) -> (String, String, bool) {
     let fallback = ("#ffffff".to_string(), "#0f172a".to_string(), false);
-    let Ok(img) = image::open(path) else {
-        return fallback;
-    };
-    let rgb = img.to_rgb8();
     let (w, h) = rgb.dimensions();
     if w == 0 || h == 0 {
         return fallback;
@@ -69,6 +65,15 @@ fn sample_border_bg_color(path: &std::path::Path) -> (String, String, bool) {
         "#0f172a".to_string()
     };
     (bg, fg, is_dark)
+}
+
+/// Sample the 2px perimeter of a cropped screenshot to estimate the page/app background color
+/// so the in-place translation overlay blends naturally over the original text.
+fn sample_border_bg_color(path: &std::path::Path) -> (String, String, bool) {
+    let Ok(img) = image::open(path) else {
+        return ("#ffffff".to_string(), "#0f172a".to_string(), false);
+    };
+    sample_rgb_border_color(&img.to_rgb8())
 }
 #[cfg(target_os = "linux")]
 fn encode_base64(bytes: &[u8]) -> String {
@@ -531,5 +536,66 @@ async fn run_ocr_overlay_replace(
             "streaming": false,
         }),
     );
+}
+
+/// Show an in-place background-matched translation overlay directly over the selected text.
+pub async fn show_selection_overlay(
+    app: &AppHandle,
+    text: String,
+    rect_opt: Option<[i32; 4]>,
+) {
+    let cursor = tokio::task::spawn_blocking(crate::platform::cursor::probe_exact_cursor)
+        .await
+        .ok()
+        .flatten();
+    let (rx, ry, rw, rh, sw, sh) = if let Some([x, y, w, h]) = rect_opt {
+        let (sw, sh) = cursor.map(|(_, _, sw, sh)| (sw, sh)).unwrap_or((1920, 1080));
+        (x, y, w.clamp(160, 760), h.clamp(44, 420), sw, sh)
+    } else if let Some((cx, cy, sw, sh)) = cursor {
+        let est_w = ((text.chars().count() as i32) * 10 + 48).clamp(180, 480);
+        let est_h = if text.contains('\n') || text.chars().count() > 60 {
+            110
+        } else {
+            54
+        };
+        (
+            (cx - est_w / 2).max(8),
+            (cy - est_h / 2).max(8),
+            est_w,
+            est_h,
+            sw,
+            sh,
+        )
+    } else {
+        query_in_mini(app, &text);
+        return;
+    };
+
+    let st = app.state::<AppState>();
+    let (bg, fg, dark) = if !st.capturer.needs_wayland_auth() {
+        if let Some((crop, _, _, _, _)) = st
+            .capturer
+            .capture_region(rx, ry, rw.min(280), rh.min(140), sw, sh)
+            .await
+        {
+            sample_rgb_border_color(&crop)
+        } else {
+            let is_dark = resolve_dark(&st.config.lock_safe());
+            if is_dark {
+                ("#1a1e28".into(), "#f1f5f9".into(), true)
+            } else {
+                ("#ffffff".into(), "#0f172a".into(), false)
+            }
+        }
+    } else {
+        let is_dark = resolve_dark(&st.config.lock_safe());
+        if is_dark {
+            ("#1a1e28".into(), "#f1f5f9".into(), true)
+        } else {
+            ("#ffffff".into(), "#0f172a".into(), false)
+        }
+    };
+
+    run_ocr_overlay_replace(app, text, rx, ry, rw, rh, bg, fg, dark).await;
 }
 

@@ -337,7 +337,8 @@ fn main() {
                     InputAction::SelectionGesture {
                         is_multi_click,
                         started_on_text,
-                    } => handle_selection_gesture(app_c, is_multi_click, started_on_text),
+                        drag_span,
+                    } => handle_selection_gesture(app_c, is_multi_click, started_on_text, drag_span),
                     InputAction::HoverTrigger => handle_hover_trigger(app_c),
                     InputAction::HoverRelease => {
                         let _ = app_c.emit_to("hover", "hover-release", ());

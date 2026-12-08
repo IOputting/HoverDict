@@ -3,7 +3,7 @@ mod ocr;
 mod selection;
 
 pub use hover::handle_hover_trigger;
-pub use ocr::run_ocr_flow;
+pub use ocr::{run_ocr_flow, show_selection_overlay};
 pub use selection::handle_selection_gesture;
 
 use std::sync::atomic::Ordering;
@@ -39,20 +39,20 @@ async fn run_translate_selection(app_c: AppHandle, allow_copy_fallback: bool) {
         let mut guard = st.pending_selection.lock_safe();
         let prev = std::mem::replace(&mut *guard, PendingSelection::None);
         match prev {
-            PendingSelection::Ready { text, at }
+            PendingSelection::Ready { text, at, rect }
                 if at.elapsed() < Duration::from_secs(15) && !text.is_empty() =>
             {
-                Some(text)
+                Some((text, rect))
             }
             _ => None,
         }
     };
 
-    let txt = if let Some(t) = cached_pending {
+    let (txt, sel_rect) = if let Some((t, r)) = cached_pending {
         st.last_primary_text.lock_safe().clear();
-        t
+        (t, r)
     } else {
-        tokio::task::spawn_blocking(move || {
+        let t = tokio::task::spawn_blocking(move || {
             let ctx = sel_platform::capture_target_ctx(None);
             if allow_copy_fallback {
                 sel_platform::read_with_copy_fallback(Some(&ctx)).unwrap_or_default()
@@ -61,11 +61,16 @@ async fn run_translate_selection(app_c: AppHandle, allow_copy_fallback: bool) {
             }
         })
         .await
-        .unwrap_or_default()
+        .unwrap_or_default();
+        (t, None)
     };
     if !txt.is_empty() {
         let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
-        query_in_mini(&app_c, &query);
+        if st.config.lock_safe().selection_overlay_replace {
+            show_selection_overlay(&app_c, query, sel_rect).await;
+        } else {
+            query_in_mini(&app_c, &query);
+        }
     }
 }
 

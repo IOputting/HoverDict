@@ -580,25 +580,26 @@ pub async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) -> R
         }
     });
 
-    let txt = match pending {
-        PendingSelection::None => String::new(),
-        PendingSelection::Ready { text, at } => {
+    let (txt, sel_rect) = match pending {
+        PendingSelection::None => (String::new(), None),
+        PendingSelection::Ready { text, at, rect } => {
             if at.elapsed() < PENDING_SELECTION_TTL {
-                text
+                (text, rect)
             } else {
-                String::new()
+                (String::new(), None)
             }
         }
         PendingSelection::Deferred { ctx } => {
             if ctx.captured_at.elapsed() >= PENDING_SELECTION_TTL {
-                String::new()
+                (String::new(), None)
             } else {
                 tokio::time::sleep(Duration::from_millis(25)).await;
-                tokio::task::spawn_blocking(move || {
+                let t = tokio::task::spawn_blocking(move || {
                     selection::read_with_copy_fallback(Some(&ctx)).unwrap_or_default()
                 })
                 .await
-                .unwrap_or_default()
+                .unwrap_or_default();
+                (t, None)
             }
         }
     };
@@ -606,7 +607,11 @@ pub async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) -> R
     if !txt.is_empty() {
         state.last_primary_text.lock_safe().clear();
         let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
-        query_in_mini(&app, &query);
+        if state.config.lock_safe().selection_overlay_replace {
+            crate::flows::show_selection_overlay(&app, query, sel_rect).await;
+        } else {
+            query_in_mini(&app, &query);
+        }
     }
     Ok(())
 }

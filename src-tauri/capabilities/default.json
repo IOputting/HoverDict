@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capability for HoverDict windows",
-  "windows": ["mini", "pop", "hover", "settings", "snip"],
+  "windows": ["mini", "pop", "hover", "overlay", "settings", "snip"],
   "permissions": [
     "core:default",
     "core:window:allow-close",

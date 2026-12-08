@@ -135,6 +135,7 @@ where
                         on_event(InputAction::SelectionGesture {
                             is_multi_click: false,
                             started_on_text: true,
+                            drag_span: None,
                         });
                     }
                 }
@@ -328,6 +329,7 @@ where
                                             on_event(InputAction::SelectionGesture {
                                                 is_multi_click: true,
                                                 started_on_text: false,
+                                                drag_span: None,
                                             });
                                         }
                                     } else if moved_px >= 6 && (0.02..=30.0).contains(&elapsed) {
@@ -335,6 +337,7 @@ where
                                         on_event(InputAction::SelectionGesture {
                                             is_multi_click: false,
                                             started_on_text: false,
+                                            drag_span: None,
                                         });
                                     } else if is_quick_click {
                                         click_count = 1;
