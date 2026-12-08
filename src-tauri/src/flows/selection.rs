@@ -187,12 +187,13 @@ pub fn handle_selection_gesture(
             match passive {
                 selection::PassiveSelection::Selected(raw_text) => {
                     let text = truncate_chars(&raw_text, MAX_SELECTION_CHARS);
-                    let mut prev = st.last_primary_text.lock_safe();
-                    if *prev == text && !started_on_text && (is_multi_click || !likely_text) {
-                        return;
+                    {
+                        let mut prev = st.last_primary_text.lock_safe();
+                        if *prev == text && !started_on_text && (is_multi_click || !likely_text) {
+                            return;
+                        }
+                        *prev = text.clone();
                     }
-                    *prev = text.clone();
-                    drop(prev);
                     let container_rect = {
                         let ctx_b = ctx.clone();
                         tokio::task::spawn_blocking(move || {

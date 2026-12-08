@@ -247,7 +247,7 @@ pub(super) mod win_ocr {
 
         let rgba = image::DynamicImage::ImageRgb8(rgb.clone()).to_rgba8();
         let mut best_res = recognize_rgba(&rgba, true);
-        let mut best_text = best_res.as_ref().map(ocr_result_text).unwrap_or_default();
+        let best_text = best_res.as_ref().map(ocr_result_text).unwrap_or_default();
         let mut best_score = score_ocr_text(&best_text);
 
         if best_text.is_empty() || looks_garbled_latin(&best_text) {
@@ -260,7 +260,6 @@ pub(super) mod win_ocr {
                     let txt = ocr_result_text(&res);
                     let sc = score_ocr_text(&txt);
                     if !txt.is_empty() && sc > best_score {
-                        best_text = txt;
                         best_score = sc;
                         best_res = Some(res);
                     }
