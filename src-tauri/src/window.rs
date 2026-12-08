@@ -238,42 +238,132 @@ pub fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
     }
 }
 
-pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) {
+#[derive(Clone, Copy, Debug)]
+pub struct OverlayLayout {
+    pub content_x: f64,
+    pub content_y: f64,
+    pub content_w: f64,
+    pub content_h: f64,
+    pub tools_pos: &'static str,
+}
+
+fn overlay_monitor_bounds(app: &AppHandle, cx: i32, cy: i32) -> (i32, i32, i32, i32, f64) {
+    if let Ok(monitors) = app.available_monitors() {
+        if !monitors.is_empty() {
+            let bounds_of = |m: &tauri::Monitor| -> (i32, i32, i32, i32, f64) {
+                let p = m.position();
+                let s = m.size();
+                let sf = m.scale_factor().max(0.5);
+                #[cfg(target_os = "macos")]
+                {
+                    (
+                        (p.x as f64 / sf).round() as i32,
+                        (p.y as f64 / sf).round() as i32,
+                        (s.width as f64 / sf).round() as i32,
+                        (s.height as f64 / sf).round() as i32,
+                        1.0,
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    (p.x, p.y, s.width as i32, s.height as i32, sf)
+                }
+            };
+            let picked = monitors
+                .iter()
+                .find(|m| {
+                    let (mx, my, mw, mh, _) = bounds_of(m);
+                    cx >= mx && cx < mx + mw && cy >= my && cy < my + mh
+                })
+                .or_else(|| {
+                    monitors.iter().min_by_key(|m| {
+                        let (mx, my, mw, mh, _) = bounds_of(m);
+                        let dx = (cx - (mx + mw / 2)) as i64;
+                        let dy = (cy - (my + mh / 2)) as i64;
+                        dx * dx + dy * dy
+                    })
+                });
+            if let Some(m) = picked {
+                return bounds_of(m);
+            }
+        }
+    }
+    (0, 0, 7680, 4320, 1.0)
+}
+
+pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) -> OverlayLayout {
     if let Ok(mut clicks) = app.state::<AppState>().internal_clicks.try_lock() {
         clicks.insert("overlay".to_string(), Instant::now());
     }
+    let cw = rw.clamp(40, 7680);
+    let ch = rh.clamp(24, 4320);
+    let (mon_x, mon_y, mon_w, mon_h, coord_scale) =
+        overlay_monitor_bounds(app, rx + cw / 2, ry + ch / 2);
+
+    // Reserve a transparent toolbar gutter above (or below) the text region so the
+    // floating action buttons never clip on small regions and never cover original text.
+    let gutter_h = (32.0 * coord_scale).round() as i32;
+    let min_win_w = (156.0 * coord_scale).round() as i32;
+
+    let (win_y, win_h, tools_pos) = if ry - gutter_h >= mon_y {
+        (ry - gutter_h, ch + gutter_h, "top")
+    } else if ry + ch + gutter_h <= mon_y + mon_h {
+        (ry, ch + gutter_h, "bottom")
+    } else {
+        (ry, ch, "inside")
+    };
+
+    let mut win_w = cw.max(min_win_w);
+    let mut win_x = if rx + win_w <= mon_x + mon_w {
+        rx
+    } else {
+        (mon_x + mon_w - win_w).max(mon_x)
+    };
+    win_x = win_x.min(rx);
+    if rx + cw > win_x + win_w {
+        win_w = rx + cw - win_x;
+    }
+
+    let layout = OverlayLayout {
+        content_x: (rx - win_x) as f64 / win_w as f64,
+        content_y: (ry - win_y) as f64 / win_h as f64,
+        content_w: cw as f64 / win_w as f64,
+        content_h: ch as f64 / win_h as f64,
+        tools_pos,
+    };
+
     let app_c = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(win) = app_c.get_webview_window("overlay") {
-            let w = rw.clamp(40, 7680);
-            let h = rh.clamp(24, 4320);
+            let w = win_w.clamp(40, 7680);
+            let h = win_h.clamp(24, 4320);
             #[cfg(target_os = "macos")]
             {
-                let _ = win.set_position(tauri::LogicalPosition::new(rx as f64, ry as f64));
+                let _ = win.set_position(tauri::LogicalPosition::new(win_x as f64, win_y as f64));
                 let _ = win.set_size(tauri::LogicalSize::new(w as f64, h as f64));
             }
             #[cfg(not(target_os = "macos"))]
             {
                 // Set position BEFORE size so Windows/Linux resolves the target monitor's DPI first.
-                let _ = win.set_position(PhysicalPosition::new(rx, ry));
+                let _ = win.set_position(PhysicalPosition::new(win_x, win_y));
                 let _ = win.set_size(PhysicalSize::new(w as u32, h as u32));
             }
             let _ = win.show();
             #[cfg(target_os = "macos")]
             {
-                let _ = win.set_position(tauri::LogicalPosition::new(rx as f64, ry as f64));
+                let _ = win.set_position(tauri::LogicalPosition::new(win_x as f64, win_y as f64));
                 let _ = win.set_size(tauri::LogicalSize::new(w as f64, h as f64));
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = win.set_position(PhysicalPosition::new(rx, ry));
+                let _ = win.set_position(PhysicalPosition::new(win_x, win_y));
                 let _ = win.set_size(PhysicalSize::new(w as u32, h as u32));
             }
             #[cfg(target_os = "linux")]
             if let Ok(gtk_win) = win.gtk_window() {
-                let sf = target_monitor_scale(&app_c, &win, rx, ry);
-                let lx = (rx as f64 / sf).round() as i32;
-                let ly = (ry as f64 / sf).round() as i32;
+                let sf = target_monitor_scale(&app_c, &win, win_x, win_y);
+                let lx = (win_x as f64 / sf).round() as i32;
+                let ly = (win_y as f64 / sf).round() as i32;
                 let lw = ((w as f64 / sf).round() as i32).max(40);
                 let lh = ((h as f64 / sf).round() as i32).max(24);
                 gtk_win.set_size_request(lw, lh);
@@ -282,6 +372,7 @@ pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) {
             }
         }
     });
+    layout
 }
 
 pub fn apply_geometry(win: &tauri::WebviewWindow, geom: [i32; 4]) {

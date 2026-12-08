@@ -603,7 +603,7 @@ async fn run_ocr_blocks_overlay(
     }
 
     let overall_dark = work_items.first().map(|w| w.5).unwrap_or(false);
-    show_overlay_rect(app, rx, ry, rw, rh);
+    let layout = show_overlay_rect(app, rx, ry, rw, rh);
     let _ = app.emit_to(
         "overlay",
         "overlay-state",
@@ -611,6 +611,13 @@ async fn run_ocr_blocks_overlay(
             "state": "blocks",
             "dark": overall_dark,
             "original": full_original,
+            "content": {
+                "x": layout.content_x,
+                "y": layout.content_y,
+                "w": layout.content_w,
+                "h": layout.content_h,
+            },
+            "tools_pos": layout.tools_pos,
             "blocks": styled_blocks,
         }),
     );
@@ -725,7 +732,7 @@ pub async fn show_selection_overlay(
         text.trim().to_string()
     };
 
-    show_overlay_rect(app, rx, ry, rw, rh);
+    let layout = show_overlay_rect(app, rx, ry, rw, rh);
     let _ = app.emit_to(
         "overlay",
         "overlay-state",
@@ -733,6 +740,13 @@ pub async fn show_selection_overlay(
             "state": "blocks",
             "dark": dark,
             "original": cleaned,
+            "content": {
+                "x": layout.content_x,
+                "y": layout.content_y,
+                "w": layout.content_w,
+                "h": layout.content_h,
+            },
+            "tools_pos": layout.tools_pos,
             "blocks": [{
                 "idx": 0,
                 "x": 0.0,

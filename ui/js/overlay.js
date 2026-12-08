@@ -40,8 +40,10 @@ export function mountOverlay() {
     const blocks = Array.isArray(p.blocks) ? p.blocks : [];
     blockTexts = new Array(blocks.length).fill("");
     const dark = !!p.dark;
+    const content = p.content || { x: 0, y: 0, w: 1, h: 1 };
+    const toolsPos = ["top", "bottom", "inside"].includes(p.tools_pos) ? p.tools_pos : "inside";
     const borderColor = dark ? "rgba(255,255,255,0.16)" : "rgba(15,23,42,0.14)";
-    const toolsBg = dark ? "rgba(15,23,42,0.92)" : "rgba(255,255,255,0.95)";
+    const toolsBg = dark ? "rgba(15,23,42,0.92)" : "rgba(255,255,255,0.96)";
     const toolsFg = dark ? "#f1f5f9" : "#0f172a";
 
     const blocksHtml = blocks
@@ -58,11 +60,15 @@ export function mountOverlay() {
       )
       .join("");
 
+    const contentStyle = `left:${(content.x * 100).toFixed(4)}%;top:${(content.y * 100).toFixed(4)}%;width:${(content.w * 100).toFixed(4)}%;height:${(content.h * 100).toFixed(4)}%;`;
+
     root.innerHTML = `
-      <div class="overlay-stage" id="ov-stage" title="右键关闭 · 悬停右上角可透视原文/复制/固定">
-        ${blocksHtml}
+      <div class="overlay-stage tools-${toolsPos}" id="ov-stage" title="右键关闭 · 悬停显示工具栏 · 按住眼睛或空格隐藏译文看原文">
+        <div class="overlay-content" style="${contentStyle}">
+          ${blocksHtml}
+        </div>
         <div class="overlay-tools" style="background:${toolsBg};color:${toolsFg};border-color:${borderColor};">
-          <button class="icon-btn" id="ov-peek" title="按住完全隐藏译文以查看原文">${SVG.eye}</button>
+          <button class="icon-btn" id="ov-peek" title="按住完全隐藏译文与工具栏以查看原文 (空格)">${SVG.eye}</button>
           <button class="icon-btn" id="ov-copy" title="复制全部译文">${SVG.copy}</button>
           <button class="icon-btn" id="ov-open" title="在翻译窗口打开">${SVG.expand}</button>
           <button class="icon-btn" id="ov-pin" title="固定贴片">${SVG.pin}</button>
@@ -135,6 +141,20 @@ export function mountOverlay() {
   });
 
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") closeOverlay();
+    if (e.key === "Escape") {
+      closeOverlay();
+    } else if (e.code === "Space" && !e.repeat) {
+      const stage = document.getElementById("ov-stage");
+      if (stage) {
+        e.preventDefault();
+        stage.classList.add("peeking");
+      }
+    }
+  });
+  window.addEventListener("keyup", (e) => {
+    if (e.code === "Space") {
+      const stage = document.getElementById("ov-stage");
+      if (stage) stage.classList.remove("peeking");
+    }
   });
 }

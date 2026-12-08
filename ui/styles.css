@@ -629,6 +629,10 @@ html.transparent-mode, body.transparent-mode {
   background: transparent;
   overflow: hidden;
 }
+.overlay-content {
+  position: absolute;
+  overflow: hidden;
+}
 .overlay-block {
   position: absolute;
   padding: 1px 4px;
@@ -660,8 +664,6 @@ html.transparent-mode, body.transparent-mode {
 }
 .overlay-tools {
   position: fixed;
-  top: 4px;
-  right: 4px;
   z-index: 20;
   display: inline-flex;
   align-items: center;
@@ -669,18 +671,33 @@ html.transparent-mode, body.transparent-mode {
   padding: 2px;
   border-radius: 7px;
   border: 1px solid transparent;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.14s ease;
 }
-.overlay-stage:hover .overlay-tools,
-.overlay-stage.peeking .overlay-tools {
-  opacity: 0.92;
+.overlay-stage.tools-top .overlay-tools {
+  top: 2px;
+  right: 2px;
+}
+.overlay-stage.tools-bottom .overlay-tools {
+  bottom: 2px;
+  right: 2px;
+}
+.overlay-stage.tools-inside .overlay-tools {
+  top: 4px;
+  right: 4px;
+}
+.overlay-stage:hover .overlay-tools {
+  opacity: 0.96;
   pointer-events: auto;
 }
+.overlay-stage.peeking .overlay-tools {
+  opacity: 0 !important;
+}
 .overlay-tools .icon-btn {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   color: inherit;
 }
 .overlay-tools .icon-btn svg {
