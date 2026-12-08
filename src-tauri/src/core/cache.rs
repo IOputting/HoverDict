@@ -5,6 +5,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::core::config::cache_dir;
+use crate::core::sync::LockExt;
 use crate::services::TranslationResult;
 
 /// Centralized cache TTL and capacity limits.
@@ -100,8 +101,8 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
         self.map.clear();
     }
 
-    #[allow(dead_code)]
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.map.len()
     }
 }
@@ -183,17 +184,15 @@ fn hover_word_store() -> &'static Mutex<HashMap<String, TranslationResult>> {
     })
 }
 
+const HOVER_WORD_CACHE_CAP: usize = 2000;
+
 pub fn get_hover_word_cache(
     service_id: &str,
     target_lang: &str,
     word: &str,
 ) -> Option<TranslationResult> {
     let key = hover_cache_key(service_id, target_lang, word);
-    hover_word_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .cloned()
+    hover_word_store().lock_safe().get(&key).cloned()
 }
 
 pub fn put_hover_word_cache(
@@ -204,9 +203,12 @@ pub fn put_hover_word_cache(
 ) {
     let key = hover_cache_key(service_id, target_lang, word);
     let snapshot = {
-        let mut guard = hover_word_store()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = hover_word_store().lock_safe();
+        if guard.len() >= HOVER_WORD_CACHE_CAP && !guard.contains_key(&key) {
+            if let Some(evict_key) = guard.keys().next().cloned() {
+                guard.remove(&evict_key);
+            }
+        }
         let mut stored = res.clone();
         stored.timing_ms = 0;
         stored.is_streaming = false;
@@ -216,9 +218,11 @@ pub fn put_hover_word_cache(
     };
     if let Some(json) = snapshot {
         let path = hover_cache_path();
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
         if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(tmp, path);
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
 }

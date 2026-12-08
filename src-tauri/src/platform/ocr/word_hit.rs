@@ -587,7 +587,7 @@ pub(super) fn hit_test_candidate(
 
 /// Fallback hit-test for when the cursor rests on an icon graphic above its label:
 /// finds the closest substantial label directly below rel_x inside the lower strip.
-#[allow(dead_code)]
+#[cfg(any(target_os = "windows", test))]
 pub(super) fn hit_test_below_icon(boxes: &[OcrBox], rel_x: i32, weight: i32) -> Option<HitCandidate> {
     let boxes = merge_tight_fragments(boxes);
     let best = boxes

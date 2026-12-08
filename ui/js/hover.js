@@ -1,4 +1,4 @@
-import { invoke, listen, SVG, esc } from "./shared.js";
+import { invoke, listen, SVG, esc, extractResultText, flashCopySuccess } from "./shared.js";
 
 export function mountHover() {
   document.documentElement.classList.add("transparent-mode");
@@ -45,7 +45,9 @@ export function mountHover() {
   root.onmouseover = (e) => {
     if (e.target && e.target.closest && e.target.closest(".hover-card")) {
       setHovered(true);
-      clearTimeout(hideTimer);
+      if (currentState !== "loading") {
+        clearTimeout(hideTimer);
+      }
     } else if (hovered) {
       setHovered(false);
     }
@@ -187,18 +189,8 @@ export function mountHover() {
         invoke("speak_text", { text: p.word, lang: r.detected_lang || "en", audioUrl });
       const cpBtn = document.getElementById("hv-cp");
       cpBtn.onclick = () => {
-        const copyVal =
-          (r.translated_text || "").trim() ||
-          (r.parts && r.parts.length
-            ? r.parts.map((pt) => `${pt.pos ? pt.pos + " " : ""}${pt.means.join("；")}`).join("\n")
-            : p.word);
-        invoke("copy_text", { text: copyVal });
-        cpBtn.innerHTML = SVG.check;
-        cpBtn.style.color = "#22c55e";
-        setTimeout(() => {
-          cpBtn.innerHTML = SVG.copy;
-          cpBtn.style.color = "";
-        }, 1100);
+        invoke("copy_text", { text: extractResultText(r, p.word) });
+        flashCopySuccess(cpBtn);
       };
       document.getElementById("hv-open").onclick = () => {
         invoke("hide_window", { label: "hover" });

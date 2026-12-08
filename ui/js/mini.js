@@ -1,4 +1,4 @@
-import { invoke, listen, SVG, LANGUAGES, esc } from "./shared.js";
+import { invoke, listen, SVG, LANGUAGES, esc, extractResultText, flashCopySuccess } from "./shared.js";
 
 export function mountMini() {
   const root = document.getElementById("app");
@@ -167,7 +167,6 @@ export function mountMini() {
     manualHeight = true;
     splitter.classList.add("dragging");
     splitter.setPointerCapture(ev.pointerId);
-    invoke("mark_internal_click", { label: "mini" }).catch(() => {});
   });
   splitter.addEventListener("pointermove", (ev) => {
     if (!dragging) return;
@@ -206,6 +205,13 @@ export function mountMini() {
       bodyEl.style.display = "block";
       bodyEl.innerHTML = `<span class="muted">…</span>`;
     }
+    for (const sel of ["[data-ph]", "[data-parts]", "[data-exchanges]", "[data-examples]"]) {
+      const el = card.querySelector(sel);
+      if (el) {
+        el.style.display = "none";
+        el.innerHTML = "";
+      }
+    }
     invoke("translate_single_service", {
       queryId: currentQid,
       serviceId,
@@ -218,14 +224,15 @@ export function mountMini() {
 
   function reorderResultCards() {
     if (!prioritizeReadyResults) return;
-    const cards = Array.from(resultsEl.children);
-    cards.sort((a, b) => {
+    const current = Array.from(resultsEl.children);
+    const sorted = [...current].sort((a, b) => {
       const ra = Number(a.dataset.readyRank ?? 1);
       const rb = Number(b.dataset.readyRank ?? 1);
       if (ra !== rb) return ra - rb;
       return Number(a.dataset.orderIdx ?? 0) - Number(b.dataset.orderIdx ?? 0);
     });
-    for (const c of cards) {
+    if (sorted.every((c, i) => c === current[i])) return;
+    for (const c of sorted) {
       resultsEl.appendChild(c);
     }
   }
@@ -256,6 +263,10 @@ export function mountMini() {
       } else {
         card.style.display = "";
       }
+      for (const el of [phEl, partsEl, exchEl, exEl]) {
+        el.style.display = "none";
+        el.innerHTML = "";
+      }
       bodyEl.style.display = "block";
       if (hasPartial) {
         bodyEl.innerHTML = `${esc(r.translated_text)}<div class="result-error" style="margin-top:6px">流式传输中断：${esc(r.error)}</div>`;
@@ -275,9 +286,7 @@ export function mountMini() {
     metaEl.textContent = r.is_streaming ? "流式输出…" : r.timing_ms === 0 ? "缓存" : `${r.timing_ms} ms`;
 
     if (autoCopyTranslation && r.is_finished && !r.is_streaming && autoCopiedQid !== currentQid) {
-      const toCopy =
-        (r.translated_text || "").trim() ||
-        (r.parts && r.parts.length ? r.parts.map((pt) => `${pt.pos ? pt.pos + " " : ""}${pt.means.join("；")}`).join("\n") : "");
+      const toCopy = extractResultText(r);
       if (toCopy) {
         autoCopiedQid = currentQid;
         invoke("copy_text", { text: toCopy }).catch(() => {});
@@ -393,22 +402,16 @@ export function mountMini() {
           const act = btn.dataset.act;
           const d = card._data;
           if (act === "copy" && d) {
-            const copyVal =
-              (d.translated_text || "").trim() ||
-              (d.parts && d.parts.length
-                ? d.parts.map((pt) => `${pt.pos ? pt.pos + " " : ""}${pt.means.join("；")}`).join("\n")
-                : "");
+            const copyVal = extractResultText(d);
             if (copyVal) {
               invoke("copy_text", { text: copyVal });
-              btn.innerHTML = SVG.check;
-              btn.style.color = "#22c55e";
-              setTimeout(() => {
-                btn.innerHTML = SVG.copy;
-                btn.style.color = "";
-              }, 1100);
+              flashCopySuccess(btn);
             }
-          } else if (act === "speak" && d?.translated_text) {
-            invoke("speak_text", { text: d.translated_text, lang: d.target_lang || "zh-CN", audioUrl: null });
+          } else if (act === "speak" && d) {
+            const speakVal = extractResultText(d);
+            if (speakVal) {
+              invoke("speak_text", { text: speakVal, lang: d.target_lang || "zh-CN", audioUrl: null });
+            }
           } else if (act === "retry") {
             triggerSingleService(card, svc.service_id, true);
           }
@@ -469,23 +472,11 @@ export function mountMini() {
       const card = visibleCards[idx];
       if (!card) return;
       const d = card._data;
-      const copyVal =
-        (d.translated_text || "").trim() ||
-        (d.parts && d.parts.length
-          ? d.parts.map((pt) => `${pt.pos ? pt.pos + " " : ""}${pt.means.join("；")}`).join("\n")
-          : "");
+      const copyVal = extractResultText(d);
       if (!copyVal) return;
       ev.preventDefault();
       invoke("copy_text", { text: copyVal });
-      const btn = card.querySelector('button[data-act="copy"]');
-      if (btn) {
-        btn.innerHTML = SVG.check;
-        btn.style.color = "#22c55e";
-        setTimeout(() => {
-          btn.innerHTML = SVG.copy;
-          btn.style.color = "";
-        }, 900);
-      }
+      flashCopySuccess(card.querySelector('button[data-act="copy"]'), 900);
       if (!pinned) {
         setTimeout(() => invoke("hide_window", { label: "mini" }), 180);
       }
@@ -525,6 +516,10 @@ export function mountMini() {
   document.getElementById("btn-clear").onclick = () => {
     manualHeight = false;
     userResizedWin = false;
+    currentQid += 1;
+    currentQueryText = "";
+    cardMap.clear();
+    pendingResults.clear();
     srcEl.value = "";
     resultsEl.innerHTML = "";
     badgeEl.textContent = "中英自动";

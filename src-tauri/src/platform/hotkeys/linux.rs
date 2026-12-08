@@ -164,16 +164,19 @@ where
 
             let ev_size = std::mem::size_of::<InputEvent>();
             let mut raw_buf = vec![0u8; ev_size * 32];
+            let mut pollfds: Vec<libc::pollfd> = files
+                .iter()
+                .map(|f| libc::pollfd {
+                    fd: f.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                })
+                .collect();
 
             loop {
-                let mut pollfds: Vec<libc::pollfd> = files
-                    .iter()
-                    .map(|f| libc::pollfd {
-                        fd: f.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    })
-                    .collect();
+                for p in &mut pollfds {
+                    p.revents = 0;
+                }
 
                 let ret = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 40) };
                 if ret < 0 {
@@ -295,7 +298,9 @@ where
                             } else if ev.code == REL_WHEEL && ev.value != 0 {
                                 hover_none_armed = false;
                                 hover_none_moved = 0;
-                                on_event(InputAction::Dismiss);
+                                if !recording {
+                                    on_event(InputAction::Dismiss);
+                                }
                             }
                             continue;
                         }
@@ -349,11 +354,15 @@ where
                         }
 
                         if ev.code == BTN_TOUCH && ev.value == KEY_PRESS {
-                            on_event(InputAction::OutsideClick);
+                            if !recording {
+                                on_event(InputAction::OutsideClick);
+                            }
                             continue;
                         }
                         if ev.code == BTN_RIGHT && ev.value == KEY_PRESS {
-                            on_event(InputAction::Dismiss);
+                            if !recording {
+                                on_event(InputAction::Dismiss);
+                            }
                             continue;
                         }
 

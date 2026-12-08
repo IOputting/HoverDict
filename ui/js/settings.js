@@ -1,4 +1,4 @@
-import { invoke, listen, esc, DEFAULT_PROMPT_HINT } from "./shared.js";
+import { invoke, listen, SVG, esc, DEFAULT_PROMPT_HINT } from "./shared.js";
 
 export async function mountSettings() {
   const [cfg, appVersion, justUpdated, catalogList, resolvedIcons, initialLogInfo, canReauthScreencast] =
@@ -59,14 +59,21 @@ export async function mountSettings() {
 
   async function persistNow() {
     const st = document.getElementById("save-status");
-    const res = await invoke("save_config", { newCfg: cfg });
-    if (!st) return;
-    if (!res.ok) {
-      st.style.color = "var(--danger)";
-      st.textContent = "快捷键冲突：" + res.conflicts.join("；");
-    } else {
-      st.style.color = "#22c55e";
-      st.textContent = "✓ 已自动保存并生效";
+    try {
+      const res = await invoke("save_config", { newCfg: cfg });
+      if (!st) return;
+      if (!res.ok) {
+        st.style.color = "var(--danger)";
+        st.textContent = "快捷键冲突：" + res.conflicts.join("；");
+      } else {
+        st.style.color = "#22c55e";
+        st.textContent = "✓ 已自动保存并生效";
+      }
+    } catch (err) {
+      if (st) {
+        st.style.color = "var(--danger)";
+        st.textContent = "保存失败：" + String(err);
+      }
     }
   }
 
@@ -117,7 +124,7 @@ export async function mountSettings() {
   }
 
   const NAV_ICONS = {
-    general: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
+    general: SVG.settings,
     services: `<svg viewBox="0 0 24 24"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>`,
     capture: `<svg viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="2"/></svg>`,
     hotkeys: `<svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01"/><path d="M10 8h.01"/><path d="M14 8h.01"/><path d="M18 8h.01"/><path d="M8 12h.01"/><path d="M12 12h.01"/><path d="M16 12h.01"/><path d="M7 16h10"/></svg>`,

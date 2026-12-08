@@ -24,33 +24,45 @@ pub(super) async fn capture_interactive_area() -> Option<CapturedArea> {
             && which("grim")
             && which("slurp")
         {
-            if let Ok(g) = Command::new("slurp").output() {
-                if g.status.success() {
-                    let geom = String::from_utf8_lossy(&g.stdout).trim().to_string();
-                    let rect = parse_slurp_rect(&geom);
-                    let out = std::env::temp_dir()
-                        .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
-                    if Command::new("grim")
-                        .args(["-g", &geom, out.to_str()?])
-                        .status()
-                        .ok()?
-                        .success()
-                    {
-                        return Some(CapturedArea { path: out, rect });
-                    }
+            let out = std::env::temp_dir()
+                .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
+            let out_c = out.clone();
+            let res = tokio::task::spawn_blocking(move || -> Option<Option<[i32; 4]>> {
+                let g = Command::new("slurp").output().ok()?;
+                if !g.status.success() {
+                    return None;
                 }
+                let geom = String::from_utf8_lossy(&g.stdout).trim().to_string();
+                let rect = parse_slurp_rect(&geom);
+                let ok = Command::new("grim")
+                    .args(["-g", &geom, out_c.to_str()?])
+                    .status()
+                    .ok()?
+                    .success();
+                ok.then_some(rect)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(rect) = res {
+                return Some(CapturedArea { path: out, rect });
             }
         }
 
         if !is_wayland() && which("scrot") {
             let out = std::env::temp_dir()
                 .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
-            if Command::new("scrot")
-                .args(["-s", out.to_str()?])
-                .status()
-                .ok()?
-                .success()
-            {
+            let out_c = out.clone();
+            let ok = tokio::task::spawn_blocking(move || {
+                Command::new("scrot")
+                    .args(["-s", out_c.to_str().unwrap_or("")])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+            if ok && out.exists() {
                 return Some(CapturedArea { path: out, rect: None });
             }
         }

@@ -16,7 +16,6 @@ use crate::platform::hotkeys::{
     check_hotkey_conflicts, notify_listener_config_changed, set_hotkey_recording as set_hk_rec,
     sync_gnome_hotkeys,
 };
-use crate::platform::selection;
 use crate::platform::tts::speak_toggle;
 use crate::platform::{desktop_env, send_notification, sync_autostart};
 use crate::services::{
@@ -72,44 +71,41 @@ pub async fn save_config(
         });
     }
 
-    {
-        let old = state.config.lock_safe();
+    let (proxy_changed, theme_info, cfg_to_persist) = {
+        let mut cfg = state.config.lock_safe();
         if new_cfg.screencast_restore_token.is_empty() {
-            new_cfg.screencast_restore_token = old.screencast_restore_token.clone();
+            new_cfg.screencast_restore_token = cfg.screencast_restore_token.clone();
         }
-        new_cfg.window_geometry = old.window_geometry.clone();
-    }
-
-    let theme_info = ThemeInfo {
-        dark: resolve_dark(&new_cfg),
-        font_size: new_cfg.font_size,
+        new_cfg.window_geometry = cfg.window_geometry.clone();
+        let proxy_changed = cfg.proxy_mode != new_cfg.proxy_mode || cfg.proxy_url != new_cfg.proxy_url;
+        let theme_info = ThemeInfo {
+            dark: resolve_dark(&new_cfg),
+            font_size: new_cfg.font_size,
+        };
+        let cfg_to_persist = new_cfg.clone();
+        *cfg = new_cfg;
+        (proxy_changed, theme_info, cfg_to_persist)
     };
 
     {
         let mut lc = state.listener_cfg.lock_safe();
         lc.hotkeys = effective_hk.clone();
         lc.enable_mouse_selection =
-            new_cfg.selection_popup_enabled() || new_cfg.selection_hotkey_enabled();
-        lc.enable_hover_lookup = new_cfg.enable_hover_lookup;
-        lc.hover_modifier = new_cfg.hover_lookup_modifier.clone();
-        lc.hover_delay_ms = new_cfg.hover_lookup_delay_ms;
+            cfg_to_persist.selection_popup_enabled() || cfg_to_persist.selection_hotkey_enabled();
+        lc.enable_hover_lookup = cfg_to_persist.enable_hover_lookup;
+        lc.hover_modifier = cfg_to_persist.hover_lookup_modifier.clone();
+        lc.hover_delay_ms = cfg_to_persist.hover_lookup_delay_ms;
     }
     notify_listener_config_changed();
-    crate::core::log::set_enabled(new_cfg.enable_debug_log);
+    crate::core::log::set_enabled(cfg_to_persist.enable_debug_log);
 
-    let proxy_changed = {
-        let old = state.config.lock_safe();
-        old.proxy_mode != new_cfg.proxy_mode || old.proxy_url != new_cfg.proxy_url
-    };
-    let cfg_to_persist = new_cfg.clone();
     let exe_path = state.exe_path.clone();
     if proxy_changed {
         state
             .engine
-            .update_proxy(&new_cfg.proxy_mode, &new_cfg.proxy_url);
+            .update_proxy(&cfg_to_persist.proxy_mode, &cfg_to_persist.proxy_url);
+        state.engine.clear_cache();
     }
-    *state.config.lock_safe() = new_cfg;
-    state.engine.clear_cache();
 
     let _ = tokio::task::spawn_blocking(move || {
         let _ = cfg_to_persist.save();
@@ -589,19 +585,6 @@ pub async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) -> R
                 (String::new(), None)
             }
         }
-        PendingSelection::Deferred { ctx } => {
-            if ctx.captured_at.elapsed() >= PENDING_SELECTION_TTL {
-                (String::new(), None)
-            } else {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                let t = tokio::task::spawn_blocking(move || {
-                    selection::read_with_copy_fallback(Some(&ctx)).unwrap_or_default()
-                })
-                .await
-                .unwrap_or_default();
-                (t, None)
-            }
-        }
     };
 
     if !txt.is_empty() {
@@ -689,19 +672,27 @@ pub async fn authorize_screencast(
     // Always clear any stale single-monitor restore_token before interactive authorization
     // so GNOME/KDE opens the monitor picker and lets the user select all monitors.
     state.capturer.clear_restore_token();
-    {
+    let cleared_cfg = {
         let mut cfg = state.config.lock_safe();
         if !cfg.screencast_restore_token.is_empty() {
             cfg.screencast_restore_token.clear();
-            let _ = cfg.save();
+            Some(cfg.clone())
+        } else {
+            None
         }
+    };
+    if let Some(c) = cleared_cfg {
+        let _ = tokio::task::spawn_blocking(move || c.save()).await;
     }
     match state.capturer.start_portal_session().await {
         Ok(token) => {
             if !token.is_empty() {
-                let mut cfg = state.config.lock_safe();
-                cfg.screencast_restore_token = token;
-                let _ = cfg.save();
+                let saved_cfg = {
+                    let mut cfg = state.config.lock_safe();
+                    cfg.screencast_restore_token = token;
+                    cfg.clone()
+                };
+                let _ = tokio::task::spawn_blocking(move || saved_cfg.save()).await;
             }
             // Immediately release the portal stream after obtaining the restore token
             // so GNOME/KDE doesn't keep the screen-sharing indicator active while idle.

@@ -107,9 +107,17 @@ export async function mountSnip() {
     ];
   };
 
+  let finished = false;
+  let drawRaf = 0;
+  const finishOnce = (rect) => {
+    if (finished) return;
+    finished = true;
+    invoke("finish_snip", { index: monitorIdx, rect });
+  };
+
   cv.addEventListener("mousedown", (e) => {
     if (e.button === 2) {
-      invoke("finish_snip", { index: monitorIdx, rect: null });
+      finishOnce(null);
       return;
     }
     if (e.button !== 0) return;
@@ -122,7 +130,12 @@ export async function mountSnip() {
   cv.addEventListener("mousemove", (e) => {
     if (!dragging) return;
     [cx, cy] = toCanvas(e);
-    draw();
+    if (!drawRaf) {
+      drawRaf = requestAnimationFrame(() => {
+        drawRaf = 0;
+        draw();
+      });
+    }
   });
   cv.addEventListener("mouseup", (e) => {
     if (!dragging || e.button !== 0) return;
@@ -133,16 +146,16 @@ export async function mountSnip() {
     const x1 = Math.max(sx, cx) / cv.width;
     const y1 = Math.max(sy, cy) / cv.height;
     if (Math.abs(cx - sx) >= 8 && Math.abs(cy - sy) >= 8) {
-      invoke("finish_snip", { index: monitorIdx, rect: [x0, y0, x1, y1] });
+      finishOnce([x0, y0, x1, y1]);
     } else {
-      invoke("finish_snip", { index: monitorIdx, rect: null });
+      finishOnce(null);
     }
   });
   cv.addEventListener("contextmenu", (e) => {
     e.preventDefault();
-    invoke("finish_snip", { index: monitorIdx, rect: null });
+    finishOnce(null);
   });
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") invoke("finish_snip", { index: monitorIdx, rect: null });
+    if (e.key === "Escape") finishOnce(null);
   });
 }

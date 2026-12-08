@@ -170,6 +170,7 @@ fn win_read_clipboard() -> String {
 
 #[cfg(target_os = "windows")]
 fn win_write_clipboard(text: &str, exclude_history: bool) -> bool {
+    use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
@@ -201,7 +202,11 @@ fn win_write_clipboard(text: &str, exclude_history: bool) -> bool {
         if !ptr.is_null() {
             std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
             GlobalUnlock(hmem);
-            SetClipboardData(CF_UNICODETEXT, hmem);
+            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                GlobalFree(hmem);
+            }
+        } else {
+            GlobalFree(hmem);
         }
 
         if exclude_history {
@@ -219,7 +224,11 @@ fn win_write_clipboard(text: &str, exclude_history: bool) -> bool {
                         if !p.is_null() {
                             *p = 0;
                             GlobalUnlock(hflag);
-                            SetClipboardData(fmt, hflag);
+                            if SetClipboardData(fmt, hflag).is_null() {
+                                GlobalFree(hflag);
+                            }
+                        } else {
+                            GlobalFree(hflag);
                         }
                     }
                 }

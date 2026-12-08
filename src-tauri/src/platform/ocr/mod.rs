@@ -434,7 +434,6 @@ pub fn clean_ocr_text(raw: &str) -> String {
 
 /// Heuristic readability score used to choose between language engines (e.g. `en-GB`
 /// vs `zh-Hans-CN` on Windows) and between raw vs preprocessed OCR passes.
-#[allow(dead_code)]
 fn score_ocr_text(text: &str) -> i32 {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -514,7 +513,6 @@ fn score_ocr_text(text: &str) -> i32 {
     score
 }
 
-#[allow(dead_code)]
 fn looks_garbled_latin(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -543,7 +541,7 @@ pub struct OcrBlock {
 
 /// Group OCR text lines into visual paragraphs / UI sections / options based on
 /// vertical spacing, horizontal alignment, and font height similarity.
-pub fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
+fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
     lines.retain(|l| !l.text.trim().is_empty() && l.w > 0 && l.h > 0);
     if lines.len() <= 1 {
         return lines;

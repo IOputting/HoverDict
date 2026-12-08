@@ -416,37 +416,68 @@ mod imp {
         }
     }
 
-    pub fn query_pointer_fast() -> Option<(i32, i32)> {
-        let (x, y, _, _) = probe_exact_cursor()?;
-        Some((x, y))
+    struct CgApi {
+        ev_create: CGEventCreateFn,
+        ev_loc: CGEventGetLocationFn,
+        cf_release: CFReleaseFn,
+        main_id: CGMainDisplayIDFn,
+        disp_w: CGDisplayPixelsWideFn,
+        disp_h: CGDisplayPixelsHighFn,
     }
 
-    pub fn probe_exact_cursor() -> Option<(i32, i32, i32, i32)> {
-        unsafe {
-            let cg = libc::dlopen(
-                b"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics\0".as_ptr()
-                    as *const c_char,
-                libc::RTLD_LAZY,
-            );
-            if cg.is_null() {
-                return None;
-            }
-            let ev_create: CGEventCreateFn = sym(cg, b"CGEventCreate\0")?;
-            let ev_loc: CGEventGetLocationFn = sym(cg, b"CGEventGetLocation\0")?;
-            let cf_release: CFReleaseFn = sym(cg, b"CFRelease\0")?;
-            let main_id: CGMainDisplayIDFn = sym(cg, b"CGMainDisplayID\0")?;
-            let disp_w: CGDisplayPixelsWideFn = sym(cg, b"CGDisplayPixelsWide\0")?;
-            let disp_h: CGDisplayPixelsHighFn = sym(cg, b"CGDisplayPixelsHigh\0")?;
+    unsafe impl Send for CgApi {}
+    unsafe impl Sync for CgApi {}
 
-            let ev = ev_create(std::ptr::null());
+    static CG_API: std::sync::OnceLock<Option<CgApi>> = std::sync::OnceLock::new();
+
+    fn cg_api() -> Option<&'static CgApi> {
+        CG_API
+            .get_or_init(|| unsafe {
+                let cg = libc::dlopen(
+                    b"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics\0".as_ptr()
+                        as *const c_char,
+                    libc::RTLD_LAZY,
+                );
+                if cg.is_null() {
+                    return None;
+                }
+                Some(CgApi {
+                    ev_create: sym(cg, b"CGEventCreate\0")?,
+                    ev_loc: sym(cg, b"CGEventGetLocation\0")?,
+                    cf_release: sym(cg, b"CFRelease\0")?,
+                    main_id: sym(cg, b"CGMainDisplayID\0")?,
+                    disp_w: sym(cg, b"CGDisplayPixelsWide\0")?,
+                    disp_h: sym(cg, b"CGDisplayPixelsHigh\0")?,
+                })
+            })
+            .as_ref()
+    }
+
+    pub fn query_pointer_fast() -> Option<(i32, i32)> {
+        let api = cg_api()?;
+        unsafe {
+            let ev = (api.ev_create)(std::ptr::null());
             if ev.is_null() {
                 return None;
             }
-            let pt = ev_loc(ev);
-            cf_release(ev);
-            let did = main_id();
-            let sw = (disp_w(did) as i32).max(1);
-            let sh = (disp_h(did) as i32).max(1);
+            let pt = (api.ev_loc)(ev);
+            (api.cf_release)(ev);
+            Some((pt.x.round() as i32, pt.y.round() as i32))
+        }
+    }
+
+    pub fn probe_exact_cursor() -> Option<(i32, i32, i32, i32)> {
+        let api = cg_api()?;
+        unsafe {
+            let ev = (api.ev_create)(std::ptr::null());
+            if ev.is_null() {
+                return None;
+            }
+            let pt = (api.ev_loc)(ev);
+            (api.cf_release)(ev);
+            let did = (api.main_id)();
+            let sw = ((api.disp_w)(did) as i32).max(1);
+            let sh = ((api.disp_h)(did) as i32).max(1);
             Some((pt.x.round() as i32, pt.y.round() as i32, sw, sh))
         }
     }

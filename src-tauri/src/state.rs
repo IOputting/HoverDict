@@ -8,12 +8,10 @@ use crate::core::cache::PENDING_SELECTION_TTL;
 use crate::core::config::AppConfig;
 use crate::platform::hotkeys::ListenerConfig;
 use crate::platform::screencast::SilentCapturer;
-use crate::platform::selection::TargetCtx;
 use crate::services::ServiceEngine;
 
 pub const MAX_SELECTION_CHARS: usize = 8000;
 
-#[allow(dead_code)]
 pub enum PendingSelection {
     None,
     Ready {
@@ -21,7 +19,6 @@ pub enum PendingSelection {
         at: Instant,
         rect: Option<[i32; 4]>,
     },
-    Deferred { ctx: TargetCtx },
 }
 
 impl PendingSelection {
@@ -29,7 +26,6 @@ impl PendingSelection {
         match self {
             Self::None => false,
             Self::Ready { at, .. } => at.elapsed() >= PENDING_SELECTION_TTL,
-            Self::Deferred { ctx } => ctx.captured_at.elapsed() >= PENDING_SELECTION_TTL,
         }
     }
 }
@@ -51,7 +47,6 @@ pub struct AppState {
     pub mini_geom_at: Mutex<Instant>,
     pub internal_clicks: Mutex<HashMap<String, Instant>>,
     pub pending_selection: Mutex<PendingSelection>,
-    #[allow(dead_code)]
     pub last_primary_text: Mutex<String>,
     pub snip_data_urls: Mutex<Vec<String>>,
     pub snip_geoms: Mutex<HashMap<String, [i32; 4]>>,

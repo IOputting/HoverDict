@@ -277,29 +277,22 @@ pub fn sync_gnome_hotkeys(_hotkeys: &HashMap<String, String>, _bin_path: &str) -
 }
 
 /// Returns true if the current process can read at least one `/dev/input/event*` device
-/// (required on Linux for global evdev modifier-hold hover lookup). Always true on Win/macOS.
-#[allow(dead_code)]
+/// (required on Linux for global evdev modifier-hold hover lookup).
+#[cfg(target_os = "linux")]
 pub fn has_evdev_access() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(entries) = std::fs::read_dir("/dev/input") {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with("event")
-                    && std::fs::OpenOptions::new()
-                        .read(true)
-                        .custom_flags(libc::O_NONBLOCK)
-                        .open(entry.path())
-                        .is_ok()
-                {
-                    return true;
-                }
+    if let Ok(entries) = std::fs::read_dir("/dev/input") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("event")
+                && std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(entry.path())
+                    .is_ok()
+            {
+                return true;
             }
         }
-        false
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        true
-    }
+    false
 }

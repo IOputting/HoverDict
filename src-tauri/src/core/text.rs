@@ -1,3 +1,6 @@
+use regex::Regex;
+use std::sync::LazyLock;
+
 /// Safely truncate a UTF-8 string to at most `max_chars` Unicode scalar values
 /// without ever slicing in the middle of a multi-byte character.
 pub fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -42,7 +45,7 @@ pub fn remove_pdf_line_breaks(text: &str) -> String {
     let mut out = String::with_capacity(normalized.len());
     let mut prev_blank = false;
 
-    for (i, raw_line) in lines.iter().enumerate() {
+    for raw_line in &lines {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             if !out.is_empty() && !prev_blank {
@@ -96,12 +99,10 @@ pub fn remove_pdf_line_breaks(text: &str) -> String {
 
         let prev_last = out.chars().last();
         let next_first = trimmed.chars().next();
-        if i > 0 {
-            let cjk_join = prev_last.map(is_cjk).unwrap_or(false)
-                && next_first.map(is_cjk).unwrap_or(false);
-            if !cjk_join {
-                out.push(' ');
-            }
+        let cjk_join = prev_last.map(is_cjk).unwrap_or(false)
+            && next_first.map(is_cjk).unwrap_or(false);
+        if !cjk_join {
+            out.push(' ');
         }
         out.push_str(trimmed);
     }
@@ -200,6 +201,62 @@ pub fn is_single_word_query(text: &str) -> bool {
     } else {
         words.len() == 1 && char_count <= 32 && !s.chars().any(|c| matches!(c, '.' | ',' | '?' | '!' | ';'))
     }
+}
+
+/// Standard RFC 4648 Base64 encoder (zero extra dependencies).
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+static HTML_DEC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&#(\d+);").unwrap());
+static HTML_HEX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)&#x([0-9a-f]+);").unwrap());
+
+/// Decode common named and numeric HTML entities.
+pub fn decode_html_entities(s: &str) -> String {
+    let s = s
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ");
+    let s = HTML_DEC_RE.replace_all(&s, |caps: &regex::Captures| {
+        caps.get(1)
+            .and_then(|m| m.as_str().parse::<u32>().ok())
+            .and_then(char::from_u32)
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| caps[0].to_string())
+    });
+    let s = HTML_HEX_RE.replace_all(&s, |caps: &regex::Captures| {
+        caps.get(1)
+            .and_then(|m| u32::from_str_radix(m.as_str(), 16).ok())
+            .and_then(char::from_u32)
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| caps[0].to_string())
+    });
+    s.replace('\u{00a0}', " ")
 }
 
 #[cfg(test)]

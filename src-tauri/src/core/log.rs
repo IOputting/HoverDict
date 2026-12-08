@@ -16,11 +16,6 @@ pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::SeqCst);
 }
 
-#[allow(dead_code)]
-pub fn is_enabled() -> bool {
-    ENABLED.load(Ordering::SeqCst)
-}
-
 pub fn log_path() -> PathBuf {
     cache_dir().join("hoverdict.log")
 }
@@ -34,7 +29,7 @@ pub fn clear_log() -> Result<(), String> {
     Ok(())
 }
 
-pub fn write_line(level: &str, tag: &str, msg: &str) {
+fn write_line(level: &str, tag: &str, msg: &str) {
     if !ENABLED.load(Ordering::SeqCst) {
         return;
     }

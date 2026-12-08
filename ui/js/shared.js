@@ -52,3 +52,26 @@ export function applyTheme(info) {
     document.documentElement.style.setProperty("--font-size", `${info.font_size}px`);
   }
 }
+
+export function extractResultText(d, fallback = "") {
+  if (!d) return fallback;
+  const direct = (d.translated_text || "").trim();
+  if (direct) return direct;
+  if (d.parts && d.parts.length) {
+    return d.parts
+      .map((pt) => `${pt.pos ? pt.pos + " " : ""}${pt.means.join("；")}`)
+      .join("\n");
+  }
+  return fallback;
+}
+
+export function flashCopySuccess(btn, ms = 1100) {
+  if (!btn) return;
+  btn.innerHTML = SVG.check;
+  btn.style.color = "#22c55e";
+  clearTimeout(btn._copyTimer);
+  btn._copyTimer = setTimeout(() => {
+    btn.innerHTML = SVG.copy;
+    btn.style.color = "";
+  }, ms);
+}

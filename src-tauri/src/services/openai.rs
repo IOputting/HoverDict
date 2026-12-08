@@ -216,6 +216,7 @@ where
         on_stream(&partial);
     };
 
+    let mut saw_done = false;
     'outer: while let Some(chunk) = stream.next().await {
         let bytes = match chunk {
             Ok(b) => b,
@@ -233,7 +234,10 @@ where
         }
         for ev in parser.feed(&bytes) {
             match ev {
-                SseEvent::Done => break 'outer,
+                SseEvent::Done => {
+                    saw_done = true;
+                    break 'outer;
+                }
                 SseEvent::Error(err) => {
                     stream_error = Some(err);
                     break 'outer;
@@ -246,16 +250,18 @@ where
         }
     }
 
-    for ev in parser.finish() {
-        match ev {
-            SseEvent::Delta(delta) => {
-                acc.push_str(&delta);
-                emit_delta(&acc);
+    if !saw_done && stream_error.is_none() {
+        for ev in parser.finish() {
+            match ev {
+                SseEvent::Delta(delta) => {
+                    acc.push_str(&delta);
+                    emit_delta(&acc);
+                }
+                SseEvent::Error(err) if stream_error.is_none() => {
+                    stream_error = Some(err);
+                }
+                _ => {}
             }
-            SseEvent::Error(err) if stream_error.is_none() => {
-                stream_error = Some(err);
-            }
-            _ => {}
         }
     }
 

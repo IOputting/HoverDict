@@ -6,8 +6,6 @@
 //! 3. Only when the user explicitly clicks the 「译」 popup or triggers the translate-selection
 //!    hotkey does it fall back to terminal-safe synthetic copy + clipboard restoration.
 
-use std::time::Instant;
-
 use crate::core::text::sanitize_extracted_text;
 
 #[cfg(target_os = "linux")]
@@ -27,7 +25,7 @@ pub struct HoverUiaResult {
     pub context_words: Vec<String>,
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "windows", test))]
 fn is_cjk_char(ch: char) -> bool {
     let cp = ch as u32;
     (0x4E00..=0x9FFF).contains(&cp)
@@ -37,8 +35,8 @@ fn is_cjk_char(ch: char) -> bool {
 
 /// Parse an accessibility element's Name into either a direct single-word hit or
 /// a list of context candidate words for OCR correction.
-#[allow(dead_code)]
-pub fn parse_uia_hover_name(raw: &str) -> HoverUiaResult {
+#[cfg(any(target_os = "windows", test))]
+pub(self) fn parse_uia_hover_name(raw: &str) -> HoverUiaResult {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 120 {
         return HoverUiaResult::default();
@@ -138,7 +136,7 @@ pub fn is_desktop_point(x: i32, y: i32) -> bool {
 
 /// Returns true when screen coordinates (x, y) are over a known text-bearing surface
 /// (browsers, editors, terminals, PDF viewers) while excluding Desktop/Explorer/Taskbar.
-#[allow(dead_code)]
+#[cfg(not(target_os = "linux"))]
 pub fn is_likely_text_surface(x: i32, y: i32) -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -150,11 +148,6 @@ pub fn is_likely_text_surface(x: i32, y: i32) -> bool {
         // macOS apps without AXSelectedText (e.g. Electron/Chrome/terminals) still rely on
         // deferred copy fallback when the user clicks the 「译」 button.
         true
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = (x, y);
-        false
     }
 }
 
@@ -176,7 +169,6 @@ pub struct TargetCtx {
     pub pid: u32,
     #[allow(dead_code)]
     pub cursor: Option<(i32, i32)>,
-    pub captured_at: Instant,
 }
 
 impl TargetCtx {
@@ -185,27 +177,19 @@ impl TargetCtx {
             hwnd: 0,
             pid: 0,
             cursor,
-            captured_at: Instant::now(),
         }
     }
 }
 
 /// Check if the current system mouse cursor is an I-beam text selection cursor.
-#[allow(dead_code)]
+#[cfg(target_os = "windows")]
 pub fn is_text_cursor() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        windows::is_text_cursor()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        false
-    }
+    windows::is_text_cursor()
 }
 
 /// Returns true when the foreground window is a known non-text system surface
 /// (e.g. Windows Desktop, Taskbar, or system screen-clipping overlay).
-#[allow(dead_code)]
+#[cfg(not(target_os = "linux"))]
 pub fn is_non_text_foreground() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -249,7 +233,6 @@ pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
 }
 
 /// Passively read the currently selected text along with whether empty selection was confirmed.
-#[allow(dead_code)]
 pub fn read_passive_status(ctx: Option<&TargetCtx>) -> PassiveSelection {
     let raw = {
         #[cfg(target_os = "windows")]
@@ -288,7 +271,6 @@ pub fn read_passive(ctx: Option<&TargetCtx>) -> Option<String> {
 
 /// Probe selected text via terminal-safe copy + clipboard restore when passive accessibility API
 /// is unavailable for the target app. Returns `Some(text)` only if text was actually selected.
-#[allow(dead_code)]
 pub fn probe_copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
     let raw: Option<String> = {
         #[cfg(target_os = "windows")]

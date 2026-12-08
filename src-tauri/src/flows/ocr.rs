@@ -5,6 +5,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::core::lang::{detect_language, resolve_target_language};
 use crate::core::sync::LockExt;
 use crate::core::text::{is_single_word_query, remove_pdf_line_breaks};
+#[cfg(target_os = "linux")]
+use crate::core::text::encode_base64;
 use crate::platform::clipboard::write_clipboard;
 #[cfg(target_os = "linux")]
 use crate::platform::cursor::probe_exact_cursor;
@@ -85,40 +87,6 @@ fn sample_rgb_border_color(rgb: &image::RgbImage) -> (String, String, bool) {
     };
     (bg, fg, is_dark)
 }
-
-/// Sample the 2px perimeter of a cropped screenshot to estimate the page/app background color.
-#[allow(dead_code)]
-fn sample_border_bg_color(path: &std::path::Path) -> (String, String, bool) {
-    let Ok(img) = image::open(path) else {
-        return ("#ffffff".to_string(), "#0f172a".to_string(), false);
-    };
-    sample_rgb_border_color(&img.to_rgb8())
-}
-#[cfg(target_os = "linux")]
-fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
 #[cfg(target_os = "linux")]
 pub fn destroy_all_snip_windows(app: &AppHandle) {
     let labels: Vec<String> = app
@@ -178,9 +146,9 @@ async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<CapturedAre
         })
         .collect();
 
-    *st.snip_data_urls.lock().unwrap_or_else(|e| e.into_inner()) = data_urls;
+    *st.snip_data_urls.lock_safe() = data_urls;
     {
-        let mut gmap = st.snip_geoms.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gmap = st.snip_geoms.lock_safe();
         gmap.clear();
         for (lbl, mx, my, mw, mh, _) in &geoms {
             gmap.insert(lbl.clone(), [*mx, *my, *mw, *mh]);
@@ -188,7 +156,7 @@ async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<CapturedAre
     }
 
     let (tx, rx) = tokio::sync::oneshot::channel();
-    *st.snip_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    *st.snip_tx.lock_safe() = Some(tx);
 
     let app_w = app.clone();
     let geoms_c = geoms.clone();
@@ -243,14 +211,8 @@ async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<CapturedAre
             None
         }
     };
-    st.snip_data_urls
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
-    st.snip_geoms
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+    st.snip_data_urls.lock_safe().clear();
+    st.snip_geoms.lock_safe().clear();
 
     let Some((mon_idx, [x0, y0, x1, y1])) = selection else {
         return Some(None);
@@ -477,7 +439,7 @@ fn format_translation_text(res: &crate::services::TranslationResult) -> Option<S
 /// render as concise translations instead of verbose dictionary entries.
 async fn translate_fastest_race(
     engine: std::sync::Arc<crate::services::ServiceEngine>,
-    cfg: crate::core::config::AppConfig,
+    cfg: std::sync::Arc<crate::core::config::AppConfig>,
     seq: u64,
     text: String,
     target: String,
@@ -562,9 +524,10 @@ async fn translate_fastest_race(
     }
     drop(tx);
 
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     let mut last_err: Option<String> = None;
     for _ in 0..total {
-        match tokio::time::timeout(Duration::from_secs(12), rx.recv()).await {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
             Ok(Some(Ok(translated))) => return (translated, None),
             Ok(Some(Err(e))) => last_err = Some(e),
             _ => break,
@@ -593,7 +556,7 @@ async fn run_ocr_blocks_overlay(
     let seq = st.overlay_seq.fetch_add(1, Ordering::SeqCst) + 1;
     st.overlay_pinned.store(false, Ordering::SeqCst);
 
-    let cfg = st.config.lock_safe().clone();
+    let cfg = std::sync::Arc::new(st.config.lock_safe().clone());
     let iw = img_w.max(1) as f64;
     let ih = img_h.max(1) as f64;
 
@@ -732,9 +695,16 @@ pub async fn show_selection_overlay(
     let st = app.state::<AppState>();
     let seq = st.overlay_seq.fetch_add(1, Ordering::SeqCst) + 1;
     st.overlay_pinned.store(false, Ordering::SeqCst);
-    let cfg = st.config.lock_safe().clone();
+    let cfg = std::sync::Arc::new(st.config.lock_safe().clone());
 
     // Sample background color quickly on Windows/macOS (skip Wayland portal spin-up if cold)
+    let fallback_colors = || {
+        if resolve_dark(&cfg) {
+            ("#1a1e28".to_string(), "#f1f5f9".to_string(), true)
+        } else {
+            ("#ffffff".to_string(), "#0f172a".to_string(), false)
+        }
+    };
     let (bg, fg, dark) = if !cfg!(target_os = "linux") {
         if let Some((crop, _, _, _, _)) = st
             .capturer
@@ -743,20 +713,10 @@ pub async fn show_selection_overlay(
         {
             sample_rgb_border_color(&crop)
         } else {
-            let is_dark = resolve_dark(&cfg);
-            if is_dark {
-                ("#1a1e28".into(), "#f1f5f9".into(), true)
-            } else {
-                ("#ffffff".into(), "#0f172a".into(), false)
-            }
+            fallback_colors()
         }
     } else {
-        let is_dark = resolve_dark(&cfg);
-        if is_dark {
-            ("#1a1e28".into(), "#f1f5f9".into(), true)
-        } else {
-            ("#ffffff".into(), "#0f172a".into(), false)
-        }
+        fallback_colors()
     };
 
     let cleaned = if cfg.auto_remove_line_breaks && text.contains('\n') {

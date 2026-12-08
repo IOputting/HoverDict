@@ -8,12 +8,14 @@ pub mod openai;
 pub mod youdao;
 
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
 use crate::core::cache::{TtlCache, TRANSLATION_CACHE_CAP, TRANSLATION_CACHE_TTL};
 use crate::core::config::{config_dir, AppConfig, ServiceConfig};
 use crate::core::sync::LockExt;
+use crate::core::text::encode_base64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Phonetic {
@@ -181,12 +183,18 @@ fn ext_from_mime(mime: &str) -> &'static str {
     }
 }
 
+static LOCAL_ICON_CACHE: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// Convert a stored `icon_url` (including `local-icon:<filename>`) into a WebView-renderable URI.
-pub fn resolve_icon_for_ui(icon_ref: &str) -> String {
+fn resolve_icon_for_ui(icon_ref: &str) -> String {
     let trimmed = icon_ref.trim();
     if let Some(fname) = trimmed.strip_prefix("local-icon:") {
         // Prevent path traversal
         if !fname.is_empty() && !fname.contains(['/', '\\']) && !fname.contains("..") {
+            if let Some(cached) = LOCAL_ICON_CACHE.lock_safe().get(fname).cloned() {
+                return cached;
+            }
             let path = icons_cache_dir().join(fname);
             if let Ok(bytes) = std::fs::read(&path) {
                 let ext = path
@@ -195,7 +203,11 @@ pub fn resolve_icon_for_ui(icon_ref: &str) -> String {
                     .unwrap_or("png")
                     .to_ascii_lowercase();
                 let mime = mime_from_ext(&ext);
-                return format!("data:{mime};base64,{}", encode_base64_icon(&bytes));
+                let data_url = format!("data:{mime};base64,{}", encode_base64(&bytes));
+                LOCAL_ICON_CACHE
+                    .lock_safe()
+                    .insert(fname.to_string(), data_url.clone());
+                return data_url;
             }
         }
         return "icons/CustomOpenAI.png".into();
@@ -217,22 +229,6 @@ pub fn resolve_service_icon(service_id: &str, cfg: &ServiceConfig) -> String {
         }
     }
     "icons/CustomOpenAI.png".into()
-}
-
-fn encode_base64_icon(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
-    }
-    out
 }
 
 fn extract_root_domain(host: &str) -> String {
@@ -363,7 +359,7 @@ pub async fn fetch_service_icon(
             let ext = ext_from_mime(mime);
             let fname = format!("{}.{ext}", fnv1a_hex(&root));
             let path = icons_cache_dir().join(&fname);
-            let display = format!("data:{mime};base64,{}", encode_base64_icon(&bytes));
+            let display = format!("data:{mime};base64,{}", encode_base64(&bytes));
             let stored = if std::fs::write(&path, &bytes).is_ok() {
                 format!("local-icon:{fname}")
             } else {

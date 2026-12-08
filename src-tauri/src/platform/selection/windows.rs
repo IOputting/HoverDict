@@ -42,27 +42,30 @@ pub fn is_text_cursor() -> bool {
 }
 
 /// Returns true when the foreground window is Desktop, Taskbar, or a screenshot overlay.
-pub fn is_non_text_foreground() -> bool {
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_null() {
-            return false;
-        }
-        let mut buf = [0u16; 128];
-        let len = GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32);
-        if len <= 0 {
-            return false;
-        }
-        let cls = String::from_utf16_lossy(&buf[..len as usize]);
-        matches!(
-            cls.as_str(),
-            "Progman"
-                | "WorkerW"
-                | "Shell_TrayWnd"
-                | "Shell_SecondaryTrayWnd"
-                | "NotifyIconOverflowWindow"
-        )
+fn hwnd_class_name(hwnd: HWND) -> String {
+    if hwnd.is_null() {
+        return String::new();
     }
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+pub fn is_non_text_foreground() -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    let cls = hwnd_class_name(fg);
+    matches!(
+        cls.as_str(),
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+    )
 }
 
 pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
@@ -77,41 +80,21 @@ pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
         hwnd: hwnd as isize,
         pid,
         cursor,
-        captured_at: Instant::now(),
     }
 }
 
 /// Returns true when the screen point (x, y) is over the Windows Desktop wallpaper or desktop icon list.
 pub fn is_desktop_point(x: i32, y: i32) -> bool {
-    unsafe {
-        let hwnd = WindowFromPoint(SysPoint { x, y });
-        if hwnd.is_null() {
-            return false;
-        }
-        let check_cls = |h: HWND| -> Option<String> {
-            if h.is_null() {
-                return None;
-            }
-            let mut buf = [0u16; 128];
-            let len = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32);
-            if len <= 0 {
-                return None;
-            }
-            Some(String::from_utf16_lossy(&buf[..len as usize]))
-        };
-        if let Some(cls) = check_cls(hwnd) {
-            if matches!(cls.as_str(), "Progman" | "WorkerW") {
-                return true;
-            }
-        }
-        let root = GetAncestor(hwnd, GA_ROOT);
-        if let Some(root_cls) = check_cls(root) {
-            if matches!(root_cls.as_str(), "Progman" | "WorkerW") {
-                return true;
-            }
-        }
-        false
+    let hwnd = unsafe { WindowFromPoint(SysPoint { x, y }) };
+    if hwnd.is_null() {
+        return false;
     }
+    let cls = hwnd_class_name(hwnd);
+    if matches!(cls.as_str(), "Progman" | "WorkerW") {
+        return true;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    matches!(hwnd_class_name(root).as_str(), "Progman" | "WorkerW")
 }
 
 /// Returns true when the cursor (x, y) is over a known text-bearing application window
@@ -119,66 +102,52 @@ pub fn is_desktop_point(x: i32, y: i32) -> bool {
 /// cursors or link/margin drag starts may not report standard system `IDC_IBEAM`, while
 /// still excluding Desktop, Taskbar, and Explorer file lists.
 pub fn is_likely_text_surface(x: i32, y: i32) -> bool {
-    if is_desktop_point(x, y) {
+    let hwnd = unsafe { WindowFromPoint(SysPoint { x, y }) };
+    if hwnd.is_null() {
         return false;
     }
-    unsafe {
-        let hwnd = WindowFromPoint(SysPoint { x, y });
-        if hwnd.is_null() {
-            return false;
-        }
-        let get_cls = |h: HWND| -> String {
-            if h.is_null() {
-                return String::new();
-            }
-            let mut buf = [0u16; 128];
-            let len = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32);
-            if len <= 0 {
-                String::new()
-            } else {
-                String::from_utf16_lossy(&buf[..len as usize])
-            }
-        };
-        let cls = get_cls(hwnd);
-        let root_cls = get_cls(GetAncestor(hwnd, GA_ROOT));
-        // Explicitly reject Explorer file lists, taskbar, and shell surfaces
-        if matches!(
-            root_cls.as_str(),
-            "Progman"
-                | "WorkerW"
-                | "Shell_TrayWnd"
-                | "Shell_SecondaryTrayWnd"
-                | "NotifyIconOverflowWindow"
-                | "CabinetWClass"
-                | "ExploreWClass"
-        ) || matches!(cls.as_str(), "SysListView32" | "DirectUIHWND")
-        {
-            return false;
-        }
-        // Known browser / Electron / terminal / editor / reader / chat window classes
-        matches!(
-            root_cls.as_str(),
-            "Chrome_WidgetWin_1"
-                | "Chrome_WidgetWin_0"
-                | "MozillaWindowClass"
-                | "ApplicationFrameWindow"
-                | "CASCADIA_HOSTING_WINDOW_CLASS"
-                | "ConsoleWindowClass"
-                | "mintty"
-                | "Notepad"
-                | "Notepad++"
-                | "PX_WINDOW_CLASS"
-                | "SunAwtFrame"
-                | "WeChatMainWndForPC"
-                | "TXGuiFoundation"
-                | "SUMATRA_PDF_FRAME"
-                | "AcrobatSDIWindow"
-        ) || cls.starts_with("Chrome_RenderWidgetHostHWND")
-            || cls.contains("Edit")
-            || cls.contains("RichEdit")
-            || cls.contains("Scintilla")
-            || cls.contains("WebView")
+    let cls = hwnd_class_name(hwnd);
+    if matches!(cls.as_str(), "Progman" | "WorkerW") {
+        return false;
     }
+    let root_cls = hwnd_class_name(unsafe { GetAncestor(hwnd, GA_ROOT) });
+    // Explicitly reject Explorer file lists, taskbar, and shell surfaces
+    if matches!(
+        root_cls.as_str(),
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "CabinetWClass"
+            | "ExploreWClass"
+    ) || matches!(cls.as_str(), "SysListView32" | "DirectUIHWND")
+    {
+        return false;
+    }
+    // Known browser / Electron / terminal / editor / reader / chat window classes
+    matches!(
+        root_cls.as_str(),
+        "Chrome_WidgetWin_1"
+            | "Chrome_WidgetWin_0"
+            | "MozillaWindowClass"
+            | "ApplicationFrameWindow"
+            | "CASCADIA_HOSTING_WINDOW_CLASS"
+            | "ConsoleWindowClass"
+            | "mintty"
+            | "Notepad"
+            | "Notepad++"
+            | "PX_WINDOW_CLASS"
+            | "SunAwtFrame"
+            | "WeChatMainWndForPC"
+            | "TXGuiFoundation"
+            | "SUMATRA_PDF_FRAME"
+            | "AcrobatSDIWindow"
+    ) || cls.starts_with("Chrome_RenderWidgetHostHWND")
+        || cls.contains("Edit")
+        || cls.contains("RichEdit")
+        || cls.contains("Scintilla")
+        || cls.contains("WebView")
 }
 
 enum UiaRequest {

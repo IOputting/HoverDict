@@ -339,12 +339,15 @@ impl SilentCapturer {
                 continue;
             };
             let Ok(pipeline) = elem.dynamic_cast::<gst::Pipeline>() else {
+                unsafe { libc::close(raw_fd) };
                 continue;
             };
             let Some(appsink) = pipeline
                 .by_name("sink")
                 .and_then(|s| s.dynamic_cast::<gst_app::AppSink>().ok())
             else {
+                let _ = pipeline.set_state(gst::State::Null);
+                unsafe { libc::close(raw_fd) };
                 continue;
             };
             if pipeline.set_state(gst::State::Playing).is_err() {

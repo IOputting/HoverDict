@@ -2,6 +2,7 @@
 //! Clicking once starts, clicking again stops; new playback kills previous.
 
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(not(target_os = "macos"))]
@@ -14,14 +15,29 @@ struct ActivePlayback {
 }
 
 static PLAYER: OnceLock<Mutex<Option<ActivePlayback>>> = OnceLock::new();
+static PLAY_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn player_slot() -> &'static Mutex<Option<ActivePlayback>> {
     PLAYER.get_or_init(|| Mutex::new(None))
 }
 
+fn replace_active_child(child: Child, key: String) {
+    let prev = {
+        let mut guard = player_slot().lock().unwrap_or_else(|e| e.into_inner());
+        guard.replace(ActivePlayback { child, key })
+    };
+    if let Some(mut old) = prev {
+        std::thread::spawn(move || {
+            let _ = old.child.kill();
+            let _ = old.child.wait();
+        });
+    }
+}
+
 /// Returns true if we stopped an active playback matching `same_key` (toggle-off).
 /// Never blocks the caller waiting for child process termination.
 fn stop_current(same_key: Option<&str>) -> bool {
+    PLAY_GEN.fetch_add(1, Ordering::SeqCst);
     #[cfg(target_os = "windows")]
     let mci_matched = win_mci::stop_if_playing(same_key);
     #[cfg(not(target_os = "windows"))]
@@ -214,8 +230,7 @@ fn spawn_audio_player(path: &std::path::Path, key: String) -> bool {
     };
 
     if let Some(c) = child {
-        let mut guard = player_slot().lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(ActivePlayback { child: c, key });
+        replace_active_child(c, key);
         return true;
     }
     false
@@ -265,8 +280,7 @@ fn spawn_offline_tts(clean: &str, key: String) {
     };
 
     if let Some(c) = child {
-        let mut guard = player_slot().lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(ActivePlayback { child: c, key });
+        replace_active_child(c, key);
     }
 }
 
@@ -323,6 +337,7 @@ fn speak_impl(
     if stop_current(if toggle { Some(&key) } else { None }) && toggle {
         return;
     }
+    let gen = PLAY_GEN.load(Ordering::SeqCst);
 
     tauri::async_runtime::spawn(async move {
         let tts_dir = cache_dir().join("tts");
@@ -380,6 +395,9 @@ fn speak_impl(
                     }
                 }
             }
+        }
+        if PLAY_GEN.load(Ordering::SeqCst) != gen {
+            return;
         }
         if target.exists() && spawn_audio_player(&target, key.clone()) {
             return;

@@ -1,7 +1,7 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::platform::clipboard::{read_clipboard, write_clipboard};
 
@@ -162,7 +162,6 @@ pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
         hwnd: 0,
         pid: frontmost_pid(),
         cursor,
-        captured_at: Instant::now(),
     }
 }
 

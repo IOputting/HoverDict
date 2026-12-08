@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use super::{empty_result, ExampleSentence, Phonetic, TranslationResult, WordExchange, WordPart};
+use crate::core::text::decode_html_entities;
 
 static POS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([a-zA-Z]+\.)\s*(.*)$").unwrap());
@@ -12,35 +13,6 @@ static MOBILE_LIST_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?s)<ul\s+id="translateResult"[^>]*>(.*?)</ul>"#).unwrap());
 static MOBILE_LI_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<li>(.*?)</li>").unwrap());
-static DEC_ENTITY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&#(\d+);").unwrap());
-static HEX_ENTITY_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"&#[xX]([0-9a-fA-F]+);").unwrap());
-
-fn decode_html_entities(s: &str) -> String {
-    let step1 = DEC_ENTITY_RE.replace_all(s, |caps: &regex::Captures| {
-        caps[1]
-            .parse::<u32>()
-            .ok()
-            .and_then(char::from_u32)
-            .map(|c| c.to_string())
-            .unwrap_or_default()
-    });
-    let step2 = HEX_ENTITY_RE.replace_all(&step1, |caps: &regex::Captures| {
-        u32::from_str_radix(&caps[1], 16)
-            .ok()
-            .and_then(char::from_u32)
-            .map(|c| c.to_string())
-            .unwrap_or_default()
-    });
-    step2
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
-}
 
 fn encode_query_component(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()

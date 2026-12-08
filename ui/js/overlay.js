@@ -1,4 +1,4 @@
-import { invoke, listen, SVG, esc } from "./shared.js";
+import { invoke, listen, SVG, esc, flashCopySuccess } from "./shared.js";
 
 export function mountOverlay() {
   document.documentElement.classList.add("transparent-mode");
@@ -93,12 +93,7 @@ export function mountOverlay() {
       const txt = getAllTranslatedText();
       if (!txt) return;
       invoke("copy_text", { text: txt });
-      copyBtn.innerHTML = SVG.check;
-      copyBtn.style.color = "#22c55e";
-      setTimeout(() => {
-        copyBtn.innerHTML = SVG.copy;
-        copyBtn.style.color = "";
-      }, 1100);
+      flashCopySuccess(copyBtn);
     };
 
     document.getElementById("ov-open").onclick = (ev) => {
@@ -125,13 +120,21 @@ export function mountOverlay() {
   listen("overlay-block-update", (e) => {
     const p = e.payload || {};
     const idx = Number(p.idx);
-    if (!Number.isInteger(idx) || idx < 0) return;
-    const text = p.text || "";
-    blockTexts[idx] = text;
+    if (!Number.isInteger(idx) || idx < 0 || idx >= blockTexts.length) return;
     const blockEl = root.querySelector(`.overlay-block[data-bidx="${idx}"]`);
     const textEl = root.querySelector(`.overlay-block-text[data-btxt="${idx}"]`);
     if (!blockEl || !textEl) return;
-    textEl.textContent = text;
+    const text = p.text || "";
+    blockTexts[idx] = p.error ? "" : text;
+    if (p.error && !text) {
+      textEl.innerHTML = `<span class="result-error">${esc(p.error)}</span>`;
+    } else {
+      textEl.textContent = text;
+    }
     requestAnimationFrame(() => fitBlockFont(blockEl, textEl));
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeOverlay();
   });
 }

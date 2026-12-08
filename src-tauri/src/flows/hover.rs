@@ -198,10 +198,12 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
                 && (st.capturer.needs_wayland_auth() || st.capturer.needs_monitor_reauth())
             {
                 let is_multi = st.capturer.needs_monitor_reauth();
-                if let Ok(mut c) = st.config.lock() {
+                let cleared_cfg = {
+                    let mut c = st.config.lock_safe();
                     c.screencast_restore_token.clear();
-                    let _ = c.save();
-                }
+                    c.clone()
+                };
+                let _ = tokio::task::spawn_blocking(move || cleared_cfg.save()).await;
                 show_popup_at(&app_c, "hover", hx, hy);
                 let _ = app_c.emit_to(
                     "hover",
@@ -284,13 +286,17 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
                 .unwrap_or_else(|| "youdao".into())
         };
 
-        let mut res = if cfg.keep_hover_cache {
-            if let Some(mut cached) =
-                crate::core::cache::get_hover_word_cache(&svc_id, &target, &word)
-            {
-                cached.query_id = gen;
-                cached
-            } else {
+        let cached_opt = if cfg.keep_hover_cache {
+            crate::core::cache::get_hover_word_cache(&svc_id, &target, &word).map(|mut c| {
+                c.query_id = gen;
+                c
+            })
+        } else {
+            None
+        };
+        let mut res = match cached_opt {
+            Some(cached) => cached,
+            None => {
                 match tokio::time::timeout(
                     Duration::from_millis(4500),
                     st.engine
@@ -305,22 +311,6 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
                         r.error = Some("查询超时，请重试".into());
                         r
                     }
-                }
-            }
-        } else {
-            match tokio::time::timeout(
-                Duration::from_millis(4500),
-                st.engine
-                    .translate_one(gen, &svc_id, &cfg, &word, "auto", &target, false, |_| {}),
-            )
-            .await
-            {
-                Ok(r) => r,
-                Err(_) => {
-                    let mut r = crate::services::empty_result(&svc_id, &word, &target);
-                    r.query_id = gen;
-                    r.error = Some("查询超时，请重试".into());
-                    r
                 }
             }
         };

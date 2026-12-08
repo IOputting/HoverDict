@@ -3,9 +3,8 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use super::{empty_result, ExampleSentence, Phonetic, TranslationResult, WordExchange, WordPart};
+use crate::core::text::decode_html_entities;
 
-static DEC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&#(\d+);").unwrap());
-static HEX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&#[xX]([0-9a-fA-F]+);").unwrap());
 static TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
 static WS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
 static PR_US_RE: LazyLock<Regex> =
@@ -24,32 +23,6 @@ static EX_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?s)<div class="sen_en[^"]*">(.*?)</div>\s*<div class="sen_cn[^"]*">(.*?)</div>"#)
         .unwrap()
 });
-
-fn decode_html_entities(s: &str) -> String {
-    let step1 = DEC_RE.replace_all(s, |caps: &regex::Captures| {
-        caps[1]
-            .parse::<u32>()
-            .ok()
-            .and_then(char::from_u32)
-            .map(|c| if c == '\u{00a0}' { ' '.to_string() } else { c.to_string() })
-            .unwrap_or_default()
-    });
-    let step2 = HEX_RE.replace_all(&step1, |caps: &regex::Captures| {
-        u32::from_str_radix(&caps[1], 16)
-            .ok()
-            .and_then(char::from_u32)
-            .map(|c| if c == '\u{00a0}' { ' '.to_string() } else { c.to_string() })
-            .unwrap_or_default()
-    });
-    step2
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
-}
 
 fn strip_html(s: &str) -> String {
     let plain = TAG_RE.replace_all(s, "");

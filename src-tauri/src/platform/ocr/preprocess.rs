@@ -1,4 +1,4 @@
-use image::{imageops, DynamicImage, GrayImage, Luma, RgbImage};
+use image::{imageops, GrayImage, Luma, RgbImage};
 use std::io::Cursor;
 pub(super) fn preprocess_crop_around(rgb: &RgbImage, scale: u32, focus_x: i32, focus_y: i32) -> GrayImage {
     let mut gray = imageops::grayscale(rgb);
@@ -142,7 +142,7 @@ pub(super) fn preprocess_crop(rgb: &RgbImage, scale: u32) -> GrayImage {
 
 pub(super) fn encode_png(gray: &GrayImage) -> Vec<u8> {
     let mut buf = Cursor::new(Vec::new());
-    let _ = DynamicImage::ImageLuma8(gray.clone()).write_to(&mut buf, image::ImageFormat::Png);
+    let _ = gray.write_to(&mut buf, image::ImageFormat::Png);
     buf.into_inner()
 }
 
@@ -230,7 +230,6 @@ pub(super) fn extract_white_text_mask(rgb: &RgbImage, scale: u32) -> GrayImage {
 /// Fast local adaptive binarization using an integral image (summed-area table).
 /// Produces crisp black text on white background even on low-contrast or textured
 /// backgrounds (e.g. white desktop icon labels over a photo wallpaper).
-#[allow(dead_code)]
 pub(super) fn binarize_crop_adaptive(rgb: &RgbImage, scale: u32) -> GrayImage {
     let gray0 = imageops::grayscale(rgb);
     let gray = if scale > 1 {
@@ -304,7 +303,7 @@ pub(super) fn encode_rgb_png_scaled(rgb: &RgbImage, scale: u32) -> (Vec<u8>, u32
     };
     let (w, h) = (resized.width(), resized.height());
     let mut buf = Cursor::new(Vec::new());
-    let _ = DynamicImage::ImageRgb8(resized).write_to(&mut buf, image::ImageFormat::Png);
+    let _ = resized.write_to(&mut buf, image::ImageFormat::Png);
     (buf.into_inner(), w, h)
 }
 
