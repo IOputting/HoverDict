@@ -120,6 +120,7 @@ pub fn load_screencast_token(fallback: &str) -> String {
     fallback.trim().to_string()
 }
 
+#[cfg(target_os = "linux")]
 pub fn save_screencast_token(token: &str) {
     let path = config_dir().join("screencast_token");
     let clean = token.trim();

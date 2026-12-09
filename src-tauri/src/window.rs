@@ -86,6 +86,7 @@ pub fn clamp_pos(x: i32, y: i32, w: i32, h: i32, sw: i32, sh: i32) -> (i32, i32)
 }
 
 pub fn configure_popup_window(win: &tauri::WebviewWindow) {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let is_overlay = win.label() == "overlay";
     #[cfg(target_os = "linux")]
     if let Ok(gtk_win) = win.gtk_window() {
