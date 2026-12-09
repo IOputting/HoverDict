@@ -395,10 +395,10 @@ fn speak_impl(
                                 "{h:016x}.{}.part",
                                 uuid::Uuid::new_v4().simple()
                             ));
-                            if std::fs::write(&part, &bytes).is_ok() {
-                                if std::fs::rename(&part, &target).is_err() {
-                                    let _ = std::fs::remove_file(&part);
-                                }
+                            if std::fs::write(&part, &bytes).is_ok()
+                                && std::fs::rename(&part, &target).is_err()
+                            {
+                                let _ = std::fs::remove_file(&part);
                             }
                         }
                     }

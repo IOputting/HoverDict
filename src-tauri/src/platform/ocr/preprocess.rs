@@ -1,4 +1,5 @@
 use image::{imageops, GrayImage, Luma, RgbImage};
+#[cfg(target_os = "macos")]
 use std::io::Cursor;
 pub(super) fn preprocess_crop_around(rgb: &RgbImage, scale: u32, focus_x: i32, focus_y: i32) -> GrayImage {
     let mut gray = imageops::grayscale(rgb);
@@ -140,16 +141,13 @@ pub(super) fn extract_color_contrast_crop(
 /// normalization. Handles mixed dark/light UI regions (e.g. dark navbars + light gray web
 /// text next to dark photos) where global Otsu thresholding turns gray text invisible, while
 /// preserving glyph anti-aliasing for high Tesseract accuracy.
-pub(super) fn preprocess_crop(rgb: &RgbImage, scale: u32) -> GrayImage {
+pub(super) fn preprocess_crop_f32(rgb: &RgbImage, scale: f32) -> GrayImage {
     let gray0 = imageops::grayscale(rgb);
-    let scale_u = scale.max(1);
-    let gray = if scale_u > 1 {
-        imageops::resize(
-            &gray0,
-            gray0.width() * scale_u,
-            gray0.height() * scale_u,
-            imageops::FilterType::Lanczos3,
-        )
+    let scale_f = scale.max(1.0);
+    let gray = if scale_f > 1.01 {
+        let nw = ((gray0.width() as f32 * scale_f).round() as u32).max(1);
+        let nh = ((gray0.height() as f32 * scale_f).round() as u32).max(1);
+        imageops::resize(&gray0, nw, nh, imageops::FilterType::Triangle)
     } else {
         gray0
     };
@@ -170,7 +168,7 @@ pub(super) fn preprocess_crop(rgb: &RgbImage, scale: u32) -> GrayImage {
         }
     }
 
-    let radius = (9 * scale_u) as isize;
+    let radius = (9.0 * scale_f).round() as isize;
     let mut out = GrayImage::new(w as u32, h as u32);
     for y in 0..h {
         let y0 = (y as isize - radius).max(0) as usize;
@@ -203,6 +201,17 @@ pub(super) fn preprocess_crop(rgb: &RgbImage, scale: u32) -> GrayImage {
     out
 }
 
+/// Zero-compression binary PGM (P5) encoder for Tesseract stdin — ~1ms vs ~200ms for PNG.
+pub(super) fn encode_pgm(gray: &GrayImage) -> Vec<u8> {
+    let header = format!("P5\n{} {}\n255\n", gray.width(), gray.height());
+    let raw = gray.as_raw();
+    let mut out = Vec::with_capacity(header.len() + raw.len());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(raw);
+    out
+}
+
+#[cfg(target_os = "macos")]
 pub(super) fn encode_png(gray: &GrayImage) -> Vec<u8> {
     let mut buf = Cursor::new(Vec::new());
     let _ = gray.write_to(&mut buf, image::ImageFormat::Png);

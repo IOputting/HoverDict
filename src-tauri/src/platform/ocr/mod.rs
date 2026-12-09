@@ -21,10 +21,10 @@ pub use word_hit::HoverOcrHints;
 #[cfg(target_os = "macos")]
 use macos::{get_macos_ocr_helper, run_macos_ocr, run_macos_ocr_boxes, run_macos_ocr_lines};
 #[cfg(target_os = "macos")]
-use preprocess::encode_rgb_png_scaled;
+use preprocess::{encode_png, encode_rgb_png_scaled};
 use preprocess::{
-    binarize_crop_adaptive, encode_png, extract_color_contrast_crop, extract_white_text_mask,
-    pad_white, preprocess_crop, preprocess_crop_around,
+    binarize_crop_adaptive, encode_pgm, extract_color_contrast_crop, extract_white_text_mask,
+    pad_white, preprocess_crop_around, preprocess_crop_f32,
 };
 use tesseract::{
     parse_tsv, parse_tsv_lines, run_tesseract_lang, run_tesseract_region, tesseract_available,
@@ -299,15 +299,15 @@ pub fn ocr_word_at_crop_with_hints(
         let tess_scale: u32 = if dpi_mult >= 2 { 2 } else { 3 };
         let tess_scale_i = tess_scale as i32;
 
-        // Pre-encode tight & strip PNGs once so `eng` and `chi_sim+eng` share the exact same
-        // preprocessed bytes instead of doing duplicate Lanczos/unsharp/PNG work.
+        // Pre-encode tight & strip PGMs once so `eng` and `chi_sim+eng` share the exact same
+        // preprocessed bytes with zero PNG compression overhead.
         let tight_png: Option<(Vec<u8>, i32, i32)> = tight_opt.as_ref().map(|(sub, rx, ry)| {
             let proc_img = pad_white(&preprocess_crop_around(sub, tess_scale, *rx, *ry), PAD);
-            (encode_png(&proc_img), *rx, *ry)
+            (encode_pgm(&proc_img), *rx, *ry)
         });
         let strip_png: Option<(Vec<u8>, i32)> = strip_opt.as_ref().map(|(strip, sry)| {
             let proc2 = pad_white(&preprocess_crop_around(strip, tess_scale, rel_x, *sry), PAD);
-            (encode_png(&proc2), *sry)
+            (encode_pgm(&proc2), *sry)
         });
 
         // Phase 1: fast tight single-line (--psm 7) + medium strip (--psm 6) in parallel.
@@ -358,7 +358,7 @@ pub fn ocr_word_at_crop_with_hints(
 
         // Phase 2: color-distance contrast + adaptive binarization + white-text mask + sparse full-crop (--psm 11)
         let full_scale: u32 = if dpi_mult >= 2 { 1 } else { 2 };
-        let full_png = encode_png(&pad_white(
+        let full_png = encode_pgm(&pad_white(
             &preprocess_crop_around(crop, full_scale, rel_x, rel_y),
             PAD,
         ));
@@ -369,7 +369,7 @@ pub fn ocr_word_at_crop_with_hints(
                     &extract_color_contrast_crop(strip, tess_scale, rel_x, *sry),
                     PAD,
                 );
-                let cc_png = encode_png(&cc);
+                let cc_png = encode_pgm(&cc);
                 let tsv_cc = run_tesseract_lang(&cc_png, def_lang, "6", true)?;
                 let boxes_cc = parse_tsv(&tsv_cc, tess_scale_i, PAD as i32, 15.0);
                 hit_test_candidate(&boxes_cc, rel_x, *sry, tess_tol, 24)
@@ -377,7 +377,7 @@ pub fn ocr_word_at_crop_with_hints(
             let h_bin = s.spawn(|| {
                 let (strip, sry) = strip_opt.as_ref()?;
                 let bin = pad_white(&binarize_crop_adaptive(strip, tess_scale), PAD);
-                let bin_png = encode_png(&bin);
+                let bin_png = encode_pgm(&bin);
                 let tsv_bin = run_tesseract_lang(&bin_png, def_lang, "6", true)?;
                 let boxes_bin = parse_tsv(&tsv_bin, tess_scale_i, PAD as i32, 15.0);
                 hit_test_candidate(&boxes_bin, rel_x, *sry, tess_tol, 20)
@@ -385,7 +385,7 @@ pub fn ocr_word_at_crop_with_hints(
             let h_wm = s.spawn(|| {
                 let (strip, sry) = strip_opt.as_ref()?;
                 let wm2 = pad_white(&extract_white_text_mask(strip, tess_scale), PAD);
-                let wm2_png = encode_png(&wm2);
+                let wm2_png = encode_pgm(&wm2);
                 let tsv_wm = run_tesseract_lang(&wm2_png, def_lang, "6", true)?;
                 let boxes_wm = parse_tsv(&tsv_wm, tess_scale_i, PAD as i32, 15.0);
                 hit_test_candidate(&boxes_wm, rel_x, *sry, tess_tol, 18)
@@ -722,26 +722,28 @@ pub fn ocr_image_blocks(path: &PathBuf) -> Result<(String, Vec<OcrBlock>, u32, u
 
     let img = image::open(path).map_err(|e| e.to_string())?.to_rgb8();
     let (ow, oh) = img.dimensions();
-    // Upscale 1x screen captures so small 11-13px UI/web fonts reach ~24-30px glyph height
-    // that Tesseract 5 expects, while capping huge 4K captures to avoid excessive memory/time.
-    let scale = if ow.min(oh) < 180 && ow.max(oh) < 1000 {
-        3
+    // Upscale 1x screen captures so small 11-13px UI/web fonts reach ~20-26px glyph height
+    // that Tesseract 5 expects, using 1.5x for large captures to keep OCR fast (~1.5s).
+    let scale: f32 = if ow.min(oh) < 180 && ow.max(oh) < 900 {
+        3.0
+    } else if ow.max(oh) <= 900 {
+        2.0
     } else if ow.max(oh) <= 1900 && ow.min(oh) < 1200 {
-        2
+        1.5
     } else {
-        1
+        1.0
     };
-    let gray = pad_white(&preprocess_crop(&img, scale), 12);
-    let png = encode_png(&gray);
+    let gray = pad_white(&preprocess_crop_f32(&img, scale), 12);
+    let pgm = encode_pgm(&gray);
     // Prefer --psm 3 (automatic page segmentation) so multi-column layouts, tables, and
     // UI dialogs stay cleanly separated; fall back to --psm 6 if --psm 3 finds no lines.
-    let mut lines = run_tesseract_region(&png, "3", true)
-        .map(|tsv| parse_tsv_lines(&tsv, scale as f32, 12))
+    let mut lines = run_tesseract_region(&pgm, "3", true)
+        .map(|tsv| parse_tsv_lines(&tsv, scale, 12))
         .unwrap_or_default();
     if lines.is_empty() {
-        let tsv = run_tesseract_region(&png, "6", true)
+        let tsv = run_tesseract_region(&pgm, "6", true)
             .ok_or_else(|| "Tesseract OCR 失败，请确认已安装 tesseract-ocr".to_string())?;
-        lines = parse_tsv_lines(&tsv, scale as f32, 12);
+        lines = parse_tsv_lines(&tsv, scale, 12);
     }
     let blocks = group_lines_into_blocks(lines);
     let full = blocks
@@ -765,20 +767,20 @@ pub fn ocr_image_file(path: &PathBuf) -> Result<String, String> {
 
     let img = image::open(path).map_err(|e| e.to_string())?.to_rgb8();
     let (ow, oh) = img.dimensions();
-    // Upscale 1x screen captures so small 11-13px UI/web fonts reach ~24-30px glyph height
-    // that Tesseract 5 expects, while capping huge 4K captures to avoid excessive memory/time.
-    let scale = if ow.min(oh) < 180 && ow.max(oh) < 1000 {
-        3
+    let scale: f32 = if ow.min(oh) < 180 && ow.max(oh) < 900 {
+        3.0
+    } else if ow.max(oh) <= 900 {
+        2.0
     } else if ow.max(oh) <= 1900 && ow.min(oh) < 1200 {
-        2
+        1.5
     } else {
-        1
+        1.0
     };
-    let gray = pad_white(&preprocess_crop(&img, scale), 12);
-    let png = encode_png(&gray);
-    let raw = run_tesseract_region(&png, "3", false)
+    let gray = pad_white(&preprocess_crop_f32(&img, scale), 12);
+    let pgm = encode_pgm(&gray);
+    let raw = run_tesseract_region(&pgm, "3", false)
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| run_tesseract_region(&png, "6", false))
+        .or_else(|| run_tesseract_region(&pgm, "6", false))
         .ok_or_else(|| "Tesseract OCR 失败，请确认已安装 tesseract-ocr".to_string())?;
     Ok(clean_ocr_text(&raw))
 }

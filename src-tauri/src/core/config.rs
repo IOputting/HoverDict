@@ -107,6 +107,39 @@ pub fn runtime_socket_path() -> PathBuf {
     }
 }
 
+/// Dedicated atomic file for Wayland ScreenCast `restore_token` so token rotations inside
+/// `SilentCapturer` can never be clobbered by concurrent `config.json` writes (e.g. window geometry).
+pub fn load_screencast_token(fallback: &str) -> String {
+    let path = config_dir().join("screencast_token");
+    if let Ok(raw) = fs::read_to_string(&path) {
+        let t = raw.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    fallback.trim().to_string()
+}
+
+pub fn save_screencast_token(token: &str) {
+    let path = config_dir().join("screencast_token");
+    let clean = token.trim();
+    if clean.is_empty() {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+    let tmp = path.with_extension("tmp");
+    if fs::write(&tmp, clean).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -519,14 +552,18 @@ mod tests {
         assert!(legacy_off.selection_hotkey_enabled());
         assert!(legacy_off.effective_hotkeys().contains_key("translate_selection"));
 
-        let mut popup_only = AppConfig::default();
-        popup_only.selection_trigger_mode = "popup".into();
+        let mut popup_only = AppConfig {
+            selection_trigger_mode: "popup".into(),
+            ..Default::default()
+        };
         popup_only.normalize();
         assert!(popup_only.enable_mouse_selection_popup);
         assert!(!popup_only.effective_hotkeys().contains_key("translate_selection"));
 
-        let mut none_mode = AppConfig::default();
-        none_mode.selection_trigger_mode = "none".into();
+        let mut none_mode = AppConfig {
+            selection_trigger_mode: "none".into(),
+            ..Default::default()
+        };
         none_mode.normalize();
         assert!(!none_mode.enable_mouse_selection_popup);
         assert!(!none_mode.effective_hotkeys().contains_key("translate_selection"));

@@ -85,7 +85,7 @@ fn sample_to_rgb(sample: &gst::Sample) -> Option<RgbImage> {
             for y in 0..h {
                 let start = y * stride;
                 if start + row_bytes <= data.len() {
-                    for px in data[start..start + row_bytes].chunks_exact(3) {
+                    for px in data[start..start + row_bytes].as_chunks::<3>().0 {
                         rgb.push(px[2]);
                         rgb.push(px[1]);
                         rgb.push(px[0]);
@@ -98,7 +98,7 @@ fn sample_to_rgb(sample: &gst::Sample) -> Option<RgbImage> {
             for y in 0..h {
                 let start = y * stride;
                 if start + row_bytes <= data.len() {
-                    for px in data[start..start + row_bytes].chunks_exact(4) {
+                    for px in data[start..start + row_bytes].as_chunks::<4>().0 {
                         rgb.push(px[2]);
                         rgb.push(px[1]);
                         rgb.push(px[0]);
@@ -111,7 +111,7 @@ fn sample_to_rgb(sample: &gst::Sample) -> Option<RgbImage> {
             for y in 0..h {
                 let start = y * stride;
                 if start + row_bytes <= data.len() {
-                    for px in data[start..start + row_bytes].chunks_exact(4) {
+                    for px in data[start..start + row_bytes].as_chunks::<4>().0 {
                         rgb.push(px[0]);
                         rgb.push(px[1]);
                         rgb.push(px[2]);
@@ -168,6 +168,7 @@ impl SilentCapturer {
         let mut g = self.state.lock_safe();
         g.restore_token.clear();
         g.missing_monitor_auth = false;
+        crate::core::config::save_screencast_token("");
     }
 
     pub async fn start_portal_session(&self) -> Result<String, String> {
@@ -192,7 +193,7 @@ impl SilentCapturer {
         .map_err(|e| e.to_string())?;
 
         // Helper: subscribe to Request::Response before calling method
-        async fn call_portal<'a>(
+        async fn call_portal(
             conn: &zbus::Connection,
             sender: &str,
             handle_token: &str,
@@ -388,6 +389,9 @@ impl SilentCapturer {
             (prev_conn, prev_sp)
         };
         close_portal_session(old_conn, old_sp).await;
+        if !new_token.is_empty() {
+            crate::core::config::save_screencast_token(&new_token);
+        }
         Ok(new_token)
     }
 
@@ -525,7 +529,7 @@ impl SilentCapturer {
             let taken = {
                 let mut g = state_idle.lock_safe();
                 if !g.streams.is_empty() && g.last_used.elapsed() >= delay {
-                    let streams: Vec<PwStream> = g.streams.drain(..).collect();
+                    let streams: Vec<PwStream> = std::mem::take(&mut g.streams);
                     let conn = g.dbus_conn.take();
                     let sp = g.session_path.take();
                     Some((streams, conn, sp))
@@ -556,7 +560,7 @@ impl SilentCapturer {
             if g.streams.is_empty() || g.restore_token.is_empty() {
                 None
             } else {
-                let streams: Vec<PwStream> = g.streams.drain(..).collect();
+                let streams: Vec<PwStream> = std::mem::take(&mut g.streams);
                 let conn = g.dbus_conn.take();
                 let sp = g.session_path.take();
                 Some((streams, conn, sp))
@@ -702,7 +706,8 @@ impl SilentCapturer {
         self.ensure_session_started().await?;
         let state = self.state.clone();
         let res = tokio::task::spawn_blocking(move || {
-            let targets: Vec<(usize, gst_app::AppSink, bool, i32, i32, i32, i32)> = {
+            type FrameTarget = (usize, gst_app::AppSink, bool, i32, i32, i32, i32);
+            let targets: Vec<FrameTarget> = {
                 let mut g = state.lock_safe();
                 if g.streams.is_empty() {
                     return None;
@@ -727,7 +732,8 @@ impl SilentCapturer {
                     .collect()
             };
 
-            let mut results: Vec<Option<(RgbImage, i32, i32, i32, i32)>> =
+            type CapturedFrame = (RgbImage, i32, i32, i32, i32);
+            let mut results: Vec<Option<CapturedFrame>> =
                 vec![None; targets.len()];
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(targets.len());
@@ -792,7 +798,7 @@ impl SilentCapturer {
         .flatten();
 
         if !self.restore_token().is_empty() {
-            self.release_if_restorable().await;
+            self.schedule_idle_stop_after(std::time::Duration::from_secs(2));
         } else if res.is_some() {
             self.schedule_idle_stop();
         }
@@ -834,6 +840,9 @@ mod imp {
         }
         pub fn needs_monitor_reauth(&self) -> bool {
             false
+        }
+        pub fn restore_token(&self) -> String {
+            String::new()
         }
         pub fn clear_restore_token(&self) {}
         pub async fn start_portal_session(&self) -> Result<String, String> {
@@ -947,6 +956,9 @@ mod imp {
         }
         pub fn needs_monitor_reauth(&self) -> bool {
             false
+        }
+        pub fn restore_token(&self) -> String {
+            String::new()
         }
         pub fn clear_restore_token(&self) {}
         pub async fn start_portal_session(&self) -> Result<String, String> {

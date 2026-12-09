@@ -409,10 +409,11 @@ pub(super) fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOc
                     }
                     let dist = levenshtein_ascii_ci(&g.rep, u);
                     let max_len = g.rep.len().max(u.len());
-                    if dist <= 2 && dist * 3 <= max_len {
-                        if best_uia.map(|(bd, _)| dist < bd).unwrap_or(true) {
-                            best_uia = Some((dist, u));
-                        }
+                    if dist <= 2
+                        && dist * 3 <= max_len
+                        && best_uia.map(|(bd, _)| dist < bd).unwrap_or(true)
+                    {
+                        best_uia = Some((dist, u));
                     }
                 }
                 if let Some((dist, u)) = best_uia {
@@ -458,7 +459,7 @@ pub(super) fn merge_tight_fragments(boxes: &[OcrBox]) -> Vec<OcrBox> {
                 && b.text.chars().all(|c| c.is_alphanumeric());
             // Only merge strictly touching/overlapping tiny fragments (gap <= 1px) so
             // normal space-separated words (often 3-5px apart) are never glued together.
-            both_latin && has_tiny_frag && overlap * 2 >= min_h && gap >= -2 && gap <= 1
+            both_latin && has_tiny_frag && overlap * 2 >= min_h && (-2..=1).contains(&gap)
         } else {
             false
         };

@@ -368,12 +368,6 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
                 && (st.capturer.needs_wayland_auth() || st.capturer.needs_monitor_reauth())
             {
                 let is_multi = st.capturer.needs_monitor_reauth();
-                let cleared_cfg = {
-                    let mut c = st.config.lock_safe();
-                    c.screencast_restore_token.clear();
-                    c.clone()
-                };
-                let _ = tokio::task::spawn_blocking(move || cleared_cfg.save()).await;
                 show_popup_at(&app_c, "hover", hx, hy);
                 let _ = app_c.emit_to(
                     "hover",
@@ -531,9 +525,9 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
             let tgt_save = target.clone();
             let word_save = word.clone();
             let res_save = res.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            drop(tokio::task::spawn_blocking(move || {
                 crate::core::cache::put_hover_word_cache(&svc_save, &tgt_save, &word_save, &res_save);
-            });
+            }));
         }
         if cfg.hover_auto_speak {
             let audio_url = res

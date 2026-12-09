@@ -219,10 +219,8 @@ pub fn put_hover_word_cache(
     if let Some(json) = snapshot {
         let path = hover_cache_path();
         let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
-        if std::fs::write(&tmp, json).is_ok() {
-            if std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
+        if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }

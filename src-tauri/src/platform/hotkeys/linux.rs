@@ -95,6 +95,65 @@ fn active_mods(pressed: &HashSet<u16>) -> Vec<&'static str> {
     mods
 }
 
+/// Query real-time physically held modifier keys directly from the Linux kernel via `EVIOCGKEY`
+/// so a missed `KEY_RELEASE` (e.g. lock screen, workspace switch, Bluetooth reconnect) can NEVER
+/// leave a phantom modifier stuck and block global hotkeys like `Ctrl+Shift+Z`.
+fn query_kernel_mods(devices: &[EvdevDevice]) -> Option<Vec<&'static str>> {
+    // EVIOCGKEY(96) = _IOC(_IOC_READ=2, 'E'=0x45, 0x18, 96)
+    const EVIOCGKEY_96: u64 = (2u64 << 30) | (96u64 << 16) | ((b'E' as u64) << 8) | 0x18;
+    let mut any_ok = false;
+    let mut alt = false;
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut sup = false;
+    let bit_set = |buf: &[u8; 96], code: u16| -> bool {
+        let idx = (code / 8) as usize;
+        idx < buf.len() && (buf[idx] & (1u8 << (code % 8))) != 0
+    };
+    for dev in devices {
+        let mut buf = [0u8; 96];
+        let ret = unsafe {
+            libc::ioctl(
+                dev.file.as_raw_fd(),
+                EVIOCGKEY_96 as libc::Ioctl,
+                buf.as_mut_ptr(),
+            )
+        };
+        if ret >= 0 {
+            any_ok = true;
+            if bit_set(&buf, KEY_LEFTALT) || bit_set(&buf, KEY_RIGHTALT) {
+                alt = true;
+            }
+            if bit_set(&buf, KEY_LEFTCTRL) || bit_set(&buf, KEY_RIGHTCTRL) {
+                ctrl = true;
+            }
+            if bit_set(&buf, KEY_LEFTSHIFT) || bit_set(&buf, KEY_RIGHTSHIFT) {
+                shift = true;
+            }
+            if bit_set(&buf, KEY_LEFTMETA) || bit_set(&buf, KEY_RIGHTMETA) {
+                sup = true;
+            }
+        }
+    }
+    if !any_ok {
+        return None;
+    }
+    let mut mods = Vec::new();
+    if alt {
+        mods.push("alt");
+    }
+    if ctrl {
+        mods.push("ctrl");
+    }
+    if shift {
+        mods.push("shift");
+    }
+    if sup {
+        mods.push("super");
+    }
+    Some(mods)
+}
+
 struct EvdevDevice {
     name: String,
     file: File,
@@ -467,7 +526,11 @@ where
                             if ev.code == KEY_ESC {
                                 on_event(InputAction::Dismiss);
                             }
-                            let mods = active_mods(&pressed);
+                            let mods = if is_modifier_code(ev.code) {
+                                active_mods(&pressed)
+                            } else {
+                                query_kernel_mods(&devices).unwrap_or_else(|| active_mods(&pressed))
+                            };
                             let is_pure_hover_mod = mods.len() == 1 && mods[0] == snap.hover_modifier;
                             let sel_single_mod = snap
                                 .hotkeys
@@ -533,7 +596,11 @@ where
                             if ev.code == KEY_SPACE {
                                 on_event(InputAction::OverlayPeek(false));
                             }
-                            let mods = active_mods(&pressed);
+                            let mods = if is_modifier_code(ev.code) {
+                                active_mods(&pressed)
+                            } else {
+                                query_kernel_mods(&devices).unwrap_or_else(|| active_mods(&pressed))
+                            };
                             let is_pure_hover_mod = mods.len() == 1 && mods[0] == snap.hover_modifier;
                             if is_modifier_code(ev.code) {
                                 if sel_mod_down && pressed.is_empty() && !btn_down {

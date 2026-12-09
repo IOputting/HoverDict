@@ -688,7 +688,8 @@ html.transparent-mode, body.transparent-mode {
   top: 4px;
   right: 4px;
 }
-.overlay-stage:hover .overlay-tools {
+.overlay-stage.tools-visible .overlay-tools,
+.overlay-tools:hover {
   opacity: 0.96;
   pointer-events: auto;
 }

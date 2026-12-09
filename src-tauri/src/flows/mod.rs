@@ -70,15 +70,24 @@ async fn run_translate_selection(app_c: AppHandle, allow_copy_fallback: bool) {
         .await
         .unwrap_or_default();
         // On Linux, a bare single-modifier tap (`allow_copy_fallback == false`) must NOT
-        // re-trigger on a stale PRIMARY selection that was already consumed or seen earlier.
+        // re-trigger on a stale PRIMARY selection from minutes ago — EXCEPT when the user
+        // just performed a drag/double-click gesture (< 6s ago) re-selecting the same text.
         #[cfg(target_os = "linux")]
         let t = if !allow_copy_fallback && !t.is_empty() {
             let norm = truncate_chars(&t, MAX_SELECTION_CHARS);
+            let recent_gesture = st
+                .last_selection_gesture_at
+                .try_lock()
+                .map(|ts| ts.elapsed() < Duration::from_secs(6))
+                .unwrap_or(false);
             let mut prev = st.last_primary_text.lock_safe();
-            if *prev == norm {
+            if *prev == norm && !recent_gesture {
                 String::new()
             } else {
                 *prev = norm.clone();
+                if let Ok(mut ts) = st.last_selection_gesture_at.try_lock() {
+                    *ts = Instant::now() - Duration::from_secs(60);
+                }
                 norm
             }
         } else {

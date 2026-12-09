@@ -50,16 +50,14 @@ type XRRFreeMonitorsFn = unsafe extern "C" fn(*mut XRRMonitorInfo);
 
 fn x11_lib() -> *mut c_void {
     static LIB: OnceLock<usize> = OnceLock::new();
-    *LIB.get_or_init(|| unsafe {
-        libc::dlopen(b"libX11.so.6\0".as_ptr() as *const c_char, libc::RTLD_LAZY) as usize
-    }) as *mut c_void
+    *LIB.get_or_init(|| unsafe { libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_LAZY) as usize })
+        as *mut c_void
 }
 
 fn xrandr_lib() -> *mut c_void {
     static LIB: OnceLock<usize> = OnceLock::new();
-    *LIB.get_or_init(|| unsafe {
-        libc::dlopen(b"libXrandr.so.2\0".as_ptr() as *const c_char, libc::RTLD_LAZY) as usize
-    }) as *mut c_void
+    *LIB.get_or_init(|| unsafe { libc::dlopen(c"libXrandr.so.2".as_ptr(), libc::RTLD_LAZY) as usize })
+        as *mut c_void
 }
 
 /// Returns a list of `(x, y, w, h, is_primary)` for active X11/XWayland monitors via XRandR 1.5.
@@ -303,9 +301,9 @@ pub fn probe_exact_cursor() -> Option<(i32, i32, i32, i32)> {
                         .collect()
                 };
 
-                let wm_type = intern_atom(dpy, b"_NET_WM_WINDOW_TYPE\0".as_ptr() as *const c_char, 0);
-                let tooltip_atom = intern_atom(dpy, b"_NET_WM_WINDOW_TYPE_TOOLTIP\0".as_ptr() as *const c_char, 0);
-                let atom_type = intern_atom(dpy, b"ATOM\0".as_ptr() as *const c_char, 0);
+                let wm_type = intern_atom(dpy, c"_NET_WM_WINDOW_TYPE".as_ptr(), 0);
+                let tooltip_atom = intern_atom(dpy, c"_NET_WM_WINDOW_TYPE_TOOLTIP".as_ptr(), 0);
+                let atom_type = intern_atom(dpy, c"ATOM".as_ptr(), 0);
 
                 for (px, py, pw, ph) in rects {
                     let w = create_win(

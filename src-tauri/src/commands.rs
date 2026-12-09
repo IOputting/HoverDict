@@ -72,8 +72,11 @@ pub async fn save_config(
     }
 
     let (proxy_changed, theme_info, cfg_to_persist) = {
+        let live_tok = state.capturer.restore_token();
         let mut cfg = state.config.lock_safe();
-        if new_cfg.screencast_restore_token.is_empty() {
+        if !live_tok.is_empty() {
+            new_cfg.screencast_restore_token = live_tok;
+        } else if new_cfg.screencast_restore_token.is_empty() {
             new_cfg.screencast_restore_token = cfg.screencast_restore_token.clone();
         }
         new_cfg.window_geometry = cfg.window_geometry.clone();
@@ -142,6 +145,7 @@ pub async fn test_service(
     Ok(res)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_service_translation(
     app: AppHandle,
     engine: std::sync::Arc<crate::services::ServiceEngine>,
@@ -275,6 +279,7 @@ pub async fn start_translate(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn translate_single_service(
     app: AppHandle,
     state: State<'_, AppState>,

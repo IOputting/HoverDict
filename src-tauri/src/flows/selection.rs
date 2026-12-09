@@ -10,6 +10,19 @@ use crate::platform::selection::TargetCtx;
 use crate::platform::selection;
 use crate::state::{AppState, PendingSelection, MAX_SELECTION_CHARS};
 use crate::window::{clamp_pos_for_app, show_popup_at};
+pub fn estimate_selection_rect(cx: i32, cy: i32, text: &str) -> [i32; 4] {
+    let chars = text.chars().count() as i32;
+    let (est_w, est_h) = if !text.contains('\n') && chars <= 24 {
+        ((chars * 9 + 24).clamp(56, 260), 28)
+    } else if !text.contains('\n') && chars <= 60 {
+        ((chars * 9 + 28).clamp(120, 440), 36)
+    } else {
+        let lines = text.lines().count().max(((chars + 41) / 42) as usize) as i32;
+        ((chars * 9 + 36).clamp(220, 520), (lines * 24 + 14).clamp(52, 220))
+    };
+    [(cx - est_w / 2).max(8), (cy - est_h / 2).max(8), est_w, est_h]
+}
+
 fn compute_selection_rect(
     drag_span: Option<[i32; 4]>,
     cursor: Option<(i32, i32)>,
@@ -44,22 +57,16 @@ fn compute_selection_rect(
         }
         if dx >= 10 {
             let rx = (x0.min(x1) - 4).max(0);
-            let ry = (y0.min(y1) - 10).max(0);
-            let rw = (dx + 12).clamp(120, 960);
-            let rh = (dy + 26).clamp(32, 160);
+            let ry = (y0.min(y1) - 6).max(0);
+            let rw = (dx + 12).clamp(48, 960);
+            let rh = (dy + 18).clamp(24, 160);
             return Some([rx, ry, rw, rh]);
         }
     }
     let (cx, cy) = drag_span
         .map(|[_, _, x1, y1]| (x1, y1))
         .or(cursor)?;
-    let est_w = ((text.chars().count() as i32) * 11 + 56).clamp(180, 440);
-    let est_h = if text.contains('\n') || text.chars().count() > 60 {
-        112
-    } else {
-        54
-    };
-    Some([(cx - est_w / 2).max(0), (cy - 20).max(0), est_w, est_h])
+    Some(estimate_selection_rect(cx, cy, text))
 }
 
 pub fn handle_selection_gesture(
@@ -118,6 +125,11 @@ pub fn handle_selection_gesture(
                 return;
             }
             let text = truncate_chars(&text, MAX_SELECTION_CHARS);
+            // Record that a real drag/double-click gesture just occurred while PRIMARY is non-empty,
+            // so tapping the selection hotkey immediately after re-selecting the SAME sentence works.
+            if let Ok(mut ts) = st.last_selection_gesture_at.try_lock() {
+                *ts = Instant::now();
+            }
             {
                 let mut prev = st.last_primary_text.lock_safe();
                 if *prev == text {

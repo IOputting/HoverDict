@@ -52,7 +52,7 @@ export function mountOverlay() {
     const blocks = Array.isArray(p.blocks) ? p.blocks : [];
     blockTexts = new Array(blocks.length).fill("");
     const dark = !!p.dark;
-    const content = p.content || { x: 0, y: 0, w: 1, h: 1 };
+    const content = p.content || { x: 0, y: 0, w: 0, h: 0 };
     const toolsPos = ["top", "bottom", "inside"].includes(p.tools_pos) ? p.tools_pos : "inside";
     const borderColor = dark ? "rgba(255,255,255,0.16)" : "rgba(15,23,42,0.14)";
     const toolsBg = dark ? "rgba(15,23,42,0.92)" : "rgba(255,255,255,0.96)";
@@ -72,10 +72,13 @@ export function mountOverlay() {
       )
       .join("");
 
-    const contentStyle = `left:${(content.x * 100).toFixed(4)}%;top:${(content.y * 100).toFixed(4)}%;width:${(content.w * 100).toFixed(4)}%;height:${(content.h * 100).toFixed(4)}%;`;
+    const contentStyle =
+      content.w > 1.5 && content.h > 1.5
+        ? `left:${Math.round(content.x)}px;top:${Math.round(content.y)}px;width:${Math.round(content.w)}px;height:${Math.round(content.h)}px;`
+        : `left:${(content.x * 100).toFixed(4)}%;top:${(content.y * 100).toFixed(4)}%;width:${(content.w * 100).toFixed(4)}%;height:${(content.h * 100).toFixed(4)}%;`;
 
     root.innerHTML = `
-      <div class="overlay-stage tools-${toolsPos}" id="ov-stage" title="右键关闭 · 悬停显示工具栏 · 按住眼睛或空格隐藏译文看原文">
+      <div class="overlay-stage tools-${toolsPos}" id="ov-stage" tabindex="-1" style="outline:none;" title="右键关闭 · 悬停显示工具栏 · 按住眼睛或空格隐藏译文看原文">
         <div class="overlay-content" style="${contentStyle}">
           ${blocksHtml}
         </div>
@@ -90,9 +93,25 @@ export function mountOverlay() {
     `;
 
     const stage = document.getElementById("ov-stage");
+    const toolsEl = stage.querySelector(".overlay-tools");
     stage.oncontextmenu = (ev) => {
       ev.preventDefault();
       closeOverlay();
+    };
+    // Only reveal the corner toolbar when the cursor moves near it; keep hidden while reading.
+    stage.onmousemove = (ev) => {
+      if (!toolsEl) return;
+      const r = toolsEl.getBoundingClientRect();
+      const pad = 26;
+      const near =
+        ev.clientX >= r.left - pad &&
+        ev.clientX <= r.right + pad &&
+        ev.clientY >= r.top - pad &&
+        ev.clientY <= r.bottom + pad;
+      stage.classList.toggle("tools-visible", near);
+    };
+    stage.onmouseleave = () => {
+      stage.classList.remove("tools-visible");
     };
 
     const peekBtn = document.getElementById("ov-peek");
@@ -133,6 +152,8 @@ export function mountOverlay() {
       ev.stopPropagation();
       closeOverlay();
     };
+    window.focus();
+    stage.focus({ preventScroll: true });
   });
 
   listen("overlay-block-update", (e) => {

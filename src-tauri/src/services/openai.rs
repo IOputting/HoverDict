@@ -129,6 +129,7 @@ fn parse_fallback_body(raw_body: &str) -> Result<String, String> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn translate_stream<F>(
     http: &reqwest::Client,
     query_id: u64,

@@ -514,6 +514,7 @@ impl ServiceEngine {
         self.cache.lock_safe().purge_expired()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn translate_one<F>(
         &self,
         query_id: u64,

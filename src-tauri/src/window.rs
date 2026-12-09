@@ -86,14 +86,20 @@ pub fn clamp_pos(x: i32, y: i32, w: i32, h: i32, sw: i32, sh: i32) -> (i32, i32)
 }
 
 pub fn configure_popup_window(win: &tauri::WebviewWindow) {
+    let is_overlay = win.label() == "overlay";
     #[cfg(target_os = "linux")]
     if let Ok(gtk_win) = win.gtk_window() {
         gtk_win.set_decorated(false);
-        gtk_win.set_accept_focus(false);
+        // Overlay accepts focus so pressing Space/Esc is captured cleanly without scrolling the background app.
+        gtk_win.set_accept_focus(is_overlay);
         gtk_win.set_skip_taskbar_hint(true);
         gtk_win.set_skip_pager_hint(true);
         gtk_win.set_keep_above(true);
-        gtk_win.set_type_hint(gdk::WindowTypeHint::Tooltip);
+        gtk_win.set_type_hint(if is_overlay {
+            gdk::WindowTypeHint::Normal
+        } else {
+            gdk::WindowTypeHint::Tooltip
+        });
         if win.label() == "pop" {
             gtk_win.set_size_request(36, 36);
             gtk_win.set_default_size(36, 36);
@@ -123,11 +129,12 @@ pub fn configure_popup_window(win: &tauri::WebviewWindow) {
                 SetWindowLongPtrW(raw, GWL_STYLE, style & !strip);
 
                 let ex = GetWindowLongPtrW(raw, GWL_EXSTYLE);
-                SetWindowLongPtrW(
-                    raw,
-                    GWL_EXSTYLE,
-                    ex | (WS_EX_NOACTIVATE as isize) | (WS_EX_TOOLWINDOW as isize),
-                );
+                let extra = if is_overlay {
+                    WS_EX_TOOLWINDOW as isize
+                } else {
+                    (WS_EX_NOACTIVATE as isize) | (WS_EX_TOOLWINDOW as isize)
+                };
+                SetWindowLongPtrW(raw, GWL_EXSTYLE, ex | extra);
 
                 // Disable Windows 11 DWM 1px border & auto-rounding on transparent popup windows
                 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -298,6 +305,169 @@ fn overlay_monitor_bounds(app: &AppHandle, cx: i32, cy: i32) -> (i32, i32, i32, 
     (0, 0, 7680, 4320, 1.0, true)
 }
 
+#[cfg(target_os = "linux")]
+fn force_activate_overlay_linux(gtk_win: &gtk::ApplicationWindow) {
+    use gtk::glib::translate::ToGlibPtr;
+    use std::ffi::{c_char, c_int, c_long, c_ulong, c_void};
+    use std::sync::OnceLock;
+
+    gtk_win.present();
+    let Some(gdk_win) = gtk_win.window() else {
+        return;
+    };
+
+    type GdkX11GetXidFn = unsafe extern "C" fn(*mut c_void) -> c_ulong;
+    type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type XCloseDisplayFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type XDefaultRootFn = unsafe extern "C" fn(*mut c_void) -> c_ulong;
+    type XInternAtomFn = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_ulong;
+    type XSendEventFn =
+        unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_long, *mut c_void) -> c_int;
+    type XSetInputFocusFn = unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_ulong) -> c_int;
+    type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+    struct X11ActivateApi {
+        get_xid: GdkX11GetXidFn,
+        open_dpy: XOpenDisplayFn,
+        close_dpy: XCloseDisplayFn,
+        def_root: XDefaultRootFn,
+        intern_atom: XInternAtomFn,
+        send_event: XSendEventFn,
+        set_focus: XSetInputFocusFn,
+        flush: XFlushFn,
+    }
+    unsafe impl Send for X11ActivateApi {}
+    unsafe impl Sync for X11ActivateApi {}
+
+    static API: OnceLock<Option<X11ActivateApi>> = OnceLock::new();
+    let Some(api) = API
+        .get_or_init(|| unsafe {
+            let gdk_lib = libc::dlopen(c"libgdk-3.so.0".as_ptr(), libc::RTLD_LAZY | libc::RTLD_NOLOAD);
+            let x11_lib = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_LAZY);
+            if gdk_lib.is_null() || x11_lib.is_null() {
+                return None;
+            }
+            let sym = |lib: *mut c_void, name: &std::ffi::CStr| -> Option<*mut c_void> {
+                let p = libc::dlsym(lib, name.as_ptr());
+                (!p.is_null()).then_some(p)
+            };
+            Some(X11ActivateApi {
+                get_xid: std::mem::transmute::<*mut c_void, GdkX11GetXidFn>(sym(
+                    gdk_lib,
+                    c"gdk_x11_window_get_xid",
+                )?),
+                open_dpy: std::mem::transmute::<*mut c_void, XOpenDisplayFn>(sym(
+                    x11_lib,
+                    c"XOpenDisplay",
+                )?),
+                close_dpy: std::mem::transmute::<*mut c_void, XCloseDisplayFn>(sym(
+                    x11_lib,
+                    c"XCloseDisplay",
+                )?),
+                def_root: std::mem::transmute::<*mut c_void, XDefaultRootFn>(sym(
+                    x11_lib,
+                    c"XDefaultRootWindow",
+                )?),
+                intern_atom: std::mem::transmute::<*mut c_void, XInternAtomFn>(sym(
+                    x11_lib,
+                    c"XInternAtom",
+                )?),
+                send_event: std::mem::transmute::<*mut c_void, XSendEventFn>(sym(
+                    x11_lib,
+                    c"XSendEvent",
+                )?),
+                set_focus: std::mem::transmute::<*mut c_void, XSetInputFocusFn>(sym(
+                    x11_lib,
+                    c"XSetInputFocus",
+                )?),
+                flush: std::mem::transmute::<*mut c_void, XFlushFn>(sym(x11_lib, c"XFlush")?),
+            })
+        })
+        .as_ref()
+    else {
+        return;
+    };
+
+    #[repr(C)]
+    struct XClientMessageEvent {
+        ev_type: c_int,
+        serial: c_ulong,
+        send_event: c_int,
+        display: *mut c_void,
+        window: c_ulong,
+        message_type: c_ulong,
+        format: c_int,
+        data: [c_long; 5],
+    }
+
+    unsafe {
+        let gdk_ptr: *mut gdk::ffi::GdkWindow = gdk_win.to_glib_none().0;
+        let xid = (api.get_xid)(gdk_ptr as *mut c_void);
+        if xid == 0 {
+            return;
+        }
+        let dpy = (api.open_dpy)(std::ptr::null());
+        if dpy.is_null() {
+            return;
+        }
+        let root = (api.def_root)(dpy);
+        let active_atom = (api.intern_atom)(dpy, c"_NET_ACTIVE_WINDOW".as_ptr(), 0);
+        // Send _NET_ACTIVE_WINDOW with source_indication = 2 (pager) so Mutter/EWMH
+        // transfers keyboard focus to the overlay instead of blocking it as focus-stealing.
+        let mut ev = XClientMessageEvent {
+            ev_type: 33, // ClientMessage
+            serial: 0,
+            send_event: 1,
+            display: dpy,
+            window: xid,
+            message_type: active_atom,
+            format: 32,
+            data: [2, 0, 0, 0, 0],
+        };
+        const SUBSTRUCTURE_NOTIFY_MASK: c_long = 1 << 19;
+        const SUBSTRUCTURE_REDIRECT_MASK: c_long = 1 << 20;
+        (api.send_event)(
+            dpy,
+            root,
+            0,
+            SUBSTRUCTURE_NOTIFY_MASK | SUBSTRUCTURE_REDIRECT_MASK,
+            &mut ev as *mut XClientMessageEvent as *mut c_void,
+        );
+        // RevertToParent = 2, CurrentTime = 0
+        (api.set_focus)(dpy, xid, 2, 0);
+        (api.flush)(dpy);
+        (api.close_dpy)(dpy);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn force_activate_overlay_windows(win: &tauri::WebviewWindow) {
+    if let Ok(hwnd) = win.hwnd() {
+        use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+        };
+        unsafe {
+            let raw = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+            let fg = GetForegroundWindow();
+            let fg_tid = if fg.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, std::ptr::null_mut())
+            };
+            let cur_tid = GetCurrentThreadId();
+            let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, 1) != 0;
+            let _ = BringWindowToTop(raw);
+            let _ = SetForegroundWindow(raw);
+            let _ = SetFocus(raw);
+            if attached {
+                let _ = AttachThreadInput(fg_tid, cur_tid, 0);
+            }
+        }
+    }
+}
+
 pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) -> OverlayLayout {
     if let Ok(mut clicks) = app.state::<AppState>().internal_clicks.try_lock() {
         clicks.insert("overlay".to_string(), Instant::now());
@@ -339,10 +509,10 @@ pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) ->
     }
 
     let layout = OverlayLayout {
-        content_x: (rx - win_x) as f64 / win_w as f64,
-        content_y: (ry - win_y) as f64 / win_h as f64,
-        content_w: cw as f64 / win_w as f64,
-        content_h: ch as f64 / win_h as f64,
+        content_x: (rx - win_x) as f64 / coord_scale,
+        content_y: (ry - win_y) as f64 / coord_scale,
+        content_w: cw as f64 / coord_scale,
+        content_h: ch as f64 / coord_scale,
         tools_pos,
     };
 
@@ -381,11 +551,16 @@ pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) ->
                 let ly = (win_y as f64 / sf).round() as i32;
                 let lw = ((w as f64 / sf).round() as i32).max(40);
                 let lh = ((h as f64 / sf).round() as i32).max(24);
+                gtk_win.set_resizable(true);
                 gtk_win.set_size_request(-1, -1);
                 gtk_win.set_default_size(lw, lh);
                 gtk_win.resize(lw, lh);
                 gtk_win.move_(lx, ly);
+                force_activate_overlay_linux(&gtk_win);
             }
+            #[cfg(target_os = "windows")]
+            force_activate_overlay_windows(&win);
+            let _ = win.set_focus();
         }
     });
     #[cfg(target_os = "linux")]
@@ -412,7 +587,9 @@ pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) ->
                             let lh = ((h as f64 / sf).round() as i32).max(24);
                             gtk_win.resize(lw, lh);
                             gtk_win.move_(lx, ly);
+                            force_activate_overlay_linux(&gtk_win);
                         }
+                        let _ = win.set_focus();
                     }
                 }
             });
@@ -457,7 +634,11 @@ pub fn save_window_geom(
             if changed {
                 let gen = state.geom_save_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 if immediate {
-                    let cfg_snap = state.config.lock_safe().clone();
+                    let live_tok = state.capturer.restore_token();
+                    let mut cfg_snap = state.config.lock_safe().clone();
+                    if !live_tok.is_empty() {
+                        cfg_snap.screencast_restore_token = live_tok;
+                    }
                     tauri::async_runtime::spawn_blocking(move || {
                         let _ = cfg_snap.save();
                     });
@@ -467,7 +648,11 @@ pub fn save_window_geom(
                         tokio::time::sleep(Duration::from_millis(300)).await;
                         let st = app_c.state::<AppState>();
                         if st.geom_save_gen.load(Ordering::SeqCst) == gen {
-                            let cfg_snap = st.config.lock_safe().clone();
+                            let live_tok = st.capturer.restore_token();
+                            let mut cfg_snap = st.config.lock_safe().clone();
+                            if !live_tok.is_empty() {
+                                cfg_snap.screencast_restore_token = live_tok;
+                            }
                             let _ = tokio::task::spawn_blocking(move || {
                                 let _ = cfg_snap.save();
                             })

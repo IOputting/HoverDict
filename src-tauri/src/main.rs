@@ -128,8 +128,9 @@ fn main() {
         hover_delay_ms: cfg.hover_lookup_delay_ms,
     }));
 
+    let initial_sc_token = crate::core::config::load_screencast_token(&cfg.screencast_restore_token);
     let state = AppState {
-        capturer: Arc::new(SilentCapturer::new(cfg.screencast_restore_token.clone())),
+        capturer: Arc::new(SilentCapturer::new(initial_sc_token)),
         engine: Arc::new(ServiceEngine::new(&cfg.proxy_mode, &cfg.proxy_url)),
         config: Mutex::new(cfg),
         listener_cfg: listener_cfg.clone(),
@@ -146,6 +147,8 @@ fn main() {
         internal_clicks: Mutex::new(HashMap::new()),
         pending_selection: Mutex::new(PendingSelection::None),
         last_primary_text: Mutex::new(String::new()),
+        #[cfg(target_os = "linux")]
+        last_selection_gesture_at: Mutex::new(Instant::now() - Duration::from_secs(60)),
         snip_data_urls: Mutex::new(Vec::new()),
         snip_geoms: Mutex::new(HashMap::new()),
         snip_tx: Mutex::new(None),

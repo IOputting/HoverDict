@@ -36,7 +36,7 @@ fn is_cjk_char(ch: char) -> bool {
 /// Parse an accessibility element's Name into either a direct single-word hit or
 /// a list of context candidate words for OCR correction.
 #[cfg(any(target_os = "windows", test))]
-pub(self) fn parse_uia_hover_name(raw: &str) -> HoverUiaResult {
+fn parse_uia_hover_name(raw: &str) -> HoverUiaResult {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 120 {
         return HoverUiaResult::default();

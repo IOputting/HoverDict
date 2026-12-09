@@ -55,10 +55,10 @@ pub fn detect_system_dark_mode() -> bool {
             .args(["get", "org.gnome.desktop.interface", "color-scheme"])
             .output()
         {
-            if out.status.success() {
-                if String::from_utf8_lossy(&out.stdout).contains("prefer-dark") {
-                    return true;
-                }
+            if out.status.success()
+                && String::from_utf8_lossy(&out.stdout).contains("prefer-dark")
+            {
+                return true;
             }
         }
         if let Ok(out) = Command::new("gsettings")

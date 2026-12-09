@@ -244,17 +244,35 @@ async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<CapturedAre
     let data_urls: Vec<String> = tokio::task::spawn_blocking({
         let imgs: Vec<image::RgbImage> = frames.iter().map(|(f, _, _, _, _)| f.clone()).collect();
         move || {
-            imgs.into_iter()
-                .map(|f| {
-                    let mut buf = std::io::Cursor::new(Vec::new());
-                    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 92);
-                    if enc.encode_image(&f).is_ok() {
-                        format!("data:image/jpeg;base64,{}", encode_base64(&buf.into_inner()))
-                    } else {
-                        String::new()
+            let mut out = vec![String::new(); imgs.len()];
+            std::thread::scope(|s| {
+                let handles: Vec<_> = imgs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| {
+                        s.spawn(move || {
+                            let mut buf = std::io::Cursor::new(Vec::new());
+                            let mut enc =
+                                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 84);
+                            let url = if enc.encode_image(f).is_ok() {
+                                format!(
+                                    "data:image/jpeg;base64,{}",
+                                    encode_base64(&buf.into_inner())
+                                )
+                            } else {
+                                String::new()
+                            };
+                            (i, url)
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    if let Ok((i, url)) = h.join() {
+                        out[i] = url;
                     }
-                })
-                .collect()
+                }
+            });
+            out
         }
     })
     .await
@@ -659,6 +677,7 @@ async fn translate_fastest_race(
     cfg: std::sync::Arc<crate::core::config::AppConfig>,
     seq: u64,
     text: String,
+    from_lang: String,
     target: String,
 ) -> (String, Option<String>) {
     let is_word = is_single_word_query(&text);
@@ -744,11 +763,12 @@ async fn translate_fastest_race(
         let eng = engine.clone();
         let c = cfg.clone();
         let t = text.clone();
+        let src_lang = from_lang.clone();
         let tgt = target.clone();
         let tx_c = tx.clone();
         handles.push(tauri::async_runtime::spawn(async move {
             let res = eng
-                .translate_one(seq, &sid, &c, &t, "auto", &tgt, false, |_| {})
+                .translate_one(seq, &sid, &c, &t, &src_lang, &tgt, false, |_| {})
                 .await;
             let msg = match format_translation_text(&t, &res) {
                 Some(ok) => Ok(ok),
@@ -787,6 +807,44 @@ fn has_translatable_chars(s: &str) -> bool {
     s.chars().any(|c| c.is_alphabetic())
 }
 
+fn count_cjk_and_latin(s: &str) -> (usize, usize) {
+    let mut cjk = 0usize;
+    let mut latin = 0usize;
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if (0x4E00..=0x9FFF).contains(&cp) || (0x3400..=0x4DBF).contains(&cp) {
+            cjk += 1;
+        } else if ch.is_ascii_alphabetic() {
+            latin += 1;
+        }
+    }
+    (cjk, latin)
+}
+
+/// Decide `(from_lang, target_lang)` for an OCR overlay block given the whole screenshot's
+/// language mix. Returns `None` if a pure-Chinese block on a predominantly-English page
+/// should be left untouched instead of overwriting Chinese UI text with English.
+fn resolve_overlay_block_langs(
+    block_text: &str,
+    page_is_mostly_english: bool,
+) -> Option<(&'static str, String)> {
+    let (cjk, latin) = count_cjk_and_latin(block_text);
+    if page_is_mostly_english {
+        if cjk > 0 && latin < 3 {
+            // Pure Chinese label/heading on an English page: keep original Chinese untouched.
+            return None;
+        }
+        if latin >= 3 {
+            // Force explicit `en -> zh-CN` so mixed CJK+English blocks never fool Google/Youdao
+            // auto-detect into treating the block as zh-CN and leaving English untranslated!
+            return Some(("en", "zh-CN".into()));
+        }
+    }
+    let detected = detect_language(block_text);
+    let target = resolve_target_language(detected, "auto");
+    Some((detected, target))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_ocr_blocks_overlay(
     app: &AppHandle,
@@ -808,8 +866,13 @@ async fn run_ocr_blocks_overlay(
     let iw = img_w.max(1) as f64;
     let ih = img_h.max(1) as f64;
 
+    let (total_cjk, total_latin) = count_cjk_and_latin(&full_original);
+    // If the captured area has meaningful English text (at least 12 Latin letters and
+    // Latin chars >= 1.5x CJK chars), treat it as an English-to-Chinese translation task.
+    let page_is_mostly_english = total_latin >= 12 && total_latin * 2 >= total_cjk * 3;
+
     let mut styled_blocks: Vec<serde_json::Value> = Vec::new();
-    let mut work_items: Vec<(usize, String, String, bool)> = Vec::new();
+    let mut work_items: Vec<(usize, String, String, String, bool)> = Vec::new();
 
     for b in blocks.iter().take(80) {
         let cleaned = if cfg.auto_remove_line_breaks && b.text.contains('\n') {
@@ -820,6 +883,11 @@ async fn run_ocr_blocks_overlay(
         if !has_translatable_chars(&cleaned) {
             continue;
         }
+        let Some((from_lang, target)) =
+            resolve_overlay_block_langs(&cleaned, page_is_mostly_english)
+        else {
+            continue;
+        };
         let idx = work_items.len();
         let (bg, fg, dark) = rgb_opt
             .as_ref()
@@ -834,9 +902,6 @@ async fn run_ocr_blocks_overlay(
         let nw = ((b.w as f64 / iw) + pad_x * 2.0).clamp(0.02, 1.0 - nx);
         let nh = ((b.h as f64 / ih) + pad_y * 2.0).clamp(0.015, 1.0 - ny);
 
-        let detected = detect_language(&cleaned);
-        let target = resolve_target_language(detected, "auto");
-
         styled_blocks.push(serde_json::json!({
             "idx": idx,
             "x": nx,
@@ -850,7 +915,7 @@ async fn run_ocr_blocks_overlay(
             "text": "",
             "loading": true,
         }));
-        work_items.push((idx, cleaned, target, dark));
+        work_items.push((idx, cleaned, from_lang.to_string(), target, dark));
     }
 
     if work_items.is_empty() {
@@ -858,7 +923,7 @@ async fn run_ocr_blocks_overlay(
         return;
     }
 
-    let overall_dark = work_items.first().map(|w| w.3).unwrap_or(false);
+    let overall_dark = work_items.first().map(|w| w.4).unwrap_or(false);
     let layout = show_overlay_rect(app, rx, ry, rw, rh);
     let _ = app.emit_to(
         "overlay",
@@ -879,18 +944,20 @@ async fn run_ocr_blocks_overlay(
         }),
     );
 
-    // Group contiguous blocks sharing the same target language into batches (up to 10 blocks / 1100 chars)
+    // Group contiguous blocks sharing the same (from_lang, target) into batches (up to 10 blocks / 1100 chars)
     // to reduce HTTP requests by ~10x and prevent API 429 rate-limits from halting translation halfway.
-    let mut batches: Vec<(String, Vec<(usize, String)>)> = Vec::new();
-    for (idx, text, target, _) in work_items {
+    type BatchGroup = (String, String, Vec<(usize, String)>);
+    let mut batches: Vec<BatchGroup> = Vec::new();
+    for (idx, text, from_lang, target, _) in work_items {
         let single_line = text
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
         let need_new = match batches.last() {
             None => true,
-            Some((last_tgt, items)) => {
-                *last_tgt != target
+            Some((last_from, last_tgt, items)) => {
+                *last_from != from_lang
+                    || *last_tgt != target
                     || items.len() >= 10
                     || items.iter().map(|(_, s)| s.chars().count() + 1).sum::<usize>()
                         + single_line.chars().count()
@@ -898,15 +965,15 @@ async fn run_ocr_blocks_overlay(
             }
         };
         if need_new {
-            batches.push((target, vec![(idx, single_line)]));
-        } else if let Some((_, items)) = batches.last_mut() {
+            batches.push((from_lang, target, vec![(idx, single_line)]));
+        } else if let Some((_, _, items)) = batches.last_mut() {
             items.push((idx, single_line));
         }
     }
 
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
     let mut futs = Vec::with_capacity(batches.len());
-    for (target, items) in batches {
+    for (from_lang, target, items) in batches {
         let app_c = app.clone();
         let eng = st.engine.clone();
         let c = cfg.clone();
@@ -919,7 +986,8 @@ async fn run_ocr_blocks_overlay(
                     return results;
                 }
                 let (idx, text) = items.into_iter().next().unwrap();
-                let (translated, err) = translate_fastest_race(eng, c, seq, text, target).await;
+                let (translated, err) =
+                    translate_fastest_race(eng, c, seq, text, from_lang, target).await;
                 if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
                     return results;
                 }
@@ -949,7 +1017,15 @@ async fn run_ocr_blocks_overlay(
                 if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
                     return results;
                 }
-                translate_fastest_race(eng.clone(), c.clone(), seq, joined, target.clone()).await
+                translate_fastest_race(
+                    eng.clone(),
+                    c.clone(),
+                    seq,
+                    joined,
+                    from_lang.clone(),
+                    target.clone(),
+                )
+                .await
             };
             if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
                 return results;
@@ -963,7 +1039,7 @@ async fn run_ocr_blocks_overlay(
                     .filter(|l| !l.is_empty())
                     .collect();
                 if lines.len() == items.len() {
-                    for ((idx, src), line) in items.into_iter().zip(lines.into_iter()) {
+                    for ((idx, src), line) in items.into_iter().zip(lines) {
                         let (_, has_pos) = strip_leading_pos_tag(line);
                         let line_s = if is_single_word_query(&src) || has_pos {
                             extract_concise_word_meaning(line)
@@ -992,8 +1068,15 @@ async fn run_ocr_blocks_overlay(
                 if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
                     break;
                 }
-                let (translated, err) =
-                    translate_fastest_race(eng.clone(), c.clone(), seq, text, target.clone()).await;
+                let (translated, err) = translate_fastest_race(
+                    eng.clone(),
+                    c.clone(),
+                    seq,
+                    text,
+                    from_lang.clone(),
+                    target.clone(),
+                )
+                .await;
                 if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
                     break;
                 }
@@ -1030,7 +1113,7 @@ async fn run_ocr_blocks_overlay(
             .collect::<Vec<_>>()
             .join("\n");
         if !all_txt.is_empty() {
-            let _ = tokio::task::spawn_blocking(move || write_clipboard(&all_txt));
+            drop(tokio::task::spawn_blocking(move || write_clipboard(&all_txt)));
         }
     }
 }
@@ -1047,22 +1130,10 @@ pub async fn show_selection_overlay(
         .flatten();
     let (rx, ry, rw, rh, sw, sh) = if let Some([x, y, w, h]) = rect_opt {
         let (sw, sh) = cursor.map(|(_, _, sw, sh)| (sw, sh)).unwrap_or((1920, 1080));
-        (x, y, w.clamp(120, 1200), h.clamp(32, 760), sw, sh)
+        (x, y, w.clamp(48, 1200), h.clamp(24, 760), sw, sh)
     } else if let Some((cx, cy, sw, sh)) = cursor {
-        let est_w = ((text.chars().count() as i32) * 10 + 48).clamp(180, 520);
-        let est_h = if text.contains('\n') || text.chars().count() > 60 {
-            120
-        } else {
-            54
-        };
-        (
-            (cx - est_w / 2).max(8),
-            (cy - est_h / 2).max(8),
-            est_w,
-            est_h,
-            sw,
-            sh,
-        )
+        let [ex, ey, ew, eh] = super::selection::estimate_selection_rect(cx, cy, &text);
+        (ex, ey, ew, eh, sw, sh)
     } else {
         query_in_mini(app, &text);
         return;
@@ -1135,14 +1206,21 @@ pub async fn show_selection_overlay(
 
     let detected = detect_language(&cleaned);
     let target = resolve_target_language(detected, "auto");
-    let (translated, err) =
-        translate_fastest_race(st.engine.clone(), cfg.clone(), seq, cleaned, target).await;
+    let (translated, err) = translate_fastest_race(
+        st.engine.clone(),
+        cfg.clone(),
+        seq,
+        cleaned,
+        detected.to_string(),
+        target,
+    )
+    .await;
     if st.overlay_seq.load(Ordering::SeqCst) != seq {
         return;
     }
     if cfg.auto_copy_translation && err.is_none() && !translated.is_empty() {
         let cp = translated.clone();
-        let _ = tokio::task::spawn_blocking(move || write_clipboard(&cp));
+        drop(tokio::task::spawn_blocking(move || write_clipboard(&cp)));
     }
     let _ = app.emit_to(
         "overlay",
@@ -1171,6 +1249,21 @@ mod tests {
         assert_eq!(extract_concise_word_meaning("adv. 容易地，轻易地"), "容易地");
         assert_eq!(extract_concise_word_meaning("v. 较高；偏高"), "较高");
         assert_eq!(extract_concise_word_meaning("（美）地铁；地下通道"), "地铁");
+    }
+
+    #[test]
+    fn overlay_langs_handles_mixed_cjk_and_english_pages() {
+        // Mostly-English page: pure Chinese UI label is skipped; mixed CJK+English forces en -> zh-CN
+        assert_eq!(resolve_overlay_block_langs("提示", true), None);
+        assert_eq!(
+            resolve_overlay_block_langs("步骤1: Click here to continue", true),
+            Some(("en", "zh-CN".into()))
+        );
+        // Mostly-Chinese page: Chinese translates to English
+        assert_eq!(
+            resolve_overlay_block_langs("这是一段中文说明", false),
+            Some(("zh-CN", "en".into()))
+        );
     }
 }
 
