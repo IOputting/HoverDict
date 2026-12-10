@@ -966,6 +966,7 @@ export async function mountSettings() {
       document.getElementById("hk-hov-hide").onchange = (e) => {
         const v = Number(e.target.value) || 3500;
         cfg.hover_auto_hide_ms = Math.max(800, Math.min(30000, v));
+        e.target.value = String(cfg.hover_auto_hide_ms);
         autoSave(true);
       };
       document.getElementById("hk-ocr-overlay").onchange = (e) => {

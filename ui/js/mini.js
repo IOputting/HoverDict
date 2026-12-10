@@ -8,13 +8,13 @@ export function mountMini() {
     <div class="topbar">
       <div class="brand">
         <img src="app-icon.png" alt="" />
-        <span>HoverDict</span>
+        <span class="brand-name">HoverDict</span>
         <button id="detected-badge" class="badge badge-btn" title="点击切换翻译语种">中英自动</button>
       </div>
       <div class="toolbar">
         <span class="nav-group" id="nav-group" style="display:none;">
-          <button class="icon-btn" id="btn-back" title="返回上一个 (Alt+←)" disabled>${SVG.arrowLeft}</button>
-          <button class="icon-btn" id="btn-fwd" title="前进下一个 (Alt+→)" disabled>${SVG.arrowRight}</button>
+          <button class="icon-btn" id="btn-back" title="返回上一个 (← / Alt+←)" disabled>${SVG.arrowLeft}</button>
+          <button class="icon-btn" id="btn-fwd" title="前进下一个 (→ / Alt+→)" disabled>${SVG.arrowRight}</button>
         </span>
         <button class="icon-btn" id="btn-pin" title="置顶锁定（开启后失焦不自动关闭）">${SVG.pin}</button>
         <button class="icon-btn" id="btn-settings" title="设置">${SVG.settings}</button>
@@ -79,8 +79,8 @@ export function mountMini() {
     fwdBtn.disabled = navIdx >= navStack.length - 1;
     const prevLabel = navIdx > 0 ? navStack[navIdx - 1].slice(0, 24) : "";
     const nextLabel = navIdx < navStack.length - 1 ? navStack[navIdx + 1].slice(0, 24) : "";
-    backBtn.title = prevLabel ? `返回上一个：${prevLabel} (Alt+←)` : "返回上一个 (Alt+←)";
-    fwdBtn.title = nextLabel ? `前进下一个：${nextLabel} (Alt+→)` : "前进下一个 (Alt+→)";
+    backBtn.title = prevLabel ? `返回上一个：${prevLabel} (← / Alt+←)` : "返回上一个 (← / Alt+←)";
+    fwdBtn.title = nextLabel ? `前进下一个：${nextLabel} (→ / Alt+→)` : "前进下一个 (→ / Alt+→)";
   }
 
   function pushNavHistory(text) {
@@ -290,6 +290,7 @@ export function mountMini() {
       if (toCopy) {
         autoCopiedQid = currentQid;
         invoke("copy_text", { text: toCopy }).catch(() => {});
+        flashCopySuccess(card.querySelector('button[data-act="copy"]'), 900);
       }
     }
 
@@ -467,6 +468,10 @@ export function mountMini() {
       userResizedWin = false;
     }
     srcEl.value = e.payload || "";
+    // Blur input on external lookup so plain ← / → keys immediately navigate history
+    if (document.activeElement === srcEl) {
+      srcEl.blur();
+    }
     requestAnimationFrame(() => {
       autoFitInput();
       if (!userResizedWin) scheduleFitWindow();
@@ -484,16 +489,23 @@ export function mountMini() {
     }
   });
 
-  // Auto-focus source input whenever the mini window is activated without an active text selection
+  // Auto-focus source input when mini opens empty; if a query is already loaded,
+  // keep input unfocused so ← / → keys immediately flip through lookup history.
   window.addEventListener("focus", () => {
-    const sel = window.getSelection();
-    if (!sel || !sel.toString()) {
+    if (!srcEl.value.trim()) {
       srcEl.focus({ preventScroll: true });
     }
   });
 
-  // Ctrl/Cmd + 1..9: copy N-th visible translation card and hide mini (unless pinned)
+  // Keyboard shortcuts:
+  // - Ctrl/Cmd + 1..9: copy N-th visible translation card and hide mini (unless pinned)
+  // - ← / → (when not editing text) or Alt+← / Alt+→ (always): navigate lookup history
+  // - Printable key when input is unfocused: focus input so user can start typing immediately
   window.addEventListener("keydown", (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
+    const tag = document.activeElement?.tagName;
+    const inEditable = tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT";
+
     if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && /^[1-9]$/.test(ev.key)) {
       const idx = Number(ev.key) - 1;
       const visibleCards = Array.from(resultsEl.children).filter(
@@ -510,14 +522,32 @@ export function mountMini() {
       if (!pinned) {
         setTimeout(() => invoke("hide_window", { label: "mini" }), 180);
       }
-    } else if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && ev.key === "ArrowLeft") {
-      ev.preventDefault();
-      navigateHistory(-1);
-    } else if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && ev.key === "ArrowRight") {
-      ev.preventDefault();
-      navigateHistory(1);
+    } else if (
+      !ev.ctrlKey &&
+      !ev.metaKey &&
+      !ev.shiftKey &&
+      (ev.altKey || !inEditable) &&
+      ev.key === "ArrowLeft"
+    ) {
+      if (navStack.length > 1) {
+        ev.preventDefault();
+        navigateHistory(-1);
+      }
+    } else if (
+      !ev.ctrlKey &&
+      !ev.metaKey &&
+      !ev.shiftKey &&
+      (ev.altKey || !inEditable) &&
+      ev.key === "ArrowRight"
+    ) {
+      if (navStack.length > 1) {
+        ev.preventDefault();
+        navigateHistory(1);
+      }
     } else if (ev.key === "Escape" && document.activeElement !== srcEl) {
       invoke("hide_window", { label: "mini" });
+    } else if (!inEditable && !ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key.length === 1) {
+      srcEl.focus({ preventScroll: true });
     }
   });
 

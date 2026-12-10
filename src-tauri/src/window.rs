@@ -180,6 +180,7 @@ pub fn clamp_pos_for_app(
                 let (mx, my, mw, mh, sf) = monitor_work_area_coords(m);
                 #[cfg(target_os = "macos")]
                 {
+                    let _ = sf;
                     (mx, my, mw, mh, w, h, 1.0)
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -386,6 +387,7 @@ fn overlay_monitor_bounds(app: &AppHandle, cx: i32, cy: i32) -> (i32, i32, i32, 
                 let is_primary = primary_pos.map(|pp| pp.x == p.x && pp.y == p.y).unwrap_or(false);
                 #[cfg(target_os = "macos")]
                 {
+                    let _ = sf;
                     (wx, wy, ww, wh, 1.0, is_primary)
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -818,6 +820,7 @@ pub fn place_avoiding_cursor(
             let (wx, wy, ww, wh, sf) = monitor_work_area_coords(m);
             #[cfg(target_os = "macos")]
             {
+                let _ = sf;
                 (wx, wy, ww, wh, w, h, 24, 8)
             }
             #[cfg(not(target_os = "macos"))]

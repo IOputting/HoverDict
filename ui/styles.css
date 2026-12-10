@@ -110,26 +110,65 @@ html.transparent-mode, body.transparent-mode {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 12px 4px 14px;
-  gap: 8px;
+  padding: 9px 10px 4px 12px;
+  gap: 6px;
+  min-width: 0;
 }
 .brand {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   font-weight: 700;
   font-size: var(--fs-lg);
   letter-spacing: -0.01em;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
 }
 .brand img {
   width: 20px;
   height: 20px;
   border-radius: 5px;
+  flex-shrink: 0;
+}
+.brand-name {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.brand .badge-btn {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
 }
 .toolbar {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 370px) {
+  .brand-name {
+    display: none;
+  }
+}
+
+@media (max-width: 320px) {
+  .topbar {
+    padding: 8px 8px 4px 10px;
+    gap: 4px;
+  }
+  .topbar .icon-btn {
+    width: 25px;
+    height: 25px;
+  }
+  .nav-group {
+    padding-right: 3px;
+    margin-right: 1px;
+  }
 }
 
 /* Icon Buttons */
