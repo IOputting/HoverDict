@@ -42,21 +42,46 @@ use word_hit::{clean_word_token, hit_test, merge_tight_fragments};
 use word_hit::{
     has_consensus_early_return, hit_test_candidate, is_cjk, select_best_candidate, HitCandidate,
 };
+#[allow(dead_code)]
 pub fn ocr_word_at_crop_with_hints(
     crop: &RgbImage,
     rel_x: i32,
     rel_y: i32,
     hints: &HoverOcrHints,
 ) -> Option<String> {
-    if crop.width() == 0 || crop.height() == 0 {
+    ocr_word_at_crop_cancellable(crop, rel_x, rel_y, hints, None)
+}
+
+pub fn ocr_word_at_crop_cancellable(
+    crop: &RgbImage,
+    rel_x: i32,
+    rel_y: i32,
+    hints: &HoverOcrHints,
+    cancel: Option<(&std::sync::atomic::AtomicU64, u64)>,
+) -> Option<String> {
+    let is_cancelled = || {
+        cancel
+            .map(|(seq, gen)| seq.load(std::sync::atomic::Ordering::SeqCst) != gen)
+            .unwrap_or(false)
+    };
+    if crop.width() == 0 || crop.height() == 0 || is_cancelled() {
         return None;
     }
 
     let mut candidates: Vec<HitCandidate> = Vec::new();
 
-    // Scale vertical strip & hit-test tolerances for Retina / 2x HiDPI crops
-    let dpi_mult: i32 = if crop.width() >= 640 { 2 } else { 1 };
-    let strip_half_h = 22 * dpi_mult;
+    // Scale vertical strip & hit-test tolerances using the real display DPI scale factor
+    // (falling back to width heuristic only when callers leave `dpi_scale` unset).
+    let dpi_scale: f32 = if hints.dpi_scale > 0.5 {
+        hints.dpi_scale.clamp(1.0, 3.0)
+    } else if crop.width() >= 640 {
+        2.0
+    } else {
+        1.0
+    };
+    #[allow(unused_variables)]
+    let dpi_mult: i32 = dpi_scale.round().max(1.0) as i32;
+    let strip_half_h = (22.0 * dpi_scale).round() as i32;
 
     // Tight single-line strip around rel_y
     let sy1 = ((rel_y - strip_half_h).max(0) as u32).min(crop.height());
@@ -75,37 +100,76 @@ pub fn ocr_word_at_crop_with_hints(
                             rx: i32,
                             ry: i32,
                             tol: i32,
-                            weight: i32|
+                            weight: i32,
+                            pass_id: u8|
          -> Vec<HitCandidate> {
             sets.into_iter()
-                .filter_map(|b| hit_test_candidate(&b, rx, ry, tol, weight))
+                .filter_map(|b| {
+                    hit_test_candidate(&b, rx, ry, tol, weight).map(|mut c| {
+                        c.pass_id = pass_id;
+                        c
+                    })
+                })
                 .collect()
         };
 
+        let win_full_tol = (8.0 * dpi_scale).round() as i32;
+        let win_strip_tol = (10.0 * dpi_scale).round() as i32;
+        let win_p1_scale: u32 = if dpi_scale >= 1.75 { 1 } else { 2 };
+        let win_p2_scale: u32 = if dpi_scale >= 1.75 { 2 } else { 3 };
+
         if hints.is_desktop {
-            // Desktop wallpaper / icon labels: prioritize white-text mask (3x & 2x) in parallel
+            // Desktop wallpaper / icon labels: prioritize white-text mask in parallel
             std::thread::scope(|s| {
                 let h_full = s.spawn(|| {
-                    collect_hits(run_windows_ocr_boxes_rgb(crop, 2), rel_x, rel_y, 8, 10)
+                    collect_hits(
+                        run_windows_ocr_boxes_rgb(crop, win_p1_scale),
+                        rel_x,
+                        rel_y,
+                        win_full_tol,
+                        10,
+                        1,
+                    )
                 });
                 let h_wm3 = s.spawn(|| match strip_opt.as_ref() {
                     Some((strip, sry)) => {
-                        let wm = extract_white_text_mask(strip, 3);
-                        collect_hits(run_windows_ocr_boxes_gray(&wm, 3), rel_x, *sry, 10, 28)
+                        let wm = extract_white_text_mask(strip, win_p2_scale);
+                        collect_hits(
+                            run_windows_ocr_boxes_gray(&wm, win_p2_scale as i32),
+                            rel_x,
+                            *sry,
+                            win_strip_tol,
+                            28,
+                            2,
+                        )
                     }
                     None => Vec::new(),
                 });
                 let h_wm2 = s.spawn(|| match strip_opt.as_ref() {
                     Some((strip, sry)) => {
-                        let wm = extract_white_text_mask(strip, 2);
-                        collect_hits(run_windows_ocr_boxes_gray(&wm, 2), rel_x, *sry, 10, 24)
+                        let wm = extract_white_text_mask(strip, win_p1_scale.max(1));
+                        collect_hits(
+                            run_windows_ocr_boxes_gray(&wm, win_p1_scale.max(1) as i32),
+                            rel_x,
+                            *sry,
+                            win_strip_tol,
+                            24,
+                            3,
+                        )
                     }
                     None => Vec::new(),
                 });
                 let h_bin = s.spawn(|| match strip_opt.as_ref() {
                     Some((strip, sry)) => {
-                        let bin = binarize_crop_adaptive(strip, 2);
-                        collect_hits(run_windows_ocr_boxes_gray(&bin, 2), rel_x, *sry, 10, 14)
+                        let bin = binarize_crop_adaptive(strip, win_p1_scale.max(1));
+                        collect_hits(
+                            run_windows_ocr_boxes_gray(&bin, win_p1_scale.max(1) as i32),
+                            rel_x,
+                            *sry,
+                            win_strip_tol,
+                            14,
+                            4,
+                        )
                     }
                     None => Vec::new(),
                 });
@@ -117,16 +181,28 @@ pub fn ocr_word_at_crop_with_hints(
                 }
             });
         } else {
-            // Normal UI: Phase 1 runs full RGB 2x + strip RGB 2x in parallel across installed languages.
-            // Return immediately only when >= 2 passes agree on a clean word.
+            // Normal UI: Phase 1 runs full RGB + strip RGB in parallel across installed languages.
+            // Return immediately only when >= 2 distinct passes agree on a clean word.
             std::thread::scope(|s| {
                 let h_full = s.spawn(|| {
-                    collect_hits(run_windows_ocr_boxes_rgb(crop, 2), rel_x, rel_y, 8, 18)
+                    collect_hits(
+                        run_windows_ocr_boxes_rgb(crop, win_p1_scale),
+                        rel_x,
+                        rel_y,
+                        win_full_tol,
+                        18,
+                        1,
+                    )
                 });
                 let h_strip = s.spawn(|| match strip_opt.as_ref() {
-                    Some((strip, sry)) => {
-                        collect_hits(run_windows_ocr_boxes_rgb(strip, 2), rel_x, *sry, 10, 18)
-                    }
+                    Some((strip, sry)) => collect_hits(
+                        run_windows_ocr_boxes_rgb(strip, win_p1_scale),
+                        rel_x,
+                        *sry,
+                        win_strip_tol,
+                        18,
+                        2,
+                    ),
                     None => Vec::new(),
                 });
 
@@ -137,6 +213,9 @@ pub fn ocr_word_at_crop_with_hints(
                 }
             });
 
+            if is_cancelled() {
+                return None;
+            }
             if let Some(early) = has_consensus_early_return(&candidates) {
                 return select_best_candidate(&candidates, hints).or(Some(early));
             }
@@ -145,26 +224,69 @@ pub fn ocr_word_at_crop_with_hints(
             if let Some((ref strip, sry)) = strip_opt {
                 std::thread::scope(|s| {
                     let h_cc = s.spawn(|| {
-                        let cc = extract_color_contrast_crop(strip, 3, rel_x, sry);
-                        collect_hits(run_windows_ocr_boxes_gray(&cc, 3), rel_x, sry, 10, 24)
+                        let cc = extract_color_contrast_crop(strip, win_p2_scale, rel_x, sry);
+                        collect_hits(
+                            run_windows_ocr_boxes_gray(&cc, win_p2_scale as i32),
+                            rel_x,
+                            sry,
+                            win_strip_tol,
+                            24,
+                            3,
+                        )
                     });
                     let h_rgb3 = s.spawn(|| {
-                        collect_hits(run_windows_ocr_boxes_rgb(strip, 3), rel_x, sry, 10, 22)
+                        collect_hits(
+                            run_windows_ocr_boxes_rgb(strip, win_p2_scale),
+                            rel_x,
+                            sry,
+                            win_strip_tol,
+                            22,
+                            4,
+                        )
                     });
                     let h_full1 = s.spawn(|| {
-                        collect_hits(run_windows_ocr_boxes_rgb(crop, 1), rel_x, rel_y, 12, 18)
+                        let alt_scale = if win_p1_scale == 1 { 2 } else { 1 };
+                        collect_hits(
+                            run_windows_ocr_boxes_rgb(crop, alt_scale),
+                            rel_x,
+                            rel_y,
+                            (12.0 * dpi_scale).round() as i32,
+                            18,
+                            5,
+                        )
                     });
                     let h_wm3 = s.spawn(|| {
-                        let wm = extract_white_text_mask(strip, 3);
-                        collect_hits(run_windows_ocr_boxes_gray(&wm, 3), rel_x, sry, 10, 22)
+                        let wm = extract_white_text_mask(strip, win_p2_scale);
+                        collect_hits(
+                            run_windows_ocr_boxes_gray(&wm, win_p2_scale as i32),
+                            rel_x,
+                            sry,
+                            win_strip_tol,
+                            22,
+                            6,
+                        )
                     });
                     let h_wm2 = s.spawn(|| {
-                        let wm = extract_white_text_mask(strip, 2);
-                        collect_hits(run_windows_ocr_boxes_gray(&wm, 2), rel_x, sry, 10, 20)
+                        let wm = extract_white_text_mask(strip, win_p1_scale.max(1));
+                        collect_hits(
+                            run_windows_ocr_boxes_gray(&wm, win_p1_scale.max(1) as i32),
+                            rel_x,
+                            sry,
+                            win_strip_tol,
+                            20,
+                            7,
+                        )
                     });
                     let h_bin = s.spawn(|| {
-                        let bin = binarize_crop_adaptive(strip, 2);
-                        collect_hits(run_windows_ocr_boxes_gray(&bin, 2), rel_x, sry, 10, 14)
+                        let bin = binarize_crop_adaptive(strip, win_p1_scale.max(1));
+                        collect_hits(
+                            run_windows_ocr_boxes_gray(&bin, win_p1_scale.max(1) as i32),
+                            rel_x,
+                            sry,
+                            win_strip_tol,
+                            14,
+                            8,
+                        )
                     });
 
                     for h in [h_cc, h_rgb3, h_full1, h_wm3, h_wm2, h_bin] {
@@ -176,23 +298,27 @@ pub fn ocr_word_at_crop_with_hints(
             }
         }
 
+        if is_cancelled() {
+            return None;
+        }
+
         // If cursor is likely resting on an icon graphic (no direct hit yet), scan further below rel_y
         let has_direct_strong = candidates.iter().any(|c| c.direct && is_strong_hit(&c.word));
         if !has_direct_strong && (hints.is_desktop || candidates.is_empty()) {
-            let by1 = ((rel_y + 8).max(0) as u32).min(crop.height());
-            let by2 = ((rel_y + 74).max(0) as u32).min(crop.height());
+            let by1 = ((rel_y + (8.0 * dpi_scale).round() as i32).max(0) as u32).min(crop.height());
+            let by2 = ((rel_y + (74.0 * dpi_scale).round() as i32).max(0) as u32).min(crop.height());
             if by2 > by1 + 14 {
                 let lower = imageops::crop_imm(crop, 0, by1, crop.width(), by2 - by1).to_image();
                 std::thread::scope(|s| {
                     let h_lwm = s.spawn(|| {
-                        let wm = extract_white_text_mask(&lower, 2);
-                        run_windows_ocr_boxes_gray(&wm, 2)
+                        let wm = extract_white_text_mask(&lower, win_p1_scale.max(1));
+                        run_windows_ocr_boxes_gray(&wm, win_p1_scale.max(1) as i32)
                             .into_iter()
                             .filter_map(|b| hit_test_below_icon(&b, rel_x, 16))
                             .collect::<Vec<_>>()
                     });
                     let h_lrgb = s.spawn(|| {
-                        run_windows_ocr_boxes_rgb(&lower, 2)
+                        run_windows_ocr_boxes_rgb(&lower, win_p1_scale)
                             .into_iter()
                             .filter_map(|b| hit_test_below_icon(&b, rel_x, 12))
                             .collect::<Vec<_>>()
@@ -557,10 +683,16 @@ fn starts_with_list_marker(s: &str) -> bool {
     if matches!(first, '-' | '*' | '+') && chars.next().map(|c| c == ' ').unwrap_or(false) {
         return true;
     }
-    // Numbered or lettered option prefix like "1. ", "2) ", "(1) ", "A. "
+    // Numbered or lettered option prefix like "1. ", "2) ", "(1) ", "A. ", "B) "
     if first.is_ascii_digit() {
         let rest = t.trim_start_matches(|c: char| c.is_ascii_digit());
         if rest.starts_with(". ") || rest.starts_with(") ") || rest.starts_with("、") {
+            return true;
+        }
+    }
+    if first.is_ascii_alphabetic() {
+        let after = &t[first.len_utf8()..];
+        if after.starts_with(". ") || after.starts_with(") ") {
             return true;
         }
     }
@@ -607,8 +739,8 @@ fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
                 let gap_y = line.y - b.bottom;
                 let ref_h = b.last_line_h.max(line.h).max(12);
                 // Reject lines that significantly overlap vertically (same horizontal row / columns)
-                // and lines separated by more than ~55% of line height.
-                let y_close = gap_y >= -(ref_h / 4) && gap_y <= (ref_h * 55) / 100;
+                // and lines separated by more than ~82% of line height (supports 1.5-1.75x web line-height).
+                let y_close = gap_y >= -(ref_h / 4) && gap_y <= (ref_h * 82) / 100;
                 if !y_close {
                     continue;
                 }
@@ -644,8 +776,16 @@ fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
                 let min_w = line.w.min(b.right - b.x).max(1);
                 let strong_overlap = x_overlap * 100 >= min_w * 40;
                 if left_aligned || strong_overlap {
-                    let prev_cjk = b.text.chars().last().map(is_cjk).unwrap_or(false);
-                    let next_cjk = line.text.chars().next().map(is_cjk).unwrap_or(false);
+                    let is_cjk_or_punct = |c: char| {
+                        is_cjk(c)
+                            || matches!(
+                                c,
+                                '，' | '。' | '！' | '？' | '；' | '：' | '、' | '（' | '）' | '《'
+                                    | '》' | '「' | '」' | '『' | '』' | '【' | '】' | '“' | '”'
+                            )
+                    };
+                    let prev_cjk = b.text.chars().last().map(is_cjk_or_punct).unwrap_or(false);
+                    let next_cjk = line.text.chars().next().map(is_cjk_or_punct).unwrap_or(false);
                     if !(prev_cjk && next_cjk) {
                         b.text.push(' ');
                     }
@@ -803,6 +943,7 @@ pub fn prewarm_ocr() {
 pub struct CapturedArea {
     pub path: PathBuf,
     pub rect: Option<[i32; 4]>,
+    pub rect_is_logical: bool,
 }
 
 pub async fn capture_interactive_area() -> Option<CapturedArea> {
@@ -823,7 +964,11 @@ pub async fn capture_interactive_area() -> Option<CapturedArea> {
         .ok()?
         .ok()?;
         if status.success() && out.exists() {
-            Some(CapturedArea { path: out, rect: None })
+            Some(CapturedArea {
+                path: out,
+                rect: None,
+                rect_is_logical: false,
+            })
         } else {
             None
         }
@@ -838,6 +983,7 @@ pub async fn capture_interactive_area() -> Option<CapturedArea> {
             .map(|(path, rect)| CapturedArea {
                 path,
                 rect: Some(rect),
+                rect_is_logical: false,
             })
     }
 }
@@ -932,16 +1078,19 @@ mod tests {
                 word: "vete".into(),
                 direct: true,
                 weight: 10,
+                pass_id: 1,
             },
             HitCandidate {
                 word: "convert".into(),
                 direct: true,
                 weight: 28,
+                pass_id: 2,
             },
             HitCandidate {
                 word: "convert".into(),
                 direct: true,
                 weight: 24,
+                pass_id: 3,
             },
         ];
         assert_eq!(
@@ -957,16 +1106,19 @@ mod tests {
                 word: "Internee".into(),
                 direct: true,
                 weight: 18,
+                pass_id: 1,
             },
             HitCandidate {
                 word: "lnternet".into(),
                 direct: true,
                 weight: 20,
+                pass_id: 2,
             },
             HitCandidate {
                 word: "Internet".into(),
                 direct: true,
                 weight: 24,
+                pass_id: 3,
             },
         ];
         assert_eq!(
@@ -981,10 +1133,12 @@ mod tests {
             word: "Internee".into(),
             direct: true,
             weight: 18,
+            pass_id: 1,
         }];
         let hints = HoverOcrHints {
             is_desktop: true,
             uia_words: vec!["Internet".into(), "Explorer".into()],
+            dpi_scale: 1.0,
         };
         assert_eq!(
             select_best_candidate(&candidates, &hints),
@@ -998,19 +1152,38 @@ mod tests {
             word: "vete".into(),
             direct: true,
             weight: 18,
+            pass_id: 1,
         }];
         assert_eq!(has_consensus_early_return(&single), None);
+
+        let same_pass = vec![
+            HitCandidate {
+                word: "Internet".into(),
+                direct: true,
+                weight: 18,
+                pass_id: 1,
+            },
+            HitCandidate {
+                word: "Internet".into(),
+                direct: true,
+                weight: 18,
+                pass_id: 1,
+            },
+        ];
+        assert_eq!(has_consensus_early_return(&same_pass), None);
 
         let disagree = vec![
             HitCandidate {
                 word: "Internee".into(),
                 direct: true,
                 weight: 18,
+                pass_id: 1,
             },
             HitCandidate {
                 word: "Internet".into(),
                 direct: true,
                 weight: 18,
+                pass_id: 2,
             },
         ];
         assert_eq!(has_consensus_early_return(&disagree), None);
@@ -1020,11 +1193,13 @@ mod tests {
                 word: "Internet".into(),
                 direct: true,
                 weight: 18,
+                pass_id: 1,
             },
             HitCandidate {
                 word: "Internet".into(),
                 direct: true,
                 weight: 18,
+                pass_id: 2,
             },
         ];
         assert_eq!(has_consensus_early_return(&agree), Some("Internet".into()));

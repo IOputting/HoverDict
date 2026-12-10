@@ -363,7 +363,9 @@ export function mountMini() {
       resultsEl.innerHTML = "";
       cardMap.clear();
       if (!meta.services.length) {
-        resultsEl.innerHTML = `<div class="muted" style="padding:12px;">没有启用的翻译服务，请在设置中启用。</div>`;
+        resultsEl.innerHTML = `<div class="muted" style="padding:12px;display:flex;align-items:center;gap:8px;"><span>没有启用的翻译服务，请在设置中启用。</span><button class="btn" id="btn-empty-settings" style="padding:3px 10px;">前往设置</button></div>`;
+        const goSet = document.getElementById("btn-empty-settings");
+        if (goSet) goSet.onclick = () => invoke("open_window", { label: "settings", query: null });
         return;
       }
       meta.services.forEach((svc, idx) => {
@@ -373,9 +375,19 @@ export function mountMini() {
         card.dataset.orderIdx = String(idx);
         card.dataset.readyRank = isManual ? "3" : "1";
         card.dataset.collapsed = isManual ? "1" : "0";
+        if (isManual) {
+          card.setAttribute("role", "button");
+          card.setAttribute("tabindex", "0");
+          card.addEventListener("keydown", (ev) => {
+            if (card.dataset.collapsed === "1" && (ev.key === "Enter" || ev.key === " ")) {
+              ev.preventDefault();
+              triggerSingleService(card, svc.service_id, false);
+            }
+          });
+        }
         card.innerHTML = `
           <div class="result-head">
-            <img src="${esc(svc.icon)}" onerror="this.src='icons/CustomOpenAI.png'" />
+            <img src="${esc(svc.icon)}" data-fallback-icon="1" />
             <span class="result-title">${esc(svc.service_name)}</span>
             <span class="result-meta" data-meta>${isManual ? "" : "翻译中…"}</span>
             <span class="result-expand-hint" data-expand-hint style="display:${isManual ? "inline-flex" : "none"};">点击展开翻译 ${SVG.chevron}</span>
@@ -391,6 +403,12 @@ export function mountMini() {
           <div class="exchanges-row" data-exchanges style="display:none;"></div>
           <div class="examples-list" data-examples style="display:none;"></div>
         `;
+        const iconImg = card.querySelector("img[data-fallback-icon]");
+        if (iconImg) {
+          iconImg.addEventListener("error", () => {
+            iconImg.src = "icons/CustomOpenAI.png";
+          }, { once: true });
+        }
         card._data = null;
         card.addEventListener("click", (ev) => {
           if (card.dataset.collapsed === "1") {
@@ -426,7 +444,10 @@ export function mountMini() {
         for (const r of buffered) applyResultToCard(r);
       }
       scheduleFitWindow();
-    } catch {}
+    } catch (err) {
+      resultsEl.innerHTML = `<div class="card result-card"><div class="result-error" style="padding:4px 0;">翻译启动失败：${esc(String(err))}</div></div>`;
+      scheduleFitWindow();
+    }
   }
 
   listen("translate-result", (e) => {
@@ -454,11 +475,20 @@ export function mountMini() {
   });
 
   srcEl.addEventListener("keydown", (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key === "Enter" && !ev.shiftKey) {
       ev.preventDefault();
       doTranslate();
     } else if (ev.key === "Escape") {
       invoke("hide_window", { label: "mini" });
+    }
+  });
+
+  // Auto-focus source input whenever the mini window is activated without an active text selection
+  window.addEventListener("focus", () => {
+    const sel = window.getSelection();
+    if (!sel || !sel.toString()) {
+      srcEl.focus({ preventScroll: true });
     }
   });
 
@@ -526,9 +556,18 @@ export function mountMini() {
     autoFitInput();
     scheduleFitWindow();
   };
-  document.getElementById("btn-copy-src").onclick = () => invoke("copy_text", { text: srcEl.value });
-  document.getElementById("btn-speak-src").onclick = () =>
-    invoke("speak_text", { text: srcEl.value, lang: detectedLang, audioUrl: null });
+  const copySrcBtn = document.getElementById("btn-copy-src");
+  copySrcBtn.onclick = () => {
+    const val = srcEl.value.trim();
+    if (!val) return;
+    invoke("copy_text", { text: srcEl.value });
+    flashCopySuccess(copySrcBtn);
+  };
+  document.getElementById("btn-speak-src").onclick = () => {
+    const val = srcEl.value.trim();
+    if (!val) return;
+    invoke("speak_text", { text: val, lang: detectedLang, audioUrl: null });
+  };
   document.getElementById("btn-ocr").onclick = () => invoke("trigger_ocr");
   document.getElementById("btn-settings").onclick = () => invoke("open_window", { label: "settings", query: null });
   document.getElementById("btn-swap").onclick = () => {

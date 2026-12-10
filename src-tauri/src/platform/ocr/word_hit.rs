@@ -63,6 +63,9 @@ pub struct HoverOcrHints {
     /// Optional candidate words from OS Accessibility (e.g. Windows UIA element Name)
     /// used to fuzzy-correct minor 1-2 char OCR errors such as "Internee" -> "Internet".
     pub uia_words: Vec<String>,
+    /// True display DPI scale factor (e.g. 1.0, 1.5, 2.0) of the captured monitor.
+    /// Values <= 0.0 fall back to heuristic detection.
+    pub dpi_scale: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +198,7 @@ pub(super) struct HitCandidate {
     pub(super) word: String,
     pub(super) direct: bool,
     pub(super) weight: i32,
+    pub(super) pass_id: u8,
 }
 
 pub(super) fn normalize_vote_key(word: &str) -> String {
@@ -272,12 +276,14 @@ struct VoteGroup {
     rep: String,
     rep_weight: i32,
     votes: usize,
+    distinct_passes: u64,
     total_weight: i32,
     has_direct: bool,
 }
 
 fn build_vote_groups(candidates: &[HitCandidate]) -> Vec<VoteGroup> {
     let mut groups: Vec<VoteGroup> = Vec::new();
+    let mut next_anon_pass: u8 = 32;
     for c in candidates {
         let cleaned = clean_word_token(&c.word);
         if cleaned.is_empty() {
@@ -287,8 +293,20 @@ fn build_vote_groups(candidates: &[HitCandidate]) -> Vec<VoteGroup> {
         if key.is_empty() {
             continue;
         }
+        // pass_id == 0 means caller did not tag a pass (e.g. macOS/Tesseract single-lang passes),
+        // so treat each untagged candidate as an independent pass; tagged pass_ids deduplicate
+        // multi-language hits originating from the same pass.
+        let pid = if c.pass_id == 0 {
+            let p = next_anon_pass.min(63);
+            next_anon_pass = next_anon_pass.saturating_add(1).min(63);
+            p
+        } else {
+            c.pass_id.min(31)
+        };
+        let pass_bit = 1u64 << pid;
         if let Some(g) = groups.iter_mut().find(|g| keys_equivalent(&g.key, &key)) {
             g.votes += 1;
+            g.distinct_passes |= pass_bit;
             g.total_weight += c.weight;
             g.has_direct |= c.direct;
             if pick_preferred_surface(&g.rep, &cleaned, g.rep_weight, c.weight) {
@@ -302,6 +320,7 @@ fn build_vote_groups(candidates: &[HitCandidate]) -> Vec<VoteGroup> {
                 rep: cleaned,
                 rep_weight: c.weight,
                 votes: 1,
+                distinct_passes: pass_bit,
                 total_weight: c.weight,
                 has_direct: c.direct,
             });
@@ -316,10 +335,12 @@ pub(super) fn has_consensus_early_return(candidates: &[HitCandidate]) -> Option<
         return None;
     }
     let groups = build_vote_groups(candidates);
-    let best = groups.iter().max_by_key(|g| (g.votes, g.total_weight))?;
+    let best = groups
+        .iter()
+        .max_by_key(|g| (g.distinct_passes.count_ones(), g.votes, g.total_weight))?;
     let char_len = best.rep.chars().count();
     let substantial = best.rep.chars().any(is_cjk) || char_len >= 3;
-    if best.votes >= 2
+    if best.distinct_passes.count_ones() >= 2
         && best.has_direct
         && substantial
         && is_strong_hit(&best.rep)
@@ -557,6 +578,7 @@ pub(super) fn hit_test_candidate(
                 word,
                 direct: true,
                 weight,
+                pass_id: 0,
             });
         }
     }
@@ -579,6 +601,7 @@ pub(super) fn hit_test_candidate(
                     word,
                     direct: false,
                     weight: weight - 5,
+                    pass_id: 0,
                 });
             }
         }
@@ -607,6 +630,7 @@ pub(super) fn hit_test_below_icon(boxes: &[OcrBox], rel_x: i32, weight: i32) -> 
             word,
             direct: false,
             weight,
+            pass_id: 0,
         })
     } else {
         None

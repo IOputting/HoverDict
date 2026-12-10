@@ -52,6 +52,27 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 echo "Downloading HoverDict ${VERSION} (${ASSET})..."
 curl -fL --progress-bar "${URL}" -o "${TMP_DIR}/${ASSET}"
 
+SUM_URL="https://github.com/${REPO}/releases/download/${VERSION}/SHA256SUMS.txt"
+echo "Verifying SHA-256 checksum..."
+curl -fsSL "${SUM_URL}" -o "${TMP_DIR}/SHA256SUMS.txt"
+EXPECTED_HASH="$(awk -v asset="${ASSET}" '$2 == asset || $2 == "*"asset { print tolower($1); exit }' "${TMP_DIR}/SHA256SUMS.txt")"
+if [[ -z "${EXPECTED_HASH}" ]]; then
+  echo "Error: SHA-256 entry for ${ASSET} not found in SHA256SUMS.txt." >&2
+  exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL_HASH="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{ print tolower($1) }')"
+elif command -v shasum >/dev/null 2>&1; then
+  ACTUAL_HASH="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{ print tolower($1) }')"
+else
+  echo "Error: neither sha256sum nor shasum is installed." >&2
+  exit 1
+fi
+if [[ "${ACTUAL_HASH}" != "${EXPECTED_HASH}" ]]; then
+  echo "Error: SHA-256 checksum mismatch! Expected ${EXPECTED_HASH}, got ${ACTUAL_HASH}." >&2
+  exit 1
+fi
+
 echo "Extracting..."
 tar -xzf "${TMP_DIR}/${ASSET}" -C "${TMP_DIR}"
 
@@ -89,7 +110,7 @@ if [[ "${OS}" == "Linux" ]]; then
 [Desktop Entry]
 Name=HoverDict
 Comment=Hover OCR & selection translator
-Exec=${BIN_PATH}
+Exec="${BIN_PATH}"
 Icon=io.github.hoverdict.linux
 Terminal=false
 Type=Application

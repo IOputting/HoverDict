@@ -152,6 +152,7 @@ fn main() {
         snip_data_urls: Mutex::new(Vec::new()),
         snip_geoms: Mutex::new(HashMap::new()),
         snip_tx: Mutex::new(None),
+        active_query_tasks: Mutex::new(Vec::new()),
         just_updated_version: Mutex::new(updated_open_ver.clone()),
         exe_path,
     };
@@ -308,7 +309,11 @@ fn main() {
                 Menu::with_items(app, &[&m_mini, &sep1, &m_sel, &m_ocr, &sep2, &m_set, &m_quit])?;
 
             let _tray = TrayIconBuilder::new()
-                .icon(app.default_window_icon().unwrap().clone())
+                .icon(
+                    app.default_window_icon()
+                        .ok_or("missing default window icon")?
+                        .clone(),
+                )
                 .menu(&menu)
                 .tooltip("HoverDict")
                 .on_menu_event(|app, event| {
@@ -363,7 +368,9 @@ fn main() {
                         (hk, st.exe_path.clone())
                     };
                     let _ = tokio::task::spawn_blocking(move || {
-                        let _ = sync_gnome_hotkeys(&hotkeys_snap, &exe_path_snap);
+                        if crate::platform::desktop_env() == "gnome" {
+                            let _ = sync_gnome_hotkeys(&hotkeys_snap, &exe_path_snap);
+                        }
                         if !has_evdev_access() {
                             send_notification(
                                 "HoverDict 提示",
@@ -460,9 +467,8 @@ fn main() {
                         }
                     }
                     let _ = tokio::task::spawn_blocking(move || {
-                        if !keep_hover_cache {
-                            purge_tts_disk_cache();
-                        }
+                        // Always enforce TTS disk cache bounds even when hover word cache is preserved
+                        purge_tts_disk_cache();
                         purge_temp_files();
                     })
                     .await;

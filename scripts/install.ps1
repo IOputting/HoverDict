@@ -1,6 +1,7 @@
 # One-click prebuilt installer for HoverDict (Windows x86_64)
 # Usage: irm https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/install.ps1 | iex
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $Repo = "IOputting/HoverDict"
 $Asset = "HoverDict-windows-x86_64.zip"
@@ -26,6 +27,21 @@ try {
     Write-Host "Downloading HoverDict $Version ($Asset)..."
     Invoke-WebRequest -Uri $DownloadUrl -OutFile $ZipPath -UseBasicParsing
 
+    # Verify SHA-256 against SHA256SUMS.txt
+    $SumUrl = "https://github.com/$Repo/releases/download/$Version/SHA256SUMS.txt"
+    $SumPath = Join-Path $TmpDir "SHA256SUMS.txt"
+    Write-Host "Verifying SHA-256 checksum..."
+    Invoke-WebRequest -Uri $SumUrl -OutFile $SumPath -UseBasicParsing
+    $ExpectedLine = Get-Content -LiteralPath $SumPath | Where-Object { $_ -match [regex]::Escape($Asset) } | Select-Object -First 1
+    if (-not $ExpectedLine) {
+        throw "SHA-256 entry for $Asset not found in SHA256SUMS.txt."
+    }
+    $ExpectedHash = ($ExpectedLine.Trim() -split '\s+')[0].ToLowerInvariant()
+    $ActualHash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($ActualHash -ne $ExpectedHash) {
+        throw "SHA-256 checksum mismatch! Expected $ExpectedHash, got $ActualHash."
+    }
+
     $ExtractDir = Join-Path $TmpDir "extracted"
     Write-Host "Extracting..."
     Expand-Archive -LiteralPath $ZipPath -DestinationPath $ExtractDir -Force
@@ -38,9 +54,13 @@ try {
         throw "hoverdict.exe not found in release archive."
     }
 
-    # Stop any running HoverDict process before replacing
+    # Stop any running HoverDict process gracefully before replacing
+    if (Test-Path -LiteralPath $BinPath) {
+        try { & $BinPath --ctl quit 2>$null | Out-Null } catch {}
+        Start-Sleep -Milliseconds 400
+    }
     Get-Process -Name "hoverdict" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 400
+    Start-Sleep -Milliseconds 300
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Copy-Item -LiteralPath $SrcBin -Destination $BinPath -Force

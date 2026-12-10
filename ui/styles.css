@@ -1,22 +1,42 @@
 :root {
+  color-scheme: light;
   --bg: #f5f7fa;
   --surface: #ffffff;
   --surface-alt: #eef2f7;
   --border: #e2e8f0;
   --text: #0f172a;
-  --muted: #64748b;
+  --muted: #475569;
   --accent: #2563eb;
   --accent-hover: #1d4ed8;
   --badge-bg: #e8f0fe;
   --danger: #dc2626;
+  --success: #15803d;
   --font-size: 14px;
   --fs-sm: calc(var(--font-size) - 1px);
   --fs-xs: calc(var(--font-size) - 2px);
-  --fs-xxs: calc(var(--font-size) - 3px);
+  --fs-xxs: max(11px, calc(var(--font-size) - 3px));
   --fs-lg: calc(var(--font-size) + 1px);
 }
 
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #12151c;
+    --surface: #1a1e28;
+    --surface-alt: #232937;
+    --border: #283042;
+    --text: #f1f5f9;
+    --muted: #8b98ae;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --badge-bg: #1e2d47;
+    --danger: #f87171;
+    --success: #4ade80;
+  }
+}
+
 [data-theme="dark"] {
+  color-scheme: dark;
   --bg: #12151c;
   --surface: #1a1e28;
   --surface-alt: #232937;
@@ -27,6 +47,20 @@
   --accent-hover: #2563eb;
   --badge-bg: #1e2d47;
   --danger: #f87171;
+  --success: #4ade80;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 * {
@@ -38,7 +72,7 @@
 html, body {
   width: 100%;
   height: 100%;
-  font-family: "Inter", "Noto Sans CJK SC", "Ubuntu", system-ui, -apple-system, sans-serif;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "Ubuntu", system-ui, sans-serif;
   font-size: var(--font-size);
   color: var(--text);
   background: var(--bg);
@@ -531,7 +565,7 @@ html.transparent-mode, body.transparent-mode {
   justify-content: center;
   padding: 0;
   border-radius: 9px;
-  border: none;
+  border: 1px solid rgba(255, 255, 255, 0.28);
   outline: none;
   background: linear-gradient(145deg, #4f8cff 0%, #2563eb 58%, #1d4ed8 100%);
   color: #ffffff;

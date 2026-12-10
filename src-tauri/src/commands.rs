@@ -33,6 +33,7 @@ pub fn get_theme(state: State<'_, AppState>) -> ThemeInfo {
     ThemeInfo {
         dark: resolve_dark(&cfg),
         font_size: cfg.font_size,
+        theme_mode: cfg.theme.clone(),
     }
 }
 
@@ -62,6 +63,20 @@ pub async fn save_config(
     mut new_cfg: AppConfig,
 ) -> Result<SaveConfigResponse, String> {
     new_cfg.normalize();
+    if new_cfg.proxy_mode == "custom" {
+        let raw = new_cfg.proxy_url.trim();
+        if raw.is_empty() {
+            return Err("自定义代理地址不能为空".into());
+        }
+        let norm = if raw.contains("://") {
+            raw.to_string()
+        } else {
+            format!("http://{raw}")
+        };
+        if reqwest::Proxy::all(&norm).is_err() {
+            return Err("自定义代理地址格式无效，请检查协议与端口（如 http://127.0.0.1:7890）".into());
+        }
+    }
     let effective_hk = new_cfg.effective_hotkeys();
     let conflicts = check_hotkey_conflicts(&effective_hk);
     if !conflicts.is_empty() {
@@ -84,6 +99,7 @@ pub async fn save_config(
         let theme_info = ThemeInfo {
             dark: resolve_dark(&new_cfg),
             font_size: new_cfg.font_size,
+            theme_mode: new_cfg.theme.clone(),
         };
         let cfg_to_persist = new_cfg.clone();
         *cfg = new_cfg;
@@ -104,14 +120,20 @@ pub async fn save_config(
 
     let exe_path = state.exe_path.clone();
     if proxy_changed {
-        state
-            .engine
-            .update_proxy(&cfg_to_persist.proxy_mode, &cfg_to_persist.proxy_url);
-        state.engine.clear_cache();
+        let eng = state.engine.clone();
+        let pm = cfg_to_persist.proxy_mode.clone();
+        let pu = cfg_to_persist.proxy_url.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            eng.update_proxy(&pm, &pu);
+            eng.clear_cache();
+        })
+        .await;
     }
 
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = cfg_to_persist.save();
+    let save_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        cfg_to_persist
+            .save()
+            .map_err(|e| format!("保存配置文件失败: {e}"))?;
         if desktop_env() == "gnome" {
             let _ = sync_gnome_hotkeys(&cfg_to_persist.effective_hotkeys(), &exe_path);
         }
@@ -120,8 +142,11 @@ pub async fn save_config(
             &exe_path,
             cfg_to_persist.start_hidden,
         );
+        Ok(())
     })
-    .await;
+    .await
+    .map_err(|e| format!("保存配置线程异常: {e}"))?;
+    save_res?;
 
     let _ = app.emit("theme-changed", theme_info);
     Ok(SaveConfigResponse {
@@ -156,7 +181,7 @@ fn spawn_service_translation(
     from_lang: String,
     to_lang: String,
     bypass_cache: bool,
-) {
+) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
         let res = engine
             .translate_one(
@@ -173,7 +198,7 @@ fn spawn_service_translation(
             )
             .await;
         let _ = app.emit_to("mini", "translate-result", res);
-    });
+    })
 }
 
 #[tauri::command]
@@ -185,7 +210,7 @@ pub async fn start_translate(
     to_lang: String,
     bypass_cache: bool,
 ) -> Result<QueryMeta, String> {
-    let mut cleaned = text.trim().to_string();
+    let mut cleaned = truncate_chars(text.trim(), MAX_SELECTION_CHARS);
     if cleaned.is_empty() {
         return Err("empty".into());
     }
@@ -196,6 +221,14 @@ pub async fn start_translate(
     if cfg.auto_split_code_identifier {
         if let Some(split) = split_code_identifier(&cleaned) {
             cleaned = split;
+        }
+    }
+
+    // Cancel any still-running translation/LLM streaming tasks from previous queries
+    {
+        let mut tasks = state.active_query_tasks.lock_safe();
+        for h in tasks.drain(..) {
+            h.abort();
         }
     }
 
@@ -250,11 +283,12 @@ pub async fn start_translate(
         })
         .collect();
 
+    let mut spawned = Vec::new();
     for init in &services_init {
         if !init.auto_translate {
             continue;
         }
-        spawn_service_translation(
+        spawned.push(spawn_service_translation(
             app.clone(),
             state.engine.clone(),
             cfg.clone(),
@@ -264,8 +298,9 @@ pub async fn start_translate(
             from_lang.clone(),
             resolved_to.clone(),
             bypass_cache,
-        );
+        ));
     }
+    state.active_query_tasks.lock_safe().extend(spawned);
 
     Ok(QueryMeta {
         query_id,
@@ -290,7 +325,7 @@ pub async fn translate_single_service(
     to_lang: String,
     bypass_cache: bool,
 ) -> Result<(), String> {
-    let cleaned = text.trim().to_string();
+    let cleaned = truncate_chars(text.trim(), MAX_SELECTION_CHARS);
     if cleaned.is_empty() {
         return Err("empty".into());
     }
@@ -301,7 +336,7 @@ pub async fn translate_single_service(
         from_lang.clone()
     };
     let resolved_to = resolve_target_language(&detected, &to_lang);
-    spawn_service_translation(
+    let handle = spawn_service_translation(
         app,
         state.engine.clone(),
         cfg,
@@ -312,6 +347,7 @@ pub async fn translate_single_service(
         resolved_to,
         bypass_cache,
     );
+    state.active_query_tasks.lock_safe().push(handle);
     Ok(())
 }
 
@@ -375,18 +411,17 @@ pub async fn resize_mini_height(app: AppHandle, height: u32) {
         if let Some(win) = app_c.get_webview_window("mini") {
             let state = app_c.state::<AppState>();
             if let Ok(cur) = win.inner_size() {
-                #[cfg(target_os = "linux")]
-                let target_h = clamped;
-                #[cfg(not(target_os = "linux"))]
-                let target_h =
-                    (clamped as f64 * win.scale_factor().unwrap_or(1.0)).round() as u32;
+                let sf = win.scale_factor().unwrap_or(1.0).max(0.5);
+                let target_h = (clamped as f64 * sf).round() as u32;
                 if (cur.height as i32 - target_h as i32).abs() > 12 {
                     if let Ok(mut t) = state.mini_geom_at.try_lock() {
                         *t = Instant::now();
                     }
                     let _ = win.set_size(PhysicalSize::new(cur.width, target_h));
-                    // Keep bottom edge inside the current monitor when growing
-                    if let (Ok(pos), Ok(monitors)) = (win.outer_position(), app_c.available_monitors()) {
+                    // Keep bottom edge inside the current monitor's work area when growing
+                    if let (Ok(pos), Ok(monitors)) =
+                        (win.outer_position(), app_c.available_monitors())
+                    {
                         if let Some(m) = monitors.iter().find(|m| {
                             let mp = m.position();
                             let ms = m.size();
@@ -395,9 +430,12 @@ pub async fn resize_mini_height(app: AppHandle, height: u32) {
                                 && pos.y >= mp.y
                                 && pos.y < mp.y + ms.height as i32
                         }) {
-                            let mp = m.position();
-                            let ms = m.size();
-                            let max_y = (mp.y + ms.height as i32 - target_h as i32 - 44).max(mp.y + 8);
+                            let wa = m.work_area();
+                            let margin = (8.0 * m.scale_factor().max(0.5)).round() as i32;
+                            let max_y = (wa.position.y + wa.size.height as i32
+                                - target_h as i32
+                                - margin)
+                                .max(wa.position.y + margin);
                             if pos.y > max_y {
                                 let _ = win.set_position(tauri::PhysicalPosition::new(pos.x, max_y));
                             }
@@ -415,17 +453,44 @@ pub async fn resize_hover_height(app: AppHandle, height: u32) {
     let app_c = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(win) = app_c.get_webview_window("hover") {
+            let _ = win.set_size(tauri::LogicalSize::new(320.0, clamped as f64));
             #[cfg(target_os = "linux")]
-            {
-                let _ = win.set_size(PhysicalSize::new(320, clamped));
-                if let Ok(gtk_win) = win.gtk_window() {
-                    use gtk::prelude::GtkWindowExt;
-                    gtk_win.resize(320, clamped as i32);
-                }
+            if let Ok(gtk_win) = win.gtk_window() {
+                use gtk::prelude::GtkWindowExt;
+                gtk_win.resize(320, clamped as i32);
             }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = win.set_size(tauri::LogicalSize::new(320.0, clamped as f64));
+            // Keep bottom edge inside the current monitor's work area when the hover card expands
+            if let (Ok(pos), Ok(monitors)) = (win.outer_position(), app_c.available_monitors()) {
+                if let Some(m) = monitors.iter().find(|m| {
+                    let mp = m.position();
+                    let ms = m.size();
+                    pos.x >= mp.x
+                        && pos.x < mp.x + ms.width as i32
+                        && pos.y >= mp.y
+                        && pos.y < mp.y + ms.height as i32
+                }) {
+                    let wa = m.work_area();
+                    let sf = m.scale_factor().max(0.5);
+                    let target_h = (clamped as f64 * sf).round() as i32;
+                    let margin = (8.0 * sf).round() as i32;
+                    let max_y = (wa.position.y + wa.size.height as i32 - target_h - margin)
+                        .max(wa.position.y + margin);
+                    if pos.y > max_y {
+                        let _ = win.set_position(tauri::PhysicalPosition::new(pos.x, max_y));
+                        #[cfg(target_os = "linux")]
+                        if let Ok(gtk_win) = win.gtk_window() {
+                            use gtk::prelude::GtkWindowExt;
+                            let (lx, ly, _, _) = crate::window::phys_to_gdk_logical(
+                                &app_c,
+                                pos.x,
+                                max_y,
+                                (320.0 * sf).round() as i32,
+                                target_h,
+                            );
+                            gtk_win.move_(lx, ly);
+                        }
+                    }
+                }
             }
         }
     });

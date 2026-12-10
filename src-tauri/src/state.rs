@@ -66,6 +66,7 @@ pub struct AppState {
     pub snip_data_urls: Mutex<Vec<String>>,
     pub snip_geoms: Mutex<HashMap<String, SnipGeom>>,
     pub snip_tx: Mutex<Option<SnipReplyTx>>,
+    pub active_query_tasks: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
     pub just_updated_version: Mutex<Option<String>>,
     pub exe_path: String,
 }
@@ -74,6 +75,7 @@ pub struct AppState {
 pub struct ThemeInfo {
     pub dark: bool,
     pub font_size: u32,
+    pub theme_mode: String,
 }
 
 #[derive(Serialize, Clone)]

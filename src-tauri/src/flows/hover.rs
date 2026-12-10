@@ -7,11 +7,13 @@ use crate::core::sync::LockExt;
 use crate::core::text::truncate_chars;
 use crate::platform::cursor::{probe_exact_cursor, query_pointer_fast};
 use crate::platform::hotkeys::pure_modifier_hotkey;
-use crate::platform::ocr::{ocr_word_at_crop_with_hints, HoverOcrHints};
+use crate::platform::ocr::{ocr_word_at_crop_cancellable, HoverOcrHints};
 use crate::platform::selection;
 use crate::platform::tts::speak_start;
 use crate::state::{AppState, PendingSelection, MAX_SELECTION_CHARS};
-use crate::window::{clamp_pos_for_app, maybe_stop_tts, query_in_mini, show_popup_at};
+use crate::window::{
+    maybe_stop_tts, monitor_scale_at, place_avoiding_cursor, query_in_mini, show_popup_at,
+};
 
 /// Euclidean distance from point `(px, py)` to rectangle `[rx, ry, rx+rw, ry+rh]` (`0.0` if inside).
 fn rect_distance(px: i32, py: i32, rx: i32, ry: i32, rw: i32, rh: i32) -> f64 {
@@ -44,6 +46,7 @@ fn spawn_hover_move_watcher(
         // Brief grace period so initial card placement settles.
         tokio::time::sleep(Duration::from_millis(80)).await;
         let mut min_dist: Option<f64> = None;
+        let mut stale_hover_ticks: u8 = 0;
         #[cfg(target_os = "linux")]
         let (base_mx, base_my) = crate::platform::cursor::evdev_motion_snapshot();
         #[cfg(target_os = "linux")]
@@ -80,19 +83,15 @@ fn spawn_hover_move_watcher(
                     _ => (fallback_pos.0, fallback_pos.1, 320, 180),
                 }
             };
-            if st.hover_card_hovered.load(Ordering::SeqCst) {
-                min_dist = Some(0.0);
-                tokio::time::sleep(Duration::from_millis(45)).await;
-                continue;
-            }
-
             let cur = {
                 #[cfg(target_os = "linux")]
                 {
                     if crate::platform::is_wayland() {
                         let (mx, my) = crate::platform::cursor::evdev_motion_snapshot();
-                        let dx = (mx - base_mx) as i32;
-                        let dy = (my - base_my) as i32;
+                        // Scale down raw evdev hardware counts (mickeys) so high-DPI mice
+                        // do not trigger premature dismissal on tiny hand jitter.
+                        let dx = ((mx - base_mx) / 3) as i32;
+                        let dy = ((my - base_my) / 3) as i32;
                         let x11_cur = tokio::task::spawn_blocking(query_pointer_fast)
                             .await
                             .ok()
@@ -119,6 +118,27 @@ fn spawn_hover_move_watcher(
                         .flatten()
                 }
             };
+            if st.hover_card_hovered.load(Ordering::SeqCst) {
+                let far_away = cur
+                    .map(|(cx, cy)| {
+                        rect_distance(cx, cy, card_rect.0, card_rect.1, card_rect.2, card_rect.3)
+                            > 36.0
+                    })
+                    .unwrap_or(false);
+                if far_away {
+                    stale_hover_ticks = stale_hover_ticks.saturating_add(1);
+                    if stale_hover_ticks >= 2 {
+                        // Recover from missed webview mouseleave event
+                        st.hover_card_hovered.store(false, Ordering::SeqCst);
+                        stale_hover_ticks = 0;
+                    }
+                } else {
+                    stale_hover_ticks = 0;
+                    min_dist = Some(0.0);
+                    tokio::time::sleep(Duration::from_millis(45)).await;
+                    continue;
+                }
+            }
             if let Some((cx, cy)) = cur {
                 let dist_now =
                     rect_distance(cx, cy, card_rect.0, card_rect.1, card_rect.2, card_rect.3);
@@ -322,7 +342,8 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
             let _ = app_c.emit_to("hover", "hover-state", serde_json::json!({"state": "focusing"}));
         }
 
-        let (hx, hy) = clamp_pos_for_app(&app_c, x + 12, y + 18, 320, 180, sw, sh);
+        let (hx, hy) = place_avoiding_cursor(&app_c, x, y, 320, 180, sw, sh);
+        let dpi_scale = monitor_scale_at(&app_c, x, y) as f32;
 
         let (uia_res, is_desktop) = tokio::task::spawn_blocking(move || {
             (selection::read_hover_uia(x, y), selection::is_desktop_point(x, y))
@@ -347,9 +368,20 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
                 return;
             }
 
+            // Scale the capture box on physical-coordinate platforms (Windows/Linux)
+            // so 200% 4K monitors still capture the same logical reading area (~480x160pt).
+            let cap_scale = if cfg!(target_os = "macos") {
+                1.0f32
+            } else {
+                dpi_scale.clamp(1.0, 3.0)
+            };
+            let cap_w = (480.0 * cap_scale).round() as i32;
+            let cap_h = (160.0 * cap_scale).round() as i32;
+            let cap_ox = (240.0 * cap_scale).round() as i32;
+            let cap_oy = (65.0 * cap_scale).round() as i32;
             let crop_opt = st
                 .capturer
-                .capture_region(x - 240, y - 65, 480, 160, sw, sh)
+                .capture_region(x - cap_ox, y - cap_oy, cap_w, cap_h, sw, sh)
                 .await;
             if st.hover_seq.load(Ordering::SeqCst) != gen {
                 return;
@@ -388,13 +420,22 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
             let hints = HoverOcrHints {
                 is_desktop,
                 uia_words: uia_res.context_words,
+                dpi_scale,
             };
             match crop_opt {
                 Some((crop, ax, ay, sx, sy)) => {
                     let rx = ((x - ax) as f32 * sx).round() as i32;
                     let ry = ((y - ay) as f32 * sy).round() as i32;
+                    let app_ocr = app_c.clone();
                     tokio::task::spawn_blocking(move || {
-                        ocr_word_at_crop_with_hints(&crop, rx, ry, &hints)
+                        let st_ocr = app_ocr.state::<AppState>();
+                        ocr_word_at_crop_cancellable(
+                            &crop,
+                            rx,
+                            ry,
+                            &hints,
+                            Some((&st_ocr.hover_seq, gen)),
+                        )
                     })
                     .await
                     .ok()

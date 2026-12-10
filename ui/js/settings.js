@@ -25,6 +25,9 @@ export async function mountSettings() {
   let updateMsg = justUpdated ? `✓ 已成功更新至 v${justUpdated}` : "";
   let updateMsgColor = justUpdated ? "#22c55e" : "";
   let logMsg = "";
+  let saveStatusText = "所有更改自动保存并即时生效";
+  let saveStatusColor = "";
+  let lastSavedHotkeys = { ...(cfg.hotkeys || {}) };
   let runningApps = [];
   let runningAppsLoaded = false;
   const root = document.getElementById("app");
@@ -57,23 +60,33 @@ export async function mountSettings() {
     return "icons/CustomOpenAI.png";
   }
 
-  async function persistNow() {
+  function applySaveStatusEl() {
     const st = document.getElementById("save-status");
+    if (!st) return;
+    st.style.color = saveStatusColor;
+    st.textContent = saveStatusText;
+  }
+
+  async function persistNow() {
     try {
       const res = await invoke("save_config", { newCfg: cfg });
-      if (!st) return;
       if (!res.ok) {
-        st.style.color = "var(--danger)";
-        st.textContent = "快捷键冲突：" + res.conflicts.join("；");
+        // Revert conflicting hotkeys back to last valid state so unrelated settings can still save
+        cfg.hotkeys = { ...lastSavedHotkeys };
+        saveStatusColor = "var(--danger)";
+        saveStatusText = "快捷键冲突（已恢复原快捷键）：" + res.conflicts.join("；");
+        if (tab === "hotkeys") render();
+        else applySaveStatusEl();
       } else {
-        st.style.color = "#22c55e";
-        st.textContent = "✓ 已自动保存并生效";
+        lastSavedHotkeys = { ...(cfg.hotkeys || {}) };
+        saveStatusColor = "var(--success, #16a34a)";
+        saveStatusText = "✓ 已自动保存并生效";
+        applySaveStatusEl();
       }
     } catch (err) {
-      if (st) {
-        st.style.color = "var(--danger)";
-        st.textContent = "保存失败：" + String(err);
-      }
+      saveStatusColor = "var(--danger)";
+      saveStatusText = "保存失败：" + String(err);
+      applySaveStatusEl();
     }
   }
 
@@ -103,11 +116,19 @@ export async function mountSettings() {
         cfg.services[sid].icon_url = fetched.stored;
         iconDisplayMap[sid] = fetched.display || fetched.stored;
         autoSave(true);
-        if (tab === "services") render();
+        // Update matching <img> elements in-place without wiping test output via full render()
+        if (tab === "services") {
+          const itemImg = root.querySelector(`.svc-item[data-sid="${CSS.escape(sid)}"] img`);
+          if (itemImg) itemImg.src = iconDisplayMap[sid];
+          if (sid === selectedSvc) {
+            const detailImg = root.querySelector(".svc-detail img[data-fallback-icon]");
+            if (detailImg) detailImg.src = iconDisplayMap[sid];
+          }
+        }
         if (showFeedback) {
           const out2 = document.getElementById("svc-test-out");
           if (out2) {
-            out2.style.color = "#22c55e";
+            out2.style.color = "var(--success, #15803d)";
             out2.textContent = "✓ 已获取并缓存图标";
           }
         }
@@ -309,7 +330,7 @@ export async function mountSettings() {
           <div class="settings-pane" id="pane"></div>
         </div>
         <div class="settings-footer">
-          <span class="muted" id="save-status">所有更改自动保存并即时生效</span>
+          <span class="muted" id="save-status" role="status" aria-live="polite" style="color:${esc(saveStatusColor)};">${esc(saveStatusText)}</span>
         </div>
       </div>
     `;
@@ -431,7 +452,7 @@ export async function mountSettings() {
           return `
             <div class="svc-item ${sid === selectedSvc ? "active" : ""}" data-sid="${esc(sid)}" role="button" tabindex="0" title="按住上下拖动可调整翻译显示与取词优先级顺序">
               <span class="svc-grip">⋮⋮</span>
-              <img src="${esc(ic)}" onerror="this.src='icons/CustomOpenAI.png'" draggable="false" />
+              <img src="${esc(ic)}" data-fallback-icon="1" draggable="false" />
               <span class="svc-item-name">${esc(s.name || sid)}</span>
               <span class="svc-dot ${s.enabled ? (s.auto_translate === false ? "manual" : "on") : ""}" title="${s.enabled ? (s.auto_translate === false ? "已启用（点击展开再翻译）" : "已启用（自动翻译）") : "未启用"}"></span>
             </div>
@@ -452,7 +473,7 @@ export async function mountSettings() {
           <div class="svc-detail">
             <div class="settings-section">
               <div style="display:flex;align-items:center;gap:8px;">
-                <img src="${esc(svcIcon(selectedSvc))}" onerror="this.src='icons/CustomOpenAI.png'" style="width:20px;height:20px;border-radius:4px;object-fit:contain;" />
+                <img src="${esc(svcIcon(selectedSvc))}" data-fallback-icon="1" style="width:20px;height:20px;border-radius:4px;object-fit:contain;" />
                 <span style="font-weight:700;font-size:var(--fs-lg);">${esc(scfg.name || selectedSvc)}</span>
               </div>
               <label class="check-row"><input type="checkbox" id="svc-en" ${scfg.enabled ? "checked" : ""} /> 启用此服务</label>
@@ -668,7 +689,21 @@ export async function mountSettings() {
         };
         if (!isBuiltin) {
           document.getElementById("svc-fetch-icon").onclick = () => tryFetchCustomIcon(selectedSvc, true);
-          document.getElementById("svc-del").onclick = () => {
+          const delBtn = document.getElementById("svc-del");
+          let delArmed = false;
+          let delTimer = null;
+          delBtn.onclick = () => {
+            if (!delArmed) {
+              delArmed = true;
+              delBtn.textContent = "再次点击确认删除";
+              clearTimeout(delTimer);
+              delTimer = setTimeout(() => {
+                delArmed = false;
+                if (delBtn.isConnected) delBtn.textContent = "删除";
+              }, 3000);
+              return;
+            }
+            clearTimeout(delTimer);
             delete cfg.services[selectedSvc];
             delete iconDisplayMap[selectedSvc];
             cfg.service_order = cfg.service_order.filter((x) => x !== selectedSvc);
@@ -710,8 +745,11 @@ export async function mountSettings() {
       };
       document.getElementById("svc-up").onclick = () => move(-1);
       document.getElementById("svc-dn").onclick = () => move(1);
-      document.getElementById("svc-test").onclick = async () => {
+      const testBtn = document.getElementById("svc-test");
+      testBtn.onclick = async () => {
+        if (testBtn.disabled) return;
         const out = document.getElementById("svc-test-out");
+        testBtn.disabled = true;
         out.style.color = "";
         out.textContent = "测试中…";
         out.scrollIntoView({ block: "nearest" });
@@ -728,7 +766,7 @@ export async function mountSettings() {
             out.textContent = `失败：${r.error || "无有效结果"}`;
           } else {
             const preview = (r.translated_text || "").trim() || r.parts[0]?.means?.[0] || "";
-            out.style.color = "#22c55e";
+            out.style.color = "var(--success, #15803d)";
             out.textContent = `✓ ${r.timing_ms}ms · hello → ${preview}`;
           }
           out.scrollIntoView({ block: "nearest" });
@@ -736,6 +774,8 @@ export async function mountSettings() {
           out.style.color = "var(--danger)";
           out.textContent = `失败：${err}`;
           out.scrollIntoView({ block: "nearest" });
+        } finally {
+          testBtn.disabled = false;
         }
       };
     } else if (tab === "capture") {
@@ -889,6 +929,7 @@ export async function mountSettings() {
       document.getElementById("hk-pop-hide").onchange = (e) => {
         const v = Number(e.target.value) || 2000;
         cfg.pop_auto_hide_ms = Math.max(500, Math.min(15000, v));
+        e.target.value = String(cfg.pop_auto_hide_ms);
         autoSave(true);
       };
       document.getElementById("hk-hov").onchange = (e) => {
@@ -919,6 +960,7 @@ export async function mountSettings() {
       document.getElementById("hk-delay").onchange = (e) => {
         const v = Number(e.target.value) || 350;
         cfg.hover_lookup_delay_ms = Math.max(150, Math.min(3000, v));
+        e.target.value = String(cfg.hover_lookup_delay_ms);
         autoSave(true);
       };
       document.getElementById("hk-hov-hide").onchange = (e) => {
@@ -955,6 +997,7 @@ export async function mountSettings() {
       const blManual = document.getElementById("hk-bl-manual");
       document.getElementById("hk-bl-add").onclick = () => addBlacklistApp(blManual.value);
       blManual.onkeydown = (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === "Enter") {
           e.preventDefault();
           addBlacklistApp(blManual.value);
@@ -1172,6 +1215,16 @@ export async function mountSettings() {
         };
       }
     }
+
+    pane.querySelectorAll("img[data-fallback-icon]").forEach((img) => {
+      img.addEventListener(
+        "error",
+        () => {
+          img.src = "icons/CustomOpenAI.png";
+        },
+        { once: true }
+      );
+    });
 
     if (sameTab) {
       if (pane && prevPaneScroll) pane.scrollTop = prevPaneScroll;

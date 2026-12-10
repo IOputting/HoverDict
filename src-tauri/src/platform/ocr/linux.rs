@@ -44,26 +44,39 @@ pub(super) async fn capture_interactive_area() -> Option<CapturedArea> {
             .await
             .ok()
             .flatten();
-            if let Some(rect) = res {
-                return Some(CapturedArea { path: out, rect });
-            }
+            // Once slurp+grim is available, a non-success means user cancelled (Esc/right-click);
+            // return None directly instead of cascading into another screenshot tool.
+            return res.map(|rect| CapturedArea {
+                path: out,
+                rect,
+                rect_is_logical: true,
+            });
         }
 
         if !is_wayland() && which("scrot") {
             let out = std::env::temp_dir()
                 .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
             let out_c = out.clone();
-            let ok = tokio::task::spawn_blocking(move || {
+            let spawned_ok = tokio::task::spawn_blocking(move || {
                 Command::new("scrot")
                     .args(["-s", out_c.to_str().unwrap_or("")])
                     .status()
+                    .ok()
                     .map(|s| s.success())
-                    .unwrap_or(false)
             })
             .await
-            .unwrap_or(false);
-            if ok && out.exists() {
-                return Some(CapturedArea { path: out, rect: None });
+            .ok()
+            .flatten();
+            if let Some(ok) = spawned_ok {
+                return if ok && out.exists() {
+                    Some(CapturedArea {
+                        path: out,
+                        rect: None,
+                        rect_is_logical: false,
+                    })
+                } else {
+                    None
+                };
             }
         }
 
@@ -72,18 +85,27 @@ pub(super) async fn capture_interactive_area() -> Option<CapturedArea> {
             let out = std::env::temp_dir()
                 .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
             let out_c = out.clone();
-            let ok = tokio::task::spawn_blocking(move || {
+            let spawned_ok = tokio::task::spawn_blocking(move || {
                 Command::new("gnome-screenshot")
                     .args(["-a", "-f"])
                     .arg(&out_c)
                     .status()
+                    .ok()
                     .map(|s| s.success())
-                    .unwrap_or(false)
             })
             .await
-            .unwrap_or(false);
-            if ok && out.exists() {
-                return Some(CapturedArea { path: out, rect: None });
+            .ok()
+            .flatten();
+            if let Some(ok) = spawned_ok {
+                return if ok && out.exists() {
+                    Some(CapturedArea {
+                        path: out,
+                        rect: None,
+                        rect_is_logical: false,
+                    })
+                } else {
+                    None
+                };
             }
         }
 
@@ -91,18 +113,27 @@ pub(super) async fn capture_interactive_area() -> Option<CapturedArea> {
             let out = std::env::temp_dir()
                 .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
             let out_c = out.clone();
-            let ok = tokio::task::spawn_blocking(move || {
+            let spawned_ok = tokio::task::spawn_blocking(move || {
                 Command::new("spectacle")
                     .args(["-b", "-n", "-r", "-o"])
                     .arg(&out_c)
                     .status()
+                    .ok()
                     .map(|s| s.success())
-                    .unwrap_or(false)
             })
             .await
-            .unwrap_or(false);
-            if ok && out.exists() {
-                return Some(CapturedArea { path: out, rect: None });
+            .ok()
+            .flatten();
+            if let Some(ok) = spawned_ok {
+                return if ok && out.exists() {
+                    Some(CapturedArea {
+                        path: out,
+                        rect: None,
+                        rect_is_logical: false,
+                    })
+                } else {
+                    None
+                };
             }
         }
 
@@ -157,5 +188,9 @@ pub(super) async fn capture_interactive_area() -> Option<CapturedArea> {
         })?;
         let parsed = url::Url::parse(&uri_str).ok()?;
         let path = parsed.to_file_path().ok()?;
-        Some(CapturedArea { path, rect: None })
+        Some(CapturedArea {
+            path,
+            rect: None,
+            rect_is_logical: false,
+        })
 }

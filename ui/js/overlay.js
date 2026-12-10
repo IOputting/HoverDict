@@ -13,14 +13,39 @@ export function mountOverlay() {
   function fitBlockFont(blockEl, textEl) {
     if (!blockEl || !textEl) return;
     const h = blockEl.clientHeight;
-    if (h <= 0) return;
-    let size = h < 24 ? 11.5 : (h < 32 ? 12.5 : (h < 42 ? 13.5 : 15));
-    textEl.style.fontSize = `${size}px`;
-    const maxH = Math.max(11, h - 2);
-    while (size > 8.5 && textEl.scrollHeight > maxH) {
-      size -= 0.5;
-      textEl.style.fontSize = `${size}px`;
+    const w = blockEl.clientWidth;
+    if (h <= 0 || w <= 0) return;
+
+    const estLines = Math.max(1, Number(blockEl.dataset.lines) || 1);
+    const singleLine = estLines === 1 && h < 54;
+    blockEl.style.alignItems = singleLine ? "center" : "flex-start";
+
+    // Estimate natural starting font size from original line height (supports headings up to 36px)
+    const lineH = h / estLines;
+    let hi = Math.min(36, Math.max(11, Math.round(lineH * 0.72 * 2) / 2));
+    let lo = 8.5;
+    const maxH = Math.max(10, h - 2);
+    const maxW = Math.max(16, w - 4);
+
+    textEl.style.fontSize = `${hi}px`;
+    if (textEl.scrollHeight <= maxH && textEl.scrollWidth <= maxW) {
+      return;
     }
+
+    // Binary search for the largest font size that fits both height and width cleanly
+    let best = lo;
+    for (let iter = 0; iter < 9; iter++) {
+      const mid = Math.round(((lo + hi) / 2) * 2) / 2;
+      textEl.style.fontSize = `${mid}px`;
+      if (textEl.scrollHeight <= maxH && textEl.scrollWidth <= maxW) {
+        best = mid;
+        lo = mid + 0.5;
+      } else {
+        hi = mid - 0.5;
+      }
+      if (lo > hi) break;
+    }
+    textEl.style.fontSize = `${best}px`;
   }
 
   function refitAllBlocks() {
@@ -64,6 +89,8 @@ export function mountOverlay() {
       <div
         class="overlay-block"
         data-bidx="${i}"
+        data-lines="${Math.max(1, Number(b.lines) || 1)}"
+        title="${esc(b.original || "")}"
         style="left:${(b.x * 100).toFixed(3)}%;top:${(b.y * 100).toFixed(3)}%;width:${(b.w * 100).toFixed(3)}%;height:${(b.h * 100).toFixed(3)}%;background:${esc(b.bg || "#ffffff")};color:${esc(b.fg || "#0f172a")};"
       >
         <div class="overlay-block-text" data-btxt="${i}"><span class="overlay-dot">…</span></div>
@@ -74,7 +101,7 @@ export function mountOverlay() {
 
     const contentStyle =
       content.w > 1.5 && content.h > 1.5
-        ? `left:${Math.round(content.x)}px;top:${Math.round(content.y)}px;width:${Math.round(content.w)}px;height:${Math.round(content.h)}px;`
+        ? `left:${content.x.toFixed(2)}px;top:${content.y.toFixed(2)}px;width:${content.w.toFixed(2)}px;height:${content.h.toFixed(2)}px;`
         : `left:${(content.x * 100).toFixed(4)}%;top:${(content.y * 100).toFixed(4)}%;width:${(content.w * 100).toFixed(4)}%;height:${(content.h * 100).toFixed(4)}%;`;
 
     root.innerHTML = `

@@ -139,6 +139,7 @@ export function mountHover() {
               </div>
             </div>
           `;
+          fitHoverHeight();
           hideTimer = setTimeout(() => invoke("hide_window", { label: "hover" }), 1400);
         }
       }, 12000);
@@ -155,13 +156,15 @@ export function mountHover() {
       if (r.error) {
         bodyHtml = `<span class="result-error">${esc(r.error)}</span>`;
       } else if (r.parts && r.parts.length) {
-        bodyHtml = r.parts
-          .slice(0, 3)
-          .map(
-            (pt) =>
-              `<div>${pt.pos ? `<span class="part-pos">${esc(pt.pos)}</span>` : ""}${esc(pt.means.slice(0, 3).join("；"))}</div>`
-          )
-          .join("");
+        const slicedParts = r.parts.slice(0, 3);
+        const truncated = r.parts.length > 3 || slicedParts.some((pt) => (pt.means || []).length > 3);
+        bodyHtml =
+          slicedParts
+            .map(
+              (pt) =>
+                `<div>${pt.pos ? `<span class="part-pos">${esc(pt.pos)}</span>` : ""}${esc(pt.means.slice(0, 3).join("；"))}${(pt.means || []).length > 3 ? "…" : ""}</div>`
+            )
+            .join("") + (truncated ? `<div class="muted" style="font-size:var(--fs-xxs);margin-top:2px;">更多释义可点击右上角展开</div>` : "");
       } else {
         bodyHtml = esc(r.translated_text || "(无结果)").replace(/\n/g, "<br>");
       }
@@ -201,6 +204,12 @@ export function mountHover() {
       if (!hovered) {
         scheduleAutoHide(autoHideMs);
       }
+    }
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      invoke("hide_window", { label: "hover" }).catch(() => {});
     }
   });
 }

@@ -19,6 +19,152 @@ pub fn resolve_dark(cfg: &AppConfig) -> bool {
     }
 }
 
+/// Compute the safe work area `(x, y, w, h, scale_factor)` of a monitor in the
+/// platform's native window-positioning coordinate space (logical points on macOS,
+/// physical pixels on Windows/Linux).
+fn monitor_work_area_coords(m: &tauri::Monitor) -> (i32, i32, i32, i32, f64) {
+    let wa = m.work_area();
+    let sf = m.scale_factor().max(0.5);
+    #[cfg(target_os = "macos")]
+    {
+        (
+            (wa.position.x as f64 / sf).round() as i32,
+            (wa.position.y as f64 / sf).round() as i32,
+            (wa.size.width as f64 / sf).round() as i32,
+            (wa.size.height as f64 / sf).round() as i32,
+            sf,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (
+            wa.position.x,
+            wa.position.y,
+            wa.size.width as i32,
+            wa.size.height as i32,
+            sf,
+        )
+    }
+}
+
+/// Return the DPI scale factor of the monitor containing `(px, py)` (in platform
+/// positioning coordinates: logical points on macOS, physical pixels on Windows/Linux).
+pub fn monitor_scale_at(app: &AppHandle, px: i32, py: i32) -> f64 {
+    if let Ok(monitors) = app.available_monitors() {
+        if !monitors.is_empty() {
+            let bounds = |m: &tauri::Monitor| -> (i32, i32, i32, i32, f64) {
+                let p = m.position();
+                let s = m.size();
+                let sf = m.scale_factor().max(0.5);
+                #[cfg(target_os = "macos")]
+                {
+                    (
+                        (p.x as f64 / sf).round() as i32,
+                        (p.y as f64 / sf).round() as i32,
+                        (s.width as f64 / sf).round() as i32,
+                        (s.height as f64 / sf).round() as i32,
+                        sf,
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    (p.x, p.y, s.width as i32, s.height as i32, sf)
+                }
+            };
+            let picked = monitors
+                .iter()
+                .find(|m| {
+                    let (mx, my, mw, mh, _) = bounds(m);
+                    px >= mx && px < mx + mw && py >= my && py < my + mh
+                })
+                .or_else(|| {
+                    monitors.iter().min_by_key(|m| {
+                        let (mx, my, mw, mh, _) = bounds(m);
+                        let dx = (px - (mx + mw / 2)) as i64;
+                        let dy = (py - (my + mh / 2)) as i64;
+                        dx * dx + dy * dy
+                    })
+                });
+            if let Some(m) = picked {
+                return m.scale_factor().max(0.5);
+            }
+        }
+    }
+    1.0
+}
+
+/// Map a physical screen rectangle `(px, py, pw, ph)` into GDK global logical coordinates
+/// accurately even on mixed-DPI multi-monitor Linux setups (where `px / sf` is wrong).
+#[cfg(target_os = "linux")]
+pub fn phys_to_gdk_logical(
+    app: &AppHandle,
+    px: i32,
+    py: i32,
+    pw: i32,
+    ph: i32,
+) -> (i32, i32, i32, i32) {
+    use gdk::prelude::MonitorExt;
+
+    let cx = px + pw / 2;
+    let cy = py + ph / 2;
+    let mon_info = app.available_monitors().ok().and_then(|monitors| {
+        monitors
+            .iter()
+            .find(|m| {
+                let p = m.position();
+                let s = m.size();
+                cx >= p.x && cx < p.x + s.width as i32 && cy >= p.y && cy < p.y + s.height as i32
+            })
+            .or_else(|| {
+                monitors.iter().min_by_key(|m| {
+                    let p = m.position();
+                    let s = m.size();
+                    let dx = (cx - (p.x + s.width as i32 / 2)) as i64;
+                    let dy = (cy - (p.y + s.height as i32 / 2)) as i64;
+                    dx * dx + dy * dy
+                })
+            })
+            .map(|m| (*m.position(), *m.size(), m.scale_factor().max(0.5)))
+    });
+
+    if let Some((mp, ms, sf)) = mon_info {
+        let lw = ((pw as f64 / sf).round() as i32).max(1);
+        let lh = ((ph as f64 / sf).round() as i32).max(1);
+        if let Some(display) = gdk::Display::default() {
+            let n = display.n_monitors();
+            let target_lw = (ms.width as f64 / sf).round() as i32;
+            let target_lh = (ms.height as f64 / sf).round() as i32;
+            let mut best_geo: Option<(i64, i32, i32)> = None;
+            for i in 0..n {
+                if let Some(gm) = display.monitor(i) {
+                    let geo = gm.geometry();
+                    let gsf = gm.scale_factor().max(1) as f64;
+                    // Match GDK monitor by logical size and closest origin
+                    let d_size = (geo.width() - target_lw).abs() as i64
+                        + (geo.height() - target_lh).abs() as i64;
+                    let d_scale = ((gsf - sf).abs() * 100.0).round() as i64;
+                    let d_pos = (geo.x() - (mp.x as f64 / sf).round() as i32).abs() as i64
+                        + (geo.y() - (mp.y as f64 / sf).round() as i32).abs() as i64;
+                    let score = d_size * 8 + d_scale * 4 + d_pos;
+                    if best_geo.map(|b| score < b.0).unwrap_or(true) {
+                        best_geo = Some((score, geo.x(), geo.y()));
+                    }
+                }
+            }
+            if let Some((_, gx, gy)) = best_geo {
+                let lx = gx + ((px - mp.x) as f64 / sf).round() as i32;
+                let ly = gy + ((py - mp.y) as f64 / sf).round() as i32;
+                return (lx, ly, lw, lh);
+            }
+        }
+        let lx = (px as f64 / sf).round() as i32;
+        let ly = (py as f64 / sf).round() as i32;
+        return (lx, ly, lw, lh);
+    }
+
+    (px, py, pw.max(1), ph.max(1))
+}
+
 pub fn clamp_pos_for_app(
     app: &AppHandle,
     x: i32,
@@ -30,35 +176,28 @@ pub fn clamp_pos_for_app(
 ) -> (i32, i32) {
     if let Ok(monitors) = app.available_monitors() {
         if !monitors.is_empty() {
-            let mon_bounds = |m: &tauri::Monitor| -> (i32, i32, i32, i32, i32, i32) {
-                let p = m.position();
-                let s = m.size();
+            let mon_bounds = |m: &tauri::Monitor| -> (i32, i32, i32, i32, i32, i32, f64) {
+                let (mx, my, mw, mh, sf) = monitor_work_area_coords(m);
                 #[cfg(target_os = "macos")]
                 {
-                    let sf = m.scale_factor().max(0.5);
-                    let mx = (p.x as f64 / sf).round() as i32;
-                    let my = (p.y as f64 / sf).round() as i32;
-                    let mw = (s.width as f64 / sf).round() as i32;
-                    let mh = (s.height as f64 / sf).round() as i32;
-                    (mx, my, mw, mh, w, h)
+                    (mx, my, mw, mh, w, h, 1.0)
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    let scale = m.scale_factor().max(0.5);
-                    let pw = (w as f64 * scale).round() as i32;
-                    let ph = (h as f64 * scale).round() as i32;
-                    (p.x, p.y, s.width as i32, s.height as i32, pw, ph)
+                    let pw = (w as f64 * sf).round() as i32;
+                    let ph = (h as f64 * sf).round() as i32;
+                    (mx, my, mw, mh, pw, ph, sf)
                 }
             };
             let picked = monitors
                 .iter()
                 .find(|m| {
-                    let (mx, my, mw, mh, _, _) = mon_bounds(m);
+                    let (mx, my, mw, mh, _, _, _) = mon_bounds(m);
                     x >= mx && x < mx + mw && y >= my && y < my + mh
                 })
                 .or_else(|| {
                     monitors.iter().min_by_key(|m| {
-                        let (mx, my, mw, mh, _, _) = mon_bounds(m);
+                        let (mx, my, mw, mh, _, _, _) = mon_bounds(m);
                         let cx = mx + mw / 2;
                         let cy = my + mh / 2;
                         let dx = (x - cx) as i64;
@@ -67,11 +206,12 @@ pub fn clamp_pos_for_app(
                     })
                 });
             if let Some(m) = picked {
-                let (mx, my, mw, mh, pw, ph) = mon_bounds(m);
-                let min_x = mx + 8;
-                let max_x = (mx + mw - pw - 8).max(min_x);
-                let min_y = my + 8;
-                let max_y = (my + mh - ph - 8).max(min_y);
+                let (mx, my, mw, mh, pw, ph, sf) = mon_bounds(m);
+                let margin = (8.0 * sf).round() as i32;
+                let min_x = mx + margin;
+                let max_x = (mx + mw - pw - margin).max(min_x);
+                let min_y = my + margin;
+                let max_y = (my + mh - ph - margin).max(min_y);
                 return (x.clamp(min_x, max_x), y.clamp(min_y, max_y));
             }
         }
@@ -168,20 +308,6 @@ pub fn configure_popup_window(win: &tauri::WebviewWindow) {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn target_monitor_scale(app: &AppHandle, win: &tauri::WebviewWindow, px: i32, py: i32) -> f64 {
-    if let Ok(monitors) = app.available_monitors() {
-        if let Some(m) = monitors.iter().find(|m| {
-            let p = m.position();
-            let s = m.size();
-            px >= p.x && px < p.x + s.width as i32 && py >= p.y && py < p.y + s.height as i32
-        }) {
-            return m.scale_factor().max(0.5);
-        }
-    }
-    win.scale_factor().unwrap_or(1.0).max(0.5)
-}
-
 pub fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
     if let Ok(mut clicks) = app.state::<AppState>().internal_clicks.try_lock() {
         clicks.insert(label.to_string(), Instant::now());
@@ -190,15 +316,10 @@ pub fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
     let lbl = label.to_string();
     let _ = app.run_on_main_thread(move || {
         if let Some(win) = app_c.get_webview_window(&lbl) {
-            #[cfg(target_os = "linux")]
-            if lbl == "pop" {
-                let _ = win.set_size(PhysicalSize::new(36, 36));
-            }
             #[cfg(target_os = "macos")]
             let _ = win.set_position(tauri::LogicalPosition::new(px as f64, py as f64));
             #[cfg(not(target_os = "macos"))]
             let _ = win.set_position(PhysicalPosition::new(px, py));
-            #[cfg(not(target_os = "linux"))]
             if lbl == "pop" {
                 let _ = win.set_size(tauri::LogicalSize::new(36.0, 36.0));
             } else if lbl == "hover" {
@@ -211,9 +332,7 @@ pub fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
             let _ = win.set_position(PhysicalPosition::new(px, py));
             #[cfg(target_os = "linux")]
             if let Ok(gtk_win) = win.gtk_window() {
-                let sf = target_monitor_scale(&app_c, &win, px, py);
-                let lx = (px as f64 / sf).round() as i32;
-                let ly = (py as f64 / sf).round() as i32;
+                let (lx, ly, _, _) = phys_to_gdk_logical(&app_c, px, py, 36, 36);
                 if lbl == "pop" {
                     gtk_win.set_size_request(36, 36);
                     gtk_win.resize(36, 36);
@@ -234,9 +353,7 @@ pub fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
                     if win.is_visible().unwrap_or(false) {
                         let _ = win.set_position(PhysicalPosition::new(px, py));
                         if let Ok(gtk_win) = win.gtk_window() {
-                            let sf = target_monitor_scale(&app_c3, &win, px, py);
-                            let lx = (px as f64 / sf).round() as i32;
-                            let ly = (py as f64 / sf).round() as i32;
+                            let (lx, ly, _, _) = phys_to_gdk_logical(&app_c3, px, py, 36, 36);
                             gtk_win.move_(lx, ly);
                         }
                     }
@@ -265,23 +382,15 @@ fn overlay_monitor_bounds(app: &AppHandle, cx: i32, cy: i32) -> (i32, i32, i32, 
                 .map(|m| *m.position());
             let bounds_of = |m: &tauri::Monitor| -> (i32, i32, i32, i32, f64, bool) {
                 let p = m.position();
-                let s = m.size();
-                let sf = m.scale_factor().max(0.5);
+                let (wx, wy, ww, wh, sf) = monitor_work_area_coords(m);
                 let is_primary = primary_pos.map(|pp| pp.x == p.x && pp.y == p.y).unwrap_or(false);
                 #[cfg(target_os = "macos")]
                 {
-                    (
-                        (p.x as f64 / sf).round() as i32,
-                        (p.y as f64 / sf).round() as i32,
-                        (s.width as f64 / sf).round() as i32,
-                        (s.height as f64 / sf).round() as i32,
-                        1.0,
-                        is_primary,
-                    )
+                    (wx, wy, ww, wh, 1.0, is_primary)
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    (p.x, p.y, s.width as i32, s.height as i32, sf, is_primary)
+                    (wx, wy, ww, wh, sf, is_primary)
                 }
             };
             let picked = monitors
@@ -480,12 +589,12 @@ pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) ->
 
     // Reserve a transparent toolbar gutter above (or below) the text region so the
     // floating action buttons never clip on small regions and never cover original text.
-    // On Linux primary monitor, keep the top gutter clear of GNOME's top bar (~36px) so
-    // Mutter never clamps the window downward and offsets every translation block!
+    // `mon_x/y/w/h` already come from `Monitor::work_area()`, keeping the gutter clear
+    // of GNOME/KDE panels, macOS menu bar / notch, and Windows taskbar.
     let gutter_h = (32.0 * coord_scale).round() as i32;
     let min_win_w = (156.0 * coord_scale).round() as i32;
     let top_safe = if cfg!(target_os = "linux") && is_primary {
-        mon_y + (36.0 * coord_scale).round() as i32
+        mon_y.max((36.0 * coord_scale).round() as i32)
     } else {
         mon_y
     };
@@ -547,11 +656,9 @@ pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) ->
             }
             #[cfg(target_os = "linux")]
             if let Ok(gtk_win) = win.gtk_window() {
-                let sf = target_monitor_scale(&app_c, &win, win_x, win_y);
-                let lx = (win_x as f64 / sf).round() as i32;
-                let ly = (win_y as f64 / sf).round() as i32;
-                let lw = ((w as f64 / sf).round() as i32).max(40);
-                let lh = ((h as f64 / sf).round() as i32).max(24);
+                let (lx, ly, lw, lh) = phys_to_gdk_logical(&app_c, win_x, win_y, w, h);
+                let lw = lw.max(40);
+                let lh = lh.max(24);
                 gtk_win.set_resizable(true);
                 gtk_win.set_size_request(-1, -1);
                 gtk_win.set_default_size(lw, lh);
@@ -581,12 +688,8 @@ pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) ->
                         let _ = win.set_position(PhysicalPosition::new(win_x, win_y));
                         let _ = win.set_size(PhysicalSize::new(w as u32, h as u32));
                         if let Ok(gtk_win) = win.gtk_window() {
-                            let sf = target_monitor_scale(&app_c3, &win, win_x, win_y);
-                            let lx = (win_x as f64 / sf).round() as i32;
-                            let ly = (win_y as f64 / sf).round() as i32;
-                            let lw = ((w as f64 / sf).round() as i32).max(40);
-                            let lh = ((h as f64 / sf).round() as i32).max(24);
-                            gtk_win.resize(lw, lh);
+                            let (lx, ly, lw, lh) = phys_to_gdk_logical(&app_c3, win_x, win_y, w, h);
+                            gtk_win.resize(lw.max(40), lh.max(24));
                             gtk_win.move_(lx, ly);
                             force_activate_overlay_linux(&gtk_win);
                         }
@@ -602,9 +705,41 @@ pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) ->
 }
 
 pub fn apply_geometry(win: &tauri::WebviewWindow, geom: [i32; 4]) {
-    let [x, y, w, h] = geom;
+    let [mut x, mut y, w, h] = geom;
     let cw = w.clamp(240, 2560) as u32;
     let ch = h.clamp(160, 2000) as u32;
+    // Validate saved geometry against currently connected monitors so disconnecting
+    // an external display never leaves the window stranded off-screen.
+    if let Ok(monitors) = win.app_handle().available_monitors() {
+        if !monitors.is_empty() {
+            let visible_on_any = monitors.iter().any(|m| {
+                let p = m.position();
+                let s = m.size();
+                let ix0 = x.max(p.x);
+                let iy0 = y.max(p.y);
+                let ix1 = (x + cw as i32).min(p.x + s.width as i32);
+                let iy1 = (y + ch as i32).min(p.y + s.height as i32);
+                (ix1 - ix0) >= 80 && (iy1 - iy0) >= 40
+            });
+            if !visible_on_any {
+                if let Some(m) = win
+                    .app_handle()
+                    .primary_monitor()
+                    .ok()
+                    .flatten()
+                    .or_else(|| monitors.into_iter().next())
+                {
+                    let wa = m.work_area();
+                    let min_x = wa.position.x + 8;
+                    let max_x = (wa.position.x + wa.size.width as i32 - cw as i32 - 8).max(min_x);
+                    let min_y = wa.position.y + 8;
+                    let max_y = (wa.position.y + wa.size.height as i32 - ch as i32 - 8).max(min_y);
+                    x = x.clamp(min_x, max_x);
+                    y = y.clamp(min_y, max_y);
+                }
+            }
+        }
+    }
     let _ = win.set_position(PhysicalPosition::new(x, y));
     let _ = win.set_size(PhysicalSize::new(cw, ch));
 }
@@ -678,68 +813,62 @@ pub fn place_avoiding_cursor(
     sw: i32,
     sh: i32,
 ) -> (i32, i32) {
-    let (mx, my, mw, mh, pw, ph, pad) = if let Ok(monitors) = app.available_monitors() {
-        let mon_bounds = |m: &tauri::Monitor| -> (i32, i32, i32, i32, i32, i32, i32) {
-            let p = m.position();
-            let s = m.size();
+    let (mx, my, mw, mh, pw, ph, pad, margin) = if let Ok(monitors) = app.available_monitors() {
+        let mon_bounds = |m: &tauri::Monitor| -> (i32, i32, i32, i32, i32, i32, i32, i32) {
+            let (wx, wy, ww, wh, sf) = monitor_work_area_coords(m);
             #[cfg(target_os = "macos")]
             {
-                let sf = m.scale_factor().max(0.5);
-                let mx = (p.x as f64 / sf).round() as i32;
-                let my = (p.y as f64 / sf).round() as i32;
-                let mw = (s.width as f64 / sf).round() as i32;
-                let mh = (s.height as f64 / sf).round() as i32;
-                (mx, my, mw, mh, w, h, 24)
+                (wx, wy, ww, wh, w, h, 24, 8)
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let scale = m.scale_factor().max(0.5);
-                let pw = (w as f64 * scale).round() as i32;
-                let ph = (h as f64 * scale).round() as i32;
-                let pad = (24.0 * scale).round() as i32;
-                (p.x, p.y, s.width as i32, s.height as i32, pw, ph, pad)
+                let pw = (w as f64 * sf).round() as i32;
+                let ph = (h as f64 * sf).round() as i32;
+                let pad = (24.0 * sf).round() as i32;
+                let margin = (8.0 * sf).round() as i32;
+                (wx, wy, ww, wh, pw, ph, pad, margin)
             }
         };
         monitors
             .iter()
             .find(|m| {
-                let (mx, my, mw, mh, _, _, _) = mon_bounds(m);
+                let (mx, my, mw, mh, _, _, _, _) = mon_bounds(m);
                 cx >= mx && cx < mx + mw && cy >= my && cy < my + mh
             })
             .or_else(|| {
                 monitors.iter().min_by_key(|m| {
-                    let (mx, my, mw, mh, _, _, _) = mon_bounds(m);
+                    let (mx, my, mw, mh, _, _, _, _) = mon_bounds(m);
                     let dx = (cx - (mx + mw / 2)) as i64;
                     let dy = (cy - (my + mh / 2)) as i64;
                     dx * dx + dy * dy
                 })
             })
             .map(mon_bounds)
-            .unwrap_or((0, 0, sw.max(800), sh.max(600), w, h, 24))
+            .unwrap_or((0, 0, sw.max(800), sh.max(600), w, h, 24, 8))
     } else {
-        (0, 0, sw.max(800), sh.max(600), w, h, 24)
+        (0, 0, sw.max(800), sh.max(600), w, h, 24, 8)
     };
 
-    let min_x = mx + 8;
-    let max_x = (mx + mw - pw - 8).max(min_x);
-    let min_y = my + 8;
-    let max_y = (my + mh - ph - 8).max(min_y);
+    let min_x = mx + margin;
+    let max_x = (mx + mw - pw - margin).max(min_x);
+    let min_y = my + margin;
+    let max_y = (my + mh - ph - margin).max(min_y);
 
     // 1. Prefer below cursor (leaves the selected line above completely visible)
-    if cy + pad + ph <= my + mh - 8 {
+    if cy + pad + ph <= my + mh - margin {
         let px = (cx - pw / 5).clamp(min_x, max_x);
         return (px, cy + pad);
     }
     // 2. Otherwise place above cursor (leaves the selected line below completely visible)
-    if cy - pad - ph >= my + 8 {
+    if cy - pad - ph >= my + margin {
         let px = (cx - pw / 5).clamp(min_x, max_x);
         return (px, cy - pad - ph);
     }
     // 3. Fallback: side placement (right or left of cursor)
-    if cx + pad + pw <= mx + mw - 8 {
+    if cx + pad + pw <= mx + mw - margin {
         return (cx + pad, (cy - ph / 3).clamp(min_y, max_y));
     }
-    if cx - pad - pw >= mx + 8 {
+    if cx - pad - pw >= mx + margin {
         return (cx - pad - pw, (cy - ph / 3).clamp(min_y, max_y));
     }
     ((cx + pad).clamp(min_x, max_x), (cy + pad).clamp(min_y, max_y))
@@ -793,11 +922,13 @@ pub fn show_managed_window(app: &AppHandle, label: &str) {
                     }
                     #[cfg(not(target_os = "macos"))]
                     {
-                        let sf = win.scale_factor().unwrap_or(1.0).max(0.5);
+                        // Move to the target monitor first so DPI resolves before sizing,
+                        // and use the target monitor's scale factor (not the old screen's).
+                        let sf = monitor_scale_at(&app_c, px, py);
                         let pw = (w as f64 * sf).round() as u32;
                         let ph = (h as f64 * sf).round() as u32;
-                        let _ = win.set_size(PhysicalSize::new(pw, ph));
                         let _ = win.set_position(PhysicalPosition::new(px, py));
+                        let _ = win.set_size(PhysicalSize::new(pw, ph));
                     }
                     let _ = win.show();
                     #[cfg(target_os = "macos")]

@@ -207,6 +207,7 @@ pub fn handle_outside_click(app_c: AppHandle) {
                     if let Some(w) = app_m.get_webview_window(label) {
                         if w.is_visible().unwrap_or(false) {
                             if label == "hover" {
+                                st.hover_seq.fetch_add(1, Ordering::SeqCst);
                                 st.hover_card_hovered.store(false, Ordering::SeqCst);
                                 maybe_stop_tts(&st);
                             }
@@ -301,6 +302,7 @@ pub fn handle_dismiss(app_c: AppHandle) {
     let app_m = app_c.clone();
     let _ = app_c.run_on_main_thread(move || {
         let st = app_m.state::<AppState>();
+        st.hover_seq.fetch_add(1, Ordering::SeqCst);
         st.hover_card_hovered.store(false, Ordering::SeqCst);
         for label in ["pop", "hover", "overlay"] {
             if label == "overlay" && st.overlay_pinned.load(Ordering::SeqCst) {
@@ -308,6 +310,9 @@ pub fn handle_dismiss(app_c: AppHandle) {
             }
             if let Some(w) = app_m.get_webview_window(label) {
                 if w.is_visible().unwrap_or(false) {
+                    if label == "hover" {
+                        maybe_stop_tts(&st);
+                    }
                     let _ = w.hide();
                 }
             }

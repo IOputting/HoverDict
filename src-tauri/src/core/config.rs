@@ -414,9 +414,25 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
-                cfg.normalize();
-                return cfg;
+            match serde_json::from_str::<AppConfig>(&raw) {
+                Ok(mut cfg) => {
+                    cfg.normalize();
+                    return cfg;
+                }
+                Err(e) => {
+                    // Preserve corrupt config file before resetting to defaults so user API keys
+                    // and custom services can still be recovered.
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let backup = path.with_extension(format!("json.corrupt.{ts}"));
+                    let _ = fs::copy(&path, &backup);
+                    crate::core::log::warn(
+                        "config",
+                        &format!("corrupt config.json ({e}), backed up to {}", backup.display()),
+                    );
+                }
             }
         }
         let cfg = AppConfig::default();
@@ -517,16 +533,29 @@ impl AppConfig {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
+        use std::io::Write;
+        static CONFIG_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = CONFIG_SAVE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let path = Self::config_path();
-        let tmp = path.with_extension("json.tmp");
-        let text = serde_json::to_string_pretty(self).unwrap_or_default();
-        fs::write(&tmp, text)?;
+        let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            let _ = f.sync_all();
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         }
-        fs::rename(tmp, path)?;
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         Ok(())
     }
 }

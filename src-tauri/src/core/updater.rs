@@ -351,11 +351,10 @@ fn stage_and_schedule_replace(
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
-        if let Err(e) = std::fs::remove_file(&target_exe) {
-            let _ = std::fs::remove_file(&staged);
-            return Err(format!("删除旧版本应用失败: {e}"));
-        }
+        // On Unix, `rename` atomically replaces the target path in the same directory
+        // without deleting the old executable first (no half-deleted brick state).
         if let Err(e) = std::fs::rename(&staged, &target_exe) {
+            let _ = std::fs::remove_file(&staged);
             return Err(format!("替换新版本应用失败: {e}"));
         }
         let _ = std::fs::remove_dir_all(tmp_dir);
@@ -381,6 +380,7 @@ fn stage_and_schedule_replace(
         let script = format!(
             "$pidToWait = {pid}\r\n\
              $target = '{}'\r\n\
+             $backup = $target + '.bak'\r\n\
              $targetDir = '{}'\r\n\
              $staged = '{}'\r\n\
              $tmpDir = '{}'\r\n\
@@ -392,18 +392,31 @@ fn stage_and_schedule_replace(
              $replaced = $false\r\n\
              for ($i = 0; $i -lt 40; $i++) {{\r\n\
                try {{\r\n\
-                 if (Test-Path -LiteralPath $target) {{ Remove-Item -LiteralPath $target -Force -ErrorAction Stop }}\r\n\
-                 Move-Item -LiteralPath $staged -Destination $target -Force -ErrorAction Stop\r\n\
-                 $replaced = $true\r\n\
-                 break\r\n\
+                 if (Test-Path -LiteralPath $backup) {{ Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }}\r\n\
+                 if (Test-Path -LiteralPath $target) {{ Move-Item -LiteralPath $target -Destination $backup -Force -ErrorAction Stop }}\r\n\
+                 try {{\r\n\
+                   Move-Item -LiteralPath $staged -Destination $target -Force -ErrorAction Stop\r\n\
+                   $replaced = $true\r\n\
+                   break\r\n\
+                 }} catch {{\r\n\
+                   if (Test-Path -LiteralPath $backup) {{ Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue }}\r\n\
+                   throw\r\n\
+                 }}\r\n\
                }} catch {{\r\n\
                  Start-Sleep -Milliseconds 250\r\n\
                }}\r\n\
              }}\r\n\
              if ($replaced -and (Test-Path -LiteralPath $target)) {{\r\n\
-               Start-Process -FilePath $target -ArgumentList @('{}', '{}') -WorkingDirectory $targetDir\r\n\
+               try {{\r\n\
+                 Start-Process -FilePath $target -ArgumentList @('{}', '{}') -WorkingDirectory $targetDir -ErrorAction Stop\r\n\
+                 Start-Sleep -Milliseconds 500\r\n\
+                 if (Test-Path -LiteralPath $backup) {{ Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }}\r\n\
+               }} catch {{\r\n\
+                 if (Test-Path -LiteralPath $backup) {{\r\n\
+                   Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue\r\n\
+                 }}\r\n\
+               }}\r\n\
              }}\r\n\
-             Start-Sleep -Milliseconds 500\r\n\
              Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue\r\n",
             esc(&target_exe),
             esc(parent),
@@ -648,11 +661,27 @@ pub async fn check_for_update(http: &reqwest::Client) -> Result<CheckUpdateResul
     })
 }
 
-/// Step 2: Download, extract, replace current executable, and schedule relaunch.
+/// Step 2: Download, verify SHA-256 (fail-closed), extract, replace executable, and schedule relaunch.
 pub async fn download_and_apply_update(
     http: &reqwest::Client,
     open_settings_after: bool,
 ) -> Result<UpdateStatus, String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+    if UPDATE_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("更新正在进行中，请稍候".into());
+    }
+    struct UpdateGuard;
+    impl Drop for UpdateGuard {
+        fn drop(&mut self) {
+            UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = UpdateGuard;
+
     let info = check_for_update(http).await?;
     if !info.has_update {
         return Ok(UpdateStatus {
@@ -661,6 +690,22 @@ pub async fn download_and_apply_update(
             latest_version: info.latest_version,
             message: info.message,
         });
+    }
+
+    let is_allowed_url = |u: &str| {
+        url::Url::parse(u)
+            .ok()
+            .map(|p| {
+                p.scheme() == "https"
+                    && matches!(
+                        p.host_str(),
+                        Some("github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com")
+                    )
+            })
+            .unwrap_or(false)
+    };
+    if !is_allowed_url(&info.download_url) {
+        return Err("更新包下载地址不受信任，已中止安装".into());
     }
 
     let dl_resp = http
@@ -687,32 +732,40 @@ pub async fn download_and_apply_update(
         return Err("下载的安装包不完整".into());
     }
 
-    // Verify SHA-256 checksum when SHA256SUMS.txt is published with the release
-    if let Some(ref sum_url) = info.sha256_url {
-        if let Ok(sum_resp) = http
-            .get(sum_url)
-            .header("User-Agent", format!("HoverDict/{CURRENT_VERSION}"))
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-        {
-            if sum_resp.status().is_success() {
-                if let Ok(sum_text) = sum_resp.text().await {
-                    if let Some(expected) = find_expected_sha256(&sum_text, &info.asset_name) {
-                        let actual = sha256_hex(&bytes);
-                        if actual != expected {
-                            crate::core::log::warn(
-                                "updater",
-                                &format!("sha256 mismatch: expected={expected} actual={actual}"),
-                            );
-                            return Err("更新包 SHA-256 校验失败，已中止安装".into());
-                        }
-                        crate::core::log::info("updater", &format!("sha256 verified: {actual}"));
-                    }
-                }
-            }
-        }
+    // Fail-closed SHA-256 verification: require SHA256SUMS.txt and a matching hash before installing.
+    let sum_url = info
+        .sha256_url
+        .as_deref()
+        .filter(|u| is_allowed_url(u))
+        .ok_or_else(|| "未找到可信的 SHA256SUMS.txt 校验文件，已中止安装".to_string())?;
+    let sum_resp = http
+        .get(sum_url)
+        .header("User-Agent", format!("HoverDict/{CURRENT_VERSION}"))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("下载校验文件 SHA256SUMS.txt 失败: {e}"))?;
+    if !sum_resp.status().is_success() {
+        return Err(format!(
+            "下载校验文件失败 (HTTP {})，已中止安装",
+            sum_resp.status().as_u16()
+        ));
     }
+    let sum_text = sum_resp
+        .text()
+        .await
+        .map_err(|e| format!("读取校验文件失败: {e}"))?;
+    let expected = find_expected_sha256(&sum_text, &info.asset_name)
+        .ok_or_else(|| format!("校验文件中未找到 {} 的摘要，已中止安装", info.asset_name))?;
+    let actual = sha256_hex(&bytes);
+    if actual != expected {
+        crate::core::log::warn(
+            "updater",
+            &format!("sha256 mismatch: expected={expected} actual={actual}"),
+        );
+        return Err("更新包 SHA-256 校验失败，已中止安装".into());
+    }
+    crate::core::log::info("updater", &format!("sha256 verified: {actual}"));
 
     let tmp_dir = std::env::temp_dir().join(format!("hd_update_{}", uuid::Uuid::new_v4().simple()));
     let archive_path = tmp_dir.join(&info.asset_name);

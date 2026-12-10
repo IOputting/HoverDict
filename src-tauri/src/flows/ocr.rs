@@ -36,49 +36,68 @@ fn sample_subrect_border_color(
     sample_rgb_border_color(&sub)
 }
 
+fn srgb_relative_luminance(r: u8, g: u8, b: u8) -> f64 {
+    let to_lin = |c: u8| {
+        let v = c as f64 / 255.0;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * to_lin(r) + 0.7152 * to_lin(g) + 0.0722 * to_lin(b)
+}
+
 fn sample_rgb_border_color(rgb: &image::RgbImage) -> (String, String, bool) {
     let fallback = ("#ffffff".to_string(), "#0f172a".to_string(), false);
     let (w, h) = rgb.dimensions();
     if w == 0 || h == 0 {
         return fallback;
     }
-    let mut rs: Vec<u8> = Vec::new();
-    let mut gs: Vec<u8> = Vec::new();
-    let mut bs: Vec<u8> = Vec::new();
+    // Quantize border pixels into 4-bit-per-channel color buckets and pick the dominant
+    // background cluster (avoids synthesizing fake colors from independent R/G/B medians).
+    let mut buckets: std::collections::HashMap<u16, (u32, u64, u64, u64)> =
+        std::collections::HashMap::new();
+    let mut push_px = |p: [u8; 3]| {
+        let key = (((p[0] >> 4) as u16) << 8) | (((p[1] >> 4) as u16) << 4) | ((p[2] >> 4) as u16);
+        let e = buckets.entry(key).or_insert((0, 0, 0, 0));
+        e.0 += 1;
+        e.1 += p[0] as u64;
+        e.2 += p[1] as u64;
+        e.3 += p[2] as u64;
+    };
     let step_x = (w / 60).max(1);
     let step_y = (h / 40).max(1);
     for y in [0, 1.min(h - 1), h.saturating_sub(2), h - 1] {
         let mut x = 0;
         while x < w {
-            let p = rgb.get_pixel(x, y).0;
-            rs.push(p[0]);
-            gs.push(p[1]);
-            bs.push(p[2]);
+            push_px(rgb.get_pixel(x, y).0);
             x += step_x;
         }
     }
     for x in [0, 1.min(w - 1), w.saturating_sub(2), w - 1] {
         let mut y = 0;
         while y < h {
-            let p = rgb.get_pixel(x, y).0;
-            rs.push(p[0]);
-            gs.push(p[1]);
-            bs.push(p[2]);
+            push_px(rgb.get_pixel(x, y).0);
             y += step_y;
         }
     }
-    if rs.is_empty() {
+    let Some((_, (cnt, sr, sg, sb))) = buckets.into_iter().max_by_key(|(_, v)| v.0) else {
+        return fallback;
+    };
+    if cnt == 0 {
         return fallback;
     }
-    rs.sort_unstable();
-    gs.sort_unstable();
-    bs.sort_unstable();
-    let mid = rs.len() / 2;
-    let r = rs[mid];
-    let g = gs[mid];
-    let b = bs[mid];
-    let lum = (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000;
-    let is_dark = lum < 140;
+    let r = (sr / cnt as u64) as u8;
+    let g = (sg / cnt as u64) as u8;
+    let b = (sb / cnt as u64) as u8;
+    // Choose foreground with higher WCAG 2.1 contrast ratio against sampled background
+    let bg_lum = srgb_relative_luminance(r, g, b);
+    let light_fg_lum = srgb_relative_luminance(0xf1, 0xf5, 0xf9);
+    let dark_fg_lum = srgb_relative_luminance(0x0f, 0x17, 0x2a);
+    let contrast_light = (light_fg_lum.max(bg_lum) + 0.05) / (light_fg_lum.min(bg_lum) + 0.05);
+    let contrast_dark = (dark_fg_lum.max(bg_lum) + 0.05) / (dark_fg_lum.min(bg_lum) + 0.05);
+    let is_dark = contrast_light >= contrast_dark;
     let bg = format!("#{r:02x}{g:02x}{b:02x}");
     let fg = if is_dark {
         "#f1f5f9".to_string()
@@ -105,11 +124,10 @@ pub fn destroy_all_snip_windows(app: &AppHandle) {
 #[cfg(target_os = "linux")]
 pub fn present_snip_window(w: &tauri::WebviewWindow, geom: Option<crate::state::SnipGeom>) {
     if let Some(g) = geom {
-        let sf = g.scale.max(0.5);
-        let lx = (g.x as f64 / sf).round() as i32;
-        let ly = (g.y as f64 / sf).round() as i32;
-        let lw = ((g.w as f64 / sf).round() as i32).max(320);
-        let lh = ((g.h as f64 / sf).round() as i32).max(200);
+        let (lx, ly, lw_raw, lh_raw) =
+            crate::window::phys_to_gdk_logical(w.app_handle(), g.x, g.y, g.w, g.h);
+        let lw = lw_raw.max(320);
+        let lh = lh_raw.max(200);
         let _ = w.set_position(tauri::PhysicalPosition::new(g.x, g.y));
         let _ = w.set_size(tauri::PhysicalSize::new(
             g.w.max(320) as u32,
@@ -327,19 +345,16 @@ async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<CapturedAre
         destroy_all_snip_windows(&app_w);
         let mut built_count = 0usize;
         for (lbl, g) in &geoms_c {
-            let sf = g.scale.max(0.5);
-            let lx = g.x as f64 / sf;
-            let ly = g.y as f64 / sf;
-            let lw = (g.w as f64 / sf).max(320.0);
-            let lh = (g.h as f64 / sf).max(200.0);
+            let (lx, ly, lw, lh) =
+                crate::window::phys_to_gdk_logical(&app_w, g.x, g.y, g.w, g.h);
             if tauri::WebviewWindowBuilder::new(
                 &app_w,
                 lbl,
                 tauri::WebviewUrl::App(format!("index.html#{lbl}").into()),
             )
             .title("HoverDict Snip")
-            .position(lx, ly)
-            .inner_size(lw, lh)
+            .position(lx as f64, ly as f64)
+            .inner_size(lw.max(320) as f64, lh.max(200) as f64)
             .decorations(false)
             .always_on_top(true)
             .skip_taskbar(true)
@@ -424,6 +439,7 @@ async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<CapturedAre
         Some(Some(CapturedArea {
             path: out,
             rect: Some([rx, ry, rw.max(16), rh.max(16)]),
+            rect_is_logical: false,
         }))
     } else {
         Some(None)
@@ -507,7 +523,21 @@ pub fn run_ocr_flow(app: AppHandle, silent: bool) {
             return;
         };
         let path = captured.path;
-        let rect_opt = captured.rect;
+        let rect_opt = captured.rect.map(|[rx, ry, rw, rh]| {
+            if captured.rect_is_logical && !cfg!(target_os = "macos") {
+                // Tools like `slurp` on Wayland report logical compositor coordinates;
+                // convert to physical pixels to match `show_overlay_rect` on Linux/Windows.
+                let sf = crate::window::monitor_scale_at(&app, rx + rw / 2, ry + rh / 2);
+                [
+                    (rx as f64 * sf).round() as i32,
+                    (ry as f64 * sf).round() as i32,
+                    (rw as f64 * sf).round() as i32,
+                    (rh as f64 * sf).round() as i32,
+                ]
+            } else {
+                [rx, ry, rw, rh]
+            }
+        });
         let use_overlay = !silent
             && rect_opt.is_some()
             && app.state::<AppState>().config.lock_safe().ocr_overlay_replace;
@@ -871,7 +901,8 @@ async fn run_ocr_blocks_overlay(
     // Latin chars >= 1.5x CJK chars), treat it as an English-to-Chinese translation task.
     let page_is_mostly_english = total_latin >= 12 && total_latin * 2 >= total_cjk * 3;
 
-    let mut styled_blocks: Vec<serde_json::Value> = Vec::new();
+    let mut raw_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let mut block_meta: Vec<(usize, String, String, bool, String, usize)> = Vec::new();
     let mut work_items: Vec<(usize, String, String, String, bool)> = Vec::new();
 
     for b in blocks.iter().take(80) {
@@ -894,29 +925,83 @@ async fn run_ocr_blocks_overlay(
             .map(|rgb| sample_subrect_border_color(rgb, b.x, b.y, b.w, b.h))
             .unwrap_or_else(|| ("#ffffff".into(), "#0f172a".into(), false));
 
-        // Expand each block slightly (2-4px) so original glyph edges never peek out
+        // Expand each block slightly so original glyph edges never peek out
         let pad_x = (4.0 / iw).min(0.02);
         let pad_y = (2.5 / ih).min(0.015);
         let nx = ((b.x as f64 / iw) - pad_x).clamp(0.0, 0.985);
         let ny = ((b.y as f64 / ih) - pad_y).clamp(0.0, 0.985);
         let nw = ((b.w as f64 / iw) + pad_x * 2.0).clamp(0.02, 1.0 - nx);
         let nh = ((b.h as f64 / ih) + pad_y * 2.0).clamp(0.015, 1.0 - ny);
+        let est_lines = b.text.lines().count().max(1);
 
-        styled_blocks.push(serde_json::json!({
-            "idx": idx,
-            "x": nx,
-            "y": ny,
-            "w": nw,
-            "h": nh,
-            "bg": bg,
-            "fg": fg,
-            "dark": dark,
-            "original": cleaned,
-            "text": "",
-            "loading": true,
-        }));
+        raw_rects.push((nx, ny, nw, nh));
+        block_meta.push((idx, bg, fg, dark, cleaned.clone(), est_lines));
         work_items.push((idx, cleaned, from_lang.to_string(), target, dark));
     }
+
+    // 2D collision clamping: prevent padded boxes from overlapping neighboring blocks' text
+    for i in 0..raw_rects.len() {
+        for j in (i + 1)..raw_rects.len() {
+            let (ax, ay, aw, ah) = raw_rects[i];
+            let (bx, by, bw, bh) = raw_rects[j];
+            let ox = (ax + aw).min(bx + bw) - ax.max(bx);
+            let oy = (ay + ah).min(by + bh) - ay.max(by);
+            if ox > 0.001 && oy > 0.001 {
+                if oy <= ox {
+                    // Trim vertically at the midpoint between the two stacked blocks
+                    if ay <= by {
+                        let mid = (ay + ah + by) * 0.5;
+                        raw_rects[i].3 = (mid - ay).max(0.012);
+                        let new_by = mid.max(by);
+                        raw_rects[j].3 = ((by + bh) - new_by).max(0.012);
+                        raw_rects[j].1 = new_by;
+                    } else {
+                        let mid = (by + bh + ay) * 0.5;
+                        raw_rects[j].3 = (mid - by).max(0.012);
+                        let new_ay = mid.max(ay);
+                        raw_rects[i].3 = ((ay + ah) - new_ay).max(0.012);
+                        raw_rects[i].1 = new_ay;
+                    }
+                } else {
+                    // Trim horizontally at the midpoint between side-by-side blocks
+                    if ax <= bx {
+                        let mid = (ax + aw + bx) * 0.5;
+                        raw_rects[i].2 = (mid - ax).max(0.015);
+                        let new_bx = mid.max(bx);
+                        raw_rects[j].2 = ((bx + bw) - new_bx).max(0.015);
+                        raw_rects[j].0 = new_bx;
+                    } else {
+                        let mid = (bx + bw + ax) * 0.5;
+                        raw_rects[j].2 = (mid - bx).max(0.015);
+                        let new_ax = mid.max(ax);
+                        raw_rects[i].2 = ((ax + aw) - new_ax).max(0.015);
+                        raw_rects[i].0 = new_ax;
+                    }
+                }
+            }
+        }
+    }
+
+    let styled_blocks: Vec<serde_json::Value> = block_meta
+        .into_iter()
+        .zip(raw_rects)
+        .map(|((idx, bg, fg, dark, original, est_lines), (nx, ny, nw, nh))| {
+            serde_json::json!({
+                "idx": idx,
+                "x": nx,
+                "y": ny,
+                "w": nw,
+                "h": nh,
+                "lines": est_lines,
+                "bg": bg,
+                "fg": fg,
+                "dark": dark,
+                "original": original,
+                "text": "",
+                "loading": true,
+            })
+        })
+        .collect();
 
     if work_items.is_empty() {
         query_in_mini(app, &full_original);

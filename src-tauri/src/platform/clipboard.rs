@@ -10,6 +10,7 @@ use super::is_wayland;
 
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn run_read(cmd: &str, args: &[&str]) -> String {
+    use std::io::Read;
     let Ok(mut child) = Command::new(cmd)
         .args(args)
         .stdin(Stdio::null())
@@ -19,34 +20,41 @@ pub(crate) fn run_read(cmd: &str, args: &[&str]) -> String {
     else {
         return String::new();
     };
+    // Drain stdout concurrently on a background thread (capped at 256KB) so large
+    // clipboard payloads (>64KB OS pipe buffer) never deadlock waiting for child exit.
+    let reader_handle = child.stdout.take().map(|out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.take(256 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(450);
-    loop {
+    let ok = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return String::new();
-                }
-                let mut buf = Vec::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = std::io::Read::read_to_end(&mut out, &mut buf);
-                }
-                return String::from_utf8_lossy(&buf).trim().to_string();
-            }
+            Ok(Some(status)) => break status.success(),
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return String::new();
+                    break false;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(12));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return String::new();
+                break false;
             }
         }
+    };
+    if !ok {
+        return String::new();
     }
+    let buf = reader_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    String::from_utf8_lossy(&buf).trim().to_string()
 }
 
 #[cfg(not(target_os = "linux"))]

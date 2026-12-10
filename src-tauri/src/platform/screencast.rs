@@ -409,12 +409,10 @@ impl SilentCapturer {
         let cx = rx + rw / 2;
         let cy = ry + rh / 2;
 
-        // 1. wlroots (Sway / Hyprland)
+        // 1. wlroots (Sway / Hyprland) — grim natively supports negative multi-monitor coordinates
         if is_wayland() && matches!(desktop_env().as_str(), "sway" | "hyprland") && which("grim") {
-            let crx = rx.max(0);
-            let cry = ry.max(0);
             if let Ok(out) = Command::new("grim")
-                .args(["-g", &format!("{crx},{cry} {rw}x{rh}"), "-"])
+                .args(["-g", &format!("{rx},{ry} {rw}x{rh}"), "-"])
                 .output()
             {
                 if out.status.success() {
@@ -422,7 +420,7 @@ impl SilentCapturer {
                         let rgb = img.to_rgb8();
                         let sx = rgb.width() as f32 / rw as f32;
                         let sy = rgb.height() as f32 / rh as f32;
-                        return Some((rgb, crx, cry, sx, sy));
+                        return Some((rgb, rx, ry, sx, sy));
                     }
                 }
             }
@@ -997,8 +995,15 @@ mod imp {
             let ah = (y2 - ay).max(1);
 
             tokio::task::spawn_blocking(move || {
+                struct TempCleanup(std::path::PathBuf);
+                impl Drop for TempCleanup {
+                    fn drop(&mut self) {
+                        let _ = std::fs::remove_file(&self.0);
+                    }
+                }
                 let tmp = std::env::temp_dir()
                     .join(format!("hd_hov_{}.png", uuid::Uuid::new_v4().simple()));
+                let _cleanup = TempCleanup(tmp.clone());
                 let rect = format!("{ax},{ay},{aw},{ah}");
                 let ok = Command::new("screencapture")
                     .args(["-x", "-R", &rect])
@@ -1010,7 +1015,6 @@ mod imp {
                     return None;
                 }
                 let img = image::open(&tmp).ok()?.to_rgb8();
-                let _ = std::fs::remove_file(&tmp);
                 let sx = img.width() as f32 / aw as f32;
                 let sy = img.height() as f32 / ah as f32;
                 Some((img, ax, ay, sx, sy))

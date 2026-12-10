@@ -124,8 +124,12 @@ pub fn start_server<F>(on_command: F) -> bool
 where
     F: Fn(String, Option<String>) + Send + Sync + 'static,
 {
+    use std::io::Read;
+    const MAX_IPC_LINE_BYTES: u64 = 64 * 1024;
+
     #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt;
         let path = runtime_socket_path();
         if path.exists() {
             if is_instance_running() {
@@ -136,13 +140,17 @@ where
         let Ok(listener) = UnixListener::bind(&path) else {
             return false;
         };
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         std::thread::Builder::new()
             .name("hoverdict-ipc".into())
             .spawn(move || {
                 for mut stream in listener.incoming().flatten() {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut line = String::new();
-                    if BufReader::new(&stream).read_line(&mut line).is_ok() {
+                    if BufReader::new((&stream).take(MAX_IPC_LINE_BYTES))
+                        .read_line(&mut line)
+                        .is_ok()
+                    {
                         dispatch_line(&line, &on_command);
                     }
                     let _ = stream.write_all(b"{\"ok\":true}\n");
@@ -168,7 +176,10 @@ where
                 for mut stream in listener.incoming().flatten() {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut line = String::new();
-                    if BufReader::new(&stream).read_line(&mut line).is_ok() {
+                    if BufReader::new((&stream).take(MAX_IPC_LINE_BYTES))
+                        .read_line(&mut line)
+                        .is_ok()
+                    {
                         dispatch_line(&line, &on_command);
                     }
                     let _ = stream.write_all(b"{\"ok\":true}\n");

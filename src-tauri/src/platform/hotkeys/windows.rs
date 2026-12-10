@@ -238,12 +238,17 @@ where
                     }
                 }
 
-                // Pure modifier hover (or modifier="none" for pure stationary hover)
+                // Pure modifier hover (or modifier="none" for pure stationary hover).
+                // Cover alphanumerics, F-keys, nav/editing keys (arrows, Backspace, Delete, Home/End,
+                // PageUp/Down, Insert), numpad, and OEM punctuation so Ctrl+Left/Backspace/etc. never false-trigger.
                 let any_other_key = (0x30..=0x5A).any(is_down)
-                    || (0x70..=0x7B).any(is_down)
-                    || is_down(0x20)
-                    || is_down(0x0D)
-                    || is_down(0x09)
+                    || (0x60..=0x7B).any(is_down)
+                    || (0x21..=0x2E).any(is_down)
+                    || (0xBA..=0xDF).any(is_down)
+                    || is_down(0x08) // VK_BACK
+                    || is_down(0x20) // VK_SPACE
+                    || is_down(0x0D) // VK_RETURN
+                    || is_down(0x09) // VK_TAB
                     || esc;
 
                 // Single-modifier selection translation hotkey (e.g. "Ctrl" / "Alt" / "Shift")
