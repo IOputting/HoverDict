@@ -150,22 +150,31 @@ pub(super) fn parse_tsv(tsv: &str, scale: i32, pad: i32, min_conf: f32) -> Vec<O
         if text.is_empty() {
             continue;
         }
-        let left: i32 = (cols[6].parse::<i32>().unwrap_or(0) - pad).max(0);
-        let top: i32 = (cols[7].parse::<i32>().unwrap_or(0) - pad).max(0);
+        let raw_left: i32 = cols[6].parse().unwrap_or(0);
+        let raw_top: i32 = cols[7].parse().unwrap_or(0);
         let width: i32 = cols[8].parse().unwrap_or(0);
         let height: i32 = cols[9].parse().unwrap_or(0);
         if width <= 0 || height <= 0 {
             continue;
         }
-        let rw = (width / scale).max(1);
-        let rh = (height / scale).max(1);
-        if rh > 140 {
+        let sc = scale.max(1) as f32;
+        let left = (raw_left - pad).max(0);
+        let top = (raw_top - pad).max(0);
+        let right = (raw_left + width - pad).max(left + 1);
+        let bottom = (raw_top + height - pad).max(top + 1);
+        let bx = (left as f32 / sc).floor() as i32;
+        let by = (top as f32 / sc).floor() as i32;
+        let bx2 = (right as f32 / sc).ceil() as i32;
+        let by2 = (bottom as f32 / sc).ceil() as i32;
+        let rw = (bx2 - bx).max(1);
+        let rh = (by2 - by).max(1);
+        if rh > 160 {
             continue;
         }
         boxes.push(OcrBox {
-            text: text.to_string(),
-            x: left / scale,
-            y: top / scale,
+            text,
+            x: bx,
+            y: by,
             w: rw,
             h: rh,
         });

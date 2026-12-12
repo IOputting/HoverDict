@@ -1,13 +1,15 @@
 use image::{GrayImage, RgbImage};
 use std::path::PathBuf;
 
-pub(super) use super::preprocess::{binarize_crop_adaptive, extract_white_text_mask};
+pub(super) use super::preprocess::{
+    binarize_crop_adaptive, extract_white_text_mask, pad_border_rgb, pad_white,
+};
 pub(super) use super::word_hit::{clean_word_token, is_cjk, OcrBox};
 pub(super) use super::{looks_garbled_latin, score_ocr_text, OcrBlock};
 pub(super) mod win_ocr {
     use super::{
         binarize_crop_adaptive, clean_word_token, extract_white_text_mask, is_cjk,
-        looks_garbled_latin, score_ocr_text, OcrBlock, OcrBox,
+        looks_garbled_latin, pad_border_rgb, pad_white, score_ocr_text, OcrBlock, OcrBox,
     };
     use std::path::PathBuf;
     use std::sync::OnceLock;
@@ -371,8 +373,12 @@ pub(super) mod win_ocr {
         }
     }
 
-    fn extract_boxes(res: &OcrResult, scale: i32) -> Option<Vec<OcrBox>> {
+    const WIN_BOX_PAD: u32 = 16;
+
+    fn extract_boxes(res: &OcrResult, scale: i32, pad_px: u32) -> Option<Vec<OcrBox>> {
         let lines = res.Lines().ok()?;
+        let sc = scale.max(1) as f32;
+        let pad_f = pad_px as f32;
         let mut boxes = Vec::new();
         for i in 0..lines.Size().unwrap_or(0) {
             let Ok(line) = lines.GetAt(i) else { continue };
@@ -382,28 +388,32 @@ pub(super) mod win_ocr {
                 let Ok(rect) = word.BoundingRect() else {
                     continue;
                 };
+                if rect.Width <= 0.0 || rect.Height <= 0.0 {
+                    continue;
+                }
                 let Ok(raw_text) = word.Text() else { continue };
                 let text = raw_text.to_string();
                 let cleaned = clean_word_token(&text);
                 if cleaned.is_empty() {
                     continue;
                 }
-                let x = rect.X as i32;
-                let y = rect.Y as i32;
-                let w = rect.Width as i32;
-                let h = rect.Height as i32;
-                if w <= 0 || h <= 0 {
-                    continue;
-                }
-                let rw = (w / scale).max(1);
-                let rh = (h / scale).max(1);
-                if rh > 140 {
+                let x0 = (rect.X - pad_f).max(0.0);
+                let y0 = (rect.Y - pad_f).max(0.0);
+                let x1 = (rect.X + rect.Width - pad_f).max(x0 + 1.0);
+                let y1 = (rect.Y + rect.Height - pad_f).max(y0 + 1.0);
+                let bx = (x0 / sc).floor() as i32;
+                let by = (y0 / sc).floor() as i32;
+                let bx2 = (x1 / sc).ceil() as i32;
+                let by2 = (y1 / sc).ceil() as i32;
+                let rw = (bx2 - bx).max(1);
+                let rh = (by2 - by).max(1);
+                if rh > 160 {
                     continue;
                 }
                 boxes.push(OcrBox {
-                    text: cleaned.to_string(),
-                    x: x / scale,
-                    y: y / scale,
+                    text: cleaned,
+                    x: bx,
+                    y: by,
                     w: rw,
                     h: rh,
                 });
@@ -475,11 +485,12 @@ pub(super) mod win_ocr {
         } else {
             rgb.clone()
         };
-        let rgba = image::DynamicImage::ImageRgb8(scaled).to_rgba8();
+        let padded = pad_border_rgb(&scaled, WIN_BOX_PAD);
+        let rgba = image::DynamicImage::ImageRgb8(padded).to_rgba8();
         let sc = scale.max(1) as i32;
         recognize_all_langs_rgba(&rgba)
             .iter()
-            .filter_map(|r| extract_boxes(r, sc))
+            .filter_map(|r| extract_boxes(r, sc, WIN_BOX_PAD))
             .collect()
     }
 
@@ -488,11 +499,12 @@ pub(super) mod win_ocr {
     }
 
     pub fn ocr_boxes_from_gray(gray: &image::GrayImage, scale: i32) -> Vec<Vec<OcrBox>> {
-        let rgba = image::DynamicImage::ImageLuma8(gray.clone()).to_rgba8();
+        let padded = pad_white(gray, WIN_BOX_PAD);
+        let rgba = image::DynamicImage::ImageLuma8(padded).to_rgba8();
         let sc = scale.max(1);
         recognize_all_langs_rgba(&rgba)
             .iter()
-            .filter_map(|r| extract_boxes(r, sc))
+            .filter_map(|r| extract_boxes(r, sc, WIN_BOX_PAD))
             .collect()
     }
 }

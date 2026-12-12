@@ -15,25 +15,24 @@ pub(super) fn preprocess_crop_around(rgb: &RgbImage, scale: u32, focus_x: i32, f
     let y0 = (focus_y - 18).clamp(0, h - 1) as u32;
     let y1 = (focus_y + 18).clamp(0, h - 1) as u32;
     let mut local_vals: Vec<u8> = Vec::with_capacity(((x1 - x0 + 1) * (y1 - y0 + 1)) as usize);
-    let mut local_sum: u64 = 0;
     for y in y0..=y1 {
         for x in x0..=x1 {
-            let v = gray.get_pixel(x, y).0[0];
-            local_sum += v as u64;
-            local_vals.push(v);
+            local_vals.push(gray.get_pixel(x, y).0[0]);
         }
     }
-    let mean = local_sum as f64 / local_vals.len().max(1) as f64;
-    if mean < 128.0 {
+    // Use local median (robust against adjacent bright badges/icons) to determine dark-vs-light polarity.
+    local_vals.sort_unstable();
+    let n = local_vals.len();
+    let median = if n > 0 { local_vals[n / 2] } else { 255 };
+    if median < 128 {
         imageops::invert(&mut gray);
+        local_vals.reverse();
         for v in &mut local_vals {
             *v = 255 - *v;
         }
     }
     // Local 2nd-98th percentile contrast stretch around the cursor so bright icons
     // or dark borders elsewhere in the crop never suppress low-contrast text.
-    local_vals.sort_unstable();
-    let n = local_vals.len();
     let min_v = if n >= 20 { local_vals[n / 50] } else { *local_vals.first().unwrap_or(&0) };
     let max_v = if n >= 20 { local_vals[n - 1 - n / 50] } else { *local_vals.last().unwrap_or(&255) };
     if max_v > min_v + 10 {
@@ -320,10 +319,6 @@ pub(super) fn binarize_crop_adaptive(rgb: &RgbImage, scale: u32) -> GrayImage {
         return gray;
     }
 
-    let total: u64 = gray.pixels().map(|p| p.0[0] as u64).sum();
-    let global_mean = total as f64 / (w * h) as f64;
-    let light_text = global_mean < 140.0;
-
     // Build 1-padded integral image of size (w + 1) x (h + 1)
     let stride = w + 1;
     let mut sat = vec![0u64; stride * (h + 1)];
@@ -350,7 +345,8 @@ pub(super) fn binarize_crop_adaptive(rgb: &RgbImage, scale: u32) -> GrayImage {
                 - sat[y1 * stride + x0];
             let local_mean = (sum / area) as i32;
             let v = gray.get_pixel(x as u32, y as u32).0[0] as i32;
-            let is_ink = if light_text {
+            // Local polarity: works for dark badges on light pages AND light inputs on dark pages.
+            let is_ink = if local_mean < 128 {
                 v > local_mean + bias
             } else {
                 v < local_mean - bias
@@ -379,8 +375,8 @@ pub(super) fn encode_rgb_png_scaled(rgb: &RgbImage, scale: u32) -> (Vec<u8>, u32
     (buf.into_inner(), w, h)
 }
 
-/// Add a crisp white border around a grayscale image before passing it to Tesseract.
-/// Tesseract accuracy degrades sharply when glyphs touch image edges.
+/// Add a crisp white border around a grayscale image before passing it to OCR.
+/// OCR accuracy degrades sharply when glyphs touch image edges.
 pub(super) fn pad_white(gray: &GrayImage, pad: u32) -> GrayImage {
     if pad == 0 {
         return gray.clone();
@@ -391,6 +387,55 @@ pub(super) fn pad_white(gray: &GrayImage, pad: u32) -> GrayImage {
         Luma([255]),
     );
     imageops::overlay(&mut out, gray, pad as i64, pad as i64);
+    out
+}
+
+/// Add a quiet-zone border filled with the median perimeter color around an RGB crop
+/// so OCR engines (e.g. WinRT OCR) never clip or drop glyphs near strip/screen edges.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn pad_border_rgb(rgb: &RgbImage, pad: u32) -> RgbImage {
+    let (w, h) = rgb.dimensions();
+    if pad == 0 || w == 0 || h == 0 {
+        return rgb.clone();
+    }
+    let mut rs = Vec::with_capacity((w as usize + h as usize) * 2);
+    let mut gs = Vec::with_capacity((w as usize + h as usize) * 2);
+    let mut bs = Vec::with_capacity((w as usize + h as usize) * 2);
+    for x in 0..w {
+        let top = rgb.get_pixel(x, 0).0;
+        rs.push(top[0]);
+        gs.push(top[1]);
+        bs.push(top[2]);
+        if h > 1 {
+            let bot = rgb.get_pixel(x, h - 1).0;
+            rs.push(bot[0]);
+            gs.push(bot[1]);
+            bs.push(bot[2]);
+        }
+    }
+    for y in 1..h.saturating_sub(1) {
+        let left = rgb.get_pixel(0, y).0;
+        rs.push(left[0]);
+        gs.push(left[1]);
+        bs.push(left[2]);
+        if w > 1 {
+            let right = rgb.get_pixel(w - 1, y).0;
+            rs.push(right[0]);
+            gs.push(right[1]);
+            bs.push(right[2]);
+        }
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = rs.len() / 2;
+    let bg = image::Rgb([
+        rs.get(mid).copied().unwrap_or(255),
+        gs.get(mid).copied().unwrap_or(255),
+        bs.get(mid).copied().unwrap_or(255),
+    ]);
+    let mut out = RgbImage::from_pixel(w + pad * 2, h + pad * 2, bg);
+    imageops::overlay(&mut out, rgb, pad as i64, pad as i64);
     out
 }
 

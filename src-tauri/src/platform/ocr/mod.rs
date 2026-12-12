@@ -81,7 +81,7 @@ pub fn ocr_word_at_crop_cancellable(
     };
     #[allow(unused_variables)]
     let dpi_mult: i32 = dpi_scale.round().max(1.0) as i32;
-    let strip_half_h = (22.0 * dpi_scale).round() as i32;
+    let strip_half_h = (28.0 * dpi_scale).round() as i32;
 
     // Tight single-line strip around rel_y
     let sy1 = ((rel_y - strip_half_h).max(0) as u32).min(crop.height());
@@ -289,7 +289,30 @@ pub fn ocr_word_at_crop_cancellable(
                         )
                     });
 
-                    for h in [h_cc, h_rgb3, h_full1, h_wm3, h_wm2, h_bin] {
+                    let h_prep = s.spawn(|| {
+                        let prep = preprocess_crop_around(strip, win_p2_scale, rel_x, sry);
+                        collect_hits(
+                            run_windows_ocr_boxes_gray(&prep, win_p2_scale as i32),
+                            rel_x,
+                            sry,
+                            win_strip_tol,
+                            26,
+                            9,
+                        )
+                    });
+                    let h_full_cc = s.spawn(|| {
+                        let cc = extract_color_contrast_crop(crop, win_p1_scale, rel_x, rel_y);
+                        collect_hits(
+                            run_windows_ocr_boxes_gray(&cc, win_p1_scale as i32),
+                            rel_x,
+                            rel_y,
+                            (12.0 * dpi_scale).round() as i32,
+                            20,
+                            10,
+                        )
+                    });
+
+                    for h in [h_prep, h_cc, h_rgb3, h_full1, h_full_cc, h_wm3, h_wm2, h_bin] {
                         if let Ok(mut list) = h.join() {
                             candidates.append(&mut list);
                         }
@@ -345,12 +368,20 @@ pub fn ocr_word_at_crop_cancellable(
                 let (rgb_png, rw, rh) = encode_rgb_png_scaled(crop, mac_scale);
                 run_macos_ocr_boxes(&rgb_png, rw, rh, mac_scale_i)
                     .and_then(|b| hit_test_candidate(&b, rel_x, rel_y, full_tol, 18))
+                    .map(|mut c| {
+                        c.pass_id = 1;
+                        c
+                    })
             });
             let h_strip = s.spawn(|| {
                 let (strip, sry) = strip_opt.as_ref()?;
                 let (rgb_png2, rw2, rh2) = encode_rgb_png_scaled(strip, mac_scale);
                 run_macos_ocr_boxes(&rgb_png2, rw2, rh2, mac_scale_i)
                     .and_then(|b| hit_test_candidate(&b, rel_x, *sry, strip_tol, 18))
+                    .map(|mut c| {
+                        c.pass_id = 2;
+                        c
+                    })
             });
             for h in [h_full, h_strip] {
                 if let Ok(Some(c)) = h.join() {
@@ -365,25 +396,47 @@ pub fn ocr_word_at_crop_cancellable(
 
         if let Some((ref strip, sry)) = strip_opt {
             std::thread::scope(|s| {
+                let h_prep = s.spawn(|| {
+                    let prep = preprocess_crop_around(strip, mac_scale.max(2), rel_x, sry);
+                    let prep_png = encode_png(&prep);
+                    run_macos_ocr_boxes(&prep_png, prep.width(), prep.height(), mac_scale.max(2) as i32)
+                        .and_then(|b| hit_test_candidate(&b, rel_x, sry, strip_tol, 24))
+                        .map(|mut c| {
+                            c.pass_id = 3;
+                            c
+                        })
+                });
                 let h_cc = s.spawn(|| {
                     let cc = extract_color_contrast_crop(strip, mac_scale.max(2), rel_x, sry);
                     let cc_png = encode_png(&cc);
                     run_macos_ocr_boxes(&cc_png, cc.width(), cc.height(), mac_scale.max(2) as i32)
                         .and_then(|b| hit_test_candidate(&b, rel_x, sry, strip_tol, 22))
+                        .map(|mut c| {
+                            c.pass_id = 4;
+                            c
+                        })
                 });
                 let h_wm = s.spawn(|| {
                     let white_mask = extract_white_text_mask(strip, mac_scale);
                     let wm_png = encode_png(&white_mask);
                     run_macos_ocr_boxes(&wm_png, white_mask.width(), white_mask.height(), mac_scale_i)
                         .and_then(|b| hit_test_candidate(&b, rel_x, sry, strip_tol, 20))
+                        .map(|mut c| {
+                            c.pass_id = 5;
+                            c
+                        })
                 });
                 let h_bin = s.spawn(|| {
                     let bin_strip = binarize_crop_adaptive(strip, mac_scale);
                     let bin_png = encode_png(&bin_strip);
                     run_macos_ocr_boxes(&bin_png, bin_strip.width(), bin_strip.height(), mac_scale_i)
                         .and_then(|b| hit_test_candidate(&b, rel_x, sry, strip_tol, 14))
+                        .map(|mut c| {
+                            c.pass_id = 6;
+                            c
+                        })
                 });
-                for h in [h_cc, h_wm, h_bin] {
+                for h in [h_prep, h_cc, h_wm, h_bin] {
                     if let Ok(Some(c)) = h.join() {
                         candidates.push(c);
                     }
@@ -444,7 +497,10 @@ pub fn ocr_word_at_crop_cancellable(
                 let (png, rx, ry) = tight_png.as_ref()?;
                 let tsv = run_tesseract_lang(png, "eng", "7", true)?;
                 let boxes = parse_tsv(&tsv, tess_scale_i, PAD as i32, 45.0);
-                hit_test_candidate(&boxes, *rx, *ry, tess_tol, 20)
+                hit_test_candidate(&boxes, *rx, *ry, tess_tol, 20).map(|mut c| {
+                    c.pass_id = 1;
+                    c
+                })
             });
             let h_tight_def = s.spawn(|| {
                 if def_lang == "eng" {
@@ -453,13 +509,19 @@ pub fn ocr_word_at_crop_cancellable(
                 let (png, rx, ry) = tight_png.as_ref()?;
                 let tsv = run_tesseract_lang(png, def_lang, "7", true)?;
                 let boxes = parse_tsv(&tsv, tess_scale_i, PAD as i32, 15.0);
-                hit_test_candidate(&boxes, *rx, *ry, tess_tol, 24)
+                hit_test_candidate(&boxes, *rx, *ry, tess_tol, 24).map(|mut c| {
+                    c.pass_id = 1;
+                    c
+                })
             });
             let h_strip_eng = s.spawn(|| {
                 let (png2, sry) = strip_png.as_ref()?;
                 let tsv2 = run_tesseract_lang(png2, "eng", "6", true)?;
                 let boxes2 = parse_tsv(&tsv2, tess_scale_i, PAD as i32, 45.0);
-                hit_test_candidate(&boxes2, rel_x, *sry, tess_tol, 18)
+                hit_test_candidate(&boxes2, rel_x, *sry, tess_tol, 18).map(|mut c| {
+                    c.pass_id = 2;
+                    c
+                })
             });
             let h_strip_def = s.spawn(|| {
                 if def_lang == "eng" {
@@ -468,7 +530,10 @@ pub fn ocr_word_at_crop_cancellable(
                 let (png2, sry) = strip_png.as_ref()?;
                 let tsv2 = run_tesseract_lang(png2, def_lang, "6", true)?;
                 let boxes2 = parse_tsv(&tsv2, tess_scale_i, PAD as i32, 15.0);
-                hit_test_candidate(&boxes2, rel_x, *sry, tess_tol, 22)
+                hit_test_candidate(&boxes2, rel_x, *sry, tess_tol, 22).map(|mut c| {
+                    c.pass_id = 2;
+                    c
+                })
             });
 
             for h in [h_tight_eng, h_tight_def, h_strip_eng, h_strip_def] {
@@ -498,7 +563,10 @@ pub fn ocr_word_at_crop_cancellable(
                 let cc_png = encode_pgm(&cc);
                 let tsv_cc = run_tesseract_lang(&cc_png, def_lang, "6", true)?;
                 let boxes_cc = parse_tsv(&tsv_cc, tess_scale_i, PAD as i32, 15.0);
-                hit_test_candidate(&boxes_cc, rel_x, *sry, tess_tol, 24)
+                hit_test_candidate(&boxes_cc, rel_x, *sry, tess_tol, 24).map(|mut c| {
+                    c.pass_id = 3;
+                    c
+                })
             });
             let h_bin = s.spawn(|| {
                 let (strip, sry) = strip_opt.as_ref()?;
@@ -506,7 +574,10 @@ pub fn ocr_word_at_crop_cancellable(
                 let bin_png = encode_pgm(&bin);
                 let tsv_bin = run_tesseract_lang(&bin_png, def_lang, "6", true)?;
                 let boxes_bin = parse_tsv(&tsv_bin, tess_scale_i, PAD as i32, 15.0);
-                hit_test_candidate(&boxes_bin, rel_x, *sry, tess_tol, 20)
+                hit_test_candidate(&boxes_bin, rel_x, *sry, tess_tol, 20).map(|mut c| {
+                    c.pass_id = 4;
+                    c
+                })
             });
             let h_wm = s.spawn(|| {
                 let (strip, sry) = strip_opt.as_ref()?;
@@ -514,12 +585,18 @@ pub fn ocr_word_at_crop_cancellable(
                 let wm2_png = encode_pgm(&wm2);
                 let tsv_wm = run_tesseract_lang(&wm2_png, def_lang, "6", true)?;
                 let boxes_wm = parse_tsv(&tsv_wm, tess_scale_i, PAD as i32, 15.0);
-                hit_test_candidate(&boxes_wm, rel_x, *sry, tess_tol, 18)
+                hit_test_candidate(&boxes_wm, rel_x, *sry, tess_tol, 18).map(|mut c| {
+                    c.pass_id = 5;
+                    c
+                })
             });
             let h_full_eng = s.spawn(|| {
                 let tsv = run_tesseract_lang(&full_png, "eng", "11", true)?;
                 let boxes = parse_tsv(&tsv, full_scale as i32, PAD as i32, 45.0);
-                hit_test_candidate(&boxes, rel_x, rel_y, full_tol, 16)
+                hit_test_candidate(&boxes, rel_x, rel_y, full_tol, 16).map(|mut c| {
+                    c.pass_id = 6;
+                    c
+                })
             });
             let h_full_def = s.spawn(|| {
                 if def_lang == "eng" {
@@ -527,7 +604,10 @@ pub fn ocr_word_at_crop_cancellable(
                 }
                 let tsv = run_tesseract_lang(&full_png, def_lang, "11", true)?;
                 let boxes = parse_tsv(&tsv, full_scale as i32, PAD as i32, 15.0);
-                hit_test_candidate(&boxes, rel_x, rel_y, full_tol, 20)
+                hit_test_candidate(&boxes, rel_x, rel_y, full_tol, 20).map(|mut c| {
+                    c.pass_id = 6;
+                    c
+                })
             });
 
             for h in [h_cc, h_bin, h_wm, h_full_eng, h_full_def] {
@@ -1351,5 +1431,114 @@ mod tests {
         ];
         let blocks = group_lines_into_blocks(lines);
         assert_eq!(blocks.len(), 3);
+    }
+
+    #[test]
+    fn hit_test_segments_mixed_cjk_and_latin_token() {
+        let boxes = vec![OcrBox {
+            text: "点击Download下载".into(),
+            x: 0,
+            y: 20,
+            w: 120,
+            h: 16,
+        }];
+        assert_eq!(hit_test(&boxes, 55, 28, 8), Some("Download".into()));
+        assert_eq!(hit_test(&boxes, 10, 28, 8), Some("点击".into()));
+        assert_eq!(hit_test(&boxes, 110, 28, 8), Some("下载".into()));
+    }
+
+    #[test]
+    fn merge_tight_fragments_across_y_bucket_boundary() {
+        // y=17 vs y=18 crosses the old y/6 bucket boundary (2 vs 3); must still merge.
+        let boxes = vec![
+            OcrBox {
+                text: "Interne".into(),
+                x: 10,
+                y: 17,
+                w: 44,
+                h: 14,
+            },
+            OcrBox {
+                text: "t".into(),
+                x: 55,
+                y: 18,
+                w: 6,
+                h: 14,
+            },
+        ];
+        let merged = merge_tight_fragments(&boxes);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].text, "Internet");
+    }
+
+    #[test]
+    fn hit_test_skips_punctuation_box_and_prefers_strong_word() {
+        let boxes = vec![
+            OcrBox {
+                text: "|".into(),
+                x: 50,
+                y: 20,
+                w: 4,
+                h: 16,
+            },
+            OcrBox {
+                text: "hello".into(),
+                x: 56,
+                y: 20,
+                w: 40,
+                h: 16,
+            },
+        ];
+        assert_eq!(hit_test(&boxes, 52, 28, 8), Some("hello".into()));
+    }
+
+    #[test]
+    fn consensus_voting_prefers_distinct_passes_over_single_pass_duplicates() {
+        let candidates = vec![
+            HitCandidate {
+                word: "confi".into(),
+                direct: true,
+                weight: 18,
+                pass_id: 1,
+            },
+            HitCandidate {
+                word: "confi".into(),
+                direct: true,
+                weight: 18,
+                pass_id: 1,
+            },
+            HitCandidate {
+                word: "config".into(),
+                direct: true,
+                weight: 18,
+                pass_id: 2,
+            },
+            HitCandidate {
+                word: "config".into(),
+                direct: true,
+                weight: 18,
+                pass_id: 3,
+            },
+        ];
+        assert_eq!(
+            select_best_candidate(&candidates, &HoverOcrHints::default()),
+            Some("config".into())
+        );
+    }
+
+    #[test]
+    fn clean_word_token_strips_ui_icons_and_arrows() {
+        assert_eq!(clean_word_token("Settings▾"), "Settings");
+        assert_eq!(clean_word_token("Next→"), "Next");
+        assert_eq!(clean_word_token("HoverDict™"), "HoverDict");
+        assert_eq!(clean_word_token("Close×"), "Close");
+    }
+
+    #[test]
+    fn pad_border_rgb_uses_median_perimeter_color() {
+        let dark = RgbImage::from_pixel(10, 10, image::Rgb([24, 28, 36]));
+        let padded = preprocess::pad_border_rgb(&dark, 4);
+        assert_eq!(padded.dimensions(), (18, 18));
+        assert_eq!(padded.get_pixel(0, 0).0, [24, 28, 36]);
     }
 }

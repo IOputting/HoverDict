@@ -2,9 +2,10 @@ use super::{looks_garbled_latin, score_ocr_text};
 
 const PUNCT_STRIP: &[char] = &[
     ' ', '\t', '\r', '\n', '.', ',', ';', ':', '!', '?', '"', '\'', '(', ')', '[', ']', '{', '}',
-    '<', '>', '«', '»', '“', '”', '‘', '’', '/', '\\', '|', '`', '~', '@', '#', '$', '%', '^',
-    '&', '*', '+', '=', '—', '–', '-', '_', '•', '·', '‧', '∙', '°', '¬', '¦', '§', '¨', '…',
-    '「', '」', '『', '』', '【', '】', '《', '》', '、', '，', '。', '；', '：', '！', '？',
+    '<', '>', '«', '»', '‹', '›', '“', '”', '‘', '’', '/', '\\', '|', '`', '~', '@', '#', '$', '%',
+    '^', '&', '*', '+', '=', '—', '–', '-', '_', '•', '·', '‧', '∙', '°', '¬', '¦', '§', '¨', '…',
+    '™', '®', '©', '†', '‡', '→', '←', '↑', '↓', '▾', '▸', '▶', '▼', '★', '☆', '✓', '✔', '✕', '✖',
+    '×', '≡', '「', '」', '『', '』', '【', '】', '《', '》', '、', '，', '。', '；', '：', '！', '？',
 ];
 
 /// Clean OCR noise characters (e.g. `æ`, `•`, `#`, `_`) that frequently stick to English words
@@ -88,17 +89,80 @@ pub(super) fn refine_word(b: &OcrBox, rel_x: i32) -> String {
     if chars.is_empty() {
         return String::new();
     }
+
+    // 0. Mixed CJK + ASCII-Latin token (e.g. "点击Download下载", "打开Settings页面"):
+    //    segment into contiguous script runs and refine the exact run under rel_x.
+    let has_cjk = chars.iter().any(|&c| is_cjk(c));
+    let has_latin = chars.iter().any(|c| c.is_ascii_alphabetic());
+    if has_cjk && has_latin {
+        let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            if is_cjk(chars[i]) {
+                let start = i;
+                while i < chars.len() && is_cjk(chars[i]) {
+                    i += 1;
+                }
+                runs.push((start, i, true));
+            } else if chars[i].is_ascii_alphanumeric() {
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric()
+                        || matches!(chars[i], '_' | '-' | '.' | '\''))
+                {
+                    i += 1;
+                }
+                runs.push((start, i, false));
+            } else {
+                i += 1;
+            }
+        }
+        if !runs.is_empty() {
+            let ratio = ((rel_x - b.x) as f32 / b.w.max(1) as f32).clamp(0.0, 0.999);
+            let target_idx = (ratio * chars.len() as f32) as usize;
+            if let Some(&(s, e, _)) = runs
+                .iter()
+                .find(|&&(s, e, _)| target_idx >= s && target_idx < e)
+                .or_else(|| {
+                    runs.iter().min_by_key(|&&(s, e, _)| {
+                        let mid = (s + e) / 2;
+                        mid.abs_diff(target_idx)
+                    })
+                })
+            {
+                let sub_text: String = chars[s..e].iter().collect();
+                let total_len = chars.len().max(1) as f32;
+                let sub_x = b.x + ((s as f32 / total_len) * b.w as f32).round() as i32;
+                let sub_w = ((((e - s) as f32 / total_len) * b.w as f32).round() as i32).max(1);
+                let sub_box = OcrBox {
+                    text: sub_text,
+                    x: sub_x,
+                    y: b.y,
+                    w: sub_w,
+                    h: b.h,
+                };
+                return refine_word(&sub_box, rel_x);
+            }
+        }
+    }
+
     // 1. Long CJK phrase: pick 3-4 chars centered around cursor
-    if chars.len() > 5 && chars.iter().any(|&c| is_cjk(c)) {
+    if chars.len() > 5 && has_cjk {
         let ratio = ((rel_x - b.x) as f32 / b.w.max(1) as f32).clamp(0.0, 0.999);
         let idx = (ratio * chars.len() as f32) as usize;
         let start = idx.saturating_sub(1);
         let end = (start + 4).min(chars.len());
         return chars[start..end].iter().collect();
     }
-    // 2. Compound tokens like "README.md", "dismiss/crash", "hover_lookup", "foo-bar":
-    //    split on separators and pick the exact sub-word under rel_x.
-    let is_sep = |c: char| matches!(c, '.' | '/' | '\\' | '_' | '-' | ':' | ';' | ',' | '(' | ')' | '[' | ']');
+    // 2. Compound tokens like "README.md", "dismiss/crash", "hover_lookup", "foo-bar",
+    //    or multi-word OCR boxes: split on separators and pick the exact sub-word under rel_x.
+    let is_sep = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | '/' | '\\' | '_' | '-' | ':' | ';' | ',' | '(' | ')' | '[' | ']'
+            )
+    };
     if chars.iter().any(|&c| is_sep(c)) {
         let mut segs: Vec<(usize, usize, String)> = Vec::new();
         let mut i = 0;
@@ -220,8 +284,18 @@ pub(super) fn keys_equivalent(a: &str, b: &str) -> bool {
             return true;
         }
     }
-    // Treat classic OCR glyph confusions ('rn' <-> 'm', '0' <-> 'o') as the same vote bucket
-    let canon = |s: &str| s.replace("rn", "m").replace('0', "o");
+    // Treat classic OCR glyph confusions ('rn' <-> 'm', '0' <-> 'o', '1' <-> 'l')
+    // as the same vote bucket when both tokens are predominantly alphabetic.
+    let a_alpha = a.bytes().filter(|c| c.is_ascii_alphabetic()).count();
+    let b_alpha = b.bytes().filter(|c| c.is_ascii_alphabetic()).count();
+    let canon = |s: &str| {
+        let base = s.replace("rn", "m").replace('0', "o");
+        if a_alpha >= 3 && b_alpha >= 3 {
+            base.replace('1', "l")
+        } else {
+            base
+        }
+    };
     canon(a) == canon(b)
 }
 
@@ -274,7 +348,7 @@ pub(super) fn pick_preferred_surface(current: &str, candidate: &str, cur_w: i32,
 struct VoteGroup {
     key: String,
     rep: String,
-    rep_weight: i32,
+    surfaces: Vec<(String, usize, i32)>,
     votes: usize,
     distinct_passes: u64,
     total_weight: i32,
@@ -293,9 +367,8 @@ fn build_vote_groups(candidates: &[HitCandidate]) -> Vec<VoteGroup> {
         if key.is_empty() {
             continue;
         }
-        // pass_id == 0 means caller did not tag a pass (e.g. macOS/Tesseract single-lang passes),
-        // so treat each untagged candidate as an independent pass; tagged pass_ids deduplicate
-        // multi-language hits originating from the same pass.
+        // pass_id == 0 means caller did not tag a pass, so treat each untagged candidate
+        // as an independent pass; tagged pass_ids deduplicate multi-language hits from the same pass.
         let pid = if c.pass_id == 0 {
             let p = next_anon_pass.min(63);
             next_anon_pass = next_anon_pass.saturating_add(1).min(63);
@@ -309,22 +382,38 @@ fn build_vote_groups(candidates: &[HitCandidate]) -> Vec<VoteGroup> {
             g.distinct_passes |= pass_bit;
             g.total_weight += c.weight;
             g.has_direct |= c.direct;
-            if pick_preferred_surface(&g.rep, &cleaned, g.rep_weight, c.weight) {
-                g.rep = cleaned;
-                g.rep_weight = c.weight;
-                g.key = key;
+            if let Some(sf) = g.surfaces.iter_mut().find(|(s, _, _)| s == &cleaned) {
+                sf.1 += 1;
+                sf.2 = sf.2.max(c.weight);
+            } else {
+                g.surfaces.push((cleaned, 1, c.weight));
             }
         } else {
             groups.push(VoteGroup {
                 key,
-                rep: cleaned,
-                rep_weight: c.weight,
+                rep: cleaned.clone(),
+                surfaces: vec![(cleaned, 1, c.weight)],
                 votes: 1,
                 distinct_passes: pass_bit,
                 total_weight: c.weight,
                 has_direct: c.direct,
             });
         }
+    }
+    // Select the cleanest, most-voted surface representation within each vote group.
+    for g in &mut groups {
+        let mut best_idx = 0usize;
+        for i in 1..g.surfaces.len() {
+            let (ref cur_s, cur_cnt, cur_w) = g.surfaces[best_idx];
+            let (ref cand_s, cand_cnt, cand_w) = g.surfaces[i];
+            let cur_eff_w = cur_w + (cur_cnt as i32) * 12;
+            let cand_eff_w = cand_w + (cand_cnt as i32) * 12;
+            if pick_preferred_surface(cur_s, cand_s, cur_eff_w, cand_eff_w) {
+                best_idx = i;
+            }
+        }
+        g.rep = g.surfaces[best_idx].0.clone();
+        g.key = normalize_vote_key(&g.rep);
     }
     groups
 }
@@ -361,7 +450,9 @@ pub(super) fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOc
     let mut scores: Vec<(i32, String)> = Vec::with_capacity(groups.len());
     for i in 0..groups.len() {
         let g = &groups[i];
-        let mut sc: i32 = (g.votes as i32) * 100 + g.total_weight;
+        let dp = g.distinct_passes.count_ones() as i32;
+        let extra_votes = (g.votes as i32 - dp).max(0);
+        let mut sc: i32 = dp * 100 + extra_votes * 30 + g.total_weight;
         if g.has_direct {
             sc += 30;
         }
@@ -374,9 +465,11 @@ pub(super) fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOc
         sc += len * 4;
         sc += score_ocr_text(&g.rep);
         // Valid CJK hits (often 1-2 chars) must not lose to longer ASCII hallucinations
-        // from pure-`eng` passes (e.g. `eng` misreading Chinese strokes as "Rina" or "AS").
+        // from pure-`eng` passes, while single-char CJK stroke hallucinations must not
+        // beat genuine multi-letter English words.
         if g.has_direct && g.rep.chars().any(is_cjk) {
-            sc += 50;
+            let cjk_cnt = g.rep.chars().filter(|&c| is_cjk(c)).count();
+            sc += if cjk_cnt >= 2 { 55 } else { 25 };
         }
         if looks_garbled_latin(&g.rep) {
             sc -= 60;
@@ -461,42 +554,82 @@ pub(super) fn merge_tight_fragments(boxes: &[OcrBox]) -> Vec<OcrBox> {
     if boxes.len() <= 1 {
         return boxes.to_vec();
     }
-    let mut sorted = boxes.to_vec();
-    sorted.sort_by_key(|b| (b.y / 6, b.x));
-    let mut merged: Vec<OcrBox> = Vec::with_capacity(sorted.len());
+    let mut by_y = boxes.to_vec();
+    by_y.sort_by_key(|b| (b.y, b.x));
 
-    for b in sorted {
-        let can_merge = if let Some(prev) = merged.last() {
-            let y_top = prev.y.max(b.y);
-            let y_bot = (prev.y + prev.h).min(b.y + b.h);
+    // Group boxes into visual rows by vertical overlap so ascender/x-height y differences
+    // never split the same line across arbitrary quantization buckets.
+    struct Row {
+        y_top: i32,
+        y_bot: i32,
+        items: Vec<OcrBox>,
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    for b in by_y {
+        let b_bot = b.y + b.h.max(1);
+        let target = rows.iter_mut().find(|r| {
+            let y_top = r.y_top.max(b.y);
+            let y_bot = r.y_bot.min(b_bot);
             let overlap = (y_bot - y_top).max(0);
-            let min_h = prev.h.min(b.h).max(1);
-            let gap = b.x - (prev.x + prev.w);
-            let has_tiny_frag =
-                prev.text.chars().count() <= 2 || b.text.chars().count() <= 2;
-            let both_latin = !prev.text.chars().any(is_cjk)
-                && !b.text.chars().any(is_cjk)
-                && prev.text.chars().all(|c| c.is_alphanumeric())
-                && b.text.chars().all(|c| c.is_alphanumeric());
-            // Only merge strictly touching/overlapping tiny fragments (gap <= 1px) so
-            // normal space-separated words (often 3-5px apart) are never glued together.
-            both_latin && has_tiny_frag && overlap * 2 >= min_h && (-2..=1).contains(&gap)
+            let min_h = (r.y_bot - r.y_top).min(b.h.max(1)).max(1);
+            overlap * 2 >= min_h
+        });
+        if let Some(r) = target {
+            r.y_top = r.y_top.min(b.y);
+            r.y_bot = r.y_bot.max(b_bot);
+            r.items.push(b);
         } else {
-            false
-        };
+            rows.push(Row {
+                y_top: b.y,
+                y_bot: b_bot,
+                items: vec![b],
+            });
+        }
+    }
 
-        if can_merge {
-            if let Some(prev) = merged.last_mut() {
-                let right = (prev.x + prev.w).max(b.x + b.w);
-                let top = prev.y.min(b.y);
-                let bot = (prev.y + prev.h).max(b.y + b.h);
-                prev.text.push_str(&b.text);
-                prev.w = (right - prev.x).max(1);
-                prev.y = top;
-                prev.h = (bot - top).max(1);
+    let mut merged: Vec<OcrBox> = Vec::with_capacity(boxes.len());
+    for mut row in rows {
+        row.items.sort_by_key(|b| b.x);
+        let row_start = merged.len();
+        for b in row.items {
+            let can_merge = if merged.len() > row_start {
+                let prev = &merged[merged.len() - 1];
+                let y_top = prev.y.max(b.y);
+                let y_bot = (prev.y + prev.h).min(b.y + b.h);
+                let overlap = (y_bot - y_top).max(0);
+                let min_h = prev.h.min(b.h).max(1);
+                let gap = b.x - (prev.x + prev.w);
+                let has_tiny_frag =
+                    prev.text.chars().count() <= 2 || b.text.chars().count() <= 2;
+                let both_latin = !prev.text.chars().any(is_cjk)
+                    && !b.text.chars().any(is_cjk)
+                    && prev.text.chars().all(|c| c.is_alphanumeric())
+                    && b.text.chars().all(|c| c.is_alphanumeric());
+                // Scale max fragment gap subtly with glyph height (1px for <=19px fonts,
+                // up to 3px for >=30px HiDPI/heading fonts) so real word spaces never glue.
+                let max_gap = (min_h / 10).clamp(1, 3);
+                let min_gap = -(min_h / 4).max(2);
+                both_latin
+                    && has_tiny_frag
+                    && overlap * 2 >= min_h
+                    && (min_gap..=max_gap).contains(&gap)
+            } else {
+                false
+            };
+
+            if can_merge {
+                if let Some(prev) = merged.last_mut() {
+                    let right = (prev.x + prev.w).max(b.x + b.w);
+                    let top = prev.y.min(b.y);
+                    let bot = (prev.y + prev.h).max(b.y + b.h);
+                    prev.text.push_str(&b.text);
+                    prev.w = (right - prev.x).max(1);
+                    prev.y = top;
+                    prev.h = (bot - top).max(1);
+                }
+            } else {
+                merged.push(b);
             }
-        } else {
-            merged.push(b);
         }
     }
     merged
@@ -511,7 +644,7 @@ pub(super) fn hit_test_candidate(
 ) -> Option<HitCandidate> {
     let boxes = merge_tight_fragments(boxes);
 
-    let direct: Vec<&OcrBox> = boxes
+    let direct: Vec<(&OcrBox, String)> = boxes
         .iter()
         .filter(|b| {
             rel_x >= b.x - tol
@@ -519,8 +652,16 @@ pub(super) fn hit_test_candidate(
                 && rel_y >= b.y - tol
                 && rel_y <= b.y + b.h + tol
         })
+        .filter_map(|b| {
+            let word = clean_word_token(&refine_word(b, rel_x));
+            if word.is_empty() {
+                None
+            } else {
+                Some((b, word))
+            }
+        })
         .collect();
-    if let Some(best) = direct.into_iter().min_by_key(|b| {
+    if let Some((best, mut word)) = direct.into_iter().min_by_key(|(b, w)| {
         let inside = rel_x >= b.x
             && rel_x <= b.x + b.w
             && rel_y >= b.y
@@ -530,9 +671,10 @@ pub(super) fn hit_test_candidate(
         let edge_dx = (b.x - rel_x).max(0).max(rel_x - (b.x + b.w)) as i64;
         let edge_dy = (b.y - rel_y).max(0).max(rel_y - (b.y + b.h)) as i64;
         let area = (b.w.max(1) as i64) * (b.h.max(1) as i64);
-        (!inside, edge_dy * 3 + edge_dx, area)
+        // When outside the box (within tol), prefer substantial words over 1-char Latin noise.
+        let weak_outside = !inside && !is_strong_hit(w);
+        (!inside, weak_outside, edge_dy * 3 + edge_dx, area)
     }) {
-        let mut word = clean_word_token(&refine_word(best, rel_x));
         // Tesseract `chi_sim` emits one CJK character per TSV box. When the cursor lands on
         // a single CJK char, pair it with its immediate same-line CJK neighbor (if tightly
         // adjacent) so hovering over Chinese words yields a 2-char word instead of 1 char.
@@ -573,28 +715,28 @@ pub(super) fn hit_test_candidate(
                 }
             }
         }
-        if !word.is_empty() {
-            return Some(HitCandidate {
-                word,
-                direct: true,
-                weight,
-                pass_id: 0,
-            });
-        }
+        return Some(HitCandidate {
+            word,
+            direct: true,
+            weight,
+            pass_id: 0,
+        });
     }
 
     // Same-line fallback: only accept substantial words (CJK or >=2 Latin letters)
     // so stray single-character OCR noise near the cursor is never returned as a false hit.
+    let line_ytol = tol.max(10);
+    let line_xtol = (tol * 3).max(28);
     let same_line: Vec<&OcrBox> = boxes
         .iter()
-        .filter(|b| rel_y >= b.y - 10 && rel_y <= b.y + b.h + 10)
+        .filter(|b| rel_y >= b.y - line_ytol && rel_y <= b.y + b.h + line_ytol)
         .collect();
     if let Some(best) = same_line
         .into_iter()
         .min_by_key(|b| (rel_x - b.x).abs().min((rel_x - (b.x + b.w)).abs()))
     {
         let dx = (rel_x - best.x).abs().min((rel_x - (best.x + best.w)).abs());
-        if dx <= 28 {
+        if dx <= line_xtol {
             let word = clean_word_token(&refine_word(best, rel_x));
             if is_strong_hit(&word) {
                 return Some(HitCandidate {
