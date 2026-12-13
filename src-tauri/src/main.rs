@@ -194,6 +194,16 @@ fn main() {
             commands::apply_update,
             commands::authorize_screencast,
             commands::can_reauth_screencast,
+            commands::hover_lookup_word,
+            commands::get_vocab,
+            commands::is_vocab_saved,
+            commands::toggle_vocab,
+            commands::delete_vocab,
+            commands::bump_vocab_review,
+            commands::export_vocab,
+            commands::get_query_history,
+            commands::record_query_history,
+            commands::clear_query_history,
         ])
         .on_window_event(|win, event| {
             let label = win.label().to_string();

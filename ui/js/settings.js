@@ -30,7 +30,23 @@ export async function mountSettings() {
   let lastSavedHotkeys = { ...(cfg.hotkeys || {}) };
   let runningApps = [];
   let runningAppsLoaded = false;
+  let vocabItems = [];
+  let historyItems = [];
+  let vocabSubTab = "vocab";
+  let vocabSearch = "";
+  let vocabMsg = "";
   const root = document.getElementById("app");
+
+  function refreshVocabData() {
+    Promise.all([
+      invoke("get_vocab").catch(() => []),
+      invoke("get_query_history").catch(() => []),
+    ]).then(([v, h]) => {
+      vocabItems = Array.isArray(v) ? v : [];
+      historyItems = Array.isArray(h) ? h : [];
+      if (tab === "vocab") render();
+    });
+  }
 
   function refreshRunningApps() {
     invoke("list_running_apps")
@@ -149,6 +165,7 @@ export async function mountSettings() {
     services: `<svg viewBox="0 0 24 24"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>`,
     capture: `<svg viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="2"/></svg>`,
     hotkeys: `<svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01"/><path d="M10 8h.01"/><path d="M14 8h.01"/><path d="M18 8h.01"/><path d="M8 12h.01"/><path d="M12 12h.01"/><path d="M16 12h.01"/><path d="M7 16h10"/></svg>`,
+    vocab: SVG.book,
     network: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>`,
   };
 
@@ -325,6 +342,7 @@ export async function mountSettings() {
             <button class="nav-item ${tab === "services" ? "active" : ""}" data-tab="services">${NAV_ICONS.services}<span>翻译服务</span></button>
             <button class="nav-item ${tab === "capture" ? "active" : ""}" data-tab="capture">${NAV_ICONS.capture}<span>取词设置</span></button>
             <button class="nav-item ${tab === "hotkeys" ? "active" : ""}" data-tab="hotkeys">${NAV_ICONS.hotkeys}<span>快捷键</span></button>
+            <button class="nav-item ${tab === "vocab" ? "active" : ""}" data-tab="vocab">${NAV_ICONS.vocab}<span>生词与历史</span></button>
             <button class="nav-item ${tab === "network" ? "active" : ""}" data-tab="network">${NAV_ICONS.network}<span>网络与关于</span></button>
           </div>
           <div class="settings-pane" id="pane"></div>
@@ -339,6 +357,9 @@ export async function mountSettings() {
       b.onclick = () => {
         setRecording(false);
         tab = b.dataset.tab;
+        if (tab === "vocab") {
+          refreshVocabData();
+        }
         render();
       };
     });
@@ -1215,6 +1236,162 @@ export async function mountSettings() {
           }
         };
       }
+    } else if (tab === "vocab") {
+      const q = vocabSearch.trim().toLowerCase();
+      const filteredVocab = vocabItems.filter(
+        (v) =>
+          !q ||
+          (v.word || "").toLowerCase().includes(q) ||
+          (v.meaning || "").toLowerCase().includes(q)
+      );
+      const filteredHistory = historyItems.filter(
+        (h) =>
+          !q ||
+          (h.text || "").toLowerCase().includes(q) ||
+          (h.summary || "").toLowerCase().includes(q)
+      );
+
+      pane.innerHTML = `
+        <div class="settings-section">
+          <div class="section-header">
+            <div class="section-title">生词本与查词历史</div>
+            <div style="display:flex;gap:6px;">
+              <button class="btn ${vocabSubTab === "vocab" ? "btn-primary" : ""}" id="vb-tab-vocab" style="padding:3px 10px;">生词本 (${vocabItems.length})</button>
+              <button class="btn ${vocabSubTab === "history" ? "btn-primary" : ""}" id="vb-tab-hist" style="padding:3px 10px;">历史记录 (${historyItems.length})</button>
+            </div>
+          </div>
+          <div class="form-row">
+            <input class="text-input" id="vb-search" value="${esc(vocabSearch)}" placeholder="搜索单词、释义或历史记录…" />
+            ${
+              vocabSubTab === "vocab"
+                ? `<button class="btn" id="vb-exp-anki" title="复制并下载 Anki TSV">导出 Anki</button>
+                   <button class="btn" id="vb-exp-csv" title="复制并下载 CSV">CSV</button>
+                   <button class="btn" id="vb-exp-md" title="复制并下载 Markdown">MD</button>`
+                : `<button class="btn" id="vb-clear-hist">清空历史</button>`
+            }
+          </div>
+          ${vocabMsg ? `<div class="muted" style="color:var(--accent);">${esc(vocabMsg)}</div>` : ""}
+          <div class="vocab-list" id="vb-list">
+            ${
+              vocabSubTab === "vocab"
+                ? filteredVocab.length
+                  ? filteredVocab
+                      .map(
+                        (v) => `
+                          <div class="vocab-item">
+                            <div class="vocab-main">
+                              <div class="vocab-head">
+                                <button class="link-btn vocab-word" data-open="${esc(v.word)}">${esc(v.word)}</button>
+                                ${v.phonetic ? `<span class="muted">${esc(v.phonetic)}</span>` : ""}
+                                <span class="badge" style="font-size:var(--fs-xxs);">复习 ${v.review_count || 0}</span>
+                              </div>
+                              <div class="vocab-meaning">${esc(v.meaning || "(无释义)")}</div>
+                            </div>
+                            <div class="vocab-actions">
+                              <button class="btn" data-rev="${esc(v.word)}" style="padding:2px 7px;font-size:var(--fs-xxs);">+1 复习</button>
+                              <button class="btn" data-del="${esc(v.word)}" style="padding:2px 7px;font-size:var(--fs-xxs);">删除</button>
+                            </div>
+                          </div>`
+                      )
+                      .join("")
+                  : `<div class="muted" style="padding:14px 0;text-align:center;">暂无收藏生词，可在悬停卡片或主翻译窗点击 ★ 收藏</div>`
+                : filteredHistory.length
+                  ? filteredHistory
+                      .map(
+                        (h) => `
+                          <div class="vocab-item">
+                            <div class="vocab-main">
+                              <div class="vocab-head">
+                                <button class="link-btn vocab-word" data-open="${esc(h.text)}">${esc(h.text.slice(0, 60))}${h.text.length > 60 ? "…" : ""}</button>
+                              </div>
+                              <div class="vocab-meaning">${esc(h.summary || "")}</div>
+                            </div>
+                          </div>`
+                      )
+                      .join("")
+                  : `<div class="muted" style="padding:14px 0;text-align:center;">暂无持久化查词历史</div>`
+            }
+          </div>
+        </div>
+      `;
+
+      document.getElementById("vb-tab-vocab").onclick = () => {
+        vocabSubTab = "vocab";
+        vocabMsg = "";
+        render();
+      };
+      document.getElementById("vb-tab-hist").onclick = () => {
+        vocabSubTab = "history";
+        vocabMsg = "";
+        render();
+      };
+      const searchEl = document.getElementById("vb-search");
+      searchEl.oninput = () => {
+        vocabSearch = searchEl.value;
+        const pos = searchEl.selectionStart || vocabSearch.length;
+        render();
+        const nextInp = document.getElementById("vb-search");
+        if (nextInp) {
+          nextInp.focus();
+          nextInp.setSelectionRange(pos, pos);
+        }
+      };
+
+      const doExport = async (fmt, ext, mime) => {
+        if (!vocabItems.length) {
+          vocabMsg = "生词本为空，暂无可导出内容";
+          render();
+          return;
+        }
+        try {
+          const content = await invoke("export_vocab", { format: fmt });
+          await invoke("copy_text", { text: content }).catch(() => {});
+          const blob = new Blob([content], { type: mime });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `hoverdict-vocab.${ext}`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          vocabMsg = `✓ 已导出 ${vocabItems.length} 条生词（${ext.toUpperCase()}）并复制到剪贴板`;
+        } catch (err) {
+          vocabMsg = `导出失败：${err}`;
+        }
+        render();
+      };
+
+      const btnAnki = document.getElementById("vb-exp-anki");
+      if (btnAnki) btnAnki.onclick = () => doExport("anki", "tsv", "text/tab-separated-values;charset=utf-8");
+      const btnCsv = document.getElementById("vb-exp-csv");
+      if (btnCsv) btnCsv.onclick = () => doExport("csv", "csv", "text/csv;charset=utf-8");
+      const btnMd = document.getElementById("vb-exp-md");
+      if (btnMd) btnMd.onclick = () => doExport("markdown", "md", "text/markdown;charset=utf-8");
+
+      const btnClearHist = document.getElementById("vb-clear-hist");
+      if (btnClearHist) {
+        btnClearHist.onclick = async () => {
+          await invoke("clear_query_history").catch(() => {});
+          historyItems = [];
+          vocabMsg = "✓ 已清空查词历史";
+          render();
+        };
+      }
+
+      pane.querySelectorAll("button[data-open]").forEach((btn) => {
+        btn.onclick = () => invoke("open_window", { label: "mini", query: btn.dataset.open });
+      });
+      pane.querySelectorAll("button[data-rev]").forEach((btn) => {
+        btn.onclick = async () => {
+          vocabItems = await invoke("bump_vocab_review", { word: btn.dataset.rev }).catch(() => vocabItems);
+          render();
+        };
+      });
+      pane.querySelectorAll("button[data-del]").forEach((btn) => {
+        btn.onclick = async () => {
+          vocabItems = await invoke("delete_vocab", { word: btn.dataset.del }).catch(() => vocabItems);
+          render();
+        };
+      });
     }
 
     pane.querySelectorAll("img[data-fallback-icon]").forEach((img) => {

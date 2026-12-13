@@ -468,129 +468,218 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
             return;
         };
 
-        let cfg = st.config.lock_safe().clone();
-        let detected = detect_language(&word);
-        let target = resolve_target_language(detected, "auto");
-        let svc_id = if cfg.hover_service != "auto" && cfg.services.contains_key(&cfg.hover_service)
-        {
-            cfg.hover_service.clone()
-        } else {
-            cfg.service_order
-                .iter()
-                .find(|id| cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false))
-                .cloned()
-                .unwrap_or_else(|| "youdao".into())
-        };
+        lookup_and_emit_hover(
+            &app_c,
+            gen,
+            word,
+            Some((x, y)),
+            Some((hx, hy)),
+            is_none_mode || used_uia_direct,
+            true,
+        )
+        .await;
+    });
+}
 
-        let cached_opt = if cfg.keep_hover_cache {
-            crate::core::cache::get_hover_word_cache(&svc_id, &target, &word).map(|mut c| {
-                c.query_id = gen;
-                c
-            })
-        } else {
-            None
-        };
+/// Re-query a manually edited word directly inside the visible hover card.
+pub fn handle_hover_manual_lookup(app_c: AppHandle, raw_word: String) {
+    let word = raw_word.trim().to_string();
+    if word.is_empty() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let st = app_c.state::<AppState>();
+        let gen = st.hover_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        lookup_and_emit_hover(&app_c, gen, word, None, None, false, false).await;
+    });
+}
 
-        if is_none_mode || used_uia_direct {
-            show_popup_at(&app_c, "hover", hx, hy);
-        }
-        if cached_opt.is_none() {
-            let _ = app_c.emit_to(
-                "hover",
-                "hover-state",
-                serde_json::json!({"state": "loading", "word": word}),
-            );
-        }
-        let mut res = match cached_opt {
-            Some(cached) => cached,
-            None => {
-                match tokio::time::timeout(
-                    Duration::from_millis(4500),
-                    st.engine
-                        .translate_one(gen, &svc_id, &cfg, &word, "auto", &target, false, |_| {}),
-                )
-                .await
-                {
-                    Ok(r) => r,
-                    Err(_) => {
-                        let mut r = crate::services::empty_result(&svc_id, &word, &target);
-                        r.query_id = gen;
-                        r.error = Some("查询超时，请重试".into());
-                        r
-                    }
-                }
-            }
-        };
+fn hover_result_lacks_meaning(word: &str, res: &crate::services::TranslationResult) -> bool {
+    if res.error.is_some() {
+        return true;
+    }
+    if res.parts.is_empty() && res.translated_text.trim().is_empty() {
+        return true;
+    }
+    res.parts.is_empty() && res.translated_text.trim().eq_ignore_ascii_case(word.trim())
+}
 
-        if (res.error.is_some() || (res.translated_text.is_empty() && res.parts.is_empty()))
-            && st.hover_seq.load(Ordering::SeqCst) == gen
-        {
-            let fallback_id = cfg
-                .service_order
-                .iter()
-                .find(|id| {
-                    **id != svc_id && cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false)
-                })
-                .cloned()
-                .or_else(|| {
-                    if svc_id == "youdao" {
-                        Some("bing_dict".into())
-                    } else {
-                        Some("youdao".into())
-                    }
-                });
-            if let Some(fb_id) = fallback_id {
-                if let Ok(fb_res) = tokio::time::timeout(
-                    Duration::from_secs(6),
-                    st.engine
-                        .translate_one(gen, &fb_id, &cfg, &word, "auto", &target, false, |_| {}),
-                )
-                .await
-                {
-                    if fb_res.error.is_none()
-                        && (!fb_res.translated_text.is_empty() || !fb_res.parts.is_empty())
-                    {
-                        res = fb_res;
-                    }
-                }
-            }
+async fn lookup_and_emit_hover(
+    app_c: &AppHandle,
+    gen: u64,
+    mut word: String,
+    origin_pos: Option<(i32, i32)>,
+    popup_pos: Option<(i32, i32)>,
+    show_now: bool,
+    allow_spell_retry: bool,
+) {
+    let st = app_c.state::<AppState>();
+    let cfg = st.config.lock_safe().clone();
+    let detected = detect_language(&word);
+    let target = resolve_target_language(detected, "auto");
+    let svc_id = if cfg.hover_service != "auto" && cfg.services.contains_key(&cfg.hover_service) {
+        cfg.hover_service.clone()
+    } else {
+        cfg.service_order
+            .iter()
+            .find(|id| cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false))
+            .cloned()
+            .unwrap_or_else(|| "youdao".into())
+    };
+
+    let cached_opt = if cfg.keep_hover_cache {
+        crate::core::cache::get_hover_word_cache(&svc_id, &target, &word).map(|mut c| {
+            c.query_id = gen;
+            c
+        })
+    } else {
+        None
+    };
+
+    if show_now {
+        if let Some((hx, hy)) = popup_pos {
+            show_popup_at(app_c, "hover", hx, hy);
         }
-        if st.hover_seq.load(Ordering::SeqCst) != gen {
-            return;
-        }
-        if cfg.keep_hover_cache
-            && res.error.is_none()
-            && (!res.translated_text.is_empty() || !res.parts.is_empty())
-        {
-            let svc_save = svc_id.clone();
-            let tgt_save = target.clone();
-            let word_save = word.clone();
-            let res_save = res.clone();
-            drop(tokio::task::spawn_blocking(move || {
-                crate::core::cache::put_hover_word_cache(&svc_save, &tgt_save, &word_save, &res_save);
-            }));
-        }
-        if cfg.hover_auto_speak {
-            let audio_url = res
-                .phonetics
-                .iter()
-                .find(|p| !p.audio_url.is_empty())
-                .map(|p| p.audio_url.clone());
-            speak_start(
-                st.engine.http_client(),
-                word.clone(),
-                detected.to_string(),
-                audio_url,
-            );
-        }
+    }
+    if cached_opt.is_none() {
         let _ = app_c.emit_to(
             "hover",
             "hover-state",
-            serde_json::json!({"state": "result", "word": word, "result": res}),
+            serde_json::json!({"state": "loading", "word": word}),
         );
-        if cfg.hover_hide_on_move {
-            spawn_hover_move_watcher(app_c.clone(), gen, (x, y), (hx, hy));
+    }
+
+    let query_word_with_fallback = |q: String, tgt: String| {
+        let eng = st.engine.clone();
+        let cfg_c = cfg.clone();
+        let svc_c = svc_id.clone();
+        let app_h = app_c.clone();
+        async move {
+            let mut res = match tokio::time::timeout(
+                Duration::from_millis(4500),
+                eng.translate_one(gen, &svc_c, &cfg_c, &q, "auto", &tgt, false, |_| {}),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => {
+                    let mut r = crate::services::empty_result(&svc_c, &q, &tgt);
+                    r.query_id = gen;
+                    r.error = Some("查询超时，请重试".into());
+                    r
+                }
+            };
+
+            let st_now = app_h.state::<AppState>();
+            if (res.error.is_some() || (res.translated_text.is_empty() && res.parts.is_empty()))
+                && st_now.hover_seq.load(Ordering::SeqCst) == gen
+            {
+                let fallback_id = cfg_c
+                    .service_order
+                    .iter()
+                    .find(|id| {
+                        **id != svc_c && cfg_c.services.get(*id).map(|s| s.enabled).unwrap_or(false)
+                    })
+                    .cloned()
+                    .or_else(|| {
+                        if svc_c == "youdao" {
+                            Some("bing_dict".into())
+                        } else {
+                            Some("youdao".into())
+                        }
+                    });
+                if let Some(fb_id) = fallback_id {
+                    if let Ok(fb_res) = tokio::time::timeout(
+                        Duration::from_secs(6),
+                        eng.translate_one(gen, &fb_id, &cfg_c, &q, "auto", &tgt, false, |_| {}),
+                    )
+                    .await
+                    {
+                        if fb_res.error.is_none()
+                            && (!fb_res.translated_text.is_empty() || !fb_res.parts.is_empty())
+                        {
+                            res = fb_res;
+                        }
+                    }
+                }
+            }
+            res
         }
-    });
+    };
+
+    let mut res = match cached_opt {
+        Some(cached) => cached,
+        None => query_word_with_fallback(word.clone(), target.clone()).await,
+    };
+
+    if st.hover_seq.load(Ordering::SeqCst) != gen {
+        return;
+    }
+
+    // If hover OCR produced an English word with no meaningful dictionary hit (likely a
+    // 1-2 char OCR typo), ask Youdao's spell-suggestion endpoint and automatically retry once.
+    let mut corrected_from: Option<String> = None;
+    if allow_spell_retry
+        && detected == "en"
+        && hover_result_lacks_meaning(&word, &res)
+    {
+        if let Some(sug) =
+            crate::services::youdao::fetch_spell_suggestion(st.engine.http_client(), &word).await
+        {
+            if st.hover_seq.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let sug_res = query_word_with_fallback(sug.clone(), target.clone()).await;
+            if st.hover_seq.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            if !hover_result_lacks_meaning(&sug, &sug_res) {
+                corrected_from = Some(word);
+                word = sug;
+                res = sug_res;
+            }
+        }
+    }
+
+    if cfg.keep_hover_cache
+        && res.error.is_none()
+        && (!res.translated_text.is_empty() || !res.parts.is_empty())
+    {
+        let svc_save = svc_id.clone();
+        let tgt_save = target.clone();
+        let word_save = word.clone();
+        let res_save = res.clone();
+        drop(tokio::task::spawn_blocking(move || {
+            crate::core::cache::put_hover_word_cache(&svc_save, &tgt_save, &word_save, &res_save);
+        }));
+    }
+    if cfg.hover_auto_speak {
+        let audio_url = res
+            .phonetics
+            .iter()
+            .find(|p| !p.audio_url.is_empty())
+            .map(|p| p.audio_url.clone());
+        speak_start(
+            st.engine.http_client(),
+            word.clone(),
+            detected.to_string(),
+            audio_url,
+        );
+    }
+    let _ = app_c.emit_to(
+        "hover",
+        "hover-state",
+        serde_json::json!({
+            "state": "result",
+            "word": word,
+            "corrected_from": corrected_from,
+            "result": res,
+        }),
+    );
+    if cfg.hover_hide_on_move {
+        if let (Some(orig), Some(pop)) = (origin_pos, popup_pos) {
+            spawn_hover_move_watcher(app_c.clone(), gen, orig, pop);
+        }
+    }
 }
 

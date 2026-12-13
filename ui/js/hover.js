@@ -170,13 +170,18 @@ export function mountHover() {
       }
 
       const audioUrl = (r.phonetics && r.phonetics.find((x) => x.audio_url)?.audio_url) || null;
+      const correctedBadge = p.corrected_from
+        ? `<span class="badge" title="已自动将 ${esc(p.corrected_from)} 纠错为 ${esc(p.word)}" style="font-size:var(--fs-xxs);padding:0 5px;">已纠错</span>`
+        : "";
       root.innerHTML = `
         <div class="hover-wrap">
           <div class="hover-card">
             <div class="hover-head">
-              <span class="hover-word">${esc(p.word)}</span>
+              <span class="hover-word editable" id="hv-word" title="点击可手动修改单词并回车重查">${esc(p.word)}</span>
+              ${correctedBadge}
               ${r.service_name ? `<span class="muted" style="font-size:var(--fs-xxs);">${esc(r.service_name)}</span>` : ""}
               <div class="result-tools">
+                <button class="icon-btn" id="hv-star" title="收藏到生词本">${SVG.star}</button>
                 <button class="icon-btn" id="hv-spk" title="朗读 / 停止">${SVG.volume}</button>
                 <button class="icon-btn" id="hv-cp" title="复制">${SVG.copy}</button>
                 <button class="icon-btn" id="hv-open" title="在翻译窗口打开">${SVG.expand}</button>
@@ -188,6 +193,58 @@ export function mountHover() {
           </div>
         </div>
       `;
+
+      const wordEl = document.getElementById("hv-word");
+      wordEl.onclick = () => {
+        clearTimeout(hideTimer);
+        setHovered(true);
+        const inp = document.createElement("input");
+        inp.className = "hover-word-edit";
+        inp.value = p.word || "";
+        inp.setAttribute("aria-label", "编辑查询单词");
+        wordEl.replaceWith(inp);
+        inp.focus();
+        inp.select();
+        const cancelEdit = () => {
+          inp.replaceWith(wordEl);
+        };
+        inp.onkeydown = (ev) => {
+          ev.stopPropagation();
+          if (ev.key === "Enter") {
+            const next = inp.value.trim();
+            if (next && next !== p.word) {
+              invoke("hover_lookup_word", { word: next }).catch(() => {});
+            } else {
+              cancelEdit();
+            }
+          } else if (ev.key === "Escape") {
+            cancelEdit();
+          }
+        };
+        inp.onblur = cancelEdit;
+      };
+
+      const starBtn = document.getElementById("hv-star");
+      const updateStarUi = (saved) => {
+        starBtn.innerHTML = saved ? SVG.starFilled : SVG.star;
+        starBtn.classList.toggle("starred", !!saved);
+        starBtn.title = saved ? "已收藏（点击取消）" : "收藏到生词本";
+      };
+      invoke("is_vocab_saved", { word: p.word })
+        .then(updateStarUi)
+        .catch(() => {});
+      starBtn.onclick = () => {
+        invoke("toggle_vocab", {
+          word: p.word,
+          phonetic: phHtml,
+          meaning: extractResultText(r, ""),
+          lang: r.detected_lang || "en",
+          tags: [],
+        })
+          .then(updateStarUi)
+          .catch(() => {});
+      };
+
       document.getElementById("hv-spk").onclick = () =>
         invoke("speak_text", { text: p.word, lang: r.detected_lang || "en", audioUrl });
       const cpBtn = document.getElementById("hv-cp");

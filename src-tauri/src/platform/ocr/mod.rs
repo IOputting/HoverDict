@@ -1,4 +1,4 @@
-//! Local OCR: interactive area screenshot + dark-mode-aware hover word hit-test.
+﻿//! Local OCR: interactive area screenshot + dark-mode-aware hover word hit-test.
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -232,10 +232,28 @@ pub fn ocr_word_at_crop_cancellable(
                 return select_best_candidate(&candidates, hints).or(Some(early));
             }
 
-            // Phase 2: Low-contrast / colored syntax / tiny or oversized font / dark-mode fallback passes in parallel
+            // Phase 2A (high-yield tier): run local-polarity prep + color contrast + high-scale RGB
+            // first and exit early as soon as consensus is reached or the hover is cancelled.
             if let Some((ref strip, sry)) = strip_opt {
                 std::thread::scope(|s| {
+                    let h_prep = s.spawn(|| {
+                        if is_cancelled() {
+                            return Vec::new();
+                        }
+                        let prep = preprocess_crop_around(strip, win_p2_scale, rel_x, sry);
+                        collect_hits(
+                            run_windows_ocr_boxes_gray(&prep, win_p2_scale as i32),
+                            rel_x,
+                            sry,
+                            win_strip_tol,
+                            26,
+                            9,
+                        )
+                    });
                     let h_cc = s.spawn(|| {
+                        if is_cancelled() {
+                            return Vec::new();
+                        }
                         let cc = extract_color_contrast_crop(strip, win_p2_scale, rel_x, sry);
                         collect_hits(
                             run_windows_ocr_boxes_gray(&cc, win_p2_scale as i32),
@@ -247,6 +265,9 @@ pub fn ocr_word_at_crop_cancellable(
                         )
                     });
                     let h_rgb3 = s.spawn(|| {
+                        if is_cancelled() {
+                            return Vec::new();
+                        }
                         collect_hits(
                             run_windows_ocr_boxes_rgb(strip, win_p2_scale),
                             rel_x,
@@ -256,7 +277,27 @@ pub fn ocr_word_at_crop_cancellable(
                             4,
                         )
                     });
+
+                    for h in [h_prep, h_cc, h_rgb3] {
+                        if let Ok(mut list) = h.join() {
+                            candidates.append(&mut list);
+                        }
+                    }
+                });
+
+                if is_cancelled() {
+                    return None;
+                }
+                if let Some(early) = has_consensus_early_return(&candidates) {
+                    return select_best_candidate(&candidates, hints).or(Some(early));
+                }
+
+                // Phase 2B (fallback tier): oversized headings, white-text masks & adaptive binarization
+                std::thread::scope(|s| {
                     let h_full1 = s.spawn(|| {
+                        if is_cancelled() {
+                            return Vec::new();
+                        }
                         let alt_scale = if win_p1_scale == 1 { 2 } else { 1 };
                         collect_hits(
                             run_windows_ocr_boxes_rgb(crop, alt_scale),
@@ -267,7 +308,24 @@ pub fn ocr_word_at_crop_cancellable(
                             5,
                         )
                     });
+                    let h_full_cc = s.spawn(|| {
+                        if is_cancelled() {
+                            return Vec::new();
+                        }
+                        let cc = extract_color_contrast_crop(crop, win_p1_scale, rel_x, rel_y);
+                        collect_hits(
+                            run_windows_ocr_boxes_gray(&cc, win_p1_scale as i32),
+                            rel_x,
+                            rel_y,
+                            (12.0 * dpi_scale).round() as i32,
+                            20,
+                            10,
+                        )
+                    });
                     let h_wm3 = s.spawn(|| {
+                        if is_cancelled() {
+                            return Vec::new();
+                        }
                         let wm = extract_white_text_mask(strip, win_p2_scale);
                         collect_hits(
                             run_windows_ocr_boxes_gray(&wm, win_p2_scale as i32),
@@ -279,6 +337,9 @@ pub fn ocr_word_at_crop_cancellable(
                         )
                     });
                     let h_wm2 = s.spawn(|| {
+                        if is_cancelled() {
+                            return Vec::new();
+                        }
                         let wm = extract_white_text_mask(strip, win_p1_scale.max(1));
                         collect_hits(
                             run_windows_ocr_boxes_gray(&wm, win_p1_scale.max(1) as i32),
@@ -290,6 +351,9 @@ pub fn ocr_word_at_crop_cancellable(
                         )
                     });
                     let h_bin = s.spawn(|| {
+                        if is_cancelled() {
+                            return Vec::new();
+                        }
                         let bin = binarize_crop_adaptive(strip, win_p1_scale.max(1));
                         collect_hits(
                             run_windows_ocr_boxes_gray(&bin, win_p1_scale.max(1) as i32),
@@ -301,30 +365,7 @@ pub fn ocr_word_at_crop_cancellable(
                         )
                     });
 
-                    let h_prep = s.spawn(|| {
-                        let prep = preprocess_crop_around(strip, win_p2_scale, rel_x, sry);
-                        collect_hits(
-                            run_windows_ocr_boxes_gray(&prep, win_p2_scale as i32),
-                            rel_x,
-                            sry,
-                            win_strip_tol,
-                            26,
-                            9,
-                        )
-                    });
-                    let h_full_cc = s.spawn(|| {
-                        let cc = extract_color_contrast_crop(crop, win_p1_scale, rel_x, rel_y);
-                        collect_hits(
-                            run_windows_ocr_boxes_gray(&cc, win_p1_scale as i32),
-                            rel_x,
-                            rel_y,
-                            (12.0 * dpi_scale).round() as i32,
-                            20,
-                            10,
-                        )
-                    });
-
-                    for h in [h_prep, h_cc, h_rgb3, h_full1, h_full_cc, h_wm3, h_wm2, h_bin] {
+                    for h in [h_full1, h_full_cc, h_wm3, h_wm2, h_bin] {
                         if let Ok(mut list) = h.join() {
                             candidates.append(&mut list);
                         }
@@ -663,7 +704,7 @@ fn score_ocr_text(text: &str) -> i32 {
     let cjk_count = trimmed.chars().filter(|&c| is_cjk(c)).count();
     let ascii_alpha_count = trimmed.chars().filter(|c| c.is_ascii_alphabetic()).count();
     // When a predominantly English paragraph has a handful of stray CJK characters
-    // (e.g. zh-Hans OCR misreading underlined blue links as "阡", "旦", "飞"), penalize them
+    // (e.g. zh-Hans OCR misreading underlined blue links as "é˜¡", "æ—¦", "é£ž"), penalize them
     // instead of rewarding them as valid Chinese.
     let stray_cjk_in_english =
         ascii_alpha_count >= 20 && cjk_count > 0 && cjk_count * 10 < ascii_alpha_count;
@@ -682,12 +723,12 @@ fn score_ocr_text(text: &str) -> i32 {
             score += 0;
         } else if matches!(
             ch,
-            '.' | ',' | '!' | '?' | ';' | ':' | '-' | '\'' | '"' | '(' | ')' | '/' | '，' | '。'
-                | '！' | '？' | '：' | '；' | '（' | '）' | '、' | '•' | '·'
+            '.' | ',' | '!' | '?' | ';' | ':' | '-' | '\'' | '"' | '(' | ')' | '/' | 'ï¼Œ' | 'ã€‚'
+                | 'ï¼' | 'ï¼Ÿ' | 'ï¼š' | 'ï¼›' | 'ï¼ˆ' | 'ï¼‰' | 'ã€' | 'â€¢' | 'Â·'
         ) {
             score += 0;
         } else if ('\u{00c0}'..='\u{024f}').contains(&ch) {
-            // Latin-extended diacritics (e.g. Ä, ï, ß) are a classic sign of an English
+            // Latin-extended diacritics (e.g. Ã„, Ã¯, ÃŸ) are a classic sign of an English
             // OCR engine misreading CJK strokes as garbled Latin.
             score -= 6;
         } else {
@@ -708,7 +749,7 @@ fn score_ocr_text(text: &str) -> i32 {
             ('\u{00c0}'..='\u{024f}').contains(&c)
                 || matches!(
                     c,
-                    '|' | ')' | '(' | ']' | '[' | '_' | '"' | '`' | '%' | '℃' | '《' | '》'
+                    '|' | ')' | '(' | ']' | '[' | '_' | '"' | '`' | '%' | 'â„ƒ' | 'ã€Š' | 'ã€‹'
                 )
         });
         if has_alpha && has_weird {
@@ -755,7 +796,7 @@ fn looks_garbled_latin(text: &str) -> bool {
         return true;
     }
     // Single-token OCR garbage checks (e.g. English OCR misreading adjacent CJK as
-    // "Forbric0F" or "fié5modloaderiELiquidBounce%ßjJClQö70").
+    // "Forbric0F" or "fiÃ©5modloaderiELiquidBounce%ÃŸjJClQÃ¶70").
     if !trimmed.chars().any(|c| c.is_whitespace()) && !trimmed.chars().any(is_cjk) {
         let alpha_cnt = trimmed.chars().filter(|c| c.is_ascii_alphabetic()).count();
         let has_digit = trimmed.chars().any(|c| c.is_ascii_digit());
@@ -798,7 +839,7 @@ fn starts_with_list_marker(s: &str) -> bool {
     };
     if matches!(
         first,
-        '•' | '·' | '▪' | '▫' | '▸' | '►' | '◦' | '○' | '●' | '☐' | '☑' | '✓' | '✔' | '✗' | '✘'
+        'â€¢' | 'Â·' | 'â–ª' | 'â–«' | 'â–¸' | 'â–º' | 'â—¦' | 'â—‹' | 'â—' | 'â˜' | 'â˜‘' | 'âœ“' | 'âœ”' | 'âœ—' | 'âœ˜'
     ) {
         return true;
     }
@@ -808,7 +849,7 @@ fn starts_with_list_marker(s: &str) -> bool {
     // Numbered or lettered option prefix like "1. ", "2) ", "(1) ", "A. ", "B) "
     if first.is_ascii_digit() {
         let rest = t.trim_start_matches(|c: char| c.is_ascii_digit());
-        if rest.starts_with(". ") || rest.starts_with(") ") || rest.starts_with("、") {
+        if rest.starts_with(". ") || rest.starts_with(") ") || rest.starts_with("ã€") {
             return true;
         }
     }
@@ -889,7 +930,7 @@ fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
                     && b.last_line_w * 100 < (b.right - b.x) * 72
                     && b.text
                         .trim_end()
-                        .ends_with(['.', '!', '?', '。', '！', '？'])
+                        .ends_with(['.', '!', '?', 'ã€‚', 'ï¼', 'ï¼Ÿ'])
                     && gap_y > (ref_h * 25) / 100;
                 if prev_ended_short {
                     continue;
@@ -902,8 +943,8 @@ fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
                         is_cjk(c)
                             || matches!(
                                 c,
-                                '，' | '。' | '！' | '？' | '；' | '：' | '、' | '（' | '）' | '《'
-                                    | '》' | '「' | '」' | '『' | '』' | '【' | '】' | '“' | '”'
+                                'ï¼Œ' | 'ã€‚' | 'ï¼' | 'ï¼Ÿ' | 'ï¼›' | 'ï¼š' | 'ã€' | 'ï¼ˆ' | 'ï¼‰' | 'ã€Š'
+                                    | 'ã€‹' | 'ã€Œ' | 'ã€' | 'ã€Ž' | 'ã€' | 'ã€' | 'ã€‘' | 'â€œ' | 'â€'
                             )
                     };
                     let prev_cjk = b.text.chars().last().map(is_cjk_or_punct).unwrap_or(false);
@@ -1004,7 +1045,7 @@ pub fn ocr_image_blocks(path: &PathBuf) -> Result<(String, Vec<OcrBlock>, u32, u
         .unwrap_or_default();
     if lines.is_empty() {
         let tsv = run_tesseract_region(&pgm, "6", true)
-            .ok_or_else(|| "Tesseract OCR 失败，请确认已安装 tesseract-ocr".to_string())?;
+            .ok_or_else(|| "Tesseract OCR å¤±è´¥ï¼Œè¯·ç¡®è®¤å·²å®‰è£… tesseract-ocr".to_string())?;
         lines = parse_tsv_lines(&tsv, scale, 12);
     }
     let blocks = group_lines_into_blocks(lines);
@@ -1043,7 +1084,7 @@ pub fn ocr_image_file(path: &PathBuf) -> Result<String, String> {
     let raw = run_tesseract_region(&pgm, "3", false)
         .filter(|s| !s.trim().is_empty())
         .or_else(|| run_tesseract_region(&pgm, "6", false))
-        .ok_or_else(|| "Tesseract OCR 失败，请确认已安装 tesseract-ocr".to_string())?;
+        .ok_or_else(|| "Tesseract OCR å¤±è´¥ï¼Œè¯·ç¡®è®¤å·²å®‰è£… tesseract-ocr".to_string())?;
     Ok(clean_ocr_text(&raw))
 }
 
@@ -1111,594 +1152,4 @@ pub async fn capture_interactive_area() -> Option<CapturedArea> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn strong_hit_rules() {
-        assert!(!is_strong_hit("e"));
-        assert!(!is_strong_hit("1"));
-        assert!(is_strong_hit("Internet"));
-        assert!(is_strong_hit("is"));
-        assert!(is_strong_hit("译"));
-    }
-
-    #[test]
-    fn same_line_fallback_rejects_single_latin_noise() {
-        let boxes = vec![OcrBox {
-            text: "e".into(),
-            x: 56,
-            y: 100,
-            w: 8,
-            h: 14,
-        }];
-        // Outside direct hit tolerance (tol=8), inside 28px same-line fallback
-        assert_eq!(hit_test(&boxes, 76, 106, 8), None);
-    }
-
-    #[test]
-    fn merge_tight_latin_fragments_preserves_word_spaces() {
-        let boxes = vec![
-            OcrBox {
-                text: "Interne".into(),
-                x: 10,
-                y: 20,
-                w: 44,
-                h: 14,
-            },
-            OcrBox {
-                text: "t".into(),
-                x: 55, // gap = 1px, tiny 1-char fragment -> merges
-                y: 20,
-                w: 6,
-                h: 14,
-            },
-            OcrBox {
-                text: "Cafe".into(),
-                x: 65, // gap = 4px (normal word space) -> MUST NOT merge
-                y: 20,
-                w: 28,
-                h: 14,
-            },
-            OcrBox {
-                text: "Menu".into(),
-                x: 96, // gap = 3px (tight normal word space) -> MUST NOT merge
-                y: 20,
-                w: 28,
-                h: 14,
-            },
-        ];
-        let merged = merge_tight_fragments(&boxes);
-        assert_eq!(merged.len(), 3);
-        assert_eq!(merged[0].text, "Internet");
-        assert_eq!(merged[1].text, "Cafe");
-        assert_eq!(merged[2].text, "Menu");
-    }
-
-    #[test]
-    fn ocr_score_prefers_chinese_over_garbled_latin() {
-        let garbled = "U4Älffi)JIl";
-        let chinese = "中文识别测试";
-        assert!(looks_garbled_latin(garbled));
-        assert!(score_ocr_text(chinese) > score_ocr_text(garbled));
-        assert!(score_ocr_text("Hello world") > score_ocr_text(garbled));
-    }
-
-    #[test]
-    fn clean_word_token_strips_sticky_latin_ocr_noise() {
-        assert_eq!(clean_word_token("Internetæ"), "Internet");
-        assert_eq!(clean_word_token("COnvet#_"), "COnvet");
-        assert_eq!(clean_word_token("ntet•net"), "ntetnet");
-        assert_eq!(clean_word_token("convert"), "convert");
-        assert_eq!(clean_word_token("中文词"), "中文词");
-    }
-
-    #[test]
-    fn consensus_voting_prefers_convert_over_fragment_vete() {
-        let candidates = vec![
-            HitCandidate {
-                word: "vete".into(),
-                direct: true,
-                weight: 10,
-                pass_id: 1,
-            },
-            HitCandidate {
-                word: "convert".into(),
-                direct: true,
-                weight: 28,
-                pass_id: 2,
-            },
-            HitCandidate {
-                word: "convert".into(),
-                direct: true,
-                weight: 24,
-                pass_id: 3,
-            },
-        ];
-        assert_eq!(
-            select_best_candidate(&candidates, &HoverOcrHints::default()),
-            Some("convert".into())
-        );
-    }
-
-    #[test]
-    fn consensus_voting_unifies_l_and_i_and_prefers_internet() {
-        let candidates = vec![
-            HitCandidate {
-                word: "Internee".into(),
-                direct: true,
-                weight: 18,
-                pass_id: 1,
-            },
-            HitCandidate {
-                word: "lnternet".into(),
-                direct: true,
-                weight: 20,
-                pass_id: 2,
-            },
-            HitCandidate {
-                word: "Internet".into(),
-                direct: true,
-                weight: 24,
-                pass_id: 3,
-            },
-        ];
-        assert_eq!(
-            select_best_candidate(&candidates, &HoverOcrHints::default()),
-            Some("Internet".into())
-        );
-    }
-
-    #[test]
-    fn uia_context_words_correct_minor_ocr_typo() {
-        let candidates = vec![HitCandidate {
-            word: "Internee".into(),
-            direct: true,
-            weight: 18,
-            pass_id: 1,
-        }];
-        let hints = HoverOcrHints {
-            is_desktop: true,
-            uia_words: vec!["Internet".into(), "Explorer".into()],
-            dpi_scale: 1.0,
-        };
-        assert_eq!(
-            select_best_candidate(&candidates, &hints),
-            Some("Internet".into())
-        );
-    }
-
-    #[test]
-    fn early_return_requires_at_least_two_agreeing_passes() {
-        let single = vec![HitCandidate {
-            word: "vete".into(),
-            direct: true,
-            weight: 18,
-            pass_id: 1,
-        }];
-        assert_eq!(has_consensus_early_return(&single), None);
-
-        let same_pass = vec![
-            HitCandidate {
-                word: "Internet".into(),
-                direct: true,
-                weight: 18,
-                pass_id: 1,
-            },
-            HitCandidate {
-                word: "Internet".into(),
-                direct: true,
-                weight: 18,
-                pass_id: 1,
-            },
-        ];
-        assert_eq!(has_consensus_early_return(&same_pass), None);
-
-        let disagree = vec![
-            HitCandidate {
-                word: "Internee".into(),
-                direct: true,
-                weight: 18,
-                pass_id: 1,
-            },
-            HitCandidate {
-                word: "Internet".into(),
-                direct: true,
-                weight: 18,
-                pass_id: 2,
-            },
-        ];
-        assert_eq!(has_consensus_early_return(&disagree), None);
-
-        let agree = vec![
-            HitCandidate {
-                word: "Internet".into(),
-                direct: true,
-                weight: 18,
-                pass_id: 1,
-            },
-            HitCandidate {
-                word: "Internet".into(),
-                direct: true,
-                weight: 18,
-                pass_id: 2,
-            },
-        ];
-        assert_eq!(has_consensus_early_return(&agree), Some("Internet".into()));
-    }
-
-    #[test]
-    fn white_text_mask_rejects_flat_bright_patch_but_keeps_shadowed_white_text() {
-        // 1) Flat bright wallpaper patch (no dark shadow nearby) -> all background (255)
-        let flat_bright = RgbImage::from_pixel(30, 20, image::Rgb([240, 240, 240]));
-        let mask_flat = extract_white_text_mask(&flat_bright, 1);
-        assert!(mask_flat.pixels().all(|p| p.0[0] == 255));
-
-        // 2) White stroke over dark background -> center pixel extracted as black ink (0)
-        let mut shadowed = RgbImage::from_pixel(30, 20, image::Rgb([30, 25, 20]));
-        for x in 10..20 {
-            shadowed.put_pixel(x, 10, image::Rgb([250, 250, 250]));
-        }
-        let mask_shadowed = extract_white_text_mask(&shadowed, 1);
-        assert_eq!(mask_shadowed.get_pixel(15, 10).0[0], 0);
-        assert_eq!(mask_shadowed.get_pixel(2, 2).0[0], 255);
-    }
-
-    #[test]
-    fn hit_test_below_icon_finds_label_under_cursor() {
-        let boxes = vec![
-            OcrBox {
-                text: "Other".into(),
-                x: 20,
-                y: 25,
-                w: 40,
-                h: 14,
-            },
-            OcrBox {
-                text: "Antigravity".into(),
-                x: 180,
-                y: 28,
-                w: 70,
-                h: 14,
-            },
-        ];
-        let hit = hit_test_below_icon(&boxes, 210, 16);
-        assert_eq!(hit.map(|c| c.word), Some("Antigravity".into()));
-    }
-
-    #[test]
-    fn ocr_score_prefers_clean_english_over_zh_garbled_english() {
-        let en = "• The file cannot require authentication. The directory where you upload your HTML file\n\
-                  must be available to non-logged-in users. You can test this by trying to visit your file in an\n\
-                  incognito window in your browser.";
-        let zh = "· The file cannot req uire authentication. The di rectory where you upload your HTML file\n\
-                  m ust be available tO non-logged-in users. You ca n test th is by trying tO visit your file in an\n\
-                  i ncogn itO window in your browser. 阡 he 《 Q 旦 g 旦旦 tO see.";
-        assert!(score_ocr_text(en) > score_ocr_text(zh));
-    }
-
-    #[test]
-    fn hit_test_prefers_strictly_containing_long_word_over_nearby_short_word() {
-        let boxes = vec![
-            OcrBox {
-                text: "in".into(),
-                x: 88,
-                y: 50,
-                w: 10,
-                h: 16,
-            },
-            OcrBox {
-                text: "configuration".into(),
-                x: 102,
-                y: 50,
-                w: 118,
-                h: 16,
-            },
-        ];
-        // Cursor at x=106 is strictly inside "configuration" (102..220) and outside "in" (88..98),
-        // even though it is closer to the center of "in" (93) than "configuration" (161).
-        assert_eq!(hit_test(&boxes, 106, 58, 10), Some("configuration".into()));
-    }
-
-    #[test]
-    fn hit_test_picks_exact_camelcase_subword() {
-        let boxes = vec![OcrBox {
-            text: "hoverLookupDelay".into(),
-            x: 10,
-            y: 20,
-            w: 160,
-            h: 16,
-        }];
-        assert_eq!(hit_test(&boxes, 85, 28, 8), Some("Lookup".into()));
-    }
-
-    #[test]
-    fn color_contrast_separates_isoluminant_colored_text() {
-        // Blue stroke on dark gray background with similar luminance
-        let mut img = RgbImage::from_pixel(40, 20, image::Rgb([70, 70, 70]));
-        for x in 12..28 {
-            img.put_pixel(x, 10, image::Rgb([40, 80, 210]));
-        }
-        let cc = extract_color_contrast_crop(&img, 1, 20, 10);
-        assert!(cc.get_pixel(20, 10).0[0] < 40);
-        assert!(cc.get_pixel(2, 2).0[0] > 230);
-    }
-
-    #[test]
-    fn group_lines_separates_cards_and_merges_paragraphs() {
-        let lines = vec![
-            OcrBlock { text: "Because you joined r/FPGA".into(), x: 60, y: 10, w: 180, h: 16 },
-            OcrBlock { text: "What do you guys do at work?".into(), x: 60, y: 30, w: 220, h: 16 },
-            OcrBlock { text: "Because you joined r/GeminiAI".into(), x: 60, y: 95, w: 200, h: 16 },
-            OcrBlock { text: "Show updates".into(), x: 60, y: 180, w: 90, h: 16 },
-        ];
-        let blocks = group_lines_into_blocks(lines);
-        assert_eq!(blocks.len(), 3);
-        assert_eq!(blocks[0].text, "Because you joined r/FPGA What do you guys do at work?");
-        assert_eq!(blocks[1].text, "Because you joined r/GeminiAI");
-        assert_eq!(blocks[2].text, "Show updates");
-    }
-
-    #[test]
-    fn parse_tsv_lines_splits_wide_horizontal_gaps() {
-        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
-                   5\t1\t1\t1\t1\t1\t22\t22\t60\t16\t95\tCancel\n\
-                   5\t1\t1\t1\t1\t2\t240\t22\t70\t16\t95\tConfirm\n";
-        let blocks = parse_tsv_lines(tsv, 1.0, 12);
-        assert_eq!(blocks.len(), 2);
-        assert_eq!(blocks[0].text, "Cancel");
-        assert_eq!(blocks[0].x, 10);
-        assert_eq!(blocks[1].text, "Confirm");
-        assert_eq!(blocks[1].x, 228);
-    }
-
-    #[test]
-    fn group_lines_keeps_list_items_and_columns_separate() {
-        let lines = vec![
-            OcrBlock { text: "• First option".into(), x: 20, y: 10, w: 120, h: 16 },
-            OcrBlock { text: "• Second option".into(), x: 20, y: 30, w: 130, h: 16 },
-            OcrBlock { text: "Left col".into(), x: 20, y: 80, w: 70, h: 16 },
-            OcrBlock { text: "Right col".into(), x: 220, y: 82, w: 80, h: 16 },
-        ];
-        let blocks = group_lines_into_blocks(lines);
-        assert_eq!(blocks.len(), 4);
-    }
-
-    #[test]
-    fn group_lines_keeps_short_vertical_menu_labels_separate() {
-        let lines = vec![
-            OcrBlock { text: "File".into(), x: 10, y: 10, w: 32, h: 16 },
-            OcrBlock { text: "Edit".into(), x: 10, y: 33, w: 34, h: 16 },
-            OcrBlock { text: "View".into(), x: 10, y: 56, w: 38, h: 16 },
-        ];
-        let blocks = group_lines_into_blocks(lines);
-        assert_eq!(blocks.len(), 3);
-    }
-
-    #[test]
-    fn hit_test_segments_mixed_cjk_and_latin_token() {
-        let boxes = vec![OcrBox {
-            text: "点击Download下载".into(),
-            x: 0,
-            y: 20,
-            w: 120,
-            h: 16,
-        }];
-        assert_eq!(hit_test(&boxes, 55, 28, 8), Some("Download".into()));
-        assert_eq!(hit_test(&boxes, 10, 28, 8), Some("点击".into()));
-        assert_eq!(hit_test(&boxes, 110, 28, 8), Some("下载".into()));
-    }
-
-    #[test]
-    fn merge_tight_fragments_across_y_bucket_boundary() {
-        // y=17 vs y=18 crosses the old y/6 bucket boundary (2 vs 3); must still merge.
-        let boxes = vec![
-            OcrBox {
-                text: "Interne".into(),
-                x: 10,
-                y: 17,
-                w: 44,
-                h: 14,
-            },
-            OcrBox {
-                text: "t".into(),
-                x: 55,
-                y: 18,
-                w: 6,
-                h: 14,
-            },
-        ];
-        let merged = merge_tight_fragments(&boxes);
-        assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].text, "Internet");
-    }
-
-    #[test]
-    fn hit_test_skips_punctuation_box_and_prefers_strong_word() {
-        let boxes = vec![
-            OcrBox {
-                text: "|".into(),
-                x: 50,
-                y: 20,
-                w: 4,
-                h: 16,
-            },
-            OcrBox {
-                text: "hello".into(),
-                x: 56,
-                y: 20,
-                w: 40,
-                h: 16,
-            },
-        ];
-        assert_eq!(hit_test(&boxes, 52, 28, 8), Some("hello".into()));
-    }
-
-    #[test]
-    fn consensus_voting_prefers_distinct_passes_over_single_pass_duplicates() {
-        let candidates = vec![
-            HitCandidate {
-                word: "confi".into(),
-                direct: true,
-                weight: 18,
-                pass_id: 1,
-            },
-            HitCandidate {
-                word: "confi".into(),
-                direct: true,
-                weight: 18,
-                pass_id: 1,
-            },
-            HitCandidate {
-                word: "config".into(),
-                direct: true,
-                weight: 18,
-                pass_id: 2,
-            },
-            HitCandidate {
-                word: "config".into(),
-                direct: true,
-                weight: 18,
-                pass_id: 3,
-            },
-        ];
-        assert_eq!(
-            select_best_candidate(&candidates, &HoverOcrHints::default()),
-            Some("config".into())
-        );
-    }
-
-    #[test]
-    fn clean_word_token_strips_ui_icons_and_arrows() {
-        assert_eq!(clean_word_token("Settings▾"), "Settings");
-        assert_eq!(clean_word_token("Next→"), "Next");
-        assert_eq!(clean_word_token("HoverDict™"), "HoverDict");
-        assert_eq!(clean_word_token("Close×"), "Close");
-    }
-
-    #[test]
-    fn pad_border_rgb_uses_median_perimeter_color() {
-        let dark = RgbImage::from_pixel(10, 10, image::Rgb([24, 28, 36]));
-        let padded = preprocess::pad_border_rgb(&dark, 4);
-        assert_eq!(padded.dimensions(), (18, 18));
-        assert_eq!(padded.get_pixel(0, 0).0, [24, 28, 36]);
-    }
-
-    #[test]
-    fn mixed_cjk_latin_forbric_beats_en_hallucination_forbric0f() {
-        assert!(looks_garbled_latin("Forbric0F"));
-        assert!(!looks_garbled_latin("Forbric"));
-        assert!(!looks_garbled_latin("LiquidBounce"));
-
-        // 1) Voting layer: clean "Forbric" must beat "Forbric0F" (no false fragment penalty)
-        let candidates = vec![
-            HitCandidate {
-                word: "Forbric".into(),
-                direct: true,
-                weight: 18,
-                pass_id: 1,
-            },
-            HitCandidate {
-                word: "Forbric0F".into(),
-                direct: true,
-                weight: 18,
-                pass_id: 1,
-            },
-        ];
-        assert_eq!(
-            select_best_candidate(&candidates, &HoverOcrHints::default()),
-            Some("Forbric".into())
-        );
-
-        // 2) Geometric CJK-overlap filter drops English box overlapping zh CJK box "听"
-        let en_boxes = vec![OcrBox {
-            text: "Forbric0F".into(),
-            x: 100,
-            y: 20,
-            w: 75,
-            h: 18,
-        }];
-        let cjk_boxes = vec![OcrBox {
-            text: "听".into(),
-            x: 155,
-            y: 20,
-            w: 20,
-            h: 18,
-        }];
-        let kept = word_hit::filter_en_boxes_overlapping_cjk(en_boxes, &cjk_boxes);
-        assert!(kept.is_empty());
-    }
-
-    #[test]
-    fn mixed_cjk_latin_backpo_plus_rt_cjk_merges_to_backport() {
-        // zh-Hans splitting "backport你" into ["backpo", "rt你"] must reassemble "backport"
-        let boxes = vec![
-            OcrBox {
-                text: "就可以".into(),
-                x: 10,
-                y: 20,
-                w: 54,
-                h: 18,
-            },
-            OcrBox {
-                text: "backpo".into(),
-                x: 65,
-                y: 20,
-                w: 54,
-                h: 18,
-            },
-            OcrBox {
-                text: "rt你".into(),
-                x: 121, // 2px gap after "backpo"
-                y: 20,
-                w: 36,
-                h: 18,
-            },
-        ];
-        assert_eq!(hit_test(&boxes, 95, 29, 8), Some("backport".into()));
-    }
-
-    #[test]
-    fn garbled_cjk_en_line_is_rejected_in_favor_of_modloader() {
-        let garbled = "fié5modloaderiELiquidBounce%ßjJClQö70";
-        assert!(looks_garbled_latin(garbled));
-        assert!(!looks_garbled_latin("modloader"));
-
-        let candidates = vec![
-            HitCandidate {
-                word: garbled.into(),
-                direct: true,
-                weight: 18,
-                pass_id: 1,
-            },
-            HitCandidate {
-                word: "modloader".into(),
-                direct: true,
-                weight: 18,
-                pass_id: 1,
-            },
-        ];
-        assert_eq!(
-            select_best_candidate(&candidates, &HoverOcrHints::default()),
-            Some("modloader".into())
-        );
-    }
-
-    #[test]
-    fn white_text_mask_separates_white_label_from_light_wallpaper_around_drop_shadow() {
-        // Light blue-gray desktop wallpaper (lum ~193) with dark drop shadow and pure white stroke
-        let mut img = RgbImage::from_pixel(40, 24, image::Rgb([185, 195, 205]));
-        for x in 12..28 {
-            // Drop shadow below/right of white stroke
-            img.put_pixel(x, 13, image::Rgb([40, 45, 50]));
-            // White text stroke
-            img.put_pixel(x, 12, image::Rgb([252, 252, 252]));
-        }
-        let mask = extract_white_text_mask(&img, 1);
-        // White text stroke is black ink (0)
-        assert_eq!(mask.get_pixel(20, 12).0[0], 0);
-        // Light wallpaper pixel right next to the drop shadow MUST stay white background (255)
-        assert_eq!(mask.get_pixel(20, 14).0[0], 255);
-        assert_eq!(mask.get_pixel(20, 11).0[0], 255);
-    }
-}
+mod tests;

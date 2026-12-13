@@ -5,3 +5,4 @@ pub mod log;
 pub mod sync;
 pub mod text;
 pub mod updater;
+pub mod vocab;

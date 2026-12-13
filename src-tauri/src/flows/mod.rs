@@ -2,7 +2,7 @@ mod hover;
 mod ocr;
 mod selection;
 
-pub use hover::handle_hover_trigger;
+pub use hover::{handle_hover_manual_lookup, handle_hover_trigger};
 #[cfg(target_os = "linux")]
 pub use ocr::present_snip_window;
 pub use ocr::{run_ocr_flow, show_selection_overlay};

@@ -31,6 +31,7 @@ export function mountMini() {
           </div>
           <div class="input-footer">
             <div class="input-actions">
+              <button class="icon-btn" id="btn-star-src" title="收藏到生词本">${SVG.star}</button>
               <button class="icon-btn" id="btn-speak-src" title="朗读 / 停止">${SVG.volume}</button>
               <button class="icon-btn" id="btn-copy-src" title="复制原文">${SVG.copy}</button>
               <button class="icon-btn" id="btn-ocr" title="OCR 截图翻译">${SVG.ocr}</button>
@@ -56,6 +57,7 @@ export function mountMini() {
   const navGroupEl = document.getElementById("nav-group");
   const backBtn = document.getElementById("btn-back");
   const fwdBtn = document.getElementById("btn-fwd");
+  const starSrcBtn = document.getElementById("btn-star-src");
 
   let manualHeight = false;
   let userResizedWin = false;
@@ -68,6 +70,42 @@ export function mountMini() {
 
   const navStack = [];
   let navIdx = -1;
+  let lastSavedHistoryQid = 0;
+
+  function setMiniStarUi(saved) {
+    if (!starSrcBtn) return;
+    starSrcBtn.innerHTML = saved ? SVG.starFilled : SVG.star;
+    starSrcBtn.classList.toggle("starred", !!saved);
+    starSrcBtn.title = saved ? "已收藏（点击取消）" : "收藏到生词本";
+  }
+
+  function refreshMiniStar(text) {
+    const t = (text || "").trim();
+    if (!t) {
+      setMiniStarUi(false);
+      return;
+    }
+    invoke("is_vocab_saved", { word: t })
+      .then(setMiniStarUi)
+      .catch(() => {});
+  }
+
+  // Hydrate persistent query history from disk on startup
+  invoke("get_query_history")
+    .then((entries) => {
+      if (!Array.isArray(entries) || !entries.length) return;
+      const items = entries
+        .slice(0, 30)
+        .map((e) => (e && e.text ? String(e.text).trim() : ""))
+        .filter(Boolean)
+        .reverse();
+      if (items.length && navStack.length === 0) {
+        navStack.push(...items);
+        navIdx = navStack.length;
+        updateNavUi();
+      }
+    })
+    .catch(() => {});
 
   function updateNavUi() {
     if (navStack.length <= 1) {
@@ -86,6 +124,7 @@ export function mountMini() {
   function pushNavHistory(text) {
     const t = text.trim();
     if (!t) return;
+    refreshMiniStar(t);
     if (navIdx >= 0 && navStack[navIdx] === t) return;
     navStack.splice(navIdx + 1);
     navStack.push(t);
@@ -103,6 +142,7 @@ export function mountMini() {
     updateNavUi();
     manualHeight = false;
     srcEl.value = navStack[navIdx];
+    refreshMiniStar(srcEl.value);
     autoFitInput();
     doTranslate(false, true);
   }
@@ -284,6 +324,18 @@ export function mountMini() {
     card.dataset.readyRank = "0";
     card.style.display = "";
     metaEl.textContent = r.is_streaming ? "流式输出…" : r.timing_ms === 0 ? "缓存" : `${r.timing_ms} ms`;
+
+    if (r.is_finished && !r.is_streaming && lastSavedHistoryQid !== currentQid) {
+      const summary = extractResultText(r).slice(0, 160);
+      if (summary && currentQueryText) {
+        lastSavedHistoryQid = currentQid;
+        invoke("record_query_history", {
+          text: currentQueryText,
+          summary,
+          lang: r.detected_lang || detectedLang || "auto",
+        }).catch(() => {});
+      }
+    }
 
     if (autoCopyTranslation && r.is_finished && !r.is_streaming && autoCopiedQid !== currentQid) {
       const toCopy = extractResultText(r);
@@ -553,6 +605,30 @@ export function mountMini() {
 
   backBtn.onclick = () => navigateHistory(-1);
   fwdBtn.onclick = () => navigateHistory(1);
+  if (starSrcBtn) {
+    starSrcBtn.onclick = () => {
+      const word = (srcEl.value || currentQueryText || "").trim();
+      if (!word) return;
+      const firstReady = Array.from(cardMap.values()).find(
+        (c) => c._data && !c._data.error && extractResultText(c._data)
+      );
+      const d = firstReady?._data || {};
+      const phonetic = (d.phonetics || [])
+        .slice(0, 2)
+        .map((x) => `${x.accent ? x.accent + " " : ""}${x.text}`)
+        .join("  ");
+      invoke("toggle_vocab", {
+        word,
+        phonetic,
+        meaning: extractResultText(d, ""),
+        lang: d.detected_lang || detectedLang || "auto",
+        tags: [],
+      })
+        .then(setMiniStarUi)
+        .catch(() => {});
+    };
+  }
+  srcEl.addEventListener("input", () => refreshMiniStar(srcEl.value));
 
   // Double-click any word inside results/examples for instant recursive lookup
   resultsEl.addEventListener("dblclick", (ev) => {
