@@ -624,7 +624,7 @@ async fn lookup_and_emit_hover(
         && hover_result_lacks_meaning(&word, &res)
     {
         if let Some(sug) =
-            crate::services::youdao::fetch_spell_suggestion(st.engine.http_client(), &word).await
+            crate::services::youdao::fetch_spell_suggestion(&st.engine.http_client(), &word).await
         {
             if st.hover_seq.load(Ordering::SeqCst) != gen {
                 return;
