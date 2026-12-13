@@ -56,7 +56,7 @@ pub async fn fetch_spell_suggestion(http: &reqwest::Client, word: &str) -> Optio
         .await
         .ok()?
         .ok()?;
-    let data: Value = tokio::time::timeout(Duration::from_millis(1200), resp.json())
+    let data: Value = tokio::time::timeout(Duration::from_millis(1200), resp.json::<Value>())
         .await
         .ok()?
         .ok()?;

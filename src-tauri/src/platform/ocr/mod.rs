@@ -1,4 +1,4 @@
-﻿//! Local OCR: interactive area screenshot + dark-mode-aware hover word hit-test.
+//! Local OCR: interactive area screenshot + dark-mode-aware hover word hit-test.
 
 #[cfg(target_os = "linux")]
 mod linux;
