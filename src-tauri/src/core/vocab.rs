@@ -182,9 +182,13 @@ pub fn delete_vocab(word: &str) -> Vec<VocabEntry> {
 pub fn bump_review(word: &str) -> Vec<VocabEntry> {
     let key = norm_key(word);
     let mut guard = vocab_store().lock_safe();
+    let mut changed = false;
     if let Some(entry) = guard.iter_mut().find(|e| norm_key(&e.word) == key) {
         entry.review_count = entry.review_count.saturating_add(1);
         entry.updated_at = now_unix_secs();
+        changed = true;
+    }
+    if changed {
         atomic_write_json(&vocab_path(), &*guard);
     }
     guard.clone()
