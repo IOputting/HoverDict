@@ -704,7 +704,7 @@ fn score_ocr_text(text: &str) -> i32 {
     let cjk_count = trimmed.chars().filter(|&c| is_cjk(c)).count();
     let ascii_alpha_count = trimmed.chars().filter(|c| c.is_ascii_alphabetic()).count();
     // When a predominantly English paragraph has a handful of stray CJK characters
-    // (e.g. zh-Hans OCR misreading underlined blue links as "é˜¡", "æ—¦", "é£ž"), penalize them
+    // (e.g. zh-Hans OCR misreading underlined blue links as "阡", "旦", "飞"), penalize them
     // instead of rewarding them as valid Chinese.
     let stray_cjk_in_english =
         ascii_alpha_count >= 20 && cjk_count > 0 && cjk_count * 10 < ascii_alpha_count;
@@ -723,12 +723,12 @@ fn score_ocr_text(text: &str) -> i32 {
             score += 0;
         } else if matches!(
             ch,
-            '.' | ',' | '!' | '?' | ';' | ':' | '-' | '\'' | '"' | '(' | ')' | '/' | 'ï¼Œ' | 'ã€‚'
-                | 'ï¼' | 'ï¼Ÿ' | 'ï¼š' | 'ï¼›' | 'ï¼ˆ' | 'ï¼‰' | 'ã€' | 'â€¢' | 'Â·'
+            '.' | ',' | '!' | '?' | ';' | ':' | '-' | '\'' | '"' | '(' | ')' | '/' | '，' | '。'
+                | '！' | '？' | '：' | '；' | '（' | '）' | '、' | '•' | '·'
         ) {
             score += 0;
         } else if ('\u{00c0}'..='\u{024f}').contains(&ch) {
-            // Latin-extended diacritics (e.g. Ã„, Ã¯, ÃŸ) are a classic sign of an English
+            // Latin-extended diacritics (e.g. Ä, ï, ß) are a classic sign of an English
             // OCR engine misreading CJK strokes as garbled Latin.
             score -= 6;
         } else {
@@ -749,7 +749,7 @@ fn score_ocr_text(text: &str) -> i32 {
             ('\u{00c0}'..='\u{024f}').contains(&c)
                 || matches!(
                     c,
-                    '|' | ')' | '(' | ']' | '[' | '_' | '"' | '`' | '%' | 'â„ƒ' | 'ã€Š' | 'ã€‹'
+                    '|' | ')' | '(' | ']' | '[' | '_' | '"' | '`' | '%' | '℃' | '《' | '》'
                 )
         });
         if has_alpha && has_weird {
@@ -796,7 +796,7 @@ fn looks_garbled_latin(text: &str) -> bool {
         return true;
     }
     // Single-token OCR garbage checks (e.g. English OCR misreading adjacent CJK as
-    // "Forbric0F" or "fiÃ©5modloaderiELiquidBounce%ÃŸjJClQÃ¶70").
+    // "Forbric0F" or "fié5modloaderiELiquidBounce%ßjJClQö70").
     if !trimmed.chars().any(|c| c.is_whitespace()) && !trimmed.chars().any(is_cjk) {
         let alpha_cnt = trimmed.chars().filter(|c| c.is_ascii_alphabetic()).count();
         let has_digit = trimmed.chars().any(|c| c.is_ascii_digit());
@@ -839,7 +839,7 @@ fn starts_with_list_marker(s: &str) -> bool {
     };
     if matches!(
         first,
-        'â€¢' | 'Â·' | 'â–ª' | 'â–«' | 'â–¸' | 'â–º' | 'â—¦' | 'â—‹' | 'â—' | 'â˜' | 'â˜‘' | 'âœ“' | 'âœ”' | 'âœ—' | 'âœ˜'
+        '•' | '·' | '▪' | '▫' | '▸' | '►' | '◦' | '○' | '●' | '☐' | '☑' | '✓' | '✔' | '✗' | '✘'
     ) {
         return true;
     }
@@ -849,7 +849,7 @@ fn starts_with_list_marker(s: &str) -> bool {
     // Numbered or lettered option prefix like "1. ", "2) ", "(1) ", "A. ", "B) "
     if first.is_ascii_digit() {
         let rest = t.trim_start_matches(|c: char| c.is_ascii_digit());
-        if rest.starts_with(". ") || rest.starts_with(") ") || rest.starts_with("ã€") {
+        if rest.starts_with(". ") || rest.starts_with(") ") || rest.starts_with("、") {
             return true;
         }
     }
@@ -930,7 +930,7 @@ fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
                     && b.last_line_w * 100 < (b.right - b.x) * 72
                     && b.text
                         .trim_end()
-                        .ends_with(['.', '!', '?', 'ã€‚', 'ï¼', 'ï¼Ÿ'])
+                        .ends_with(['.', '!', '?', '。', '！', '？'])
                     && gap_y > (ref_h * 25) / 100;
                 if prev_ended_short {
                     continue;
@@ -943,8 +943,8 @@ fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
                         is_cjk(c)
                             || matches!(
                                 c,
-                                'ï¼Œ' | 'ã€‚' | 'ï¼' | 'ï¼Ÿ' | 'ï¼›' | 'ï¼š' | 'ã€' | 'ï¼ˆ' | 'ï¼‰' | 'ã€Š'
-                                    | 'ã€‹' | 'ã€Œ' | 'ã€' | 'ã€Ž' | 'ã€' | 'ã€' | 'ã€‘' | 'â€œ' | 'â€'
+                                '，' | '。' | '！' | '？' | '；' | '：' | '、' | '（' | '）' | '《'
+                                    | '》' | '「' | '」' | '『' | '』' | '【' | '】' | '“' | '”'
                             )
                     };
                     let prev_cjk = b.text.chars().last().map(is_cjk_or_punct).unwrap_or(false);
@@ -1045,7 +1045,7 @@ pub fn ocr_image_blocks(path: &PathBuf) -> Result<(String, Vec<OcrBlock>, u32, u
         .unwrap_or_default();
     if lines.is_empty() {
         let tsv = run_tesseract_region(&pgm, "6", true)
-            .ok_or_else(|| "Tesseract OCR å¤±è´¥ï¼Œè¯·ç¡®è®¤å·²å®‰è£… tesseract-ocr".to_string())?;
+            .ok_or_else(|| "Tesseract OCR 失败，请确认已安装 tesseract-ocr".to_string())?;
         lines = parse_tsv_lines(&tsv, scale, 12);
     }
     let blocks = group_lines_into_blocks(lines);
@@ -1084,7 +1084,7 @@ pub fn ocr_image_file(path: &PathBuf) -> Result<String, String> {
     let raw = run_tesseract_region(&pgm, "3", false)
         .filter(|s| !s.trim().is_empty())
         .or_else(|| run_tesseract_region(&pgm, "6", false))
-        .ok_or_else(|| "Tesseract OCR å¤±è´¥ï¼Œè¯·ç¡®è®¤å·²å®‰è£… tesseract-ocr".to_string())?;
+        .ok_or_else(|| "Tesseract OCR 失败，请确认已安装 tesseract-ocr".to_string())?;
     Ok(clean_ocr_text(&raw))
 }
 
