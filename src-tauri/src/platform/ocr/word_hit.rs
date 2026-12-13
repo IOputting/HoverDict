@@ -44,11 +44,11 @@ pub(super) fn clean_word_token(raw: &str) -> String {
             ) || PUNCT_STRIP.contains(&c)
         };
         s = s.trim_matches(is_latin_noise).to_string();
-        // Remove interior bullet/hash/underscore noise injected between letters
-        if s.chars().any(|c| matches!(c, '•' | '·' | '#' | '¦')) {
+        // Remove interior bullet/hash/quote noise injected between letters
+        if s.chars().any(|c| matches!(c, '•' | '·' | '#' | '¦' | '"' | '`' | '¨')) {
             s = s
                 .chars()
-                .filter(|&c| !matches!(c, '•' | '·' | '#' | '¦'))
+                .filter(|&c| !matches!(c, '•' | '·' | '#' | '¦' | '"' | '`' | '¨'))
                 .collect();
         }
         s = s.trim_matches(is_latin_noise).to_string();
@@ -82,6 +82,112 @@ pub(super) struct OcrBox {
 pub(super) fn is_cjk(ch: char) -> bool {
     let cp = ch as u32;
     (0x4E00..=0x9FFF).contains(&cp) || (0x3040..=0x30FF).contains(&cp) || (0xAC00..=0xD7AF).contains(&cp)
+}
+
+fn visual_char_weight(ch: char) -> i32 {
+    if is_cjk(ch) { 16 } else { 10 }
+}
+
+/// Split OCR boxes that mix CJK and ASCII-Latin characters without spaces
+/// (e.g. "点击Download下载" or "rt你") into separate script-pure boxes with proportional
+/// horizontal bounds, so fragment merging and CJK-overlap filtering operate accurately.
+pub(super) fn split_mixed_script_boxes(boxes: &[OcrBox]) -> Vec<OcrBox> {
+    let mut out = Vec::with_capacity(boxes.len());
+    for b in boxes {
+        let chars: Vec<char> = b.text.chars().collect();
+        let has_cjk = chars.iter().any(|&c| is_cjk(c));
+        let has_latin = chars.iter().any(|c| c.is_ascii_alphabetic());
+        if !(has_cjk && has_latin) {
+            out.push(b.clone());
+            continue;
+        }
+        let mut prefix_w = Vec::with_capacity(chars.len() + 1);
+        prefix_w.push(0i32);
+        let mut acc = 0i32;
+        for &ch in &chars {
+            acc += visual_char_weight(ch);
+            prefix_w.push(acc);
+        }
+        let total_w = acc.max(1) as f32;
+        let mut i = 0;
+        let mut pushed_any = false;
+        while i < chars.len() {
+            if is_cjk(chars[i]) {
+                let start = i;
+                while i < chars.len() && is_cjk(chars[i]) {
+                    i += 1;
+                }
+                let sub_text: String = chars[start..i].iter().collect();
+                let sx = b.x + ((prefix_w[start] as f32 / total_w) * b.w as f32).round() as i32;
+                let ex = b.x + ((prefix_w[i] as f32 / total_w) * b.w as f32).round() as i32;
+                out.push(OcrBox {
+                    text: sub_text,
+                    x: sx,
+                    y: b.y,
+                    w: (ex - sx).max(1),
+                    h: b.h,
+                });
+                pushed_any = true;
+            } else if chars[i].is_ascii_alphanumeric() {
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric()
+                        || matches!(chars[i], '_' | '-' | '.' | '\''))
+                {
+                    i += 1;
+                }
+                let sub_text: String = chars[start..i].iter().collect();
+                let sx = b.x + ((prefix_w[start] as f32 / total_w) * b.w as f32).round() as i32;
+                let ex = b.x + ((prefix_w[i] as f32 / total_w) * b.w as f32).round() as i32;
+                out.push(OcrBox {
+                    text: sub_text,
+                    x: sx,
+                    y: b.y,
+                    w: (ex - sx).max(1),
+                    h: b.h,
+                });
+                pushed_any = true;
+            } else {
+                i += 1;
+            }
+        }
+        if !pushed_any {
+            out.push(b.clone());
+        }
+    }
+    out
+}
+
+/// Drop English-only OCR boxes that geometrically overlap any CJK box detected by a
+/// CJK-capable engine on the same image. When Chinese and English appear without spaces
+/// (e.g. "本项目叫Forbric听" or "你的modloader连LiquidBounce都加载不了"), an English-only
+/// engine hallucinates CJK glyphs as Latin/digits/diacritics glued onto adjacent English words.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn filter_en_boxes_overlapping_cjk(
+    en_boxes: Vec<OcrBox>,
+    cjk_boxes: &[OcrBox],
+) -> Vec<OcrBox> {
+    if cjk_boxes.is_empty() {
+        return en_boxes;
+    }
+    en_boxes
+        .into_iter()
+        .filter(|eb| {
+            !cjk_boxes.iter().any(|cb| {
+                let y_top = eb.y.max(cb.y);
+                let y_bot = (eb.y + eb.h).min(cb.y + cb.h);
+                let y_ov = (y_bot - y_top).max(0);
+                let min_h = eb.h.min(cb.h).max(1);
+                if y_ov * 5 < min_h * 2 {
+                    return false;
+                }
+                let x_left = eb.x.max(cb.x);
+                let x_right = (eb.x + eb.w).min(cb.x + cb.w);
+                let x_ov = (x_right - x_left).max(0);
+                x_ov >= 2
+            })
+        })
+        .collect()
 }
 
 pub(super) fn refine_word(b: &OcrBox, rel_x: i32) -> String {
@@ -477,16 +583,21 @@ pub(super) fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOc
 
         // Fragment suppression: if this group is a strict substring of a longer clean candidate
         // (e.g. "Ve" vs "convert", "nternet" vs "Internet"), penalize the fragment and boost the full word.
+        // Never let a candidate with digits/diacritics/symbols (e.g. "Forbric0F" or "fié5modloader...")
+        // suppress a clean pure-alphabetic word ("Forbric", "modloader").
+        let g_pure_alpha = g.rep.chars().all(|c| c.is_ascii_alphabetic());
         let mut is_fragment = false;
         let mut absorbs_fragment = false;
         for (j, other) in groups.iter().enumerate() {
             if i == j {
                 continue;
             }
+            let other_pure_alpha = other.rep.chars().all(|c| c.is_ascii_alphabetic());
             if g.key.len() < other.key.len()
                 && g.key.len() >= 2
                 && other.key.contains(&g.key)
                 && !looks_garbled_latin(&other.rep)
+                && (!g_pure_alpha || other_pure_alpha)
             {
                 is_fragment = true;
             }
@@ -494,6 +605,7 @@ pub(super) fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOc
                 && other.key.len() >= 2
                 && g.key.contains(&other.key)
                 && !looks_garbled_latin(&g.rep)
+                && (!other_pure_alpha || g_pure_alpha)
             {
                 absorbs_fragment = true;
             }
@@ -605,9 +717,19 @@ pub(super) fn merge_tight_fragments(boxes: &[OcrBox]) -> Vec<OcrBox> {
                     && !b.text.chars().any(is_cjk)
                     && prev.text.chars().all(|c| c.is_alphanumeric())
                     && b.text.chars().all(|c| c.is_alphanumeric());
-                // Scale max fragment gap subtly with glyph height (1px for <=19px fonts,
-                // up to 3px for >=30px HiDPI/heading fonts) so real word spaces never glue.
-                let max_gap = (min_h / 10).clamp(1, 3);
+                // Scale max fragment gap subtly with glyph height so real word spaces never glue,
+                // while allowing 2px gaps for lowercase continuation fragments (e.g. "backpo" + "rt").
+                let b_starts_lower = b
+                    .text
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_lowercase())
+                    .unwrap_or(false);
+                let max_gap = if b_starts_lower && b.text.chars().count() <= 2 {
+                    (min_h / 7).clamp(2, 4)
+                } else {
+                    (min_h / 10).clamp(1, 3)
+                };
                 let min_gap = -(min_h / 4).max(2);
                 both_latin
                     && has_tiny_frag
@@ -642,7 +764,8 @@ pub(super) fn hit_test_candidate(
     tol: i32,
     weight: i32,
 ) -> Option<HitCandidate> {
-    let boxes = merge_tight_fragments(boxes);
+    let split = split_mixed_script_boxes(boxes);
+    let boxes = merge_tight_fragments(&split);
 
     let direct: Vec<(&OcrBox, String)> = boxes
         .iter()

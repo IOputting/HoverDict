@@ -174,7 +174,19 @@ pub fn ocr_word_at_crop_cancellable(
                     None => Vec::new(),
                 });
 
-                for h in [h_wm3, h_wm2, h_bin, h_full] {
+                let h_strip_rgb = s.spawn(|| match strip_opt.as_ref() {
+                    Some((strip, sry)) => collect_hits(
+                        run_windows_ocr_boxes_rgb(strip, win_p2_scale),
+                        rel_x,
+                        *sry,
+                        win_strip_tol,
+                        26,
+                        5,
+                    ),
+                    None => Vec::new(),
+                });
+
+                for h in [h_wm3, h_wm2, h_strip_rgb, h_bin, h_full] {
                     if let Ok(mut list) = h.join() {
                         candidates.append(&mut list);
                     }
@@ -692,9 +704,13 @@ fn score_ocr_text(text: &str) -> i32 {
         }
         let has_alpha = tok.chars().any(|c| c.is_ascii_alphabetic());
         let has_digit = tok.chars().any(|c| c.is_ascii_digit());
-        let has_weird = tok
-            .chars()
-            .any(|c| ('\u{00c0}'..='\u{024f}').contains(&c) || matches!(c, '|' | ')' | '(' | ']' | '[' | '_' | '℃' | '《' | '》'));
+        let has_weird = tok.chars().any(|c| {
+            ('\u{00c0}'..='\u{024f}').contains(&c)
+                || matches!(
+                    c,
+                    '|' | ')' | '(' | ']' | '[' | '_' | '"' | '`' | '%' | '℃' | '《' | '》'
+                )
+        });
         if has_alpha && has_weird {
             score -= 10;
         }
@@ -735,7 +751,33 @@ fn looks_garbled_latin(text: &str) -> bool {
                 || (!c.is_ascii_alphanumeric() && !is_cjk(c) && !c.is_whitespace())
         })
         .count();
-    weird * 4 >= total || score_ocr_text(trimmed) < (total as i32)
+    if weird * 4 >= total || score_ocr_text(trimmed) < (total as i32) {
+        return true;
+    }
+    // Single-token OCR garbage checks (e.g. English OCR misreading adjacent CJK as
+    // "Forbric0F" or "fié5modloaderiELiquidBounce%ßjJClQö70").
+    if !trimmed.chars().any(|c| c.is_whitespace()) && !trimmed.chars().any(is_cjk) {
+        let alpha_cnt = trimmed.chars().filter(|c| c.is_ascii_alphabetic()).count();
+        let has_digit = trimmed.chars().any(|c| c.is_ascii_digit());
+        let has_diacritic = trimmed.chars().any(|c| ('\u{00c0}'..='\u{024f}').contains(&c));
+        if alpha_cnt >= 2 && weird >= 2 {
+            return true;
+        }
+        if alpha_cnt >= 2 && has_diacritic && (has_digit || weird >= 2) {
+            return true;
+        }
+        // Digit immediately followed by an uppercase ASCII letter inside a word (e.g. "Forbric0F")
+        if alpha_cnt >= 3
+            && has_digit
+            && trimmed
+                .as_bytes()
+                .windows(2)
+                .any(|w| w[0].is_ascii_digit() && w[1].is_ascii_uppercase())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 
@@ -1540,5 +1582,123 @@ mod tests {
         let padded = preprocess::pad_border_rgb(&dark, 4);
         assert_eq!(padded.dimensions(), (18, 18));
         assert_eq!(padded.get_pixel(0, 0).0, [24, 28, 36]);
+    }
+
+    #[test]
+    fn mixed_cjk_latin_forbric_beats_en_hallucination_forbric0f() {
+        assert!(looks_garbled_latin("Forbric0F"));
+        assert!(!looks_garbled_latin("Forbric"));
+        assert!(!looks_garbled_latin("LiquidBounce"));
+
+        // 1) Voting layer: clean "Forbric" must beat "Forbric0F" (no false fragment penalty)
+        let candidates = vec![
+            HitCandidate {
+                word: "Forbric".into(),
+                direct: true,
+                weight: 18,
+                pass_id: 1,
+            },
+            HitCandidate {
+                word: "Forbric0F".into(),
+                direct: true,
+                weight: 18,
+                pass_id: 1,
+            },
+        ];
+        assert_eq!(
+            select_best_candidate(&candidates, &HoverOcrHints::default()),
+            Some("Forbric".into())
+        );
+
+        // 2) Geometric CJK-overlap filter drops English box overlapping zh CJK box "听"
+        let en_boxes = vec![OcrBox {
+            text: "Forbric0F".into(),
+            x: 100,
+            y: 20,
+            w: 75,
+            h: 18,
+        }];
+        let cjk_boxes = vec![OcrBox {
+            text: "听".into(),
+            x: 155,
+            y: 20,
+            w: 20,
+            h: 18,
+        }];
+        let kept = word_hit::filter_en_boxes_overlapping_cjk(en_boxes, &cjk_boxes);
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn mixed_cjk_latin_backpo_plus_rt_cjk_merges_to_backport() {
+        // zh-Hans splitting "backport你" into ["backpo", "rt你"] must reassemble "backport"
+        let boxes = vec![
+            OcrBox {
+                text: "就可以".into(),
+                x: 10,
+                y: 20,
+                w: 54,
+                h: 18,
+            },
+            OcrBox {
+                text: "backpo".into(),
+                x: 65,
+                y: 20,
+                w: 54,
+                h: 18,
+            },
+            OcrBox {
+                text: "rt你".into(),
+                x: 121, // 2px gap after "backpo"
+                y: 20,
+                w: 36,
+                h: 18,
+            },
+        ];
+        assert_eq!(hit_test(&boxes, 95, 29, 8), Some("backport".into()));
+    }
+
+    #[test]
+    fn garbled_cjk_en_line_is_rejected_in_favor_of_modloader() {
+        let garbled = "fié5modloaderiELiquidBounce%ßjJClQö70";
+        assert!(looks_garbled_latin(garbled));
+        assert!(!looks_garbled_latin("modloader"));
+
+        let candidates = vec![
+            HitCandidate {
+                word: garbled.into(),
+                direct: true,
+                weight: 18,
+                pass_id: 1,
+            },
+            HitCandidate {
+                word: "modloader".into(),
+                direct: true,
+                weight: 18,
+                pass_id: 1,
+            },
+        ];
+        assert_eq!(
+            select_best_candidate(&candidates, &HoverOcrHints::default()),
+            Some("modloader".into())
+        );
+    }
+
+    #[test]
+    fn white_text_mask_separates_white_label_from_light_wallpaper_around_drop_shadow() {
+        // Light blue-gray desktop wallpaper (lum ~193) with dark drop shadow and pure white stroke
+        let mut img = RgbImage::from_pixel(40, 24, image::Rgb([185, 195, 205]));
+        for x in 12..28 {
+            // Drop shadow below/right of white stroke
+            img.put_pixel(x, 13, image::Rgb([40, 45, 50]));
+            // White text stroke
+            img.put_pixel(x, 12, image::Rgb([252, 252, 252]));
+        }
+        let mask = extract_white_text_mask(&img, 1);
+        // White text stroke is black ink (0)
+        assert_eq!(mask.get_pixel(20, 12).0[0], 0);
+        // Light wallpaper pixel right next to the drop shadow MUST stay white background (255)
+        assert_eq!(mask.get_pixel(20, 14).0[0], 255);
+        assert_eq!(mask.get_pixel(20, 11).0[0], 255);
     }
 }

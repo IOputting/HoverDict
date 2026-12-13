@@ -271,6 +271,17 @@ pub(super) fn extract_white_text_mask(rgb: &RgbImage, scale: u32) -> GrayImage {
         }
     }
 
+    let mut sorted_lum = lum_orig.clone();
+    sorted_lum.sort_unstable();
+    let bg_lum = sorted_lum
+        .get(sorted_lum.len() / 2)
+        .copied()
+        .unwrap_or(0) as u32;
+    // On light wallpapers (e.g. bg_lum ~ 180-200) with dark drop-shadowed white labels,
+    // wallpaper pixels near the drop shadow also satisfy `has_dark_halo`. Raising the
+    // luminance threshold above `bg_lum + 28` cleanly separates pure white text from light wallpaper.
+    let lum_thresh = (bg_lum + 28).clamp(175, 228);
+
     let scale_u = scale.max(1);
     let scaled = if scale_u > 1 {
         imageops::resize(
@@ -292,7 +303,7 @@ pub(super) fn extract_white_text_mask(rgb: &RgbImage, scale: u32) -> GrayImage {
         let sat = r.max(g).max(b) - r.min(g).min(b);
         let ox = ((x / scale_u) as usize).min(ow_u - 1);
         let oy = ((y / scale_u) as usize).min(oh_u - 1);
-        let is_white_text = lum > 175 && sat < 60 && has_dark_halo[oy * ow_u + ox];
+        let is_white_text = lum > lum_thresh && sat < 60 && has_dark_halo[oy * ow_u + ox];
         out.put_pixel(x, y, Luma([if is_white_text { 0 } else { 255 }]));
     }
     out

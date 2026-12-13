@@ -226,10 +226,19 @@ fn query_uia_hover(uia: &IUIAutomation, x: i32, y: i32) -> HoverUiaResult {
     let Ok(elem) = (unsafe { uia.ElementFromPoint(POINT { x, y }) }) else {
         return HoverUiaResult::default();
     };
-    if !is_hover_label_control(&elem) {
+    let target = if is_hover_label_control(&elem) {
+        elem
+    } else if let Ok(walker) = unsafe { uia.ControlViewWalker() } {
+        // Desktop icon labels and Explorer/tree items often hit a child Text/Image element
+        // inside the ListItem/TreeItem/MenuItem; walk up one level to check its parent.
+        match unsafe { walker.GetParentElement(&elem) } {
+            Ok(parent) if is_hover_label_control(&parent) => parent,
+            _ => return HoverUiaResult::default(),
+        }
+    } else {
         return HoverUiaResult::default();
-    }
-    let Ok(name_bstr) = (unsafe { elem.CurrentName() }) else {
+    };
+    let Ok(name_bstr) = (unsafe { target.CurrentName() }) else {
         return HoverUiaResult::default();
     };
     let name = name_bstr.to_string();

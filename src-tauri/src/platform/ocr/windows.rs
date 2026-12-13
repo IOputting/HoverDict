@@ -4,12 +4,15 @@ use std::path::PathBuf;
 pub(super) use super::preprocess::{
     binarize_crop_adaptive, extract_white_text_mask, pad_border_rgb, pad_white,
 };
-pub(super) use super::word_hit::{clean_word_token, is_cjk, OcrBox};
+pub(super) use super::word_hit::{
+    clean_word_token, filter_en_boxes_overlapping_cjk, is_cjk, split_mixed_script_boxes, OcrBox,
+};
 pub(super) use super::{looks_garbled_latin, score_ocr_text, OcrBlock};
 pub(super) mod win_ocr {
     use super::{
-        binarize_crop_adaptive, clean_word_token, extract_white_text_mask, is_cjk,
-        looks_garbled_latin, pad_border_rgb, pad_white, score_ocr_text, OcrBlock, OcrBox,
+        binarize_crop_adaptive, clean_word_token, extract_white_text_mask,
+        filter_en_boxes_overlapping_cjk, is_cjk, looks_garbled_latin, pad_border_rgb, pad_white,
+        score_ocr_text, split_mixed_script_boxes, OcrBlock, OcrBox,
     };
     use std::path::PathBuf;
     use std::sync::OnceLock;
@@ -20,6 +23,7 @@ pub(super) mod win_ocr {
 
     struct CachedEngines {
         primary: Option<OcrEngine>,
+        primary_is_english: bool,
         english: Option<OcrEngine>,
         chinese: Option<OcrEngine>,
     }
@@ -81,8 +85,10 @@ pub(super) mod win_ocr {
                 find_engine_by_prefix("zh-hans").or_else(|| find_engine_by_prefix("zh"))
             };
 
+            let primary_is_english = primary_tag.starts_with("en");
             CachedEngines {
                 primary,
+                primary_is_english,
                 english,
                 chinese,
             }
@@ -426,7 +432,7 @@ pub(super) mod win_ocr {
         }
     }
 
-    fn recognize_all_langs_rgba(rgba: &image::RgbaImage) -> Vec<OcrResult> {
+    fn recognize_all_langs_rgba(rgba: &image::RgbaImage) -> Vec<(OcrResult, bool)> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -462,16 +468,62 @@ pub(super) mod win_ocr {
         };
 
         let mut results = Vec::new();
-        for eng_opt in [&engines.primary, &engines.english, &engines.chinese] {
+        for (eng_opt, is_en_only) in [
+            (&engines.primary, engines.primary_is_english),
+            (&engines.english, true),
+            (&engines.chinese, false),
+        ] {
             if let Some(ref eng) = eng_opt {
                 if let Ok(op) = eng.RecognizeAsync(&bitmap) {
                     if let Ok(r) = op.join() {
-                        results.push(r);
+                        results.push((r, is_en_only));
                     }
                 }
             }
         }
         results
+    }
+
+    fn extract_filtered_box_sets(
+        results: &[(OcrResult, bool)],
+        scale: i32,
+        pad_px: u32,
+    ) -> Vec<Vec<OcrBox>> {
+        let extracted: Vec<(Vec<OcrBox>, bool)> = results
+            .iter()
+            .filter_map(|(r, is_en_only)| {
+                extract_boxes(r, scale, pad_px).map(|b| (b, *is_en_only))
+            })
+            .collect();
+
+        // Collect actual CJK character bounding boxes from CJK-capable engines (after splitting
+        // mixed CJK+Latin boxes so clean English sub-ranges are not treated as CJK).
+        let mut cjk_boxes: Vec<OcrBox> = Vec::new();
+        for (boxes, is_en_only) in &extracted {
+            if !*is_en_only {
+                for b in split_mixed_script_boxes(boxes) {
+                    if b.text.chars().any(is_cjk) {
+                        cjk_boxes.push(b);
+                    }
+                }
+            }
+        }
+
+        extracted
+            .into_iter()
+            .filter_map(|(boxes, is_en_only)| {
+                let filtered = if is_en_only {
+                    filter_en_boxes_overlapping_cjk(boxes, &cjk_boxes)
+                } else {
+                    boxes
+                };
+                if filtered.is_empty() {
+                    None
+                } else {
+                    Some(filtered)
+                }
+            })
+            .collect()
     }
 
     pub fn ocr_boxes_from_rgb(rgb: &image::RgbImage, scale: u32) -> Vec<Vec<OcrBox>> {
@@ -488,10 +540,8 @@ pub(super) mod win_ocr {
         let padded = pad_border_rgb(&scaled, WIN_BOX_PAD);
         let rgba = image::DynamicImage::ImageRgb8(padded).to_rgba8();
         let sc = scale.max(1) as i32;
-        recognize_all_langs_rgba(&rgba)
-            .iter()
-            .filter_map(|r| extract_boxes(r, sc, WIN_BOX_PAD))
-            .collect()
+        let results = recognize_all_langs_rgba(&rgba);
+        extract_filtered_box_sets(&results, sc, WIN_BOX_PAD)
     }
 
     pub fn prewarm() {
@@ -502,10 +552,8 @@ pub(super) mod win_ocr {
         let padded = pad_white(gray, WIN_BOX_PAD);
         let rgba = image::DynamicImage::ImageLuma8(padded).to_rgba8();
         let sc = scale.max(1);
-        recognize_all_langs_rgba(&rgba)
-            .iter()
-            .filter_map(|r| extract_boxes(r, sc, WIN_BOX_PAD))
-            .collect()
+        let results = recognize_all_langs_rgba(&rgba);
+        extract_filtered_box_sets(&results, sc, WIN_BOX_PAD)
     }
 }
 
