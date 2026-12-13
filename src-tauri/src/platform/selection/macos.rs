@@ -231,6 +231,7 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
     }
 
     let prev = read_clipboard();
+    crate::platform::hotkeys::suppress_synthetic_input(350);
     let _ = Command::new("osascript")
         .args([
             "-e",

@@ -589,6 +589,11 @@ pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) ->
     let (mon_x, mon_y, mon_w, mon_h, coord_scale, is_primary) =
         overlay_monitor_bounds(app, rx + cw / 2, ry + ch / 2);
 
+    // Clamp content box strictly inside the resolved target monitor so overlays near
+    // secondary-monitor edges never spill off-screen or back onto the primary monitor.
+    let rx = rx.clamp(mon_x, (mon_x + mon_w - cw).max(mon_x));
+    let ry = ry.clamp(mon_y, (mon_y + mon_h - ch).max(mon_y));
+
     // Reserve a transparent toolbar gutter above (or below) the text region so the
     // floating action buttons never clip on small regions and never cover original text.
     // `mon_x/y/w/h` already come from `Monitor::work_area()`, keeping the gutter clear

@@ -20,7 +20,9 @@ pub fn estimate_selection_rect(cx: i32, cy: i32, text: &str) -> [i32; 4] {
         let lines = text.lines().count().max(((chars + 41) / 42) as usize) as i32;
         ((chars * 9 + 36).clamp(220, 520), (lines * 24 + 14).clamp(52, 220))
     };
-    [(cx - est_w / 2).max(8), (cy - est_h / 2).max(8), est_w, est_h]
+    // Preserve signed virtual-screen coordinates (negative on left/top secondary monitors);
+    // `show_overlay_rect` clamps strictly inside the target monitor's work area.
+    [cx - est_w / 2, cy - est_h / 2, est_w, est_h]
 }
 
 fn compute_selection_rect(
@@ -35,15 +37,14 @@ fn compute_selection_rect(
         if dy >= 24 {
             // Multi-line selection (e.g. dragging from top-left to bottom-left of a paragraph):
             // only adopt UIA container_rect when it tightly brackets the drag span.
-            let ry = (y0.min(y1) - 10).max(0);
+            let ry = y0.min(y1) - 10;
             let rh = (dy + 28).clamp(48, 680);
             let min_x = x0.min(x1);
             let max_x = x0.max(x1);
             if let Some([cx, _, cw, _]) = container_rect {
                 if cw <= 960 && cx <= min_x + 24 && cx + cw >= max_x - 24 {
-                    let left = cx.max(0);
                     let width = cw.max(dx + 16).clamp(240, 960);
-                    return Some([left, ry, width, rh]);
+                    return Some([cx, ry, width, rh]);
                 }
             }
             let max_line_chars = text
@@ -52,12 +53,12 @@ fn compute_selection_rect(
                 .max()
                 .unwrap_or(text.chars().count()) as i32;
             let est_w = (max_line_chars * 8 + 32).clamp(320, 860);
-            let rx = (min_x - 4).max(0);
+            let rx = min_x - 4;
             return Some([rx, ry, dx.max(est_w).clamp(280, 960), rh]);
         }
         if dx >= 10 {
-            let rx = (x0.min(x1) - 4).max(0);
-            let ry = (y0.min(y1) - 6).max(0);
+            let rx = x0.min(x1) - 4;
+            let ry = y0.min(y1) - 6;
             let rw = (dx + 12).clamp(48, 960);
             let rh = (dy + 18).clamp(24, 160);
             return Some([rx, ry, rw, rh]);
@@ -146,7 +147,10 @@ pub fn handle_selection_gesture(
             };
             if st.config.lock_safe().selection_popup_enabled() {
                 if let Ok(Some((x, y, sw, sh))) = pos_res {
-                    let (px, py) = clamp_pos_for_app(&app_c, x + 4, y + 6, 36, 36, sw, sh);
+                    let (mut px, mut py) = clamp_pos_for_app(&app_c, x + 6, y + 8, 36, 36, sw, sh);
+                    if x >= px - 2 && x <= px + 38 && y >= py - 2 && y <= py + 38 {
+                        (px, py) = clamp_pos_for_app(&app_c, x - 44, y - 44, 36, 36, sw, sh);
+                    }
                     show_popup_at(&app_c, "pop", px, py);
                     let _ = app_c.emit_to("pop", "pop-show", ());
                 }
@@ -273,11 +277,47 @@ pub fn handle_selection_gesture(
             }
 
             if st.config.lock_safe().selection_popup_enabled() {
-                let (px, py) = clamp_pos_for_app(&app_c, x + 4, y + 6, 36, 36, sw, sh);
+                let (mut px, mut py) = clamp_pos_for_app(&app_c, x + 6, y + 8, 36, 36, sw, sh);
+                if x >= px - 2 && x <= px + 38 && y >= py - 2 && y <= py + 38 {
+                    (px, py) = clamp_pos_for_app(&app_c, x - 44, y - 44, 36, 36, sw, sh);
+                }
                 show_popup_at(&app_c, "pop", px, py);
                 let _ = app_c.emit_to("pop", "pop-show", ());
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_rect_preserves_negative_secondary_monitor_coords() {
+        // Left/top secondary monitor: negative x and y must never clamp to 0 or 8
+        let est = estimate_selection_rect(-1200, -300, "Hello world");
+        assert!(est[0] < -1000, "expected negative x on left monitor, got {}", est[0]);
+        assert!(est[1] < -200, "expected negative y on top monitor, got {}", est[1]);
+
+        let single = compute_selection_rect(
+            Some([-1400, -250, -1100, -245]),
+            Some((-1100, -245)),
+            None,
+            "Hello world",
+        )
+        .unwrap();
+        assert_eq!(single[0], -1404);
+        assert_eq!(single[1], -256);
+
+        let multi = compute_selection_rect(
+            Some([-1400, -300, -1150, -200]),
+            Some((-1150, -200)),
+            Some([-1420, -320, 500, 200]),
+            "First line\nSecond line",
+        )
+        .unwrap();
+        assert_eq!(multi[0], -1420);
+        assert_eq!(multi[1], -310);
+    }
 }
 

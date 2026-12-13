@@ -197,6 +197,16 @@ where
                         .iter()
                         .any(|&kc| key_state(COMBINED, kc));
 
+                if super::is_synthetic_input_suppressed() {
+                    sel_mod_down = false;
+                    sel_mod_contaminated = true;
+                    sel_mod_since = None;
+                    hover_since = None;
+                    hover_contaminated = true;
+                    hover_triggered = false;
+                    continue;
+                }
+
                 // Single-modifier selection translation hotkey (e.g. "Ctrl" / "Alt" / "Shift")
                 let sel_single_mod = snap
                     .hotkeys

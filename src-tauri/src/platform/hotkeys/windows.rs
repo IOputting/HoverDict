@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::{
-    is_hotkey_recording, parse_hotkey, pure_modifier_hotkey, InputAction, ListenerConfig,
-    LISTENER_CFG_VER,
+    is_hotkey_recording, is_synthetic_input_suppressed, parse_hotkey, pure_modifier_hotkey,
+    InputAction, ListenerConfig, LISTENER_CFG_VER,
 };
 fn key_to_vk(key: &str) -> Option<i32> {
     if key.len() == 1 {
@@ -240,16 +240,46 @@ where
 
                 // Pure modifier hover (or modifier="none" for pure stationary hover).
                 // Cover alphanumerics, F-keys, nav/editing keys (arrows, Backspace, Delete, Home/End,
-                // PageUp/Down, Insert), numpad, and OEM punctuation so Ctrl+Left/Backspace/etc. never false-trigger.
-                let any_other_key = (0x30..=0x5A).any(is_down)
-                    || (0x60..=0x7B).any(is_down)
-                    || (0x21..=0x2E).any(is_down)
-                    || (0xBA..=0xDF).any(is_down)
-                    || is_down(0x08) // VK_BACK
-                    || is_down(0x20) // VK_SPACE
-                    || is_down(0x0D) // VK_RETURN
-                    || is_down(0x09) // VK_TAB
-                    || esc;
+                // PageUp/Down, Insert), numpad, and OEM punctuation so Ctrl+C / Ctrl+Left / Backspace
+                // never false-trigger — even when the non-modifier key is tapped for <16ms between polls.
+                let mut any_other_down = false;
+                let mut any_other_tapped = false;
+                let mut scan_vk = |vk: i32| {
+                    let st = unsafe { GetAsyncKeyState(vk) } as u16;
+                    if (st & 0x8000) != 0 {
+                        any_other_down = true;
+                    }
+                    if (st & 0x0001) != 0 {
+                        any_other_tapped = true;
+                    }
+                };
+                for vk in 0x30..=0x5A {
+                    scan_vk(vk);
+                }
+                for vk in 0x60..=0x7B {
+                    scan_vk(vk);
+                }
+                for vk in 0x21..=0x2E {
+                    scan_vk(vk);
+                }
+                for vk in 0xBA..=0xDF {
+                    scan_vk(vk);
+                }
+                for vk in [0x08, 0x20, 0x0D, 0x09, VK_ESCAPE as i32] {
+                    scan_vk(vk);
+                }
+                let any_other_key = any_other_down;
+                let any_other_activity = any_other_down || any_other_tapped;
+
+                if is_synthetic_input_suppressed() {
+                    sel_mod_down = false;
+                    sel_mod_contaminated = true;
+                    sel_mod_since = None;
+                    hover_since = None;
+                    hover_contaminated = true;
+                    hover_triggered = false;
+                    continue;
+                }
 
                 // Single-modifier selection translation hotkey (e.g. "Ctrl" / "Alt" / "Shift")
                 let sel_single_mod = snap
@@ -263,15 +293,19 @@ where
                             sel_mod_down = true;
                             sel_mod_contaminated = any_other_key;
                             sel_mod_since = Some(now);
-                        } else if any_other_key {
+                        } else if any_other_activity {
                             sel_mod_contaminated = true;
                         }
                     } else if sel_mod_down {
-                        if mods.is_empty() && !lbtn && !rbtn && !any_other_key {
+                        if mods.is_empty() && !lbtn && !rbtn {
                             let short_tap = sel_mod_since
                                 .map(|t| now.duration_since(t).as_millis() <= 650)
                                 .unwrap_or(false);
-                            if !sel_mod_contaminated && !hover_triggered && short_tap {
+                            if !sel_mod_contaminated
+                                && !hover_triggered
+                                && !any_other_activity
+                                && short_tap
+                            {
                                 let ok = last_fire
                                     .get("translate_selection")
                                     .map(|t| now.duration_since(*t).as_millis() > 350)
@@ -315,20 +349,22 @@ where
                         && mods.len() == 1
                         && mods[0] == snap.hover_modifier;
                     if pure_hover {
-                        if any_other_key {
-                            hover_contaminated = true;
-                        }
                         if hover_since.is_none() {
                             hover_since = Some(now);
                             hover_contaminated = any_other_key;
                             hover_triggered = false;
-                        } else if !hover_contaminated && !hover_triggered {
-                            if now.duration_since(hover_since.unwrap()).as_millis() as u64 >= 260
-                                && now.duration_since(last_mouse_move).as_millis() as u64
-                                    >= snap.hover_delay_ms.max(150)
-                            {
-                                hover_triggered = true;
-                                on_event(InputAction::HoverTrigger);
+                        } else {
+                            if any_other_activity {
+                                hover_contaminated = true;
+                            }
+                            if !hover_contaminated && !hover_triggered {
+                                if now.duration_since(hover_since.unwrap()).as_millis() as u64 >= 260
+                                    && now.duration_since(last_mouse_move).as_millis() as u64
+                                        >= snap.hover_delay_ms.max(150)
+                                {
+                                    hover_triggered = true;
+                                    on_event(InputAction::HoverTrigger);
+                                }
                             }
                         }
                     } else {

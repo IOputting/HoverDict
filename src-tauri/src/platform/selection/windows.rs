@@ -444,7 +444,9 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
     let seq_before = unsafe { GetClipboardSequenceNumber() };
 
     // Ctrl+Insert copies in standard Win32 apps and terminals (including Git Bash / mintty)
-    // without ever sending Ctrl+C (SIGINT).
+    // without ever sending Ctrl+C (SIGINT). Suppress modifier-tap detection across the
+    // synthetic Ctrl keystroke so the hotkey poller never mistakes it for a manual Ctrl tap.
+    crate::platform::hotkeys::suppress_synthetic_input(260);
     send_ctrl_insert();
 
     let mut changed = false;

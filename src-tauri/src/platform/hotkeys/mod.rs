@@ -42,6 +42,31 @@ pub fn is_hotkey_recording() -> bool {
     HOTKEY_RECORDING.load(Ordering::Acquire)
 }
 
+static SYNTHETIC_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static SYNTHETIC_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Temporarily suppress modifier-tap and hover-trigger detection while HoverDict
+/// synthesizes a clipboard-copy keystroke (e.g. Ctrl+Insert on Windows, Cmd+C on macOS)
+/// so the synthetic modifier never false-triggers `SelectionHotkeyTap` or `HoverTrigger`.
+#[allow(dead_code)]
+pub fn suppress_synthetic_input(duration_ms: u64) {
+    let base = SYNTHETIC_EPOCH.get_or_init(std::time::Instant::now);
+    let until = base.elapsed().as_millis() as u64 + duration_ms;
+    SYNTHETIC_UNTIL_MS.fetch_max(until, Ordering::SeqCst);
+}
+
+#[allow(dead_code)]
+pub fn is_synthetic_input_suppressed() -> bool {
+    let until = SYNTHETIC_UNTIL_MS.load(Ordering::Acquire);
+    if until == 0 {
+        return false;
+    }
+    let Some(base) = SYNTHETIC_EPOCH.get() else {
+        return false;
+    };
+    (base.elapsed().as_millis() as u64) < until
+}
+
 #[derive(Debug, Clone)]
 pub enum InputAction {
     Hotkey(String),
@@ -296,4 +321,15 @@ pub fn has_evdev_access() -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_input_suppression_window_works() {
+        suppress_synthetic_input(120);
+        assert!(is_synthetic_input_suppressed());
+    }
 }
