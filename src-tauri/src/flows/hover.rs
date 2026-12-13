@@ -616,15 +616,16 @@ async fn lookup_and_emit_hover(
         return;
     }
 
-    // If hover OCR produced an English word with no meaningful dictionary hit (likely a
-    // 1-2 char OCR typo), ask Youdao's spell-suggestion endpoint and automatically retry once.
+    // Experimental: if enabled and hover OCR produced an English word with no meaningful
+    // dictionary hit, concurrently query Youdao + Datamuse + Bing Autosuggest and retry once.
     let mut corrected_from: Option<String> = None;
     if allow_spell_retry
+        && cfg.hover_spell_suggest
         && detected == "en"
         && hover_result_lacks_meaning(&word, &res)
     {
         if let Some(sug) =
-            crate::services::youdao::fetch_spell_suggestion(&st.engine.http_client(), &word).await
+            crate::services::spell::fetch_spell_suggestion(&st.engine.http_client(), &word).await
         {
             if st.hover_seq.load(Ordering::SeqCst) != gen {
                 return;

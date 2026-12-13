@@ -185,8 +185,22 @@ pub fn ocr_word_at_crop_cancellable(
                     ),
                     None => Vec::new(),
                 });
+                let h_cc = s.spawn(|| match strip_opt.as_ref() {
+                    Some((strip, sry)) => {
+                        let cc = extract_color_contrast_crop(strip, win_p2_scale, rel_x, *sry);
+                        collect_hits(
+                            run_windows_ocr_boxes_gray(&cc, win_p2_scale as i32),
+                            rel_x,
+                            *sry,
+                            win_strip_tol,
+                            24,
+                            6,
+                        )
+                    }
+                    None => Vec::new(),
+                });
 
-                for h in [h_wm3, h_wm2, h_strip_rgb, h_bin, h_full] {
+                for h in [h_wm3, h_wm2, h_strip_rgb, h_cc, h_bin, h_full] {
                     if let Ok(mut list) = h.join() {
                         candidates.append(&mut list);
                     }

@@ -35,7 +35,20 @@ export async function mountSettings() {
   let vocabSubTab = "vocab";
   let vocabSearch = "";
   let vocabMsg = "";
+  let reviewQueue = [];
+  let reviewTotal = 0;
+  let reviewMastered = 0;
+  let reviewRevealed = false;
   const root = document.getElementById("app");
+
+  function startReviewSession() {
+    reviewQueue = [...vocabItems].sort(
+      (a, b) => (a.review_count || 0) - (b.review_count || 0) || (a.updated_at || 0) - (b.updated_at || 0)
+    );
+    reviewTotal = reviewQueue.length;
+    reviewMastered = 0;
+    reviewRevealed = false;
+  }
 
   function refreshVocabData() {
     Promise.all([
@@ -44,9 +57,46 @@ export async function mountSettings() {
     ]).then(([v, h]) => {
       vocabItems = Array.isArray(v) ? v : [];
       historyItems = Array.isArray(h) ? h : [];
+      if (vocabSubTab === "review" && reviewTotal === 0 && vocabItems.length > 0) {
+        startReviewSession();
+      }
       if (tab === "vocab") render();
     });
   }
+
+  window.addEventListener("keydown", (ev) => {
+    if (tab !== "vocab" || vocabSubTab !== "review" || !reviewQueue.length) return;
+    const tag = document.activeElement?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (ev.key === " " || ev.code === "Space") {
+      ev.preventDefault();
+      if (!reviewRevealed) {
+        reviewRevealed = true;
+        render();
+      }
+    } else if (reviewRevealed && (ev.key === "1" || ev.key === "ArrowLeft")) {
+      ev.preventDefault();
+      const cur = reviewQueue.shift();
+      if (cur) reviewQueue.push(cur);
+      reviewRevealed = false;
+      render();
+    } else if (reviewRevealed && (ev.key === "2" || ev.key === "ArrowRight" || ev.key === "Enter")) {
+      ev.preventDefault();
+      const cur = reviewQueue.shift();
+      reviewMastered += 1;
+      reviewRevealed = false;
+      if (cur) {
+        invoke("bump_vocab_review", { word: cur.word })
+          .then((list) => {
+            if (Array.isArray(list)) vocabItems = list;
+            render();
+          })
+          .catch(() => render());
+      } else {
+        render();
+      }
+    }
+  });
 
   function refreshRunningApps() {
     invoke("list_running_apps")
@@ -885,6 +935,7 @@ export async function mountSettings() {
             <label class="check-row"><input type="checkbox" id="hk-hov-spk" ${cfg.hover_auto_speak !== false ? "checked" : ""} /> 悬浮取词时自动朗读识别到的单词</label>
             <label class="check-row"><input type="checkbox" id="hk-hov-move" ${cfg.hover_hide_on_move ? "checked" : ""} /> 移动鼠标时自动隐藏悬浮窗（朝向卡片移动时保持显示）</label>
             <label class="check-row"><input type="checkbox" id="hk-hov-cache" ${cfg.keep_hover_cache ? "checked" : ""} /> 永久保留悬浮取词的单词翻译与音频缓存（不自动清理）</label>
+            <label class="check-row"><input type="checkbox" id="hk-hov-spell" ${cfg.hover_spell_suggest ? "checked" : ""} /> 试验性：悬停英文词查无释义时自动请求多源拼写建议纠错（有道 / Datamuse / Bing）</label>
             <div class="muted">选择修饰键时仅单独按住且鼠标静止满该时长才触发（不误触 Ctrl+C 等组合键）；选择「无」则鼠标静止悬停即可自动取词。</div>
           </div>
           ${
@@ -968,6 +1019,10 @@ export async function mountSettings() {
       };
       document.getElementById("hk-hov-cache").onchange = (e) => {
         cfg.keep_hover_cache = e.target.checked;
+        autoSave(true);
+      };
+      document.getElementById("hk-hov-spell").onchange = (e) => {
+        cfg.hover_spell_suggest = e.target.checked;
         autoSave(true);
       };
       document.getElementById("hk-mod").onchange = (e) => {
@@ -1251,67 +1306,106 @@ export async function mountSettings() {
           (h.summary || "").toLowerCase().includes(q)
       );
 
+      const curCard = vocabSubTab === "review" ? reviewQueue[0] || null : null;
       pane.innerHTML = `
         <div class="settings-section">
           <div class="section-header">
             <div class="section-title">生词本与查词历史</div>
             <div style="display:flex;gap:6px;">
               <button class="btn ${vocabSubTab === "vocab" ? "btn-primary" : ""}" id="vb-tab-vocab" style="padding:3px 10px;">生词本 (${vocabItems.length})</button>
+              <button class="btn ${vocabSubTab === "review" ? "btn-primary" : ""}" id="vb-tab-review" style="padding:3px 10px;">刷词复习</button>
               <button class="btn ${vocabSubTab === "history" ? "btn-primary" : ""}" id="vb-tab-hist" style="padding:3px 10px;">历史记录 (${historyItems.length})</button>
             </div>
           </div>
-          <div class="form-row">
-            <input class="text-input" id="vb-search" value="${esc(vocabSearch)}" placeholder="搜索单词、释义或历史记录…" />
-            ${
-              vocabSubTab === "vocab"
-                ? `<button class="btn" id="vb-exp-anki" title="复制并下载 Anki TSV">导出 Anki</button>
-                   <button class="btn" id="vb-exp-csv" title="复制并下载 CSV">CSV</button>
-                   <button class="btn" id="vb-exp-md" title="复制并下载 Markdown">MD</button>`
-                : `<button class="btn" id="vb-clear-hist">清空历史</button>`
-            }
-          </div>
-          ${vocabMsg ? `<div class="muted" style="color:var(--accent);">${esc(vocabMsg)}</div>` : ""}
-          <div class="vocab-list" id="vb-list">
-            ${
-              vocabSubTab === "vocab"
-                ? filteredVocab.length
-                  ? filteredVocab
-                      .map(
-                        (v) => `
-                          <div class="vocab-item">
-                            <div class="vocab-main">
-                              <div class="vocab-head">
-                                <button class="link-btn vocab-word" data-open="${esc(v.word)}">${esc(v.word)}</button>
-                                ${v.phonetic ? `<span class="muted">${esc(v.phonetic)}</span>` : ""}
-                                <span class="badge" style="font-size:var(--fs-xxs);">复习 ${v.review_count || 0}</span>
-                              </div>
-                              <div class="vocab-meaning">${esc(v.meaning || "(无释义)")}</div>
-                            </div>
-                            <div class="vocab-actions">
-                              <button class="btn" data-rev="${esc(v.word)}" style="padding:2px 7px;font-size:var(--fs-xxs);">+1 复习</button>
-                              <button class="btn" data-del="${esc(v.word)}" style="padding:2px 7px;font-size:var(--fs-xxs);">删除</button>
-                            </div>
-                          </div>`
-                      )
-                      .join("")
-                  : `<div class="muted" style="padding:14px 0;text-align:center;">暂无收藏生词，可在悬停卡片或主翻译窗点击 ★ 收藏</div>`
-                : filteredHistory.length
-                  ? filteredHistory
-                      .map(
-                        (h) => `
-                          <div class="vocab-item">
-                            <div class="vocab-main">
-                              <div class="vocab-head">
-                                <button class="link-btn vocab-word" data-open="${esc(h.text)}">${esc(h.text.slice(0, 60))}${h.text.length > 60 ? "…" : ""}</button>
-                              </div>
-                              <div class="vocab-meaning">${esc(h.summary || "")}</div>
-                            </div>
-                          </div>`
-                      )
-                      .join("")
-                  : `<div class="muted" style="padding:14px 0;text-align:center;">暂无持久化查词历史</div>`
-            }
-          </div>
+          ${
+            vocabSubTab === "review"
+              ? !vocabItems.length
+                ? `<div class="muted" style="padding:36px 0;text-align:center;">生词本为空，先在悬停卡片或主翻译窗点击 ★ 收藏单词后再开始刷词</div>`
+                : !curCard
+                  ? `<div class="flashcard-done">
+                       <div class="flashcard-done-title">🎉 本轮 ${reviewTotal} 个生词已全部复习完成</div>
+                       <div class="muted">按复习次数由少到多排序，巩固薄弱词汇效果更好</div>
+                       <button class="btn btn-primary" id="vb-rev-restart">再来一轮</button>
+                     </div>`
+                  : `<div class="flashcard-wrap">
+                       <div class="flashcard-meta">
+                         <span class="muted">进度 ${Math.min(reviewMastered + 1, reviewTotal)} / ${reviewTotal} · 剩余 ${reviewQueue.length} 张 · 已复习 ${curCard.review_count || 0} 次</span>
+                         <div style="display:flex;gap:4px;align-items:center;">
+                           <button class="icon-btn" id="vb-rev-spk" title="朗读">${SVG.volume}</button>
+                           <button class="btn" id="vb-rev-restart" style="padding:2px 8px;font-size:var(--fs-xxs);">重新开始</button>
+                         </div>
+                       </div>
+                       <div class="flashcard-box">
+                         <div class="flashcard-word">${esc(curCard.word)}</div>
+                         ${curCard.phonetic ? `<div class="muted" style="font-size:var(--fs-sm);">${esc(curCard.phonetic)}</div>` : ""}
+                         ${
+                           reviewRevealed
+                             ? `<div class="flashcard-meaning">${esc(curCard.meaning || "(暂无释义)").replace(/\n/g, "<br>")}</div>`
+                             : `<button class="btn btn-primary" id="vb-rev-show" style="margin-top:10px;">显示释义 (Space)</button>`
+                         }
+                       </div>
+                       ${
+                         reviewRevealed
+                           ? `<div class="flashcard-actions">
+                                <button class="btn" id="vb-rev-again">不熟，稍后重来 (1)</button>
+                                <button class="btn btn-primary" id="vb-rev-know">记住了 +1 (2 / Enter)</button>
+                              </div>`
+                           : `<div class="muted" style="text-align:center;">快捷键：Space 显示释义 · 1/← 稍后重来 · 2/→/Enter 记住了</div>`
+                       }
+                     </div>`
+              : `<div class="form-row">
+                  <input class="text-input" id="vb-search" value="${esc(vocabSearch)}" placeholder="搜索单词、释义或历史记录…" />
+                  ${
+                    vocabSubTab === "vocab"
+                      ? `<button class="btn" id="vb-exp-anki" title="复制并下载 Anki TSV">导出 Anki</button>
+                         <button class="btn" id="vb-exp-csv" title="复制并下载 CSV">CSV</button>
+                         <button class="btn" id="vb-exp-md" title="复制并下载 Markdown">MD</button>`
+                      : `<button class="btn" id="vb-clear-hist">清空历史</button>`
+                  }
+                </div>
+                ${vocabMsg ? `<div class="muted" style="color:var(--accent);">${esc(vocabMsg)}</div>` : ""}
+                <div class="vocab-list" id="vb-list">
+                  ${
+                    vocabSubTab === "vocab"
+                      ? filteredVocab.length
+                        ? filteredVocab
+                            .map(
+                              (v) => `
+                                <div class="vocab-item">
+                                  <div class="vocab-main">
+                                    <div class="vocab-head">
+                                      <button class="link-btn vocab-word" data-open="${esc(v.word)}">${esc(v.word)}</button>
+                                      ${v.phonetic ? `<span class="muted">${esc(v.phonetic)}</span>` : ""}
+                                      <span class="badge" style="font-size:var(--fs-xxs);">复习 ${v.review_count || 0}</span>
+                                    </div>
+                                    <div class="vocab-meaning">${esc(v.meaning || "(无释义)")}</div>
+                                  </div>
+                                  <div class="vocab-actions">
+                                    <button class="btn" data-rev="${esc(v.word)}" style="padding:2px 7px;font-size:var(--fs-xxs);">+1 复习</button>
+                                    <button class="btn" data-del="${esc(v.word)}" style="padding:2px 7px;font-size:var(--fs-xxs);">删除</button>
+                                  </div>
+                                </div>`
+                            )
+                            .join("")
+                        : `<div class="muted" style="padding:14px 0;text-align:center;">暂无收藏生词，可在悬停卡片或主翻译窗点击 ★ 收藏</div>`
+                      : filteredHistory.length
+                        ? filteredHistory
+                            .map(
+                              (h) => `
+                                <div class="vocab-item">
+                                  <div class="vocab-main">
+                                    <div class="vocab-head">
+                                      <button class="link-btn vocab-word" data-open="${esc(h.text)}">${esc(h.text.slice(0, 60))}${h.text.length > 60 ? "…" : ""}</button>
+                                    </div>
+                                    <div class="vocab-meaning">${esc(h.summary || "")}</div>
+                                  </div>
+                                </div>`
+                            )
+                            .join("")
+                        : `<div class="muted" style="padding:14px 0;text-align:center;">暂无持久化查词历史</div>`
+                  }
+                </div>`
+          }
         </div>
       `;
 
@@ -1320,22 +1414,74 @@ export async function mountSettings() {
         vocabMsg = "";
         render();
       };
+      document.getElementById("vb-tab-review").onclick = () => {
+        vocabSubTab = "review";
+        vocabMsg = "";
+        if (!reviewQueue.length && vocabItems.length) {
+          startReviewSession();
+        }
+        render();
+      };
       document.getElementById("vb-tab-hist").onclick = () => {
         vocabSubTab = "history";
         vocabMsg = "";
         render();
       };
+
+      const btnRevRestart = document.getElementById("vb-rev-restart");
+      if (btnRevRestart) {
+        btnRevRestart.onclick = () => {
+          startReviewSession();
+          render();
+        };
+      }
+      const btnRevSpk = document.getElementById("vb-rev-spk");
+      if (btnRevSpk && curCard) {
+        btnRevSpk.onclick = () =>
+          invoke("speak_text", { text: curCard.word, lang: curCard.lang || "en", audioUrl: null });
+      }
+      const btnRevShow = document.getElementById("vb-rev-show");
+      if (btnRevShow) {
+        btnRevShow.onclick = () => {
+          reviewRevealed = true;
+          render();
+        };
+      }
+      const btnRevAgain = document.getElementById("vb-rev-again");
+      if (btnRevAgain) {
+        btnRevAgain.onclick = () => {
+          const cur = reviewQueue.shift();
+          if (cur) reviewQueue.push(cur);
+          reviewRevealed = false;
+          render();
+        };
+      }
+      const btnRevKnow = document.getElementById("vb-rev-know");
+      if (btnRevKnow) {
+        btnRevKnow.onclick = async () => {
+          const cur = reviewQueue.shift();
+          reviewMastered += 1;
+          reviewRevealed = false;
+          if (cur) {
+            vocabItems = await invoke("bump_vocab_review", { word: cur.word }).catch(() => vocabItems);
+          }
+          render();
+        };
+      }
+
       const searchEl = document.getElementById("vb-search");
-      searchEl.oninput = () => {
-        vocabSearch = searchEl.value;
-        const pos = searchEl.selectionStart || vocabSearch.length;
-        render();
-        const nextInp = document.getElementById("vb-search");
-        if (nextInp) {
-          nextInp.focus();
-          nextInp.setSelectionRange(pos, pos);
-        }
-      };
+      if (searchEl) {
+        searchEl.oninput = () => {
+          vocabSearch = searchEl.value;
+          const pos = searchEl.selectionStart || vocabSearch.length;
+          render();
+          const nextInp = document.getElementById("vb-search");
+          if (nextInp) {
+            nextInp.focus();
+            nextInp.setSelectionRange(pos, pos);
+          }
+        };
+      }
 
       const doExport = async (fmt, ext, mime) => {
         if (!vocabItems.length) {

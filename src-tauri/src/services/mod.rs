@@ -5,6 +5,7 @@ pub mod freedict;
 pub mod google;
 pub mod mymemory;
 pub mod openai;
+pub mod spell;
 pub mod youdao;
 
 use serde::{Deserialize, Serialize};

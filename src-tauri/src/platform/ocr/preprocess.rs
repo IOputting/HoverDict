@@ -278,9 +278,11 @@ pub(super) fn extract_white_text_mask(rgb: &RgbImage, scale: u32) -> GrayImage {
         .copied()
         .unwrap_or(0) as u32;
     // On light wallpapers (e.g. bg_lum ~ 180-200) with dark drop-shadowed white labels,
-    // wallpaper pixels near the drop shadow also satisfy `has_dark_halo`. Raising the
-    // luminance threshold above `bg_lum + 28` cleanly separates pure white text from light wallpaper.
-    let lum_thresh = (bg_lum + 28).clamp(175, 228);
+    // wallpaper pixels near the drop shadow also satisfy `has_dark_halo`. Raise the threshold
+    // above `bg_lum + 16` (capped at 214) and use a smooth anti-aliased ink ramp so thin
+    // ClearType white strokes (like "v", "e", "r", "t") stay intact while light wallpaper stays white.
+    let lum_low = (bg_lum + 16).clamp(170, 214);
+    let lum_high = (lum_low + 26).min(242);
 
     let scale_u = scale.max(1);
     let scaled = if scale_u > 1 {
@@ -303,8 +305,17 @@ pub(super) fn extract_white_text_mask(rgb: &RgbImage, scale: u32) -> GrayImage {
         let sat = r.max(g).max(b) - r.min(g).min(b);
         let ox = ((x / scale_u) as usize).min(ow_u - 1);
         let oy = ((y / scale_u) as usize).min(oh_u - 1);
-        let is_white_text = lum > lum_thresh && sat < 60 && has_dark_halo[oy * ow_u + ox];
-        out.put_pixel(x, y, Luma([if is_white_text { 0 } else { 255 }]));
+        let px_v = if sat < 65 && has_dark_halo[oy * ow_u + ox] && lum > lum_low {
+            if lum >= lum_high {
+                0u8
+            } else {
+                let span = (lum_high - lum_low).max(1);
+                (((lum_high - lum) * 255) / span) as u8
+            }
+        } else {
+            255u8
+        };
+        out.put_pixel(x, y, Luma([px_v]));
     }
     out
 }

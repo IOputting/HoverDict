@@ -222,27 +222,71 @@ fn is_hover_label_control(elem: &IUIAutomationElement) -> bool {
         || ct == UIA_DataItemControlTypeId
 }
 
+fn is_desktop_container_name(name: &str) -> bool {
+    let t = name.trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case("desktop")
+        || t.eq_ignore_ascii_case("folderview")
+        || t.eq_ignore_ascii_case("program manager")
+        || t == "桌面"
+}
+
 fn query_uia_hover(uia: &IUIAutomation, x: i32, y: i32) -> HoverUiaResult {
     let Ok(elem) = (unsafe { uia.ElementFromPoint(POINT { x, y }) }) else {
         return HoverUiaResult::default();
     };
-    let target = if is_hover_label_control(&elem) {
-        elem
-    } else if let Ok(walker) = unsafe { uia.ControlViewWalker() } {
-        // Desktop icon labels and Explorer/tree items often hit a child Text/Image element
-        // inside the ListItem/TreeItem/MenuItem; walk up one level to check its parent.
-        match unsafe { walker.GetParentElement(&elem) } {
-            Ok(parent) if is_hover_label_control(&parent) => parent,
-            _ => return HoverUiaResult::default(),
+    let on_desktop = is_desktop_point(x, y);
+
+    // 1. Direct match on supported native label controls (ListItem/MenuItem/TabItem/TreeItem/DataItem),
+    //    or on Windows Desktop where icon labels have no web aria-label ambiguity.
+    if is_hover_label_control(&elem) {
+        if let Ok(name_bstr) = unsafe { elem.CurrentName() } {
+            let name = name_bstr.to_string();
+            if !on_desktop || !is_desktop_container_name(&name) {
+                let parsed = super::parse_uia_hover_name(&name);
+                if parsed.direct_word.is_some() || !parsed.context_words.is_empty() {
+                    return parsed;
+                }
+            }
         }
-    } else {
-        return HoverUiaResult::default();
-    };
-    let Ok(name_bstr) = (unsafe { target.CurrentName() }) else {
-        return HoverUiaResult::default();
-    };
-    let name = name_bstr.to_string();
-    super::parse_uia_hover_name(&name)
+    }
+
+    // 2. Walk up to 3 ancestor levels (via RawViewWalker, falling back to ControlViewWalker)
+    //    because desktop icons and Explorer/tree items often hit a child Text/Image/Group element.
+    let walker_opt = unsafe { uia.RawViewWalker().or_else(|_| uia.ControlViewWalker()) }.ok();
+    if let Some(walker) = walker_opt {
+        let mut cur = elem.clone();
+        for _ in 0..3 {
+            let Ok(parent) = (unsafe { walker.GetParentElement(&cur) }) else {
+                break;
+            };
+            if is_hover_label_control(&parent) {
+                if let Ok(name_bstr) = unsafe { parent.CurrentName() } {
+                    let name = name_bstr.to_string();
+                    if !on_desktop || !is_desktop_container_name(&name) {
+                        let parsed = super::parse_uia_hover_name(&name);
+                        if parsed.direct_word.is_some() || !parsed.context_words.is_empty() {
+                            return parsed;
+                        }
+                    }
+                }
+            }
+            cur = parent;
+        }
+    }
+
+    // 3. On Windows Desktop, if the leaf element itself carries a valid non-container Name
+    //    (e.g. a SysListView32 text item), use it directly.
+    if on_desktop {
+        if let Ok(name_bstr) = unsafe { elem.CurrentName() } {
+            let name = name_bstr.to_string();
+            if !is_desktop_container_name(&name) {
+                return super::parse_uia_hover_name(&name);
+            }
+        }
+    }
+
+    HoverUiaResult::default()
 }
 
 pub fn read_hover_uia(x: i32, y: i32) -> HoverUiaResult {

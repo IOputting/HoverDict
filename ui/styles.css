@@ -1334,3 +1334,63 @@ html.transparent-mode, body.transparent-mode {
   gap: 5px;
   flex-shrink: 0;
 }
+.flashcard-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.flashcard-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.flashcard-box {
+  min-height: 176px;
+  padding: 22px 18px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+}
+.flashcard-word {
+  font-size: 24px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: 0.01em;
+  word-break: break-word;
+}
+.flashcard-meaning {
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+  width: 100%;
+  font-size: var(--fs-sm);
+  color: var(--text);
+  line-height: 1.6;
+  user-select: text;
+}
+.flashcard-actions {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+}
+.flashcard-done {
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  text-align: center;
+}
+.flashcard-done-title {
+  font-size: var(--fs-md);
+  font-weight: 700;
+  color: var(--text);
+}
