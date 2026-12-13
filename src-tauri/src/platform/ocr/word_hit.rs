@@ -567,8 +567,11 @@ pub(super) fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOc
         } else {
             sc -= 50;
         }
-        let len = g.rep.chars().count().min(24) as i32;
-        sc += len * 4;
+        let garbled = looks_garbled_latin(&g.rep);
+        if !garbled {
+            let len = g.rep.chars().count().min(24) as i32;
+            sc += len * 4;
+        }
         sc += score_ocr_text(&g.rep);
         // Valid CJK hits (often 1-2 chars) must not lose to longer ASCII hallucinations
         // from pure-`eng` passes, while single-char CJK stroke hallucinations must not
@@ -577,8 +580,8 @@ pub(super) fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOc
             let cjk_cnt = g.rep.chars().filter(|&c| is_cjk(c)).count();
             sc += if cjk_cnt >= 2 { 55 } else { 25 };
         }
-        if looks_garbled_latin(&g.rep) {
-            sc -= 60;
+        if garbled {
+            sc -= 140;
         }
 
         // Fragment suppression: if this group is a strict substring of a longer clean candidate
