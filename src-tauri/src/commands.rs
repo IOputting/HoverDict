@@ -130,6 +130,8 @@ pub async fn save_config(
         .await;
     }
 
+    let keep_hover = cfg_to_persist.enable_hover_lookup;
+    let keep_pop = cfg_to_persist.selection_popup_enabled();
     let save_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
         cfg_to_persist
             .save()
@@ -148,10 +150,10 @@ pub async fn save_config(
     .map_err(|e| format!("保存配置线程异常: {e}"))?;
     save_res?;
 
-    if !new_cfg.enable_hover_lookup {
+    if !keep_hover {
         crate::window::destroy_window(&app, "hover");
     }
-    if !new_cfg.selection_popup_enabled() {
+    if !keep_pop {
         crate::window::destroy_window(&app, "pop");
     }
 
