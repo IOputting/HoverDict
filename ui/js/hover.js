@@ -67,8 +67,8 @@ export function mountHover() {
     }
   });
 
-  listen("hover-state", (e) => {
-    const p = e.payload;
+  const applyHoverState = (p) => {
+    if (!p) return;
     currentState = p.state || "";
     clearTimeout(hideTimer);
 
@@ -262,7 +262,14 @@ export function mountHover() {
         scheduleAutoHide(autoHideMs);
       }
     }
-  });
+  };
+
+  listen("hover-state", (e) => applyHoverState(e.payload));
+  invoke("get_hover_snapshot")
+    .then((snap) => {
+      if (snap) applyHoverState(snap);
+    })
+    .catch(() => {});
 
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {

@@ -1,6 +1,6 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use crate::core::lang::{detect_language, resolve_target_language};
 use crate::core::sync::LockExt;
@@ -339,7 +339,7 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
 
         let gen = st.hover_seq.fetch_add(1, Ordering::SeqCst) + 1;
         if !is_none_mode {
-            let _ = app_c.emit_to("hover", "hover-state", serde_json::json!({"state": "focusing"}));
+            crate::window::emit_hover_state(&app_c, serde_json::json!({"state": "focusing"}));
         }
 
         let (hx, hy) = place_avoiding_cursor(&app_c, x, y, 320, 180, sw, sh);
@@ -360,9 +360,8 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
         } else {
             if st.capturer.needs_wayland_auth() {
                 show_popup_at(&app_c, "hover", hx, hy);
-                let _ = app_c.emit_to(
-                    "hover",
-                    "hover-state",
+                crate::window::emit_hover_state(
+                    &app_c,
                     serde_json::json!({"state": "need_auth"}),
                 );
                 return;
@@ -389,9 +388,8 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
 
             if !is_none_mode {
                 show_popup_at(&app_c, "hover", hx, hy);
-                let _ = app_c.emit_to(
-                    "hover",
-                    "hover-state",
+                crate::window::emit_hover_state(
+                    &app_c,
                     serde_json::json!({"state": "focusing"}),
                 );
             }
@@ -401,9 +399,8 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
             {
                 let is_multi = st.capturer.needs_monitor_reauth();
                 show_popup_at(&app_c, "hover", hx, hy);
-                let _ = app_c.emit_to(
-                    "hover",
-                    "hover-state",
+                crate::window::emit_hover_state(
+                    &app_c,
                     if is_multi {
                         serde_json::json!({
                             "state": "need_auth",
@@ -452,9 +449,8 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
             crate::core::log::info("hover", &format!("miss at ({x},{y}) desktop={is_desktop}"));
             if !is_none_mode {
                 show_popup_at(&app_c, "hover", hx, hy);
-                let _ = app_c.emit_to(
-                    "hover",
-                    "hover-state",
+                crate::window::emit_hover_state(
+                    &app_c,
                     serde_json::json!({"state": "miss", "message": "未识别到单词"}),
                 );
             } else {
@@ -542,9 +538,8 @@ async fn lookup_and_emit_hover(
         }
     }
     if cached_opt.is_none() {
-        let _ = app_c.emit_to(
-            "hover",
-            "hover-state",
+        crate::window::emit_hover_state(
+            app_c,
             serde_json::json!({"state": "loading", "word": word}),
         );
     }
@@ -667,9 +662,8 @@ async fn lookup_and_emit_hover(
             audio_url,
         );
     }
-    let _ = app_c.emit_to(
-        "hover",
-        "hover-state",
+    crate::window::emit_hover_state(
+        app_c,
         serde_json::json!({
             "state": "result",
             "word": word,

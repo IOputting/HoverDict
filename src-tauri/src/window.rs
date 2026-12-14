@@ -309,6 +309,159 @@ pub fn configure_popup_window(win: &tauri::WebviewWindow) {
     }
 }
 
+/// On Windows, bind crisp native 16x16 (`ICON_SMALL`) and 32x32 (`ICON_BIG`) icons
+/// from the EXE's embedded `icon.ico` resource (ID 32512) so Task Manager's child-window
+/// row and title bar never render a garbled downscaled 512x512 PNG HICON.
+pub fn apply_native_win_icon(win: &tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(hwnd) = win.hwnd() {
+            use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON,
+                LR_SHARED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+            };
+            unsafe {
+                let hinst = GetModuleHandleW(std::ptr::null());
+                // Standard winres/tauri-build resource ID for the application icon is 32512.
+                let res_id = 32512usize as *const u16;
+                let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
+                let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
+                let bg_w = GetSystemMetrics(SM_CXICON).max(32);
+                let bg_h = GetSystemMetrics(SM_CYICON).max(32);
+                let h_small = LoadImageW(hinst, res_id, IMAGE_ICON, sm_w, sm_h, LR_SHARED);
+                let h_big = LoadImageW(hinst, res_id, IMAGE_ICON, bg_w, bg_h, LR_SHARED);
+                let raw = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+                if !h_small.is_null() {
+                    SendMessageW(raw, WM_SETICON, ICON_SMALL as usize, h_small as isize);
+                }
+                if !h_big.is_null() {
+                    SendMessageW(raw, WM_SETICON, ICON_BIG as usize, h_big as isize);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = win;
+}
+
+/// Lazily create a managed WebView window on the main thread if it does not exist yet.
+/// Keeping rarely used windows (`settings`, `overlay`, `pop`, `hover`) off until needed
+/// cuts idle WebView2 memory in half.
+pub fn ensure_window_on_main_thread(app: &AppHandle, label: &str) -> Option<tauri::WebviewWindow> {
+    if let Some(existing) = app.get_webview_window(label) {
+        return Some(existing);
+    }
+    let url = tauri::WebviewUrl::App(format!("index.html#{label}").into());
+    let win = match label {
+        "settings" => {
+            let built = tauri::WebviewWindowBuilder::new(app, label, url)
+                .title("HoverDict 设置")
+                .inner_size(720.0, 520.0)
+                .min_inner_size(580.0, 440.0)
+                .resizable(true)
+                .visible(false)
+                .build()
+                .ok()?;
+            apply_native_win_icon(&built);
+            built
+        }
+        "pop" => {
+            let b = tauri::WebviewWindowBuilder::new(app, label, url)
+                .title("")
+                .inner_size(36.0, 36.0)
+                .min_inner_size(36.0, 36.0)
+                .resizable(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .decorations(false)
+                .shadow(false)
+                .focused(false)
+                .visible(false);
+            #[cfg(not(target_os = "macos"))]
+            let b = b.transparent(true);
+            let built = b.build().ok()?;
+            configure_popup_window(&built);
+            built
+        }
+        "hover" => {
+            let b = tauri::WebviewWindowBuilder::new(app, label, url)
+                .title("")
+                .inner_size(320.0, 180.0)
+                .resizable(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .decorations(false)
+                .shadow(false)
+                .focused(false)
+                .visible(false);
+            #[cfg(not(target_os = "macos"))]
+            let b = b.transparent(true);
+            let built = b.build().ok()?;
+            configure_popup_window(&built);
+            built
+        }
+        "overlay" => {
+            let b = tauri::WebviewWindowBuilder::new(app, label, url)
+                .title("")
+                .inner_size(320.0, 120.0)
+                .resizable(true)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .decorations(false)
+                .shadow(false)
+                .focused(true)
+                .visible(false);
+            #[cfg(not(target_os = "macos"))]
+            let b = b.transparent(true);
+            let built = b.build().ok()?;
+            configure_popup_window(&built);
+            built
+        }
+        _ => return None,
+    };
+    Some(win)
+}
+
+pub fn destroy_window(app: &AppHandle, label: &str) {
+    let state = app.state::<AppState>();
+    if label == "overlay" {
+        state.overlay_pinned.store(false, Ordering::SeqCst);
+        *state.latest_overlay_state.lock_safe() = None;
+        state.latest_overlay_blocks.lock_safe().clear();
+    } else if label == "hover" {
+        state.hover_card_hovered.store(false, Ordering::SeqCst);
+        *state.latest_hover_state.lock_safe() = None;
+        maybe_stop_tts(&state);
+    }
+    let app_c = app.clone();
+    let lbl = label.to_string();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_c.get_webview_window(&lbl) {
+            let _ = win.destroy();
+        }
+    });
+}
+
+pub fn emit_hover_state(app: &AppHandle, payload: serde_json::Value) {
+    let state = app.state::<AppState>();
+    *state.latest_hover_state.lock_safe() = Some(payload.clone());
+    let _ = app.emit_to("hover", "hover-state", payload);
+}
+
+pub fn emit_overlay_state(app: &AppHandle, payload: serde_json::Value) {
+    let state = app.state::<AppState>();
+    *state.latest_overlay_state.lock_safe() = Some(payload.clone());
+    state.latest_overlay_blocks.lock_safe().clear();
+    let _ = app.emit_to("overlay", "overlay-state", payload);
+}
+
+pub fn emit_overlay_block_update(app: &AppHandle, payload: serde_json::Value) {
+    let state = app.state::<AppState>();
+    state.latest_overlay_blocks.lock_safe().push(payload.clone());
+    let _ = app.emit_to("overlay", "overlay-block-update", payload);
+}
+
 pub fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
     if let Ok(mut clicks) = app.state::<AppState>().internal_clicks.try_lock() {
         clicks.insert(label.to_string(), Instant::now());
@@ -316,7 +469,7 @@ pub fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
     let app_c = app.clone();
     let lbl = label.to_string();
     let _ = app.run_on_main_thread(move || {
-        if let Some(win) = app_c.get_webview_window(&lbl) {
+        if let Some(win) = ensure_window_on_main_thread(&app_c, &lbl) {
             #[cfg(target_os = "macos")]
             let _ = win.set_position(tauri::LogicalPosition::new(px as f64, py as f64));
             #[cfg(not(target_os = "macos"))]
@@ -636,7 +789,7 @@ pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) ->
     let ov_seq = app.state::<AppState>().overlay_seq.load(Ordering::SeqCst);
     let app_c = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if let Some(win) = app_c.get_webview_window("overlay") {
+        if let Some(win) = ensure_window_on_main_thread(&app_c, "overlay") {
             let w = win_w.clamp(40, 7680);
             let h = win_h.clamp(24, 4320);
             #[cfg(target_os = "macos")]
@@ -899,7 +1052,7 @@ pub fn show_managed_window(app: &AppHandle, label: &str) {
     };
 
     let _ = app.run_on_main_thread(move || {
-        if let Some(win) = app_c.get_webview_window(&lbl) {
+        if let Some(win) = ensure_window_on_main_thread(&app_c, &lbl) {
             let state = app_c.state::<AppState>();
             let saved_mini = if lbl == "mini" {
                 if let Ok(mut t) = state.mini_shown_at.try_lock() {

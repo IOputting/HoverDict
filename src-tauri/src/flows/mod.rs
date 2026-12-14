@@ -206,12 +206,19 @@ pub fn handle_outside_click(app_c: AppHandle) {
                 if !recent {
                     if let Some(w) = app_m.get_webview_window(label) {
                         if w.is_visible().unwrap_or(false) {
-                            if label == "hover" {
-                                st.hover_seq.fetch_add(1, Ordering::SeqCst);
-                                st.hover_card_hovered.store(false, Ordering::SeqCst);
-                                maybe_stop_tts(&st);
+                            if label == "overlay" {
+                                st.overlay_pinned.store(false, Ordering::SeqCst);
+                                *st.latest_overlay_state.lock_safe() = None;
+                                st.latest_overlay_blocks.lock_safe().clear();
+                                let _ = w.destroy();
+                            } else {
+                                if label == "hover" {
+                                    st.hover_seq.fetch_add(1, Ordering::SeqCst);
+                                    st.hover_card_hovered.store(false, Ordering::SeqCst);
+                                    maybe_stop_tts(&st);
+                                }
+                                let _ = w.hide();
                             }
-                            let _ = w.hide();
                         }
                     }
                 }
@@ -310,10 +317,17 @@ pub fn handle_dismiss(app_c: AppHandle) {
             }
             if let Some(w) = app_m.get_webview_window(label) {
                 if w.is_visible().unwrap_or(false) {
-                    if label == "hover" {
-                        maybe_stop_tts(&st);
+                    if label == "overlay" {
+                        st.overlay_pinned.store(false, Ordering::SeqCst);
+                        *st.latest_overlay_state.lock_safe() = None;
+                        st.latest_overlay_blocks.lock_safe().clear();
+                        let _ = w.destroy();
+                    } else {
+                        if label == "hover" {
+                            maybe_stop_tts(&st);
+                        }
+                        let _ = w.hide();
                     }
-                    let _ = w.hide();
                 }
             }
         }

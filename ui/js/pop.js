@@ -48,4 +48,5 @@ export function mountPop() {
     );
   };
   listen("pop-show", resetTimer);
+  syncPopCfg().then(resetTimer);
 }

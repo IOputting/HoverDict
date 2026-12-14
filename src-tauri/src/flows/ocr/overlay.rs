@@ -1,6 +1,6 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use crate::core::lang::{detect_language, resolve_target_language};
 use crate::core::sync::LockExt;
@@ -493,9 +493,8 @@ pub(super) async fn run_ocr_blocks_overlay(
 
     let overall_dark = work_items.first().map(|w| w.4).unwrap_or(false);
     let layout = show_overlay_rect(app, rx, ry, rw, rh);
-    let _ = app.emit_to(
-        "overlay",
-        "overlay-state",
+    crate::window::emit_overlay_state(
+        app,
         serde_json::json!({
             "state": "blocks",
             "seq": seq,
@@ -554,9 +553,8 @@ pub(super) async fn run_ocr_blocks_overlay(
                 if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
                     return results;
                 }
-                let _ = app_c.emit_to(
-                    "overlay",
-                    "overlay-block-update",
+                crate::window::emit_overlay_block_update(
+                    &app_c,
                     serde_json::json!({
                         "seq": seq,
                         "idx": idx,
@@ -609,9 +607,8 @@ pub(super) async fn run_ocr_blocks_overlay(
                         } else {
                             line.to_string()
                         };
-                        let _ = app_c.emit_to(
-                            "overlay",
-                            "overlay-block-update",
+                        crate::window::emit_overlay_block_update(
+                            &app_c,
                             serde_json::json!({
                                 "seq": seq,
                                 "idx": idx,
@@ -642,9 +639,8 @@ pub(super) async fn run_ocr_blocks_overlay(
                 if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
                     break;
                 }
-                let _ = app_c.emit_to(
-                    "overlay",
-                    "overlay-block-update",
+                crate::window::emit_overlay_block_update(
+                    &app_c,
                     serde_json::json!({
                         "seq": seq,
                         "idx": idx,
@@ -744,9 +740,8 @@ pub async fn show_selection_overlay(
     };
 
     let layout = show_overlay_rect(app, rx, ry, rw, rh);
-    let _ = app.emit_to(
-        "overlay",
-        "overlay-state",
+    crate::window::emit_overlay_state(
+        app,
         serde_json::json!({
             "state": "blocks",
             "seq": seq,
@@ -793,9 +788,8 @@ pub async fn show_selection_overlay(
         let cp = translated.clone();
         drop(tokio::task::spawn_blocking(move || write_clipboard(&cp)));
     }
-    let _ = app.emit_to(
-        "overlay",
-        "overlay-block-update",
+    crate::window::emit_overlay_block_update(
+        app,
         serde_json::json!({
             "seq": seq,
             "idx": 0,

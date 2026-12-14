@@ -153,6 +153,9 @@ fn main() {
         snip_geoms: Mutex::new(HashMap::new()),
         snip_tx: Mutex::new(None),
         active_query_tasks: Mutex::new(Vec::new()),
+        latest_hover_state: Mutex::new(None),
+        latest_overlay_state: Mutex::new(None),
+        latest_overlay_blocks: Mutex::new(Vec::new()),
         just_updated_version: Mutex::new(updated_open_ver.clone()),
         exe_path,
     };
@@ -204,6 +207,8 @@ fn main() {
             commands::get_query_history,
             commands::record_query_history,
             commands::clear_query_history,
+            commands::get_hover_snapshot,
+            commands::get_overlay_snapshot,
         ])
         .on_window_event(|win, event| {
             let label = win.label().to_string();
@@ -221,10 +226,19 @@ fn main() {
                         }
                         return;
                     }
-                    api.prevent_close();
                     if label == "settings" {
                         set_hotkey_recording(false);
+                        // Allow settings window to close and release its WebView2 process
+                        return;
                     }
+                    if label == "overlay" {
+                        let st = win.app_handle().state::<AppState>();
+                        st.overlay_pinned.store(false, Ordering::SeqCst);
+                        *st.latest_overlay_state.lock_safe() = None;
+                        st.latest_overlay_blocks.lock_safe().clear();
+                        return;
+                    }
+                    api.prevent_close();
                     if label == "mini" {
                         let st = win.app_handle().state::<AppState>();
                         if let Some(wv) = win.app_handle().get_webview_window("mini") {
@@ -284,6 +298,9 @@ fn main() {
         .setup(move |app| {
             let handle = app.handle().clone();
 
+            if let Some(w) = app.get_webview_window("mini") {
+                crate::window::apply_native_win_icon(&w);
+            }
             for lbl in ["pop", "hover", "overlay"] {
                 if let Some(w) = app.get_webview_window(lbl) {
                     configure_popup_window(&w);

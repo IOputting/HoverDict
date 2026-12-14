@@ -67,6 +67,9 @@ pub struct AppState {
     pub snip_geoms: Mutex<HashMap<String, SnipGeom>>,
     pub snip_tx: Mutex<Option<SnipReplyTx>>,
     pub active_query_tasks: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
+    pub latest_hover_state: Mutex<Option<serde_json::Value>>,
+    pub latest_overlay_state: Mutex<Option<serde_json::Value>>,
+    pub latest_overlay_blocks: Mutex<Vec<serde_json::Value>>,
     pub just_updated_version: Mutex<Option<String>>,
     pub exe_path: String,
 }
@@ -107,4 +110,10 @@ pub struct SaveConfigResponse {
 pub struct LogInfo {
     pub path: String,
     pub size_bytes: u64,
+}
+
+#[derive(Serialize, Clone)]
+pub struct OverlaySnapshot {
+    pub state: Option<serde_json::Value>,
+    pub updates: Vec<serde_json::Value>,
 }

@@ -148,6 +148,13 @@ pub async fn save_config(
     .map_err(|e| format!("保存配置线程异常: {e}"))?;
     save_res?;
 
+    if !new_cfg.enable_hover_lookup {
+        crate::window::destroy_window(&app, "hover");
+    }
+    if !new_cfg.selection_popup_enabled() {
+        crate::window::destroy_window(&app, "pop");
+    }
+
     let _ = app.emit("theme-changed", theme_info);
     Ok(SaveConfigResponse {
         ok: true,
@@ -386,6 +393,10 @@ pub async fn open_window(app: AppHandle, label: String, query: Option<String>) {
 
 #[tauri::command]
 pub async fn hide_window(app: AppHandle, label: String) {
+    if label == "overlay" {
+        crate::window::destroy_window(&app, "overlay");
+        return;
+    }
     let app_c = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(win) = app_c.get_webview_window(&label) {
@@ -849,4 +860,17 @@ pub fn record_query_history(app: AppHandle, text: String, summary: String, lang:
 pub fn clear_query_history(app: AppHandle) {
     crate::core::vocab::clear_history();
     let _ = app.emit("history-updated", ());
+}
+
+#[tauri::command]
+pub fn get_hover_snapshot(state: State<'_, AppState>) -> Option<serde_json::Value> {
+    state.latest_hover_state.lock_safe().clone()
+}
+
+#[tauri::command]
+pub fn get_overlay_snapshot(state: State<'_, AppState>) -> crate::state::OverlaySnapshot {
+    crate::state::OverlaySnapshot {
+        state: state.latest_overlay_state.lock_safe().clone(),
+        updates: state.latest_overlay_blocks.lock_safe().clone(),
+    }
 }

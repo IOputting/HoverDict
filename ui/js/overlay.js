@@ -67,9 +67,8 @@ export function mountOverlay() {
     return blockTexts.filter((t) => t && t.trim()).join("\n");
   }
 
-  listen("overlay-state", (e) => {
-    const p = e.payload || {};
-    if (p.state !== "blocks") return;
+  function applyOverlayState(p) {
+    if (!p || p.state !== "blocks") return;
 
     pinned = false;
     currentSeq = Number(p.seq) || 0;
@@ -181,10 +180,10 @@ export function mountOverlay() {
     };
     window.focus();
     stage.focus({ preventScroll: true });
-  });
+  }
 
-  listen("overlay-block-update", (e) => {
-    const p = e.payload || {};
+  function applyBlockUpdate(p) {
+    if (!p) return;
     if (currentSeq && p.seq && Number(p.seq) !== currentSeq) return;
     const idx = Number(p.idx);
     if (!Number.isInteger(idx) || idx < 0 || idx >= blockTexts.length) return;
@@ -199,7 +198,20 @@ export function mountOverlay() {
       textEl.textContent = text;
     }
     requestAnimationFrame(() => fitBlockFont(blockEl, textEl));
-  });
+  }
+
+  listen("overlay-state", (e) => applyOverlayState(e.payload));
+  listen("overlay-block-update", (e) => applyBlockUpdate(e.payload));
+
+  invoke("get_overlay_snapshot")
+    .then((snap) => {
+      if (!snap || !snap.state) return;
+      applyOverlayState(snap.state);
+      if (Array.isArray(snap.updates)) {
+        for (const u of snap.updates) applyBlockUpdate(u);
+      }
+    })
+    .catch(() => {});
 
   listen("overlay-peek", (e) => {
     const stage = document.getElementById("ov-stage");
