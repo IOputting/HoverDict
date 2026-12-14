@@ -1,8 +1,7 @@
 <div align="center">
   <img src="ui/app-icon.png" width="84" height="84" alt="HoverDict" />
   <h1>HoverDict</h1>
-  <p>一个基于 <b>Rust + Tauri v2</b> 的桌面翻译小工具，支持悬浮 OCR 取词、划词翻译与原地覆盖译文</p>
-  <p>尝试适配 Linux (Wayland / X11) · Windows · macOS（目前仅在 <b>Ubuntu 24.04</b> 与 <b>Windows 11</b> 试运行过）</p>
+  <p>基于 <b>Rust + Tauri v2</b> 的轻量桌面翻译与生词复习工具<br/>支持悬浮 OCR 取词 · 划词/截图原地覆盖翻译 · 多引擎对照 · 生词本与刷词复习</p>
   <p>
     <a href="https://github.com/IOputting/HoverDict/releases"><img src="https://img.shields.io/github/v/release/IOputting/HoverDict?color=2563eb&label=Release" alt="Release" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0" /></a>
@@ -12,7 +11,17 @@
 
 > 本意是想在Ubuntu上实现类似[Easydict](https://github.com/tisfeng/easydict)的鼠标悬停翻译、划词翻译等功能。后来ai神力，rust改写，干脆就适配了三个系统，目前测试了运行还不错的有Ubuntu24.04和Windows11。这段话应该是这个项目唯一我手敲的了吧 &
 
-> **兼容说明**：本项目目前仅在 **Ubuntu 24.04（Wayland）** 和 **Windows 11** 上实际试运行过；macOS 以及其他 Linux 发行版 / 桌面环境虽已编写适配代码并提供构建产物，但暂未经过实机验证，使用中如有问题欢迎反馈。
+> **兼容说明**：本项目目前仅在 **Ubuntu 24.04（Wayland）** 与 **Windows 11** 上实际试运行过；macOS 及其他 Linux 发行版 / 桌面环境已编写适配代码并提供构建产物，但暂未经过实机验证，使用中如有问题欢迎提 Issue 反馈。
+
+---
+
+## 核心亮点
+
+- **全场景原地覆盖翻译**：不止浏览器网页，**PDF 文档、英文软件界面/设置面板、电子书、图片、终端或游戏画面**均可框选（或划词）按段落/分栏切块识别，采样真实底色在原文位置直接覆盖译文；按住 `Space` 即可透视对照原文。
+- **本地离线悬浮 OCR 取词**：鼠标停在单词上（可配 `Ctrl` / `Alt` / `Shift` 或免修饰键）即可本地取词并弹出卡片；支持中英混排拆分、桌面图标识别、点击词头就地修改重查，以及可选多源拼写纠错。
+- **多引擎对照 & 自定义 AI**：内置 Bing / 有道词典、Google / Bing 翻译、Free Dictionary、MyMemory、DeepL / DeepLX，并支持接入任意 OpenAI 兼容模型（DeepSeek、OpenAI、Gemini、Ollama 等）流式输出。
+- **生词本、查词历史与刷词复习**：悬停卡片与主窗一键 `★` 收藏生词，跨窗口实时同步；内置卡片刷词模式（揭晓自动朗读、正反向记忆、短间隔巩固不熟词），支持一键导出 **Anki (`.tsv`) / CSV / Markdown**。
+- **轻量、本地优先**：无账号、无遥测，所有配置、生词、历史与 API Key 仅存本地；Windows 端采用事件驱动低级钩子监听，待机接近 0% CPU。
 
 ---
 
@@ -20,7 +29,7 @@
 
 <div align="center">
   <b>框选 / 整页 OCR 原地覆盖翻译</b><br/>
-  <sub>尝试按段落、分栏与列表切块识别，采样背景色在原文位置覆盖译文；按住 <code>Space</code> 或工具栏眼睛按钮可暂时隐去译文查看原文，松开恢复</sub><br/><br/>
+  <sub>支持浏览器网页、PDF、英文软件设置面板、电子书、图片等任意屏幕画面；按段落、分栏与列表切块并发翻译，采样局部背景色覆盖原文，按住 <code>Space</code> 或眼睛按钮可临时透视原文</sub><br/><br/>
   <img src="docs/demo-ocr.gif" alt="OCR 原地覆盖翻译演示" width="94%" />
 </div>
 
@@ -30,20 +39,25 @@
   <tr>
     <td width="50%" align="center">
       <b>鼠标悬浮 OCR 取词</b><br/>
-      <sub>悬停在单词上本地识别并显示简短释义，支持移走自动隐藏与本地缓存</sub><br/><br/>
+      <sub>本地静默识别并弹出释义卡片，支持点击词头修改重查与一键 <code>★</code> 收藏</sub><br/><br/>
       <img src="docs/demo-hover.gif" alt="悬浮 OCR 取词演示" width="100%" />
     </td>
     <td width="50%" align="center">
       <b>划词 / 双击原地贴片翻译</b><br/>
-      <sub>选中文字后轻按 <code>Ctrl</code> 或点击「译」图标，原地覆盖或打开主窗</sub><br/><br/>
+      <sub>选中文字后轻按 <code>Ctrl</code> 或点击「译」图标，自动过滤选区蓝底原地覆盖</sub><br/><br/>
       <img src="docs/demo-select.gif" alt="划词原地翻译演示" width="100%" />
     </td>
   </tr>
   <tr>
-    <td colspan="2" align="center">
+    <td width="50%" align="center">
       <b>主翻译窗 · 多引擎对照与例句</b><br/>
-      <sub>支持词典 / 机翻 / AI 分流、按需展开、双击反查以及前进 / 后退历史记录</sub><br/><br/>
-      <img src="docs/demo-drag.gif" alt="主翻译窗多引擎演示" width="44%" />
+      <sub>词典 / 机翻 / AI 分流、按需展开、双击反查以及持久化历史记录导航</sub><br/><br/>
+      <img src="docs/demo-drag.gif" alt="主翻译窗多引擎演示" width="100%" />
+    </td>
+    <td width="50%" align="center">
+      <b>生词本 · 卡片刷词复习</b><br/>
+      <sub><code>Space</code> 揭晓并朗读、正反向记忆、不熟词短间隔重现与一键重刷</sub><br/><br/>
+      <img src="docs/demo-flashcard.gif" alt="生词本刷词复习演示" width="100%" />
     </td>
   </tr>
 </table>
@@ -79,111 +93,119 @@
       <img src="docs/settings-lookup.png" alt="取词设置" width="100%" />
     </td>
     <td width="50%" align="center">
+      <b>生词本与查词历史</b><br/><br/>
+      <img src="docs/settings-vocab.png" alt="生词本与查词历史" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
       <b>全局快捷键设置</b><br/><br/>
-      <img src="docs/settings-hotkeys.png" alt="快捷键设置" width="100%" />
+      <img src="docs/settings-hotkeys.png" alt="快捷键设置" width="60%" />
     </td>
   </tr>
 </table>
 
 ---
 
-## 功能简介
+## 功能详解
 
-HoverDict 使用 Rust + Tauri v2 和系统自带 WebView 构建，尽量保持轻量、无账号、无遥测，所有配置、缓存和 API Key 均仅保存在本地。
+### 1. OCR 截图与划词原地覆盖翻译
+- 不限应用类型——网页、**PDF 论文/文档、全英文软件与系统设置界面、图片、电子书、游戏字幕**等任意屏幕区域均可框选识别，按段落、分栏、表格与列表项切块并发翻译，自动采样局部背景主色并按对比度匹配字色；支持多显示器（含副屏负坐标）精确定位与任务栏/顶栏避让。
+- 划词贴片模式采样背景时自动避开系统蓝色选区高亮，覆盖更自然。
+- 覆盖层出现后可按住 `Space` 或右上角眼睛按钮透视原文，松开恢复；支持复制、固定、转至主窗，右键 / `Esc` / 滚轮收起。
 
-- **OCR 截图与划词原地覆盖翻译**
-  - 框选屏幕区域后，尝试按段落、分栏、表格与列表项切块并发翻译，采样局部背景主色并按对比度配前景字色在原文位置覆盖显示；尝试根据块高自适应字号（兼顾标题与正文）、避免相邻译文块互相遮挡，并自动避让任务栏 / 顶栏 / 菜单栏；单个单词块会自动精简释义，鼠标悬停译文块可查看对应原文。
-  - 覆盖层出现后，可按住 `Space`（空格）或右上角眼睛按钮暂时隐藏译文对照原文，松开即恢复；右上角工具栏平时隐去、移近浮现；支持复制、固定、转至主窗，右键 / `Esc` / 滚轮收起。
-  - 划词与双击翻译也支持原地贴片模式。
-- **本地离线悬浮 OCR 取词**
-  - 鼠标悬停在单词上即可进行本地 OCR 识别并弹出释义小窗，可配置按住修饰键（`Ctrl` / `Alt` / `Shift`）或设为「无」直接悬停触发。
-  - 针对暗色/彩色代码高亮、驼峰/下划线标识符与多屏高分缩放做了一些适配；支持靠近屏幕边缘自动避让光标、移走或按 `Esc` 及时中止识别与隐藏，以及长期保留单词释义的本地缓存。
-  - 各平台使用不同的本地 OCR 方案：Windows 使用 `Windows.Media.Ocr`、macOS 使用 Apple Vision（结合 `NLTokenizer` 分词）、Linux 使用 Tesseract 配合 PipeWire 截屏（闲置 2 秒后释放录屏会话）。
-- **划词与双击取词**
-  - 提供 4 种触发方式（图标 + 快捷键 / 仅「译」图标 / 仅快捷键 / 关闭），支持将单个修饰键（默认 `Ctrl`）设为触发键，且可连续重复划选同一段文字。
-- **多翻译引擎与自定义 AI**
-  - 内置 Bing 词典、有道词典、Google 翻译、Bing 翻译（默认折叠按需展开），也可按需启用 Free Dictionary、MyMemory、DeepL（官方 Key / DeepLX）以及兼容 OpenAI 接口的模型（如 DeepSeek、OpenAI、Gemini、Ollama 等，支持流式输出与快速切词自动取消旧请求）。
-  - 每个服务可单独设置启用状态、自动翻译与单词/句子分流，支持拖拽排序与连接测试。
-- **日常辅助与稳定性细节**
-  - 支持主窗内 `Ctrl+1..9` 复制对应译文并收起、`← / →`（或 `Alt + ← / →`）切换查词历史、双击译文或例句中的单词反查，以及窄窗口自动精简顶部工具栏。
-  - 支持 PDF 去除句中断行、代码标识符拆分、翻译后自动复制、应用黑名单、跟随鼠标弹出、浅色/深色/跟随系统实时切换主题、代理配置、系统朗读、配置文件异常自动备份以及带 SHA-256 校验与失败回滚的应用内更新。
+### 2. 本地离线悬浮 OCR 取词
+- 支持配置触发修饰键（`Ctrl` / `Alt` / `Shift`）或「无（纯悬停）」，并支持移走自动隐藏与本地单词/音频持久缓存。
+- 针对中英混排、代码高亮、驼峰/下划线标识符、浅色壁纸桌面图标及高分屏缩放做了专项优化。
+- 悬停卡片支持点击词头直接编辑并回车重查；可在设置中开启试验性**多源拼写纠错**（查无释义时并发请求有道 / Datamuse / Bing 建议并在编辑距离 ≤ 2 内自动重试）。
+- 各平台本地引擎：Windows 使用 `Windows.Media.Ocr`（结合 UIA 辅助读取），macOS 使用 Apple Vision（结合 `NLTokenizer`），Linux 使用 Tesseract + PipeWire 静默截屏（闲置自动释放录屏会话）。
+
+### 3. 划词与双击取词
+- 提供 4 种触发方式（图标 + 快捷键 / 仅「译」图标 / 仅快捷键 / 关闭），支持将单个修饰键（默认 `Ctrl`）设为触发键，并屏蔽 `Ctrl+C/V/A` 等组合键误触发。
+- 支持应用黑名单（前台命中时自动暂停划词与悬停取词）。
+
+### 4. 多翻译引擎与自定义 AI
+- 内置 Bing 词典、有道词典、Google 翻译、Bing 翻译（默认折叠按需展开），可选启用 Free Dictionary、MyMemory、DeepL（官方 Key / DeepLX）与任意 OpenAI 兼容接口（支持自定义 Prompt、流式输出与切词自动取消旧请求）。
+- 每个服务均可独立配置启用状态、自动翻译与词/句分流，支持拖拽排序、图标获取与一键测速。
+
+### 5. 生词本、历史记录与刷词复习
+- 悬停卡片与主翻译窗均支持一键 `★` 收藏/取消，并与设置页实时跨窗口同步；查词历史本地持久化（重启保留）。
+- **刷词复习**：支持筛选「全部生词 / 未熟练（<3次）」、排序「薄弱优先 / 随机乱序」、模式「看词想义 / 看义想词」；按 `Space` 或点击卡片揭晓并自动朗读，标记「不熟」会短间隔插回队列强化记忆，本轮结束后可一键重刷不熟词。
+- 支持将生词本一键导出为 **Anki (`.tsv`)**、**CSV**、**Markdown** 并自动复制到剪贴板。
+
+### 6. 日常效率与稳定性
+- 支持 PDF 去除句中断行、代码标识符拆分、翻译后自动复制、跟随鼠标弹出、浅色/深色/跟随系统实时主题切换、网络代理、系统朗读、配置文件异常备份，以及带 SHA-256 校验与失败回滚的应用内一键更新。
 
 ---
 
-## 默认快捷键
+## 快捷键速查
 
-| 快捷键 | 功能 |
-| :--- | :--- |
-| `Ctrl + Alt + N` | 显示 / 隐藏主翻译窗口 |
-| `Ctrl`（选中文字后轻按） | 划词与双击翻译 |
-| `Ctrl + Shift + Z` | 框选截图 OCR 翻译（原地覆盖） |
-| `Ctrl + Alt + Z` | 截图 OCR 并复制到剪贴板 |
-| 悬停 + `Ctrl`（或设为「无」） | 鼠标悬浮 OCR 取词 |
-| `Space`（按住，覆盖层显示时） | 暂时隐去译文与工具栏，查看原文 |
-| `Ctrl + 1..9`（主翻译窗内） | 复制第 1..9 个译文并收起 |
-| `← / →` 或 `Alt + ← / →`（主翻译窗内） | 切换上一条 / 下一条查词历史 |
-| `Esc` | 收起主翻译窗 / 覆盖层 / 悬停窗 |
+| 场景 | 快捷键 | 功能 |
+| :--- | :--- | :--- |
+| 全局 | `Ctrl + Alt + N` | 显示 / 隐藏主翻译窗口 |
+| 全局 | `Ctrl`（选中文字后轻按） | 划词与双击翻译 |
+| 全局 | `Ctrl + Shift + Z` | 框选截图 OCR 翻译（原地覆盖） |
+| 全局 | `Ctrl + Alt + Z` | 静默 OCR 截图并复制文字 |
+| 全局 | 悬停 + `Ctrl`（或设为「无」） | 鼠标悬浮 OCR 取词 |
+| 覆盖层 | `Space`（按住） | 暂时隐去译文与工具栏，对照原文 |
+| 主翻译窗 | `Ctrl + 1..9` | 复制第 1..9 个译文并收起 |
+| 主翻译窗 | `← / →` 或 `Alt + ← / →` | 切换上一条 / 下一条查词历史 |
+| 刷词复习 | `Space` / `R` / `S` | 揭晓并朗读（再按重听）/ 重听 / 跳过 |
+| 刷词复习 | `1` 或 `←` / `2` 或 `→` 或 `Enter` | 不熟（稍后重来）/ 记住了（复习次数 +1） |
+| 通用 | `Esc` | 收起主翻译窗 / 覆盖层 / 悬停窗 |
 
-> 快捷键可在 **设置 → 快捷键** 中自行修改（录入期间会暂时停用全局快捷键与悬停取词）。
+> 全局快捷键可在 **设置 → 快捷键** 中自定义（录入期间自动暂停全局热键与悬停取词）。
 
 ---
 
 ## 安装与卸载
 
-> 提示：目前仅在 **Ubuntu 24.04（Wayland）** 与 **Windows 11** 上试运行过，其他系统环境请按需尝鲜。
-
-可在 [Releases](https://github.com/IOputting/HoverDict/releases) 下载对应平台压缩包直接运行，也可使用下方脚本安装或卸载（卸载脚本会清理程序、配置与缓存）。
+可在 [Releases](https://github.com/IOputting/HoverDict/releases) 下载对应平台压缩包直接运行，也可使用下方脚本一键安装或卸载（卸载脚本会清理程序、配置与缓存）。
 
 ### Windows（已在 Windows 11 试运行）
 
-Windows 10 / 11 通常已自带系统原生 OCR 与 WebView2。
+Windows 10 / 11 通常已自带原生 OCR 与 WebView2。
 
-**安装最新版：**
 ```powershell
+# 安装最新版
 irm https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/install.ps1 | iex
-```
 
-**卸载：**
-```powershell
+# 卸载
 irm https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/uninstall.ps1 | iex
 ```
 
 ### Linux（已在 Ubuntu 24.04 Wayland 试运行）
 
-1. 安装系统依赖（以 Ubuntu / Debian 为例）：
-   ```bash
-   sudo apt install tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-eng wl-clipboard mpv
-   ```
-2. **安装最新版：**
-   ```bash
-   curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/install.sh | bash
-   ```
-3. **卸载：**
-   ```bash
-   curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/uninstall.sh | bash
-   ```
-
-> GNOME Wayland 首次使用悬浮或截图 OCR 时会弹出一次「共享屏幕」授权提示，勾选显示器后会保存恢复令牌（重启一般无需重复授权）；若需在 Wayland 下使用修饰键悬停，可在托盘菜单点击「授权悬停取词权限」。
-
-### macOS（暂未实机测试）
-
-macOS 使用系统自带的 Apple Vision OCR，理论上无需额外安装 Tesseract。
-
-**安装最新版：**
 ```bash
+# 1. 安装系统依赖（Ubuntu / Debian 示例）
+sudo apt install tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-eng wl-clipboard mpv
+
+# 2. 安装最新版
 curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/install.sh | bash
-```
 
-**卸载：**
-```bash
+# 卸载
 curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/uninstall.sh | bash
 ```
 
-> 首次运行需要在 **系统设置 → 隐私与安全性** 中允许 HoverDict 使用 **辅助功能**（划词与全局快捷键）和 **屏幕录制**（悬浮与截图 OCR）。
+> GNOME Wayland 首次使用悬浮或截图 OCR 时会弹出一次「共享屏幕」授权提示，勾选所有显示器后会保存恢复令牌（重启无需重复授权）；若需在 Wayland 下使用修饰键悬停，可在托盘菜单点击「授权悬停取词权限」。
+
+### macOS（暂未实机测试）
+
+macOS 使用系统自带 Apple Vision OCR，无需额外安装 Tesseract。
+
+```bash
+# 安装最新版
+curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/install.sh | bash
+
+# 卸载
+curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/uninstall.sh | bash
+```
+
+> 首次运行需在 **系统设置 → 隐私与安全性** 中允许 HoverDict 使用 **辅助功能**（划词与全局快捷键）和 **屏幕录制**（悬浮与截图 OCR）。
 
 ### 应用内更新
 
-在 **设置 → 网络与关于** 中点击 **检查更新**，可检测 GitHub Releases 并自动下载校验后替换重启。
+在 **设置 → 网络与关于** 中点击 **检查更新**，支持检测 GitHub Releases 并自动下载、SHA-256 校验与替换重启（也可勾选「启动时自动检查并静默更新」）。
 
 ---
 
@@ -191,7 +213,7 @@ curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/un
 
 需先安装 Rust 工具链：
 
-- **Linux** 需安装 GTK / WebKit / GStreamer 开发库（以 Ubuntu / Debian 为例）：
+- **Linux** 需安装 GTK / WebKit / GStreamer 开发库（Ubuntu / Debian 示例）：
   ```bash
   sudo apt install libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
     librsvg2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
