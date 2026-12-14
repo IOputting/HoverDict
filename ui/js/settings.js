@@ -38,16 +38,107 @@ export async function mountSettings() {
   let reviewQueue = [];
   let reviewTotal = 0;
   let reviewMastered = 0;
+  let reviewAgainCount = 0;
+  let reviewWeakWords = new Set();
   let reviewRevealed = false;
+  let reviewScope = "all"; // "all" | "unmastered"
+  let reviewOrder = "weakest"; // "weakest" | "random"
+  let reviewMode = "en2zh"; // "en2zh" | "zh2en"
+  let reviewAutoSpeak = (() => {
+    try {
+      return localStorage.getItem("hd_review_auto_speak") !== "0";
+    } catch {
+      return true;
+    }
+  })();
   const root = document.getElementById("app");
 
-  function startReviewSession() {
-    reviewQueue = [...vocabItems].sort(
-      (a, b) => (a.review_count || 0) - (b.review_count || 0) || (a.updated_at || 0) - (b.updated_at || 0)
-    );
+  // Disable useless default browser right-click menu in settings except inside editable inputs or text selections
+  window.addEventListener("contextmenu", (ev) => {
+    const target = ev.target;
+    if (
+      target instanceof Element &&
+      target.closest("input:not([readonly]):not([type='checkbox']):not([type='range']), textarea")
+    ) {
+      return;
+    }
+    const sel = window.getSelection?.()?.toString?.() || "";
+    if (sel.trim().length > 0) return;
+    ev.preventDefault();
+  });
+
+  function speakReviewCard(card) {
+    if (!card || !card.word) return;
+    invoke("speak_text", { text: card.word, lang: card.lang || "en", audioUrl: null }).catch(() => {});
+  }
+
+  function startReviewSession(onlyWeakSet = null) {
+    let pool = [...vocabItems];
+    if (onlyWeakSet && onlyWeakSet.size > 0) {
+      pool = pool.filter((v) => onlyWeakSet.has((v.word || "").toLowerCase()));
+    } else if (reviewScope === "unmastered") {
+      pool = pool.filter((v) => (v.review_count || 0) < 3);
+    }
+    if (reviewOrder === "random") {
+      for (let i = pool.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [pool[i], pool[j]] = [pool[j], pool[i]];
+      }
+    } else {
+      pool.sort(
+        (a, b) => (a.review_count || 0) - (b.review_count || 0) || (a.updated_at || 0) - (b.updated_at || 0)
+      );
+    }
+    reviewQueue = pool;
     reviewTotal = reviewQueue.length;
     reviewMastered = 0;
+    reviewAgainCount = 0;
+    reviewWeakWords = new Set();
     reviewRevealed = false;
+  }
+
+  function revealReviewCard() {
+    const cur = reviewQueue[0];
+    if (!cur) return;
+    if (!reviewRevealed) {
+      reviewRevealed = true;
+      render();
+      if (reviewAutoSpeak) speakReviewCard(cur);
+    } else {
+      speakReviewCard(cur);
+    }
+  }
+
+  function markReviewAgain() {
+    const cur = reviewQueue.shift();
+    if (!cur) return;
+    reviewAgainCount += 1;
+    reviewWeakWords.add((cur.word || "").toLowerCase());
+    const insertAt = Math.min(reviewQueue.length, 3);
+    reviewQueue.splice(insertAt, 0, cur);
+    reviewRevealed = false;
+    render();
+  }
+
+  function markReviewKnow() {
+    const cur = reviewQueue.shift();
+    if (!cur) return;
+    reviewMastered += 1;
+    reviewRevealed = false;
+    render();
+    invoke("bump_vocab_review", { word: cur.word })
+      .then((list) => {
+        if (Array.isArray(list)) vocabItems = list;
+      })
+      .catch(() => {});
+  }
+
+  function skipReviewCard() {
+    if (reviewQueue.length <= 1) return;
+    const cur = reviewQueue.shift();
+    if (cur) reviewQueue.push(cur);
+    reviewRevealed = false;
+    render();
   }
 
   function refreshVocabData() {
@@ -55,14 +146,62 @@ export async function mountSettings() {
       invoke("get_vocab").catch(() => []),
       invoke("get_query_history").catch(() => []),
     ]).then(([v, h]) => {
+      const prevKeys = new Set(vocabItems.map((x) => (x.word || "").toLowerCase()));
       vocabItems = Array.isArray(v) ? v : [];
       historyItems = Array.isArray(h) ? h : [];
-      if (vocabSubTab === "review" && reviewTotal === 0 && vocabItems.length > 0) {
+
+      // Keep an active review session in sync with external additions/deletions
+      if (reviewTotal > 0 || reviewQueue.length > 0) {
+        const latestMap = new Map(vocabItems.map((x) => [(x.word || "").toLowerCase(), x]));
+        const nextQueue = [];
+        const queuedKeys = new Set();
+        for (const item of reviewQueue) {
+          const k = (item.word || "").toLowerCase();
+          const fresh = latestMap.get(k);
+          if (fresh) {
+            nextQueue.push(fresh);
+            queuedKeys.add(k);
+          }
+        }
+        // Append newly added vocab items to the active queue if they match current scope
+        for (const item of vocabItems) {
+          const k = (item.word || "").toLowerCase();
+          if (!prevKeys.has(k) && !queuedKeys.has(k)) {
+            if (reviewScope !== "unmastered" || (item.review_count || 0) < 3) {
+              nextQueue.push(item);
+              reviewTotal += 1;
+            }
+          }
+        }
+        reviewQueue = nextQueue;
+        if (reviewTotal < reviewMastered + reviewQueue.length) {
+          reviewTotal = reviewMastered + reviewQueue.length;
+        }
+      } else if (vocabSubTab === "review" && vocabItems.length > 0) {
         startReviewSession();
       }
-      if (tab === "vocab") render();
+
+      if (tab === "vocab") {
+        const searchFocused = document.activeElement?.id === "vb-search";
+        const selPos = searchFocused ? document.activeElement.selectionStart : null;
+        render();
+        if (searchFocused) {
+          const inp = document.getElementById("vb-search");
+          if (inp) {
+            inp.focus();
+            if (typeof selPos === "number") inp.setSelectionRange(selPos, selPos);
+          }
+        }
+      }
     });
   }
+
+  refreshVocabData();
+  listen("vocab-updated", () => refreshVocabData());
+  listen("history-updated", () => refreshVocabData());
+  window.addEventListener("focus", () => {
+    if (tab === "vocab") refreshVocabData();
+  });
 
   window.addEventListener("keydown", (ev) => {
     if (tab !== "vocab" || vocabSubTab !== "review" || !reviewQueue.length) return;
@@ -70,31 +209,19 @@ export async function mountSettings() {
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
     if (ev.key === " " || ev.code === "Space") {
       ev.preventDefault();
-      if (!reviewRevealed) {
-        reviewRevealed = true;
-        render();
-      }
+      revealReviewCard();
+    } else if (ev.key === "r" || ev.key === "R") {
+      ev.preventDefault();
+      speakReviewCard(reviewQueue[0]);
+    } else if (ev.key === "s" || ev.key === "S") {
+      ev.preventDefault();
+      skipReviewCard();
     } else if (reviewRevealed && (ev.key === "1" || ev.key === "ArrowLeft")) {
       ev.preventDefault();
-      const cur = reviewQueue.shift();
-      if (cur) reviewQueue.push(cur);
-      reviewRevealed = false;
-      render();
+      markReviewAgain();
     } else if (reviewRevealed && (ev.key === "2" || ev.key === "ArrowRight" || ev.key === "Enter")) {
       ev.preventDefault();
-      const cur = reviewQueue.shift();
-      reviewMastered += 1;
-      reviewRevealed = false;
-      if (cur) {
-        invoke("bump_vocab_review", { word: cur.word })
-          .then((list) => {
-            if (Array.isArray(list)) vocabItems = list;
-            render();
-          })
-          .catch(() => render());
-      } else {
-        render();
-      }
+      markReviewKnow();
     }
   });
 
@@ -1307,6 +1434,28 @@ export async function mountSettings() {
       );
 
       const curCard = vocabSubTab === "review" ? reviewQueue[0] || null : null;
+      const unmasteredCount = vocabItems.filter((v) => (v.review_count || 0) < 3).length;
+      const progressPct = reviewTotal > 0 ? Math.min(100, Math.round((reviewMastered / reviewTotal) * 100)) : 0;
+      const reviewControlsHtml = `
+        <div class="flashcard-toolbar">
+          <select id="vb-rev-scope" class="select select-compact" title="复习范围">
+            <option value="all" ${reviewScope === "all" ? "selected" : ""}>全部生词 (${vocabItems.length})</option>
+            <option value="unmastered" ${reviewScope === "unmastered" ? "selected" : ""}>未熟练 &lt;3次 (${unmasteredCount})</option>
+          </select>
+          <select id="vb-rev-order" class="select select-compact" title="出题顺序">
+            <option value="weakest" ${reviewOrder === "weakest" ? "selected" : ""}>薄弱优先</option>
+            <option value="random" ${reviewOrder === "random" ? "selected" : ""}>随机乱序</option>
+          </select>
+          <select id="vb-rev-mode" class="select select-compact" title="记忆方向">
+            <option value="en2zh" ${reviewMode === "en2zh" ? "selected" : ""}>看词想义</option>
+            <option value="zh2en" ${reviewMode === "zh2en" ? "selected" : ""}>看义想词</option>
+          </select>
+          <label class="check-row" style="font-size:var(--fs-xs);margin-left:auto;gap:5px;">
+            <input type="checkbox" id="vb-rev-autospk" ${reviewAutoSpeak ? "checked" : ""} /> 揭晓朗读
+          </label>
+        </div>
+      `;
+
       pane.innerHTML = `
         <div class="settings-section">
           <div class="section-header">
@@ -1321,38 +1470,71 @@ export async function mountSettings() {
             vocabSubTab === "review"
               ? !vocabItems.length
                 ? `<div class="muted" style="padding:36px 0;text-align:center;">生词本为空，先在悬停卡片或主翻译窗点击 ★ 收藏单词后再开始刷词</div>`
-                : !curCard
-                  ? `<div class="flashcard-done">
-                       <div class="flashcard-done-title">🎉 本轮 ${reviewTotal} 个生词已全部复习完成</div>
-                       <div class="muted">按复习次数由少到多排序，巩固薄弱词汇效果更好</div>
-                       <button class="btn btn-primary" id="vb-rev-restart">再来一轮</button>
-                     </div>`
-                  : `<div class="flashcard-wrap">
-                       <div class="flashcard-meta">
-                         <span class="muted">进度 ${Math.min(reviewMastered + 1, reviewTotal)} / ${reviewTotal} · 剩余 ${reviewQueue.length} 张 · 已复习 ${curCard.review_count || 0} 次</span>
-                         <div style="display:flex;gap:4px;align-items:center;">
-                           <button class="icon-btn" id="vb-rev-spk" title="朗读">${SVG.volume}</button>
-                           <button class="btn" id="vb-rev-restart" style="padding:2px 8px;font-size:var(--fs-xxs);">重新开始</button>
-                         </div>
-                       </div>
-                       <div class="flashcard-box">
-                         <div class="flashcard-word">${esc(curCard.word)}</div>
-                         ${curCard.phonetic ? `<div class="muted" style="font-size:var(--fs-sm);">${esc(curCard.phonetic)}</div>` : ""}
-                         ${
-                           reviewRevealed
-                             ? `<div class="flashcard-meaning">${esc(curCard.meaning || "(暂无释义)").replace(/\n/g, "<br>")}</div>`
-                             : `<button class="btn btn-primary" id="vb-rev-show" style="margin-top:10px;">显示释义 (Space)</button>`
-                         }
-                       </div>
-                       ${
-                         reviewRevealed
-                           ? `<div class="flashcard-actions">
-                                <button class="btn" id="vb-rev-again">不熟，稍后重来 (1)</button>
-                                <button class="btn btn-primary" id="vb-rev-know">记住了 +1 (2 / Enter)</button>
-                              </div>`
-                           : `<div class="muted" style="text-align:center;">快捷键：Space 显示释义 · 1/← 稍后重来 · 2/→/Enter 记住了</div>`
-                       }
-                     </div>`
+                : `${reviewControlsHtml}
+                  ${
+                    !curCard
+                      ? reviewTotal === 0 && reviewScope === "unmastered"
+                        ? `<div class="flashcard-done">
+                             <div class="flashcard-done-title">✨ 所有生词均已复习 3 次以上</div>
+                             <div class="muted">可切换为「全部生词」继续巩固复习</div>
+                             <button class="btn btn-primary" id="vb-rev-all">复习全部生词</button>
+                           </div>`
+                        : `<div class="flashcard-done">
+                             <div class="flashcard-done-title">🎉 本轮 ${reviewTotal} 个生词已全部复习完成</div>
+                             <div class="muted">本轮标记不熟 ${reviewAgainCount} 次（涉及 ${reviewWeakWords.size} 个词）</div>
+                             <div style="display:flex;gap:8px;margin-top:4px;">
+                               ${
+                                 reviewWeakWords.size > 0
+                                   ? `<button class="btn btn-primary" id="vb-rev-weak">重刷不熟词 (${reviewWeakWords.size})</button>`
+                                   : ""
+                               }
+                               <button class="btn ${reviewWeakWords.size > 0 ? "" : "btn-primary"}" id="vb-rev-restart">再来一轮</button>
+                             </div>
+                           </div>`
+                      : `<div class="flashcard-wrap">
+                           <div class="flashcard-progress" title="本轮进度 ${progressPct}%">
+                             <div class="flashcard-progress-bar" style="width:${progressPct}%;"></div>
+                           </div>
+                           <div class="flashcard-meta">
+                             <span class="muted">进度 ${Math.min(reviewMastered + 1, reviewTotal)} / ${reviewTotal} · 剩余 ${reviewQueue.length} 张 · 已复习 ${curCard.review_count || 0} 次</span>
+                             <div style="display:flex;gap:4px;align-items:center;">
+                               <button class="icon-btn" id="vb-rev-spk" title="朗读 (R)">${SVG.volume}</button>
+                               <button class="icon-btn" id="vb-rev-open" title="在主翻译窗查看完整释义与例句">${SVG.expand}</button>
+                               ${reviewQueue.length > 1 ? `<button class="btn" id="vb-rev-skip" style="padding:2px 8px;font-size:var(--fs-xxs);" title="跳过到队尾 (S)">跳过</button>` : ""}
+                               <button class="btn" id="vb-rev-restart" style="padding:2px 8px;font-size:var(--fs-xxs);">重来</button>
+                             </div>
+                           </div>
+                           <div class="flashcard-box ${reviewRevealed ? "is-revealed" : "is-clickable"}" id="vb-rev-card">
+                             ${
+                               reviewMode === "zh2en"
+                                 ? `<div class="flashcard-prompt">${esc(curCard.meaning || "(暂无释义)").replace(/\n/g, "<br>")}</div>
+                                    ${
+                                      reviewRevealed
+                                        ? `<div class="flashcard-meaning">
+                                             <div class="flashcard-word">${esc(curCard.word)}</div>
+                                             ${curCard.phonetic ? `<div class="muted" style="font-size:var(--fs-sm);margin-top:4px;">${esc(curCard.phonetic)}</div>` : ""}
+                                           </div>`
+                                        : `<button class="btn btn-primary" id="vb-rev-show" style="margin-top:10px;">显示单词并朗读 (Space)</button>`
+                                    }`
+                                 : `<div class="flashcard-word">${esc(curCard.word)}</div>
+                                    ${curCard.phonetic ? `<div class="muted" style="font-size:var(--fs-sm);">${esc(curCard.phonetic)}</div>` : ""}
+                                    ${
+                                      reviewRevealed
+                                        ? `<div class="flashcard-meaning">${esc(curCard.meaning || "(暂无释义)").replace(/\n/g, "<br>")}</div>`
+                                        : `<button class="btn btn-primary" id="vb-rev-show" style="margin-top:10px;">显示释义并朗读 (Space)</button>`
+                                    }`
+                             }
+                           </div>
+                           ${
+                             reviewRevealed
+                               ? `<div class="flashcard-actions">
+                                    <button class="btn" id="vb-rev-again">不熟，稍后重来 (1 / ←)</button>
+                                    <button class="btn btn-primary" id="vb-rev-know">记住了 +1 (2 / → / Enter)</button>
+                                  </div>`
+                               : `<div class="muted" style="text-align:center;">Space 揭晓并朗读 · R 重听 · S 跳过 · 1/← 不熟 · 2/→/Enter 记住了</div>`
+                           }
+                         </div>`
+                  }`
               : `<div class="form-row">
                   <input class="text-input" id="vb-search" value="${esc(vocabSearch)}" placeholder="搜索单词、释义或历史记录…" />
                   ${
@@ -1428,44 +1610,113 @@ export async function mountSettings() {
         render();
       };
 
+      const selRevScope = document.getElementById("vb-rev-scope");
+      if (selRevScope) {
+        selRevScope.onchange = (e) => {
+          reviewScope = e.target.value;
+          e.target.blur();
+          startReviewSession();
+          render();
+        };
+      }
+      const selRevOrder = document.getElementById("vb-rev-order");
+      if (selRevOrder) {
+        selRevOrder.onchange = (e) => {
+          reviewOrder = e.target.value;
+          e.target.blur();
+          startReviewSession();
+          render();
+        };
+      }
+      const selRevMode = document.getElementById("vb-rev-mode");
+      if (selRevMode) {
+        selRevMode.onchange = (e) => {
+          reviewMode = e.target.value;
+          e.target.blur();
+          reviewRevealed = false;
+          render();
+        };
+      }
+      const chkRevAutoSpk = document.getElementById("vb-rev-autospk");
+      if (chkRevAutoSpk) {
+        chkRevAutoSpk.onchange = (e) => {
+          reviewAutoSpeak = e.target.checked;
+          e.target.blur();
+          try {
+            localStorage.setItem("hd_review_auto_speak", reviewAutoSpeak ? "1" : "0");
+          } catch {}
+        };
+      }
+      const btnRevAll = document.getElementById("vb-rev-all");
+      if (btnRevAll) {
+        btnRevAll.onclick = () => {
+          reviewScope = "all";
+          startReviewSession();
+          render();
+        };
+      }
+      const btnRevWeak = document.getElementById("vb-rev-weak");
+      if (btnRevWeak) {
+        btnRevWeak.onclick = () => {
+          startReviewSession(new Set(reviewWeakWords));
+          render();
+        };
+      }
       const btnRevRestart = document.getElementById("vb-rev-restart");
       if (btnRevRestart) {
-        btnRevRestart.onclick = () => {
+        btnRevRestart.onclick = (e) => {
+          e.currentTarget.blur();
           startReviewSession();
           render();
         };
       }
       const btnRevSpk = document.getElementById("vb-rev-spk");
       if (btnRevSpk && curCard) {
-        btnRevSpk.onclick = () =>
-          invoke("speak_text", { text: curCard.word, lang: curCard.lang || "en", audioUrl: null });
+        btnRevSpk.onclick = (e) => {
+          e.currentTarget.blur();
+          speakReviewCard(curCard);
+        };
+      }
+      const btnRevOpen = document.getElementById("vb-rev-open");
+      if (btnRevOpen && curCard) {
+        btnRevOpen.onclick = (e) => {
+          e.currentTarget.blur();
+          invoke("open_window", { label: "mini", query: curCard.word });
+        };
+      }
+      const btnRevSkip = document.getElementById("vb-rev-skip");
+      if (btnRevSkip) {
+        btnRevSkip.onclick = (e) => {
+          e.currentTarget.blur();
+          skipReviewCard();
+        };
+      }
+      const cardEl = document.getElementById("vb-rev-card");
+      if (cardEl && !reviewRevealed) {
+        cardEl.onclick = (e) => {
+          if (e.target.closest("button")) return;
+          revealReviewCard();
+        };
       }
       const btnRevShow = document.getElementById("vb-rev-show");
       if (btnRevShow) {
-        btnRevShow.onclick = () => {
-          reviewRevealed = true;
-          render();
+        btnRevShow.onclick = (e) => {
+          e.currentTarget.blur();
+          revealReviewCard();
         };
       }
       const btnRevAgain = document.getElementById("vb-rev-again");
       if (btnRevAgain) {
-        btnRevAgain.onclick = () => {
-          const cur = reviewQueue.shift();
-          if (cur) reviewQueue.push(cur);
-          reviewRevealed = false;
-          render();
+        btnRevAgain.onclick = (e) => {
+          e.currentTarget.blur();
+          markReviewAgain();
         };
       }
       const btnRevKnow = document.getElementById("vb-rev-know");
       if (btnRevKnow) {
-        btnRevKnow.onclick = async () => {
-          const cur = reviewQueue.shift();
-          reviewMastered += 1;
-          reviewRevealed = false;
-          if (cur) {
-            vocabItems = await invoke("bump_vocab_review", { word: cur.word }).catch(() => vocabItems);
-          }
-          render();
+        btnRevKnow.onclick = (e) => {
+          e.currentTarget.blur();
+          markReviewKnow();
         };
       }
 

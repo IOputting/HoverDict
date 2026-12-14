@@ -797,23 +797,36 @@ pub fn is_vocab_saved(word: String) -> bool {
 
 #[tauri::command]
 pub fn toggle_vocab(
+    app: AppHandle,
     word: String,
     phonetic: String,
     meaning: String,
     lang: String,
     tags: Option<Vec<String>>,
 ) -> bool {
-    crate::core::vocab::toggle_vocab(&word, &phonetic, &meaning, &lang, tags.unwrap_or_default())
+    let saved = crate::core::vocab::toggle_vocab(
+        &word,
+        &phonetic,
+        &meaning,
+        &lang,
+        tags.unwrap_or_default(),
+    );
+    let _ = app.emit("vocab-updated", ());
+    saved
 }
 
 #[tauri::command]
-pub fn delete_vocab(word: String) -> Vec<crate::core::vocab::VocabEntry> {
-    crate::core::vocab::delete_vocab(&word)
+pub fn delete_vocab(app: AppHandle, word: String) -> Vec<crate::core::vocab::VocabEntry> {
+    let list = crate::core::vocab::delete_vocab(&word);
+    let _ = app.emit("vocab-updated", ());
+    list
 }
 
 #[tauri::command]
-pub fn bump_vocab_review(word: String) -> Vec<crate::core::vocab::VocabEntry> {
-    crate::core::vocab::bump_review(&word)
+pub fn bump_vocab_review(app: AppHandle, word: String) -> Vec<crate::core::vocab::VocabEntry> {
+    let list = crate::core::vocab::bump_review(&word);
+    let _ = app.emit("vocab-updated", ());
+    list
 }
 
 #[tauri::command]
@@ -827,11 +840,13 @@ pub fn get_query_history() -> Vec<crate::core::vocab::HistoryEntry> {
 }
 
 #[tauri::command]
-pub fn record_query_history(text: String, summary: String, lang: String) {
+pub fn record_query_history(app: AppHandle, text: String, summary: String, lang: String) {
     crate::core::vocab::record_history(&text, &summary, &lang);
+    let _ = app.emit("history-updated", ());
 }
 
 #[tauri::command]
-pub fn clear_query_history() {
+pub fn clear_query_history(app: AppHandle) {
     crate::core::vocab::clear_history();
+    let _ = app.emit("history-updated", ());
 }

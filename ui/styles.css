@@ -1334,10 +1334,33 @@ html.transparent-mode, body.transparent-mode {
   gap: 5px;
   flex-shrink: 0;
 }
+.flashcard-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+.flashcard-progress {
+  height: 5px;
+  width: 100%;
+  border-radius: 99px;
+  background: var(--border);
+  overflow: hidden;
+}
+.flashcard-progress-bar {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 99px;
+  transition: width 0.22s ease;
+}
 .flashcard-wrap {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 .flashcard-meta {
   display: flex;
@@ -1357,12 +1380,27 @@ html.transparent-mode, body.transparent-mode {
   justify-content: center;
   text-align: center;
   gap: 8px;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.flashcard-box.is-clickable {
+  cursor: pointer;
+}
+.flashcard-box.is-clickable:hover {
+  border-color: var(--accent);
 }
 .flashcard-word {
   font-size: 24px;
   font-weight: 700;
   color: var(--text);
   letter-spacing: 0.01em;
+  word-break: break-word;
+}
+.flashcard-prompt {
+  font-size: var(--fs-md);
+  font-weight: 500;
+  color: var(--text);
+  line-height: 1.6;
+  max-width: 100%;
   word-break: break-word;
 }
 .flashcard-meaning {

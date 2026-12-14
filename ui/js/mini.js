@@ -164,6 +164,7 @@ export function mountMini() {
       .catch(() => {});
   syncMiniPrefs();
   listen("theme-changed", () => syncMiniPrefs());
+  listen("vocab-updated", () => refreshMiniStar(srcEl.value || currentQueryText));
 
   function scheduleFitWindow() {
     if (userResizedWin || window.innerWidth >= 720) return;
