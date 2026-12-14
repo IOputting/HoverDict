@@ -132,7 +132,7 @@ fn main() {
     let state = AppState {
         capturer: Arc::new(SilentCapturer::new(initial_sc_token)),
         engine: Arc::new(ServiceEngine::new(&cfg.proxy_mode, &cfg.proxy_url)),
-        config: Mutex::new(cfg),
+        config: Mutex::new(Arc::new(cfg)),
         listener_cfg: listener_cfg.clone(),
         query_seq: AtomicU64::new(0),
         hover_seq: AtomicU64::new(0),
@@ -142,12 +142,12 @@ fn main() {
         overlay_pinned: AtomicBool::new(false),
         hover_card_hovered: AtomicBool::new(false),
         ocr_capturing: AtomicBool::new(false),
+        selection_probe_inflight: AtomicBool::new(false),
         mini_shown_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
         mini_geom_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
         internal_clicks: Mutex::new(HashMap::new()),
         pending_selection: Mutex::new(PendingSelection::None),
         last_primary_text: Mutex::new(String::new()),
-        #[cfg(target_os = "linux")]
         last_selection_gesture_at: Mutex::new(Instant::now() - Duration::from_secs(60)),
         snip_data_urls: Mutex::new(Vec::new()),
         snip_geoms: Mutex::new(HashMap::new()),
@@ -422,7 +422,7 @@ fn main() {
                 {
                     let st = h_pw.state::<AppState>();
                     let http = st.engine.http_client();
-                    let cfg_snap = st.config.lock_safe().clone();
+                    let cfg_snap = st.config_snapshot();
                     let mut warm_urls: Vec<&'static str> = Vec::new();
                     let primary_svc = if cfg_snap.hover_service != "auto" {
                         cfg_snap.hover_service.clone()

@@ -39,7 +39,7 @@ pub fn get_theme(state: State<'_, AppState>) -> ThemeInfo {
 
 #[tauri::command]
 pub fn get_config(state: State<'_, AppState>) -> AppConfig {
-    state.config.lock_safe().clone()
+    (*state.config_snapshot()).clone()
 }
 
 #[tauri::command]
@@ -101,8 +101,8 @@ pub async fn save_config(
             font_size: new_cfg.font_size,
             theme_mode: new_cfg.theme.clone(),
         };
-        let cfg_to_persist = new_cfg.clone();
-        *cfg = new_cfg;
+        let cfg_to_persist = std::sync::Arc::new(new_cfg);
+        *cfg = std::sync::Arc::clone(&cfg_to_persist);
         (proxy_changed, theme_info, cfg_to_persist)
     };
 
@@ -170,7 +170,7 @@ pub async fn test_service(
     service_id: String,
     scfg: ServiceConfig,
 ) -> Result<TranslationResult, String> {
-    let mut cfg = state.config.lock_safe().clone();
+    let mut cfg = (*state.config_snapshot()).clone();
     cfg.services.insert(service_id.clone(), scfg);
     let res = state
         .engine
@@ -183,7 +183,7 @@ pub async fn test_service(
 fn spawn_service_translation(
     app: AppHandle,
     engine: std::sync::Arc<crate::services::ServiceEngine>,
-    cfg: AppConfig,
+    cfg: std::sync::Arc<AppConfig>,
     query_id: u64,
     sid: String,
     txt: String,
@@ -223,7 +223,7 @@ pub async fn start_translate(
     if cleaned.is_empty() {
         return Err("empty".into());
     }
-    let cfg = state.config.lock_safe().clone();
+    let cfg = state.config_snapshot();
     if cfg.auto_remove_line_breaks && cleaned.contains('\n') {
         cleaned = remove_pdf_line_breaks(&cleaned);
     }
@@ -338,7 +338,7 @@ pub async fn translate_single_service(
     if cleaned.is_empty() {
         return Err("empty".into());
     }
-    let cfg = state.config.lock_safe().clone();
+    let cfg = state.config_snapshot();
     let detected = if from_lang == "auto" || from_lang.is_empty() {
         detect_language(&cleaned).to_string()
     } else {
@@ -699,18 +699,27 @@ pub async fn fetch_service_icon(
 }
 
 #[tauri::command]
-pub fn get_log_info() -> LogInfo {
-    let path = crate::core::log::log_path();
-    let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    LogInfo {
-        path: path.to_string_lossy().to_string(),
-        size_bytes,
-    }
+pub async fn get_log_info() -> LogInfo {
+    tokio::task::spawn_blocking(|| {
+        let path = crate::core::log::log_path();
+        let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        LogInfo {
+            path: path.to_string_lossy().to_string(),
+            size_bytes,
+        }
+    })
+    .await
+    .unwrap_or_else(|_| LogInfo {
+        path: String::new(),
+        size_bytes: 0,
+    })
 }
 
 #[tauri::command]
-pub fn clear_log() -> Result<(), String> {
-    crate::core::log::clear_log()
+pub async fn clear_log() -> Result<(), String> {
+    tokio::task::spawn_blocking(crate::core::log::clear_log)
+        .await
+        .map_err(|e| format!("清空日志失败: {e}"))?
 }
 
 #[tauri::command]
@@ -742,6 +751,8 @@ pub async fn apply_update(
         let app_c = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(350)).await;
+            crate::core::cache::flush_hover_word_cache();
+            crate::core::vocab::flush_pending_writes();
             app_c.state::<AppState>().capturer.stop();
             let _ = std::fs::remove_file(crate::core::config::runtime_socket_path());
             app_c.exit(0);
@@ -761,14 +772,10 @@ pub async fn authorize_screencast(
     // Always clear any stale single-monitor restore_token before interactive authorization
     // so GNOME/KDE opens the monitor picker and lets the user select all monitors.
     state.capturer.clear_restore_token();
-    let cleared_cfg = {
-        let mut cfg = state.config.lock_safe();
-        if !cfg.screencast_restore_token.is_empty() {
-            cfg.screencast_restore_token.clear();
-            Some(cfg.clone())
-        } else {
-            None
-        }
+    let cleared_cfg = if !state.config_snapshot().screencast_restore_token.is_empty() {
+        Some(state.update_config(|c| c.screencast_restore_token.clear()))
+    } else {
+        None
     };
     if let Some(c) = cleared_cfg {
         let _ = tokio::task::spawn_blocking(move || c.save()).await;
@@ -776,11 +783,7 @@ pub async fn authorize_screencast(
     match state.capturer.start_portal_session().await {
         Ok(token) => {
             if !token.is_empty() {
-                let saved_cfg = {
-                    let mut cfg = state.config.lock_safe();
-                    cfg.screencast_restore_token = token;
-                    cfg.clone()
-                };
+                let saved_cfg = state.update_config(|c| c.screencast_restore_token = token);
                 let _ = tokio::task::spawn_blocking(move || saved_cfg.save()).await;
             }
             // Immediately release the portal stream after obtaining the restore token
@@ -799,17 +802,21 @@ pub fn hover_lookup_word(app: AppHandle, word: String) {
 }
 
 #[tauri::command]
-pub fn get_vocab() -> Vec<crate::core::vocab::VocabEntry> {
-    crate::core::vocab::list_vocab()
+pub async fn get_vocab() -> Vec<crate::core::vocab::VocabEntry> {
+    tokio::task::spawn_blocking(crate::core::vocab::list_vocab)
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
-pub fn is_vocab_saved(word: String) -> bool {
-    crate::core::vocab::is_saved(&word)
+pub async fn is_vocab_saved(word: String) -> bool {
+    tokio::task::spawn_blocking(move || crate::core::vocab::is_saved(&word))
+        .await
+        .unwrap_or(false)
 }
 
 #[tauri::command]
-pub fn toggle_vocab(
+pub async fn toggle_vocab(
     app: AppHandle,
     word: String,
     phonetic: String,
@@ -817,50 +824,65 @@ pub fn toggle_vocab(
     lang: String,
     tags: Option<Vec<String>>,
 ) -> bool {
-    let saved = crate::core::vocab::toggle_vocab(
-        &word,
-        &phonetic,
-        &meaning,
-        &lang,
-        tags.unwrap_or_default(),
-    );
+    let saved = tokio::task::spawn_blocking(move || {
+        crate::core::vocab::toggle_vocab(
+            &word,
+            &phonetic,
+            &meaning,
+            &lang,
+            tags.unwrap_or_default(),
+        )
+    })
+    .await
+    .unwrap_or(false);
     let _ = app.emit("vocab-updated", ());
     saved
 }
 
 #[tauri::command]
-pub fn delete_vocab(app: AppHandle, word: String) -> Vec<crate::core::vocab::VocabEntry> {
-    let list = crate::core::vocab::delete_vocab(&word);
+pub async fn delete_vocab(app: AppHandle, word: String) -> Vec<crate::core::vocab::VocabEntry> {
+    let list = tokio::task::spawn_blocking(move || crate::core::vocab::delete_vocab(&word))
+        .await
+        .unwrap_or_default();
     let _ = app.emit("vocab-updated", ());
     list
 }
 
 #[tauri::command]
-pub fn bump_vocab_review(app: AppHandle, word: String) -> Vec<crate::core::vocab::VocabEntry> {
-    let list = crate::core::vocab::bump_review(&word);
+pub async fn bump_vocab_review(app: AppHandle, word: String) -> Vec<crate::core::vocab::VocabEntry> {
+    let list = tokio::task::spawn_blocking(move || crate::core::vocab::bump_review(&word))
+        .await
+        .unwrap_or_default();
     let _ = app.emit("vocab-updated", ());
     list
 }
 
 #[tauri::command]
-pub fn export_vocab(format: String) -> String {
-    crate::core::vocab::export_vocab(&format)
+pub async fn export_vocab(format: String) -> String {
+    tokio::task::spawn_blocking(move || crate::core::vocab::export_vocab(&format))
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
-pub fn get_query_history() -> Vec<crate::core::vocab::HistoryEntry> {
-    crate::core::vocab::list_history()
+pub async fn get_query_history() -> Vec<crate::core::vocab::HistoryEntry> {
+    tokio::task::spawn_blocking(crate::core::vocab::list_history)
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
-pub fn record_query_history(app: AppHandle, text: String, summary: String, lang: String) {
-    crate::core::vocab::record_history(&text, &summary, &lang);
+pub async fn record_query_history(app: AppHandle, text: String, summary: String, lang: String) {
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::core::vocab::record_history(&text, &summary, &lang);
+    })
+    .await;
     let _ = app.emit("history-updated", ());
 }
 
 #[tauri::command]
-pub fn clear_query_history(app: AppHandle) {
-    crate::core::vocab::clear_history();
+pub async fn clear_query_history(app: AppHandle) {
+    let _ = tokio::task::spawn_blocking(crate::core::vocab::clear_history).await;
     let _ = app.emit("history-updated", ());
 }
 

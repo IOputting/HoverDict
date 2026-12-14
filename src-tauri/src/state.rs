@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use crate::core::cache::PENDING_SELECTION_TTL;
 use crate::core::config::AppConfig;
+use crate::core::sync::LockExt;
 use crate::platform::hotkeys::ListenerConfig;
 use crate::platform::screencast::SilentCapturer;
 use crate::services::ServiceEngine;
@@ -44,7 +45,7 @@ pub struct SnipGeom {
 }
 
 pub struct AppState {
-    pub config: Mutex<AppConfig>,
+    pub config: Mutex<Arc<AppConfig>>,
     pub engine: Arc<ServiceEngine>,
     pub capturer: Arc<SilentCapturer>,
     pub listener_cfg: Arc<Mutex<ListenerConfig>>,
@@ -56,12 +57,12 @@ pub struct AppState {
     pub overlay_pinned: AtomicBool,
     pub hover_card_hovered: AtomicBool,
     pub ocr_capturing: AtomicBool,
+    pub selection_probe_inflight: AtomicBool,
     pub mini_shown_at: Mutex<Instant>,
     pub mini_geom_at: Mutex<Instant>,
     pub internal_clicks: Mutex<HashMap<String, Instant>>,
     pub pending_selection: Mutex<PendingSelection>,
     pub last_primary_text: Mutex<String>,
-    #[cfg(target_os = "linux")]
     pub last_selection_gesture_at: Mutex<Instant>,
     pub snip_data_urls: Mutex<Vec<String>>,
     pub snip_geoms: Mutex<HashMap<String, SnipGeom>>,
@@ -72,6 +73,21 @@ pub struct AppState {
     pub latest_overlay_blocks: Mutex<Vec<serde_json::Value>>,
     pub just_updated_version: Mutex<Option<String>>,
     pub exe_path: String,
+}
+
+impl AppState {
+    pub fn config_snapshot(&self) -> Arc<AppConfig> {
+        Arc::clone(&self.config.lock_safe())
+    }
+
+    pub fn update_config<F: FnOnce(&mut AppConfig)>(&self, f: F) -> Arc<AppConfig> {
+        let mut guard = self.config.lock_safe();
+        let mut next = (**guard).clone();
+        f(&mut next);
+        let arc = Arc::new(next);
+        *guard = Arc::clone(&arc);
+        arc
+    }
 }
 
 #[derive(Serialize, Clone)]

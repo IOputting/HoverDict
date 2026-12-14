@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
-    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
+    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowRect, KillTimer,
@@ -89,6 +89,7 @@ struct HookState {
     down_fg_rect: (i32, i32, i32, i32),
     last_click_up: Instant,
     last_mouse_move: Instant,
+    last_selection_gesture: Instant,
 
     down_vks: HashSet<u32>,
     last_fire: HashMap<String, Instant>,
@@ -140,6 +141,14 @@ impl HookState {
 
     fn has_non_modifier_key(&self) -> bool {
         self.down_vks.iter().any(|&vk| !is_modifier_vk(vk))
+    }
+
+    /// Reconcile `down_vks` against OS key state on key-down events so a missed `WM_KEYUP`
+    /// (e.g. after UAC, Task Manager focus, or Win+L) never permanently poisons modifier taps.
+    fn prune_stale_vks(&mut self, current_vk: u32) {
+        self.down_vks.retain(|&vk| {
+            vk == current_vk || unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+        });
     }
 
     fn reset_mod_trackers(&mut self, contaminate: bool) {
@@ -201,9 +210,19 @@ impl HookState {
                 self.emit(InputAction::HoverTrigger);
             }
         } else if let Some(since) = self.hover_since {
+            let sel_same_mod = self
+                .snap
+                .hotkeys
+                .get("translate_selection")
+                .and_then(|s| pure_modifier_hotkey(s))
+                .map(|m| m == self.snap.hover_modifier)
+                .unwrap_or(false);
+            let recent_sel =
+                sel_same_mod && now.duration_since(self.last_selection_gesture).as_millis() < 1500;
+            let hold_ms = if recent_sel { 650 } else { 260 };
             if !self.hover_contaminated
                 && !self.hover_triggered
-                && now.duration_since(since).as_millis() as u64 >= 260
+                && now.duration_since(since).as_millis() as u64 >= hold_ms
                 && now.duration_since(self.last_mouse_move).as_millis() as u64
                     >= self.snap.hover_delay_ms.max(150)
             {
@@ -230,6 +249,7 @@ impl HookState {
 
         let was_down = self.down_vks.contains(&vk);
         if is_down_ev {
+            self.prune_stale_vks(vk);
             self.down_vks.insert(vk);
         } else {
             self.down_vks.remove(&vk);
@@ -467,6 +487,7 @@ impl HookState {
                     let ctrl_or_alt_held = mods.iter().any(|&m| m != "shift");
                     let on_text = self.down_on_text || crate::platform::selection::is_text_cursor();
                     if !window_moved && !ctrl_or_alt_held && (dist >= 10 || is_dbl) {
+                        self.last_selection_gesture = now;
                         self.emit(InputAction::SelectionGesture {
                             is_multi_click: is_dbl && dist < 10,
                             started_on_text: on_text,
@@ -559,6 +580,7 @@ where
                 down_fg_rect: (0, 0, 0, 0),
                 last_click_up: now - std::time::Duration::from_secs(10),
                 last_mouse_move: now - std::time::Duration::from_secs(10),
+                last_selection_gesture: now - std::time::Duration::from_secs(10),
                 down_vks: HashSet::new(),
                 last_fire: HashMap::new(),
                 active_hotkeys: HashSet::new(),

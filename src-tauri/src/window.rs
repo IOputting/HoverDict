@@ -19,78 +19,118 @@ pub fn resolve_dark(cfg: &AppConfig) -> bool {
     }
 }
 
-/// Compute the safe work area `(x, y, w, h, scale_factor)` of a monitor in the
-/// platform's native window-positioning coordinate space (logical points on macOS,
-/// physical pixels on Windows/Linux).
-fn monitor_work_area_coords(m: &tauri::Monitor) -> (i32, i32, i32, i32, f64) {
+/// Normalized monitor bounds & work area in the platform's native window-positioning
+/// coordinate space (logical points on macOS, physical pixels on Windows/Linux).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MonitorRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub work_x: i32,
+    pub work_y: i32,
+    pub work_w: i32,
+    pub work_h: i32,
+    pub scale: f64,
+}
+
+#[inline]
+fn platform_coord_scale(scale: f64) -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = scale;
+        1.0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        scale.max(0.5)
+    }
+}
+
+fn monitor_to_rect(m: &tauri::Monitor) -> MonitorRect {
+    let p = m.position();
+    let s = m.size();
     let wa = m.work_area();
     let sf = m.scale_factor().max(0.5);
     #[cfg(target_os = "macos")]
     {
-        (
-            (wa.position.x as f64 / sf).round() as i32,
-            (wa.position.y as f64 / sf).round() as i32,
-            (wa.size.width as f64 / sf).round() as i32,
-            (wa.size.height as f64 / sf).round() as i32,
-            sf,
-        )
+        MonitorRect {
+            x: (p.x as f64 / sf).round() as i32,
+            y: (p.y as f64 / sf).round() as i32,
+            w: (s.width as f64 / sf).round() as i32,
+            h: (s.height as f64 / sf).round() as i32,
+            work_x: (wa.position.x as f64 / sf).round() as i32,
+            work_y: (wa.position.y as f64 / sf).round() as i32,
+            work_w: (wa.size.width as f64 / sf).round() as i32,
+            work_h: (wa.size.height as f64 / sf).round() as i32,
+            scale: sf,
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        (
-            wa.position.x,
-            wa.position.y,
-            wa.size.width as i32,
-            wa.size.height as i32,
-            sf,
-        )
+        MonitorRect {
+            x: p.x,
+            y: p.y,
+            w: s.width as i32,
+            h: s.height as i32,
+            work_x: wa.position.x,
+            work_y: wa.position.y,
+            work_w: wa.size.width as i32,
+            work_h: wa.size.height as i32,
+            scale: sf,
+        }
     }
+}
+
+/// Pick the monitor containing `(px, py)`, falling back to the nearest monitor center.
+pub fn pick_monitor_rect(monitors: &[MonitorRect], px: i32, py: i32) -> Option<MonitorRect> {
+    monitors
+        .iter()
+        .copied()
+        .find(|m| px >= m.x && px < m.x + m.w && py >= m.y && py < m.y + m.h)
+        .or_else(|| {
+            monitors.iter().copied().min_by_key(|m| {
+                let dx = (px - (m.x + m.w / 2)) as i64;
+                let dy = (py - (m.y + m.h / 2)) as i64;
+                dx * dx + dy * dy
+            })
+        })
+}
+
+/// Clamp a window rectangle of size `(pw, ph)` strictly inside `mon`'s work area with `margin`.
+pub fn clamp_rect_to_work_area(
+    mon: MonitorRect,
+    x: i32,
+    y: i32,
+    pw: i32,
+    ph: i32,
+    margin: i32,
+) -> (i32, i32) {
+    let min_x = mon.work_x + margin;
+    let max_x = (mon.work_x + mon.work_w - pw - margin).max(min_x);
+    let min_y = mon.work_y + margin;
+    let max_y = (mon.work_y + mon.work_h - ph - margin).max(min_y);
+    (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+}
+
+pub fn monitor_rect_at(app: &AppHandle, px: i32, py: i32) -> Option<MonitorRect> {
+    let monitors = app.available_monitors().ok()?;
+    let rects: Vec<MonitorRect> = monitors.iter().map(monitor_to_rect).collect();
+    pick_monitor_rect(&rects, px, py)
+}
+
+/// Compute the safe work area `(x, y, w, h, scale_factor)` of a monitor in the
+/// platform's native window-positioning coordinate space (logical points on macOS,
+/// physical pixels on Windows/Linux).
+fn monitor_work_area_coords(m: &tauri::Monitor) -> (i32, i32, i32, i32, f64) {
+    let r = monitor_to_rect(m);
+    (r.work_x, r.work_y, r.work_w, r.work_h, r.scale)
 }
 
 /// Return the DPI scale factor of the monitor containing `(px, py)` (in platform
 /// positioning coordinates: logical points on macOS, physical pixels on Windows/Linux).
 pub fn monitor_scale_at(app: &AppHandle, px: i32, py: i32) -> f64 {
-    if let Ok(monitors) = app.available_monitors() {
-        if !monitors.is_empty() {
-            let bounds = |m: &tauri::Monitor| -> (i32, i32, i32, i32, f64) {
-                let p = m.position();
-                let s = m.size();
-                let sf = m.scale_factor().max(0.5);
-                #[cfg(target_os = "macos")]
-                {
-                    (
-                        (p.x as f64 / sf).round() as i32,
-                        (p.y as f64 / sf).round() as i32,
-                        (s.width as f64 / sf).round() as i32,
-                        (s.height as f64 / sf).round() as i32,
-                        sf,
-                    )
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    (p.x, p.y, s.width as i32, s.height as i32, sf)
-                }
-            };
-            let picked = monitors
-                .iter()
-                .find(|m| {
-                    let (mx, my, mw, mh, _) = bounds(m);
-                    px >= mx && px < mx + mw && py >= my && py < my + mh
-                })
-                .or_else(|| {
-                    monitors.iter().min_by_key(|m| {
-                        let (mx, my, mw, mh, _) = bounds(m);
-                        let dx = (px - (mx + mw / 2)) as i64;
-                        let dy = (py - (my + mh / 2)) as i64;
-                        dx * dx + dy * dy
-                    })
-                });
-            if let Some(m) = picked {
-                return m.scale_factor().max(0.5);
-            }
-        }
-    }
-    1.0
+    monitor_rect_at(app, px, py).map(|m| m.scale).unwrap_or(1.0)
 }
 
 /// Map a physical screen rectangle `(px, py, pw, ph)` into GDK global logical coordinates
@@ -174,48 +214,12 @@ pub fn clamp_pos_for_app(
     sw: i32,
     sh: i32,
 ) -> (i32, i32) {
-    if let Ok(monitors) = app.available_monitors() {
-        if !monitors.is_empty() {
-            let mon_bounds = |m: &tauri::Monitor| -> (i32, i32, i32, i32, i32, i32, f64) {
-                let (mx, my, mw, mh, sf) = monitor_work_area_coords(m);
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = sf;
-                    (mx, my, mw, mh, w, h, 1.0)
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let pw = (w as f64 * sf).round() as i32;
-                    let ph = (h as f64 * sf).round() as i32;
-                    (mx, my, mw, mh, pw, ph, sf)
-                }
-            };
-            let picked = monitors
-                .iter()
-                .find(|m| {
-                    let (mx, my, mw, mh, _, _, _) = mon_bounds(m);
-                    x >= mx && x < mx + mw && y >= my && y < my + mh
-                })
-                .or_else(|| {
-                    monitors.iter().min_by_key(|m| {
-                        let (mx, my, mw, mh, _, _, _) = mon_bounds(m);
-                        let cx = mx + mw / 2;
-                        let cy = my + mh / 2;
-                        let dx = (x - cx) as i64;
-                        let dy = (y - cy) as i64;
-                        dx * dx + dy * dy
-                    })
-                });
-            if let Some(m) = picked {
-                let (mx, my, mw, mh, pw, ph, sf) = mon_bounds(m);
-                let margin = (8.0 * sf).round() as i32;
-                let min_x = mx + margin;
-                let max_x = (mx + mw - pw - margin).max(min_x);
-                let min_y = my + margin;
-                let max_y = (my + mh - ph - margin).max(min_y);
-                return (x.clamp(min_x, max_x), y.clamp(min_y, max_y));
-            }
-        }
+    if let Some(mon) = monitor_rect_at(app, x, y) {
+        let cs = platform_coord_scale(mon.scale);
+        let pw = (w as f64 * cs).round() as i32;
+        let ph = (h as f64 * cs).round() as i32;
+        let margin = (8.0 * cs).round() as i32;
+        return clamp_rect_to_work_area(mon, x, y, pw, ph, margin);
     }
     clamp_pos(x, y, w, h, sw, sh)
 }
@@ -919,7 +923,9 @@ pub fn save_window_geom(
             let geom = [pos.x, pos.y, size.width as i32, size.height as i32];
             let changed = if let Ok(mut cfg) = state.config.try_lock() {
                 if cfg.window_geometry.get(key) != Some(&geom) {
-                    cfg.window_geometry.insert(key.to_string(), geom);
+                    let mut next = (**cfg).clone();
+                    next.window_geometry.insert(key.to_string(), geom);
+                    *cfg = std::sync::Arc::new(next);
                     true
                 } else {
                     false
@@ -931,10 +937,11 @@ pub fn save_window_geom(
                 let gen = state.geom_save_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 if immediate {
                     let live_tok = state.capturer.restore_token();
-                    let mut cfg_snap = state.config.lock_safe().clone();
-                    if !live_tok.is_empty() {
-                        cfg_snap.screencast_restore_token = live_tok;
-                    }
+                    let cfg_snap = if !live_tok.is_empty() {
+                        state.update_config(|c| c.screencast_restore_token = live_tok)
+                    } else {
+                        state.config_snapshot()
+                    };
                     tauri::async_runtime::spawn_blocking(move || {
                         let _ = cfg_snap.save();
                     });
@@ -945,10 +952,11 @@ pub fn save_window_geom(
                         let st = app_c.state::<AppState>();
                         if st.geom_save_gen.load(Ordering::SeqCst) == gen {
                             let live_tok = st.capturer.restore_token();
-                            let mut cfg_snap = st.config.lock_safe().clone();
-                            if !live_tok.is_empty() {
-                                cfg_snap.screencast_restore_token = live_tok;
-                            }
+                            let cfg_snap = if !live_tok.is_empty() {
+                                st.update_config(|c| c.screencast_restore_token = live_tok)
+                            } else {
+                                st.config_snapshot()
+                            };
                             let _ = tokio::task::spawn_blocking(move || {
                                 let _ = cfg_snap.save();
                             })
@@ -973,39 +981,18 @@ pub fn place_avoiding_cursor(
     sw: i32,
     sh: i32,
 ) -> (i32, i32) {
-    let (mx, my, mw, mh, pw, ph, pad, margin) = if let Ok(monitors) = app.available_monitors() {
-        let mon_bounds = |m: &tauri::Monitor| -> (i32, i32, i32, i32, i32, i32, i32, i32) {
-            let (wx, wy, ww, wh, sf) = monitor_work_area_coords(m);
-            #[cfg(target_os = "macos")]
-            {
-                let _ = sf;
-                (wx, wy, ww, wh, w, h, 24, 8)
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let pw = (w as f64 * sf).round() as i32;
-                let ph = (h as f64 * sf).round() as i32;
-                let pad = (24.0 * sf).round() as i32;
-                let margin = (8.0 * sf).round() as i32;
-                (wx, wy, ww, wh, pw, ph, pad, margin)
-            }
-        };
-        monitors
-            .iter()
-            .find(|m| {
-                let (mx, my, mw, mh, _, _, _, _) = mon_bounds(m);
-                cx >= mx && cx < mx + mw && cy >= my && cy < my + mh
-            })
-            .or_else(|| {
-                monitors.iter().min_by_key(|m| {
-                    let (mx, my, mw, mh, _, _, _, _) = mon_bounds(m);
-                    let dx = (cx - (mx + mw / 2)) as i64;
-                    let dy = (cy - (my + mh / 2)) as i64;
-                    dx * dx + dy * dy
-                })
-            })
-            .map(mon_bounds)
-            .unwrap_or((0, 0, sw.max(800), sh.max(600), w, h, 24, 8))
+    let (mx, my, mw, mh, pw, ph, pad, margin) = if let Some(mon) = monitor_rect_at(app, cx, cy) {
+        let cs = platform_coord_scale(mon.scale);
+        (
+            mon.work_x,
+            mon.work_y,
+            mon.work_w,
+            mon.work_h,
+            (w as f64 * cs).round() as i32,
+            (h as f64 * cs).round() as i32,
+            (24.0 * cs).round() as i32,
+            (8.0 * cs).round() as i32,
+        )
     } else {
         (0, 0, sw.max(800), sh.max(600), w, h, 24, 8)
     };
@@ -1154,4 +1141,46 @@ pub fn toggle_mini(app: &AppHandle) {
 pub fn query_in_mini(app: &AppHandle, text: &str) {
     show_managed_window(app, "mini");
     let _ = app.emit_to("mini", "set-query", text.to_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_geometry_handles_negative_and_mixed_dpi_monitors() {
+        let left = MonitorRect {
+            x: -1920,
+            y: 0,
+            w: 1920,
+            h: 1080,
+            work_x: -1920,
+            work_y: 0,
+            work_w: 1920,
+            work_h: 1040,
+            scale: 1.0,
+        };
+        let primary = MonitorRect {
+            x: 0,
+            y: 0,
+            w: 3840,
+            h: 2160,
+            work_x: 0,
+            work_y: 0,
+            work_w: 3840,
+            work_h: 2080,
+            scale: 2.0,
+        };
+        let mons = [left, primary];
+
+        assert_eq!(pick_monitor_rect(&mons, -500, 300), Some(left));
+        assert_eq!(pick_monitor_rect(&mons, 1200, 900), Some(primary));
+        // Off-screen point to the left snaps to left monitor rather than primary
+        assert_eq!(pick_monitor_rect(&mons, -2100, 500), Some(left));
+
+        // Clamping preserves negative coordinates on left secondary monitor
+        let (cx, cy) = clamp_rect_to_work_area(left, -1950, 1020, 300, 120, 8);
+        assert_eq!(cx, -1912);
+        assert_eq!(cy, 1040 - 120 - 8);
+    }
 }

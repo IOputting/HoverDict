@@ -88,6 +88,17 @@ pub fn handle_selection_gesture(
         if st.ocr_capturing.load(Ordering::SeqCst) {
             return;
         }
+        if let Ok(mut ts) = st.last_selection_gesture_at.try_lock() {
+            *ts = Instant::now();
+        }
+        struct InflightGuard<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for InflightGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        st.selection_probe_inflight.store(true, Ordering::SeqCst);
+        let _inflight_guard = InflightGuard(&st.selection_probe_inflight);
         let blacklist = st.config.lock_safe().app_blacklist.clone();
         if !blacklist.is_empty() {
             let blocked = tokio::task::spawn_blocking(move || {

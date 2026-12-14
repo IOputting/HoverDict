@@ -37,6 +37,16 @@ async fn run_translate_selection(app_c: AppHandle, allow_copy_fallback: bool) {
     });
 
     let st = app_c.state::<AppState>();
+    // If the user tapped the selection hotkey immediately after releasing the mouse,
+    // wait briefly for the in-flight selection gesture probe to populate `pending_selection`.
+    if st.selection_probe_inflight.load(Ordering::SeqCst) {
+        for _ in 0..11 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if !st.selection_probe_inflight.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+    }
     let cached_pending = {
         let mut guard = st.pending_selection.lock_safe();
         let prev = std::mem::replace(&mut *guard, PendingSelection::None);
@@ -59,9 +69,18 @@ async fn run_translate_selection(app_c: AppHandle, allow_copy_fallback: bool) {
         }
         (t, r)
     } else {
+        #[cfg(not(target_os = "linux"))]
+        let effective_copy_fallback = allow_copy_fallback
+            || st
+                .last_selection_gesture_at
+                .try_lock()
+                .map(|ts| ts.elapsed() < Duration::from_secs(3))
+                .unwrap_or(false);
+        #[cfg(target_os = "linux")]
+        let effective_copy_fallback = allow_copy_fallback;
         let t = tokio::task::spawn_blocking(move || {
             let ctx = sel_platform::capture_target_ctx(None);
-            if allow_copy_fallback {
+            if effective_copy_fallback {
                 sel_platform::read_with_copy_fallback(Some(&ctx)).unwrap_or_default()
             } else {
                 sel_platform::read_passive(Some(&ctx)).unwrap_or_default()
@@ -159,6 +178,8 @@ pub fn handle_action(app: &AppHandle, action: &str, payload: Option<String>) {
             }
         }
         "quit" => {
+            crate::core::cache::flush_hover_word_cache();
+            crate::core::vocab::flush_pending_writes();
             app.state::<AppState>().capturer.stop();
             let _ = std::fs::remove_file(crate::core::config::runtime_socket_path());
             app.exit(0);
@@ -179,30 +200,38 @@ pub fn handle_outside_click(app_c: AppHandle) {
         let _ = app_c.run_on_main_thread(move || {
             let st = app_m.state::<AppState>();
             let now = Instant::now();
-            let clicks = st
+            let (pop_recent, hover_recent, overlay_recent, mini_recent) = st
                 .internal_clicks
                 .try_lock()
-                .map(|m| m.clone())
-                .unwrap_or_default();
+                .map(|m| {
+                    let check = |k: &str, ms: u64| {
+                        m.get(k)
+                            .map(|t| now.duration_since(*t) < Duration::from_millis(ms))
+                            .unwrap_or(false)
+                    };
+                    (
+                        check("pop", 220),
+                        check("hover", 220),
+                        check("overlay", 220),
+                        check("mini", 260),
+                    )
+                })
+                .unwrap_or((false, false, false, false));
 
-            let pop_recent = clicks
-                .get("pop")
-                .map(|t| now.duration_since(*t) < Duration::from_millis(220))
-                .unwrap_or(false);
             if !pop_recent {
                 if let Ok(mut pending) = st.pending_selection.try_lock() {
                     *pending = PendingSelection::None;
                 }
             }
 
-            for label in ["pop", "hover", "overlay"] {
+            for (label, recent) in [
+                ("pop", pop_recent),
+                ("hover", hover_recent),
+                ("overlay", overlay_recent),
+            ] {
                 if label == "overlay" && st.overlay_pinned.load(Ordering::SeqCst) {
                     continue;
                 }
-                let recent = clicks
-                    .get(label)
-                    .map(|t| now.duration_since(*t) < Duration::from_millis(220))
-                    .unwrap_or(false);
                 if !recent {
                     if let Some(w) = app_m.get_webview_window(label) {
                         if w.is_visible().unwrap_or(false) {
@@ -223,11 +252,6 @@ pub fn handle_outside_click(app_c: AppHandle) {
                     }
                 }
             }
-
-            let mini_recent = clicks
-                .get("mini")
-                .map(|t| now.duration_since(*t) < Duration::from_millis(260))
-                .unwrap_or(false);
             let mini_geom_recent = st
                 .mini_geom_at
                 .try_lock()

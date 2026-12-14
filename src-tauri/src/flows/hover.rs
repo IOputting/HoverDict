@@ -135,7 +135,7 @@ fn spawn_hover_move_watcher(
                 } else {
                     stale_hover_ticks = 0;
                     min_dist = Some(0.0);
-                    tokio::time::sleep(Duration::from_millis(45)).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
             }
@@ -176,7 +176,7 @@ fn spawn_hover_move_watcher(
                 }
             }
 
-            tokio::time::sleep(Duration::from_millis(35)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
 }
@@ -510,7 +510,7 @@ async fn lookup_and_emit_hover(
     allow_spell_retry: bool,
 ) {
     let st = app_c.state::<AppState>();
-    let cfg = st.config.lock_safe().clone();
+    let cfg = st.config_snapshot();
     let detected = detect_language(&word);
     let target = resolve_target_language(detected, "auto");
     let svc_id = if cfg.hover_service != "auto" && cfg.services.contains_key(&cfg.hover_service) {

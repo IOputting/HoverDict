@@ -163,8 +163,15 @@ pub fn purge_tts_disk_cache() {
     }
 }
 
-/// Persistent disk-backed cache for hover-lookup word translations (used when `keep_hover_cache` is enabled).
-static HOVER_WORD_CACHE: OnceLock<Mutex<HashMap<String, TranslationResult>>> = OnceLock::new();
+/// Persistent disk-backed LRU cache for hover-lookup word translations (used when `keep_hover_cache` is enabled).
+struct HoverWordStore {
+    entries: HashMap<String, (TranslationResult, u64)>,
+    seq: u64,
+    dirty: bool,
+}
+
+static HOVER_WORD_CACHE: OnceLock<Mutex<HoverWordStore>> = OnceLock::new();
+static HOVER_FLUSH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn hover_cache_path() -> PathBuf {
     cache_dir().join("hover_words.json")
@@ -174,13 +181,25 @@ fn hover_cache_key(service_id: &str, target_lang: &str, word: &str) -> String {
     format!("{service_id}\t{target_lang}\t{}", word.trim().to_lowercase())
 }
 
-fn hover_word_store() -> &'static Mutex<HashMap<String, TranslationResult>> {
+fn hover_word_store() -> &'static Mutex<HoverWordStore> {
     HOVER_WORD_CACHE.get_or_init(|| {
         let map = std::fs::read_to_string(hover_cache_path())
             .ok()
             .and_then(|s| serde_json::from_str::<HashMap<String, TranslationResult>>(&s).ok())
             .unwrap_or_default();
-        Mutex::new(map)
+        let mut seq = 0u64;
+        let entries = map
+            .into_iter()
+            .map(|(k, v)| {
+                seq = seq.saturating_add(1);
+                (k, (v, seq))
+            })
+            .collect();
+        Mutex::new(HoverWordStore {
+            entries,
+            seq,
+            dirty: false,
+        })
     })
 }
 
@@ -192,7 +211,58 @@ pub fn get_hover_word_cache(
     word: &str,
 ) -> Option<TranslationResult> {
     let key = hover_cache_key(service_id, target_lang, word);
-    hover_word_store().lock_safe().get(&key).cloned()
+    let mut guard = hover_word_store().lock_safe();
+    let next_seq = guard.seq.saturating_add(1);
+    if let Some((res, last_hit)) = guard.entries.get_mut(&key) {
+        *last_hit = next_seq;
+        let cloned = res.clone();
+        guard.seq = next_seq;
+        return Some(cloned);
+    }
+    None
+}
+
+pub fn flush_hover_word_cache() {
+    let Some(store) = HOVER_WORD_CACHE.get() else {
+        return;
+    };
+    let snapshot: Option<HashMap<String, TranslationResult>> = {
+        let mut guard = store.lock_safe();
+        if !guard.dirty {
+            None
+        } else {
+            guard.dirty = false;
+            Some(
+                guard
+                    .entries
+                    .iter()
+                    .map(|(k, (v, _))| (k.clone(), v.clone()))
+                    .collect(),
+            )
+        }
+    };
+    if let Some(map) = snapshot {
+        if let Ok(json) = serde_json::to_string(&map) {
+            let path = hover_cache_path();
+            let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
+            if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+}
+
+fn schedule_hover_cache_flush() {
+    use std::sync::atomic::Ordering;
+    let gen = HOVER_FLUSH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let _ = std::thread::Builder::new()
+        .name("hoverdict-cache-flush".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(5));
+            if HOVER_FLUSH_GEN.load(Ordering::SeqCst) == gen {
+                flush_hover_word_cache();
+            }
+        });
 }
 
 pub fn put_hover_word_cache(
@@ -202,27 +272,28 @@ pub fn put_hover_word_cache(
     res: &TranslationResult,
 ) {
     let key = hover_cache_key(service_id, target_lang, word);
-    let snapshot = {
+    {
         let mut guard = hover_word_store().lock_safe();
-        if guard.len() >= HOVER_WORD_CACHE_CAP && !guard.contains_key(&key) {
-            if let Some(evict_key) = guard.keys().next().cloned() {
-                guard.remove(&evict_key);
+        if guard.entries.len() >= HOVER_WORD_CACHE_CAP && !guard.entries.contains_key(&key) {
+            if let Some(evict_key) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_hit))| *last_hit)
+                .map(|(k, _)| k.clone())
+            {
+                guard.entries.remove(&evict_key);
             }
         }
         let mut stored = res.clone();
         stored.timing_ms = 0;
         stored.is_streaming = false;
         stored.is_finished = true;
-        guard.insert(key, stored);
-        serde_json::to_string(&*guard).ok()
-    };
-    if let Some(json) = snapshot {
-        let path = hover_cache_path();
-        let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
-        if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        guard.seq = guard.seq.saturating_add(1);
+        let seq = guard.seq;
+        guard.entries.insert(key, (stored, seq));
+        guard.dirty = true;
     }
+    schedule_hover_cache_flush();
 }
 
 /// Remove leftover temporary files created by HoverDict (`hd_*`) older than `TEMP_FILE_MAX_AGE`.

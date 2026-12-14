@@ -382,7 +382,7 @@ pub(super) async fn run_ocr_blocks_overlay(
     let seq = st.overlay_seq.fetch_add(1, Ordering::SeqCst) + 1;
     st.overlay_pinned.store(false, Ordering::SeqCst);
 
-    let cfg = std::sync::Arc::new(st.config.lock_safe().clone());
+    let cfg = st.config_snapshot();
     let iw = img_w.max(1) as f64;
     let ih = img_h.max(1) as f64;
 
@@ -700,7 +700,7 @@ pub async fn show_selection_overlay(
     let st = app.state::<AppState>();
     let seq = st.overlay_seq.fetch_add(1, Ordering::SeqCst) + 1;
     st.overlay_pinned.store(false, Ordering::SeqCst);
-    let cfg = std::sync::Arc::new(st.config.lock_safe().clone());
+    let cfg = st.config_snapshot();
 
     let fallback_colors = || {
         if resolve_dark(&cfg) {

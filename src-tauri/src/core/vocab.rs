@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::core::config::config_dir;
 use crate::core::sync::LockExt;
@@ -83,26 +85,113 @@ fn atomic_write_json<T: Serialize>(path: &PathBuf, data: &T) {
     }
 }
 
-fn vocab_store() -> &'static Mutex<Vec<VocabEntry>> {
-    static STORE: OnceLock<Mutex<Vec<VocabEntry>>> = OnceLock::new();
-    STORE.get_or_init(|| {
+struct VocabStore {
+    entries: Vec<VocabEntry>,
+    keys: HashSet<String>,
+    dirty: bool,
+}
+
+struct HistoryStore {
+    entries: Vec<HistoryEntry>,
+    dirty: bool,
+}
+
+static VOCAB_STORE: OnceLock<Mutex<VocabStore>> = OnceLock::new();
+static HISTORY_STORE: OnceLock<Mutex<HistoryStore>> = OnceLock::new();
+static VOCAB_FLUSH_GEN: AtomicU64 = AtomicU64::new(0);
+static HISTORY_FLUSH_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn vocab_store() -> &'static Mutex<VocabStore> {
+    VOCAB_STORE.get_or_init(|| {
         let loaded = fs::read_to_string(vocab_path())
             .ok()
             .and_then(|s| serde_json::from_str::<Vec<VocabEntry>>(&s).ok())
             .unwrap_or_default();
-        Mutex::new(loaded)
+        let keys = loaded.iter().map(|e| norm_key(&e.word)).collect();
+        Mutex::new(VocabStore {
+            entries: loaded,
+            keys,
+            dirty: false,
+        })
     })
 }
 
-fn history_store() -> &'static Mutex<Vec<HistoryEntry>> {
-    static STORE: OnceLock<Mutex<Vec<HistoryEntry>>> = OnceLock::new();
-    STORE.get_or_init(|| {
+fn history_store() -> &'static Mutex<HistoryStore> {
+    HISTORY_STORE.get_or_init(|| {
         let loaded = fs::read_to_string(history_path())
             .ok()
             .and_then(|s| serde_json::from_str::<Vec<HistoryEntry>>(&s).ok())
             .unwrap_or_default();
-        Mutex::new(loaded)
+        Mutex::new(HistoryStore {
+            entries: loaded,
+            dirty: false,
+        })
     })
+}
+
+fn flush_vocab_now() {
+    let Some(store) = VOCAB_STORE.get() else {
+        return;
+    };
+    let snapshot = {
+        let mut guard = store.lock_safe();
+        if !guard.dirty {
+            None
+        } else {
+            guard.dirty = false;
+            Some(guard.entries.clone())
+        }
+    };
+    if let Some(entries) = snapshot {
+        atomic_write_json(&vocab_path(), &entries);
+    }
+}
+
+fn flush_history_now() {
+    let Some(store) = HISTORY_STORE.get() else {
+        return;
+    };
+    let snapshot = {
+        let mut guard = store.lock_safe();
+        if !guard.dirty {
+            None
+        } else {
+            guard.dirty = false;
+            Some(guard.entries.clone())
+        }
+    };
+    if let Some(entries) = snapshot {
+        atomic_write_json(&history_path(), &entries);
+    }
+}
+
+pub fn flush_pending_writes() {
+    flush_vocab_now();
+    flush_history_now();
+}
+
+fn schedule_vocab_flush() {
+    let gen = VOCAB_FLUSH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let _ = std::thread::Builder::new()
+        .name("hoverdict-vocab-flush".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            if VOCAB_FLUSH_GEN.load(Ordering::SeqCst) == gen {
+                flush_vocab_now();
+            }
+        });
+}
+
+fn schedule_history_flush() {
+    let gen = HISTORY_FLUSH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let _ = std::thread::Builder::new()
+        .name("hoverdict-hist-flush".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            if HISTORY_FLUSH_GEN.load(Ordering::SeqCst) == gen {
+                flush_history_now();
+            }
+        });
 }
 
 fn norm_key(s: &str) -> String {
@@ -110,7 +199,7 @@ fn norm_key(s: &str) -> String {
 }
 
 pub fn list_vocab() -> Vec<VocabEntry> {
-    vocab_store().lock_safe().clone()
+    vocab_store().lock_safe().entries.clone()
 }
 
 pub fn is_saved(word: &str) -> bool {
@@ -118,10 +207,7 @@ pub fn is_saved(word: &str) -> bool {
     if key.is_empty() {
         return false;
     }
-    vocab_store()
-        .lock_safe()
-        .iter()
-        .any(|e| norm_key(&e.word) == key)
+    vocab_store().lock_safe().keys.contains(&key)
 }
 
 pub fn toggle_vocab(
@@ -136,62 +222,82 @@ pub fn toggle_vocab(
         return false;
     }
     let key = norm_key(w);
-    let mut guard = vocab_store().lock_safe();
-    if let Some(pos) = guard.iter().position(|e| norm_key(&e.word) == key) {
-        guard.remove(pos);
-        atomic_write_json(&vocab_path(), &*guard);
-        return false;
-    }
-    let now = now_unix_secs();
-    guard.insert(
-        0,
-        VocabEntry {
-            word: w.to_string(),
-            phonetic: phonetic.trim().to_string(),
-            meaning: meaning.trim().to_string(),
-            lang: if lang.trim().is_empty() {
-                "auto".into()
-            } else {
-                lang.trim().to_string()
-            },
-            tags: tags
-                .into_iter()
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty())
-                .collect(),
-            review_count: 0,
-            created_at: now,
-            updated_at: now,
-        },
-    );
-    if guard.len() > MAX_VOCAB_ENTRIES {
-        guard.truncate(MAX_VOCAB_ENTRIES);
-    }
-    atomic_write_json(&vocab_path(), &*guard);
-    true
+    let saved = {
+        let mut guard = vocab_store().lock_safe();
+        if guard.keys.contains(&key) {
+            if let Some(pos) = guard.entries.iter().position(|e| norm_key(&e.word) == key) {
+                guard.entries.remove(pos);
+            }
+            guard.keys.remove(&key);
+            guard.dirty = true;
+            false
+        } else {
+            let now = now_unix_secs();
+            guard.entries.insert(
+                0,
+                VocabEntry {
+                    word: w.to_string(),
+                    phonetic: phonetic.trim().to_string(),
+                    meaning: meaning.trim().to_string(),
+                    lang: if lang.trim().is_empty() {
+                        "auto".into()
+                    } else {
+                        lang.trim().to_string()
+                    },
+                    tags: tags
+                        .into_iter()
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect(),
+                    review_count: 0,
+                    created_at: now,
+                    updated_at: now,
+                },
+            );
+            guard.keys.insert(key);
+            if guard.entries.len() > MAX_VOCAB_ENTRIES {
+                for evicted in guard.entries.drain(MAX_VOCAB_ENTRIES..) {
+                    guard.keys.remove(&norm_key(&evicted.word));
+                }
+            }
+            guard.dirty = true;
+            true
+        }
+    };
+    schedule_vocab_flush();
+    saved
 }
 
 pub fn delete_vocab(word: &str) -> Vec<VocabEntry> {
     let key = norm_key(word);
-    let mut guard = vocab_store().lock_safe();
-    guard.retain(|e| norm_key(&e.word) != key);
-    atomic_write_json(&vocab_path(), &*guard);
-    guard.clone()
+    let out = {
+        let mut guard = vocab_store().lock_safe();
+        guard.entries.retain(|e| norm_key(&e.word) != key);
+        guard.keys.remove(&key);
+        guard.dirty = true;
+        guard.entries.clone()
+    };
+    schedule_vocab_flush();
+    out
 }
 
 pub fn bump_review(word: &str) -> Vec<VocabEntry> {
     let key = norm_key(word);
-    let mut guard = vocab_store().lock_safe();
-    let mut changed = false;
-    if let Some(entry) = guard.iter_mut().find(|e| norm_key(&e.word) == key) {
-        entry.review_count = entry.review_count.saturating_add(1);
-        entry.updated_at = now_unix_secs();
-        changed = true;
-    }
+    let (changed, out) = {
+        let mut guard = vocab_store().lock_safe();
+        let mut changed = false;
+        if let Some(entry) = guard.entries.iter_mut().find(|e| norm_key(&e.word) == key) {
+            entry.review_count = entry.review_count.saturating_add(1);
+            entry.updated_at = now_unix_secs();
+            guard.dirty = true;
+            changed = true;
+        }
+        (changed, guard.entries.clone())
+    };
     if changed {
-        atomic_write_json(&vocab_path(), &*guard);
+        schedule_vocab_flush();
     }
-    guard.clone()
+    out
 }
 
 pub fn format_export(entries: &[VocabEntry], format: &str) -> String {
@@ -271,7 +377,7 @@ pub fn export_vocab(format: &str) -> String {
 }
 
 pub fn list_history() -> Vec<HistoryEntry> {
-    history_store().lock_safe().clone()
+    history_store().lock_safe().entries.clone()
 }
 
 pub fn record_history(text: &str, summary: &str, lang: &str) {
@@ -279,42 +385,48 @@ pub fn record_history(text: &str, summary: &str, lang: &str) {
     if clean.is_empty() {
         return;
     }
-    let mut guard = history_store().lock_safe();
-    if let Some(pos) = guard.iter().position(|e| e.text == clean) {
-        let mut existing = guard.remove(pos);
-        if !summary.trim().is_empty() {
-            existing.summary = summary.trim().to_string();
-        }
-        if !lang.trim().is_empty() {
-            existing.lang = lang.trim().to_string();
-        }
-        existing.timestamp = now_unix_secs();
-        guard.insert(0, existing);
-    } else {
-        guard.insert(
-            0,
-            HistoryEntry {
-                text: clean.to_string(),
-                summary: summary.trim().to_string(),
-                lang: if lang.trim().is_empty() {
-                    "auto".into()
-                } else {
-                    lang.trim().to_string()
+    {
+        let mut guard = history_store().lock_safe();
+        if let Some(pos) = guard.entries.iter().position(|e| e.text == clean) {
+            let mut existing = guard.entries.remove(pos);
+            if !summary.trim().is_empty() {
+                existing.summary = summary.trim().to_string();
+            }
+            if !lang.trim().is_empty() {
+                existing.lang = lang.trim().to_string();
+            }
+            existing.timestamp = now_unix_secs();
+            guard.entries.insert(0, existing);
+        } else {
+            guard.entries.insert(
+                0,
+                HistoryEntry {
+                    text: clean.to_string(),
+                    summary: summary.trim().to_string(),
+                    lang: if lang.trim().is_empty() {
+                        "auto".into()
+                    } else {
+                        lang.trim().to_string()
+                    },
+                    timestamp: now_unix_secs(),
                 },
-                timestamp: now_unix_secs(),
-            },
-        );
+            );
+        }
+        if guard.entries.len() > MAX_HISTORY_ENTRIES {
+            guard.entries.truncate(MAX_HISTORY_ENTRIES);
+        }
+        guard.dirty = true;
     }
-    if guard.len() > MAX_HISTORY_ENTRIES {
-        guard.truncate(MAX_HISTORY_ENTRIES);
-    }
-    atomic_write_json(&history_path(), &*guard);
+    schedule_history_flush();
 }
 
 pub fn clear_history() {
-    let mut guard = history_store().lock_safe();
-    guard.clear();
-    atomic_write_json(&history_path(), &*guard);
+    {
+        let mut guard = history_store().lock_safe();
+        guard.entries.clear();
+        guard.dirty = true;
+    }
+    schedule_history_flush();
 }
 
 #[cfg(test)]
