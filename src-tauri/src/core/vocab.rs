@@ -255,12 +255,13 @@ pub fn toggle_vocab(
                 },
             );
             guard.keys.insert(key);
-            if guard.entries.len() > MAX_VOCAB_ENTRIES {
-                for evicted in guard.entries.drain(MAX_VOCAB_ENTRIES..) {
-                    guard.keys.remove(&norm_key(&evicted.word));
+            let store = &mut *guard;
+            if store.entries.len() > MAX_VOCAB_ENTRIES {
+                for evicted in store.entries.drain(MAX_VOCAB_ENTRIES..) {
+                    store.keys.remove(&norm_key(&evicted.word));
                 }
             }
-            guard.dirty = true;
+            store.dirty = true;
             true
         }
     };
