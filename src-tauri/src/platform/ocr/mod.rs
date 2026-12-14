@@ -843,6 +843,7 @@ pub struct OcrBlock {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    pub line_count: usize,
 }
 
 fn starts_with_list_marker(s: &str) -> bool {
@@ -898,6 +899,7 @@ fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
         y: i32,
         right: i32,
         bottom: i32,
+        sum_line_h: i32,
         last_line_h: i32,
         last_line_w: i32,
         line_count: usize,
@@ -914,10 +916,11 @@ fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
         if !line_is_list {
             for b in accs.iter_mut().rev() {
                 let gap_y = line.y - b.bottom;
-                let ref_h = b.last_line_h.max(line.h).max(12);
+                let avg_h = (b.sum_line_h / (b.line_count.max(1) as i32)).max(12);
+                let ref_h = avg_h.max(line.h).max(12);
                 // Reject lines that significantly overlap vertically (same horizontal row / columns)
-                // and lines separated by more than ~82% of line height (supports 1.5-1.75x web line-height).
-                let y_close = gap_y >= -(ref_h / 4) && gap_y <= (ref_h * 82) / 100;
+                // and lines separated by more than ~85% of line height (supports 1.5-1.75x web line-height).
+                let y_close = gap_y >= -(ref_h / 3) && gap_y <= (ref_h * 85) / 100;
                 if !y_close {
                     continue;
                 }
@@ -926,8 +929,10 @@ fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
                     continue;
                 }
                 let left_aligned = (line.x - b.x).abs() <= ((ref_h * 3) / 2).max(24);
+                // Allow up to 1.55x height variance against the running average line height so
+                // superscripts ([1], [note 1]) or inline icons don't fracture a body paragraph.
                 let similar_h =
-                    line.h * 100 <= b.last_line_h * 130 && b.last_line_h * 100 <= line.h * 130;
+                    line.h * 100 <= avg_h * 155 && avg_h * 100 <= line.h * 155;
                 if !similar_h {
                     continue;
                 }
@@ -949,9 +954,9 @@ fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
                 if prev_ended_short {
                     continue;
                 }
-                // Require left-alignment OR substantial horizontal overlap (>= 40% of the narrower line)
+                // Require left-alignment OR substantial horizontal overlap (>= 55% of the narrower line)
                 let min_w = line.w.min(b.right - b.x).max(1);
-                let strong_overlap = x_overlap * 100 >= min_w * 40;
+                let strong_overlap = x_overlap * 100 >= min_w * 55;
                 if left_aligned || strong_overlap {
                     let is_cjk_or_punct = |c: char| {
                         is_cjk(c)
@@ -971,6 +976,7 @@ fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
                     b.y = b.y.min(line.y);
                     b.right = b.right.max(line_right);
                     b.bottom = b.bottom.max(line_bottom);
+                    b.sum_line_h = b.sum_line_h.saturating_add(line.h);
                     b.last_line_h = line.h;
                     b.last_line_w = line.w;
                     b.line_count += 1;
@@ -986,6 +992,7 @@ fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
                 y: line.y,
                 right: line_right,
                 bottom: line_bottom,
+                sum_line_h: line.h,
                 last_line_h: line.h,
                 last_line_w: line.w,
                 line_count: 1,
@@ -1001,6 +1008,7 @@ fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
             y: b.y,
             w: (b.right - b.x).max(1),
             h: (b.bottom - b.y).max(1),
+            line_count: b.line_count.max(1),
         })
         .filter(|b| !b.text.is_empty())
         .collect();

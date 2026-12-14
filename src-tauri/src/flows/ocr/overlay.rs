@@ -333,6 +333,109 @@ fn has_translatable_chars(s: &str) -> bool {
     s.chars().any(|c| c.is_alphabetic())
 }
 
+/// Strip WinRT/Tesseract radio-button & checkbox OCR artifacts (e.g. `C) Small`,
+/// `O Standard`, `O Large`, `o Light`, `O Dark`) from short single-line UI labels so
+/// translation engines don't translate `O` as "氧" or `o` as "哦".
+pub(super) fn strip_ui_bullet_ocr_artifacts(s: &str) -> String {
+    let t = s.trim();
+    if t.chars().count() > 48 || t.contains('\n') {
+        return t.to_string();
+    }
+    for prefix in ["C) ", "c) ", "O) ", "o) ", "0) ", "() ", "[] ", "[ ] "] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            let rest = rest.trim_start();
+            if rest.chars().next().map(|c| c.is_alphabetic()).unwrap_or(false) {
+                return rest.to_string();
+            }
+        }
+    }
+    let mut parts = t.split_whitespace();
+    if let (Some(first), Some(second)) = (parts.next(), parts.next()) {
+        let word_count = 2 + parts.count();
+        let is_radio_glyph = matches!(
+            first,
+            "O" | "o" | "0" | "○" | "●" | "◎" | "◉" | "◯" | "☐" | "☑" | "□" | "■" | "©" | "®"
+        );
+        let second_is_cap_label = second
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_uppercase())
+            .unwrap_or(false)
+            && second.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2;
+        if is_radio_glyph && second_is_cap_label && word_count <= 4 {
+            if let Some(idx) = t.find(second) {
+                return t[idx..].trim().to_string();
+            }
+        }
+    }
+    t.to_string()
+}
+
+/// Trim slight padding overlaps between adjacent overlay blocks without ever chopping
+/// a tall paragraph vertically when a side-column caption or nested box sits beside it.
+pub(super) fn clamp_overlay_rects(
+    raw_rects: &mut [(f64, f64, f64, f64)],
+    orig_rects: &[(f64, f64, f64, f64)],
+) {
+    for i in 0..raw_rects.len() {
+        for j in (i + 1)..raw_rects.len() {
+            let (ax, ay, aw, ah) = raw_rects[i];
+            let (bx, by, bw, bh) = raw_rects[j];
+            let ox = (ax + aw).min(bx + bw) - ax.max(bx);
+            let oy = (ay + ah).min(by + bh) - ay.max(by);
+            if ox <= 0.001 || oy <= 0.001 {
+                continue;
+            }
+            let min_w = aw.min(bw).max(1e-6);
+            let min_h = ah.min(bh).max(1e-6);
+            let rx_ov = ox / min_w;
+            let ry_ov = oy / min_h;
+
+            if ry_ov < 0.45 && rx_ov >= 0.45 {
+                // Vertically adjacent blocks in the same column: split gently along their horizontal boundary
+                // without shrinking either block past 85% of its original unpadded OCR height.
+                let (_, oay, _, oah) = orig_rects[i];
+                let (_, oby, _, obh) = orig_rects[j];
+                if ay <= by {
+                    let mid = (ay + ah + by) * 0.5;
+                    raw_rects[i].3 = (mid - ay).max(oah * 0.85).max(0.012);
+                    let max_new_by = oby + obh * 0.15;
+                    let new_by = mid.max(by).min(max_new_by);
+                    raw_rects[j].3 = ((by + bh) - new_by).max(obh * 0.85).max(0.012);
+                    raw_rects[j].1 = new_by;
+                } else {
+                    let mid = (by + bh + ay) * 0.5;
+                    raw_rects[j].3 = (mid - by).max(obh * 0.85).max(0.012);
+                    let max_new_ay = oay + oah * 0.15;
+                    let new_ay = mid.max(ay).min(max_new_ay);
+                    raw_rects[i].3 = ((ay + ah) - new_ay).max(oah * 0.85).max(0.012);
+                    raw_rects[i].1 = new_ay;
+                }
+            } else if rx_ov < 0.45 {
+                // Side-by-side blocks (e.g. main article paragraph + right figure caption):
+                // trim ONLY horizontally along the shared side edge so vertical bounds stay intact.
+                let (oax, _, oaw, _) = orig_rects[i];
+                let (obx, _, obw, _) = orig_rects[j];
+                if ax <= bx {
+                    let mid = (ax + aw + bx) * 0.5;
+                    raw_rects[i].2 = (mid - ax).max(oaw * 0.85).max(0.015);
+                    let max_new_bx = obx + obw * 0.15;
+                    let new_bx = mid.max(bx).min(max_new_bx);
+                    raw_rects[j].2 = ((bx + bw) - new_bx).max(obw * 0.85).max(0.015);
+                    raw_rects[j].0 = new_bx;
+                } else {
+                    let mid = (bx + bw + ax) * 0.5;
+                    raw_rects[j].2 = (mid - bx).max(obw * 0.85).max(0.015);
+                    let max_new_ax = oax + oaw * 0.15;
+                    let new_ax = mid.max(ax).min(max_new_ax);
+                    raw_rects[i].2 = ((ax + aw) - new_ax).max(oaw * 0.85).max(0.015);
+                    raw_rects[i].0 = new_ax;
+                }
+            }
+        }
+    }
+}
+
 fn count_cjk_and_latin(s: &str) -> (usize, usize) {
     let mut cjk = 0usize;
     let mut latin = 0usize;
@@ -390,15 +493,22 @@ pub(super) async fn run_ocr_blocks_overlay(
     let page_is_mostly_english = total_latin >= 12 && total_latin * 2 >= total_cjk * 3;
 
     let mut raw_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let mut orig_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
     let mut block_meta: Vec<(usize, String, String, bool, String, usize)> = Vec::new();
-    let mut work_items: Vec<(usize, String, String, String, bool)> = Vec::new();
+    let mut work_items: Vec<(usize, String, String, String, bool, usize)> = Vec::new();
 
-    for b in blocks.iter().take(80) {
-        let cleaned = if cfg.auto_remove_line_breaks && b.text.contains('\n') {
+    for b in blocks.iter() {
+        if work_items.len() >= 140 {
+            break;
+        }
+        let mut cleaned = if cfg.auto_remove_line_breaks && b.text.contains('\n') {
             remove_pdf_line_breaks(&b.text)
         } else {
             b.text.trim().to_string()
         };
+        if b.line_count <= 1 {
+            cleaned = strip_ui_bullet_ocr_artifacts(&cleaned);
+        }
         if !has_translatable_chars(&cleaned) {
             continue;
         }
@@ -413,57 +523,26 @@ pub(super) async fn run_ocr_blocks_overlay(
             .map(|rgb| sample_subrect_border_color(rgb, b.x, b.y, b.w, b.h))
             .unwrap_or_else(|| ("#ffffff".into(), "#0f172a".into(), false));
 
-        let pad_x = (4.0 / iw).min(0.02);
-        let pad_y = (2.5 / ih).min(0.015);
-        let nx = ((b.x as f64 / iw) - pad_x).clamp(0.0, 0.985);
-        let ny = ((b.y as f64 / ih) - pad_y).clamp(0.0, 0.985);
-        let nw = ((b.w as f64 / iw) + pad_x * 2.0).clamp(0.02, 1.0 - nx);
-        let nh = ((b.h as f64 / ih) + pad_y * 2.0).clamp(0.015, 1.0 - ny);
-        let est_lines = b.text.lines().count().max(1);
+        let ox = (b.x as f64 / iw).clamp(0.0, 0.99);
+        let oy = (b.y as f64 / ih).clamp(0.0, 0.99);
+        let ow = (b.w as f64 / iw).clamp(0.015, 1.0 - ox);
+        let oh = (b.h as f64 / ih).clamp(0.012, 1.0 - oy);
 
+        let pad_x = (4.0 / iw).min(0.015);
+        let pad_y = (2.5 / ih).min(0.012);
+        let nx = (ox - pad_x).clamp(0.0, 0.985);
+        let ny = (oy - pad_y).clamp(0.0, 0.985);
+        let nw = (ow + pad_x * 2.0).clamp(0.02, 1.0 - nx);
+        let nh = (oh + pad_y * 2.0).clamp(0.015, 1.0 - ny);
+        let est_lines = b.line_count.max(b.text.lines().count()).max(1);
+
+        orig_rects.push((ox, oy, ow, oh));
         raw_rects.push((nx, ny, nw, nh));
         block_meta.push((idx, bg, fg, dark, cleaned.clone(), est_lines));
-        work_items.push((idx, cleaned, from_lang.to_string(), target, dark));
+        work_items.push((idx, cleaned, from_lang.to_string(), target, dark, est_lines));
     }
 
-    // 2D collision clamping: prevent padded boxes from overlapping neighboring blocks' text
-    for i in 0..raw_rects.len() {
-        for j in (i + 1)..raw_rects.len() {
-            let (ax, ay, aw, ah) = raw_rects[i];
-            let (bx, by, bw, bh) = raw_rects[j];
-            let ox = (ax + aw).min(bx + bw) - ax.max(bx);
-            let oy = (ay + ah).min(by + bh) - ay.max(by);
-            if ox > 0.001 && oy > 0.001 {
-                if oy <= ox {
-                    if ay <= by {
-                        let mid = (ay + ah + by) * 0.5;
-                        raw_rects[i].3 = (mid - ay).max(0.012);
-                        let new_by = mid.max(by);
-                        raw_rects[j].3 = ((by + bh) - new_by).max(0.012);
-                        raw_rects[j].1 = new_by;
-                    } else {
-                        let mid = (by + bh + ay) * 0.5;
-                        raw_rects[j].3 = (mid - by).max(0.012);
-                        let new_ay = mid.max(ay);
-                        raw_rects[i].3 = ((ay + ah) - new_ay).max(0.012);
-                        raw_rects[i].1 = new_ay;
-                    }
-                } else if ax <= bx {
-                    let mid = (ax + aw + bx) * 0.5;
-                    raw_rects[i].2 = (mid - ax).max(0.015);
-                    let new_bx = mid.max(bx);
-                    raw_rects[j].2 = ((bx + bw) - new_bx).max(0.015);
-                    raw_rects[j].0 = new_bx;
-                } else {
-                    let mid = (bx + bw + ax) * 0.5;
-                    raw_rects[j].2 = (mid - bx).max(0.015);
-                    let new_ax = mid.max(ax);
-                    raw_rects[i].2 = ((ax + aw) - new_ax).max(0.015);
-                    raw_rects[i].0 = new_ax;
-                }
-            }
-        }
-    }
+    clamp_overlay_rects(&mut raw_rects, &orig_rects);
 
     let styled_blocks: Vec<serde_json::Value> = block_meta
         .into_iter()
@@ -513,17 +592,23 @@ pub(super) async fn run_ocr_blocks_overlay(
 
     type BatchGroup = (String, String, Vec<(usize, String)>);
     let mut batches: Vec<BatchGroup> = Vec::new();
-    for (idx, text, from_lang, target, _) in work_items {
+    for (idx, text, from_lang, target, _, est_lines) in work_items {
         let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let need_new = match batches.last() {
-            None => true,
-            Some((last_from, last_tgt, items)) => {
-                *last_from != from_lang
-                    || *last_tgt != target
-                    || items.len() >= 10
-                    || items.iter().map(|(_, s)| s.chars().count() + 1).sum::<usize>()
-                        + single_line.chars().count()
-                        > 1100
+        let is_short_single = est_lines <= 1 && single_line.chars().count() <= 100;
+        let need_new = if !is_short_single {
+            true
+        } else {
+            match batches.last() {
+                None => true,
+                Some((last_from, last_tgt, items)) => {
+                    *last_from != from_lang
+                        || *last_tgt != target
+                        || items.len() >= 8
+                        || items.first().map(|(_, s)| s.chars().count() > 100).unwrap_or(false)
+                        || items.iter().map(|(_, s)| s.chars().count() + 1).sum::<usize>()
+                            + single_line.chars().count()
+                            > 900
+                }
             }
         };
         if need_new {
@@ -533,7 +618,7 @@ pub(super) async fn run_ocr_blocks_overlay(
         }
     }
 
-    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
     let mut futs = Vec::with_capacity(batches.len());
     for (from_lang, target, items) in batches {
         let app_c = app.clone();
@@ -839,5 +924,41 @@ mod tests {
         let (bg, _, is_dark) = sample_rgb_border_color(&img, true);
         assert!(!is_dark);
         assert_eq!(bg, "#fafafa");
+    }
+
+    #[test]
+    fn strip_ui_bullet_ocr_artifacts_cleans_radio_labels_only() {
+        assert_eq!(strip_ui_bullet_ocr_artifacts("C) Small"), "Small");
+        assert_eq!(strip_ui_bullet_ocr_artifacts("O Standard"), "Standard");
+        assert_eq!(strip_ui_bullet_ocr_artifacts("O Large"), "Large");
+        assert_eq!(strip_ui_bullet_ocr_artifacts("o Light"), "Light");
+        assert_eq!(strip_ui_bullet_ocr_artifacts("O Dark"), "Dark");
+        assert_eq!(strip_ui_bullet_ocr_artifacts("0 Wide"), "Wide");
+        assert_eq!(strip_ui_bullet_ocr_artifacts("C) Automatic"), "Automatic");
+        // Must never strip real English prose
+        assert_eq!(strip_ui_bullet_ocr_artifacts("A wiki is a publication"), "A wiki is a publication");
+        assert_eq!(strip_ui_bullet_ocr_artifacts("I am testing"), "I am testing");
+    }
+
+    #[test]
+    fn clamp_overlay_rects_never_chops_tall_paragraph_beside_caption() {
+        // Tall main article paragraph beside a right-column figure caption with slight horizontal overlap
+        let orig = vec![
+            (0.17, 0.45, 0.42, 0.35), // paragraph
+            (0.57, 0.54, 0.25, 0.04), // right caption
+        ];
+        let mut raw = vec![
+            (0.16, 0.44, 0.44, 0.37),
+            (0.56, 0.53, 0.27, 0.06),
+        ];
+        clamp_overlay_rects(&mut raw, &orig);
+        // Paragraph vertical height must stay completely untouched!
+        assert!((raw[0].1 - 0.44).abs() < 1e-6);
+        assert!((raw[0].3 - 0.37).abs() < 1e-6);
+        // Caption must NOT be pushed vertically downward!
+        assert!((raw[1].1 - 0.53).abs() < 1e-6);
+        assert!((raw[1].3 - 0.06).abs() < 1e-6);
+        // Horizontal boundary trimmed cleanly instead
+        assert!(raw[0].0 + raw[0].2 <= raw[1].0 + 1e-6);
     }
 }

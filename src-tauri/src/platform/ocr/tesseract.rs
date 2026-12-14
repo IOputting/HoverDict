@@ -263,6 +263,7 @@ pub(super) fn parse_tsv_lines(tsv: &str, scale: f32, pad: i32) -> Vec<OcrBlock> 
             y: by0,
             w: (bx1 - bx0).max(1),
             h: (by1 - by0).max(1),
+            line_count: 1,
         });
     };
 

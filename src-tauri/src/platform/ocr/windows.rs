@@ -248,6 +248,7 @@ pub(super) mod win_ocr {
                         y: by0,
                         w: (bx1 - bx0).max(1),
                         h: (by1 - by0).max(1),
+                        line_count: 1,
                     });
                     cur_words.clear();
                     bx0 = x0;
@@ -270,31 +271,14 @@ pub(super) mod win_ocr {
                     y: by0,
                     w: (bx1 - bx0).max(1),
                     h: (by1 - by0).max(1),
+                    line_count: 1,
                 });
             }
         }
         out
     }
 
-    pub fn ocr_file_lines(path: &PathBuf) -> Option<(Vec<OcrBlock>, u32, u32)> {
-        let mut rgb = image::open(path).ok()?.to_rgb8();
-        let (ow, oh) = rgb.dimensions();
-        if ow == 0 || oh == 0 {
-            return None;
-        }
-        let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).min(4096);
-        if ow > max_dim || oh > max_dim {
-            let ratio = (max_dim as f32 / ow.max(oh) as f32).min(1.0);
-            let nw = ((ow as f32 * ratio).round() as u32).max(1);
-            let nh = ((oh as f32 * ratio).round() as u32).max(1);
-            rgb = image::imageops::resize(&rgb, nw, nh, image::imageops::FilterType::Lanczos3);
-        } else if ow * 2 <= max_dim && oh * 2 <= max_dim && (ow < 1400 || oh < 600) {
-            rgb = image::imageops::resize(&rgb, ow * 2, oh * 2, image::imageops::FilterType::Lanczos3);
-        }
-        let (rw, rh) = rgb.dimensions();
-        let sx = rw as f32 / ow as f32;
-        let sy = rh as f32 / oh as f32;
-
+    fn recognize_tile_lines(rgb: &image::RgbImage, ox: i32, oy: i32, sx: f32, sy: f32) -> Vec<OcrBlock> {
         let rgba = image::DynamicImage::ImageRgb8(rgb.clone()).to_rgba8();
         let mut best_res = recognize_rgba(&rgba, true);
         let best_text = best_res.as_ref().map(ocr_result_text).unwrap_or_default();
@@ -302,8 +286,8 @@ pub(super) mod win_ocr {
 
         if best_text.is_empty() || looks_garbled_latin(&best_text) {
             for candidate_gray in [
-                extract_white_text_mask(&rgb, 1),
-                binarize_crop_adaptive(&rgb, 1),
+                extract_white_text_mask(rgb, 1),
+                binarize_crop_adaptive(rgb, 1),
             ] {
                 let c_rgba = image::DynamicImage::ImageLuma8(candidate_gray).to_rgba8();
                 if let Some(res) = recognize_rgba(&c_rgba, true) {
@@ -316,8 +300,69 @@ pub(super) mod win_ocr {
                 }
             }
         }
-        let res = best_res?;
-        let lines = extract_line_blocks(&res, sx, sy);
+        let Some(res) = best_res else {
+            return Vec::new();
+        };
+        let mut lines = extract_line_blocks(&res, sx, sy);
+        for b in &mut lines {
+            b.x += ox;
+            b.y += oy;
+        }
+        lines
+    }
+
+    pub fn ocr_file_lines(path: &PathBuf) -> Option<(Vec<OcrBlock>, u32, u32)> {
+        let rgb = image::open(path).ok()?.to_rgb8();
+        let (ow, oh) = rgb.dimensions();
+        if ow == 0 || oh == 0 {
+            return None;
+        }
+        let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).min(4096);
+
+        let lines = if ow > max_dim || oh > max_dim {
+            // Preserve 1:1 native sharpness on 2K/4K full-page captures by tiling with
+            // slight overlap instead of downscaling small body text into blur.
+            let step = max_dim.saturating_sub(160).max(1200);
+            let overlap = 80u32;
+            let cols = ow.div_ceil(step);
+            let rows = oh.div_ceil(step);
+            let mut merged: Vec<OcrBlock> = Vec::new();
+            for r in 0..rows {
+                let ty = (r * step).saturating_sub(if r > 0 { overlap } else { 0 });
+                let th = (oh - ty).min(max_dim);
+                for c in 0..cols {
+                    let tx = (c * step).saturating_sub(if c > 0 { overlap } else { 0 });
+                    let tw = (ow - tx).min(max_dim);
+                    let tile = image::imageops::crop_imm(&rgb, tx, ty, tw, th).to_image();
+                    for cand in recognize_tile_lines(&tile, tx as i32, ty as i32, 1.0, 1.0) {
+                        let dup = merged.iter().any(|existing| {
+                            let ox = (existing.x + existing.w).min(cand.x + cand.w)
+                                - existing.x.max(cand.x);
+                            let oy = (existing.y + existing.h).min(cand.y + cand.h)
+                                - existing.y.max(cand.y);
+                            if ox <= 0 || oy <= 0 {
+                                return false;
+                            }
+                            let min_area = (existing.w.max(1) as i64 * existing.h.max(1) as i64)
+                                .min(cand.w.max(1) as i64 * cand.h.max(1) as i64)
+                                .max(1);
+                            (ox as i64 * oy as i64) * 100 >= min_area * 45
+                        });
+                        if !dup {
+                            merged.push(cand);
+                        }
+                    }
+                }
+            }
+            merged
+        } else if ow * 2 <= max_dim && oh * 2 <= max_dim && (ow < 1400 || oh < 600) {
+            let up = image::imageops::resize(&rgb, ow * 2, oh * 2, image::imageops::FilterType::Lanczos3);
+            let (rw, rh) = up.dimensions();
+            recognize_tile_lines(&up, 0, 0, rw as f32 / ow as f32, rh as f32 / oh as f32)
+        } else {
+            recognize_tile_lines(&rgb, 0, 0, 1.0, 1.0)
+        };
+
         if lines.is_empty() {
             None
         } else {

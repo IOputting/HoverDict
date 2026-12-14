@@ -307,10 +307,10 @@ fn color_contrast_separates_isoluminant_colored_text() {
 #[test]
 fn group_lines_separates_cards_and_merges_paragraphs() {
     let lines = vec![
-        OcrBlock { text: "Because you joined r/FPGA".into(), x: 60, y: 10, w: 180, h: 16 },
-        OcrBlock { text: "What do you guys do at work?".into(), x: 60, y: 30, w: 220, h: 16 },
-        OcrBlock { text: "Because you joined r/GeminiAI".into(), x: 60, y: 95, w: 200, h: 16 },
-        OcrBlock { text: "Show updates".into(), x: 60, y: 180, w: 90, h: 16 },
+        OcrBlock { text: "Because you joined r/FPGA".into(), x: 60, y: 10, w: 180, h: 16, line_count: 1 },
+        OcrBlock { text: "What do you guys do at work?".into(), x: 60, y: 30, w: 220, h: 16, line_count: 1 },
+        OcrBlock { text: "Because you joined r/GeminiAI".into(), x: 60, y: 95, w: 200, h: 16, line_count: 1 },
+        OcrBlock { text: "Show updates".into(), x: 60, y: 180, w: 90, h: 16, line_count: 1 },
     ];
     let blocks = group_lines_into_blocks(lines);
     assert_eq!(blocks.len(), 3);
@@ -335,10 +335,10 @@ fn parse_tsv_lines_splits_wide_horizontal_gaps() {
 #[test]
 fn group_lines_keeps_list_items_and_columns_separate() {
     let lines = vec![
-        OcrBlock { text: "• First option".into(), x: 20, y: 10, w: 120, h: 16 },
-        OcrBlock { text: "• Second option".into(), x: 20, y: 30, w: 130, h: 16 },
-        OcrBlock { text: "Left col".into(), x: 20, y: 80, w: 70, h: 16 },
-        OcrBlock { text: "Right col".into(), x: 220, y: 82, w: 80, h: 16 },
+        OcrBlock { text: "• First option".into(), x: 20, y: 10, w: 120, h: 16, line_count: 1 },
+        OcrBlock { text: "• Second option".into(), x: 20, y: 30, w: 130, h: 16, line_count: 1 },
+        OcrBlock { text: "Left col".into(), x: 20, y: 80, w: 70, h: 16, line_count: 1 },
+        OcrBlock { text: "Right col".into(), x: 220, y: 82, w: 80, h: 16, line_count: 1 },
     ];
     let blocks = group_lines_into_blocks(lines);
     assert_eq!(blocks.len(), 4);
@@ -347,9 +347,9 @@ fn group_lines_keeps_list_items_and_columns_separate() {
 #[test]
 fn group_lines_keeps_short_vertical_menu_labels_separate() {
     let lines = vec![
-        OcrBlock { text: "File".into(), x: 10, y: 10, w: 32, h: 16 },
-        OcrBlock { text: "Edit".into(), x: 10, y: 33, w: 34, h: 16 },
-        OcrBlock { text: "View".into(), x: 10, y: 56, w: 38, h: 16 },
+        OcrBlock { text: "File".into(), x: 10, y: 10, w: 32, h: 16, line_count: 1 },
+        OcrBlock { text: "Edit".into(), x: 10, y: 33, w: 34, h: 16, line_count: 1 },
+        OcrBlock { text: "View".into(), x: 10, y: 56, w: 38, h: 16, line_count: 1 },
     ];
     let blocks = group_lines_into_blocks(lines);
     assert_eq!(blocks.len(), 3);
@@ -571,4 +571,37 @@ fn white_text_mask_separates_white_label_from_light_wallpaper_around_drop_shadow
     assert_eq!(mask.get_pixel(20, 12).0[0], 0);
     assert_eq!(mask.get_pixel(20, 14).0[0], 255);
     assert_eq!(mask.get_pixel(20, 11).0[0], 255);
+}
+
+#[test]
+fn group_lines_keeps_paragraph_with_taller_superscript_line_together() {
+    let lines = vec![
+        OcrBlock {
+            text: "A wiki is a form of hypertext publication on the".into(),
+            x: 100,
+            y: 100,
+            w: 420,
+            h: 24, // taller due to inline speaker/icon
+            line_count: 1,
+        },
+        OcrBlock {
+            text: "internet which is collaboratively edited by its audience".into(),
+            x: 100,
+            y: 128,
+            w: 410,
+            h: 17,
+            line_count: 1,
+        },
+        OcrBlock {
+            text: "directly through a web browser.[1]".into(),
+            x: 100,
+            y: 150,
+            w: 280,
+            h: 21, // taller due to superscript [1]
+            line_count: 1,
+        },
+    ];
+    let blocks = group_lines_into_blocks(lines);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].line_count, 3);
 }
