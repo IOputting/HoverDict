@@ -395,8 +395,8 @@ pub async fn open_window(app: AppHandle, label: String, query: Option<String>) {
 
 #[tauri::command]
 pub async fn hide_window(app: AppHandle, label: String) {
-    if label == "overlay" {
-        crate::window::destroy_window(&app, "overlay");
+    if label == "overlay" || label == "settings" {
+        crate::window::destroy_window(&app, &label);
         return;
     }
     let app_c = app.clone();

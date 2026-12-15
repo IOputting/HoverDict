@@ -54,6 +54,11 @@ pub fn run_ocr_flow(app: AppHandle, silent: bool) {
                         hid_any = true;
                         if lbl == "mini" {
                             hide_mini(&w, &st);
+                        } else if lbl == "overlay" {
+                            st.overlay_pinned.store(false, Ordering::SeqCst);
+                            *st.latest_overlay_state.lock_safe() = None;
+                            st.latest_overlay_blocks.lock_safe().clear();
+                            let _ = w.destroy();
                         } else {
                             let _ = w.hide();
                         }

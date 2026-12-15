@@ -204,6 +204,8 @@ curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/un
 ```
 
 > 首次运行需在 **系统设置 → 隐私与安全性** 中允许 HoverDict 使用 **辅助功能**（划词与全局快捷键）和 **屏幕录制**（悬浮与截图 OCR）。
+>
+> 若未通过上述 `install.sh` 脚本，而是从浏览器手动下载 `.tar.gz` 解压运行，因未购买 Apple 开发者证书签名，macOS Gatekeeper 可能会拦截启动，执行一次解除隔离即可：`xattr -cr /path/to/HoverDict`（或对 `hoverdict` 二进制执行 `xattr -cr hoverdict`）。
 
 ### 应用内更新
 

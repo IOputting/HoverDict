@@ -1139,6 +1139,9 @@ pub async fn capture_interactive_area() -> Option<CapturedArea> {
 
     #[cfg(target_os = "macos")]
     {
+        if !crate::platform::screencast::ensure_screen_capture_permission() {
+            return None;
+        }
         let out = std::env::temp_dir()
             .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
         let status = tokio::task::spawn_blocking({

@@ -437,6 +437,8 @@ pub fn destroy_window(app: &AppHandle, label: &str) {
         state.hover_card_hovered.store(false, Ordering::SeqCst);
         *state.latest_hover_state.lock_safe() = None;
         maybe_stop_tts(&state);
+    } else if label == "settings" {
+        crate::platform::hotkeys::set_hotkey_recording(false);
     }
     let app_c = app.clone();
     let lbl = label.to_string();

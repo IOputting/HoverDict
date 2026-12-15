@@ -942,6 +942,33 @@ mod imp {
 mod imp {
     use image::RgbImage;
     use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+
+    /// Check macOS Screen Recording permission; on first denial per session, trigger the
+    /// native macOS permission prompt and notify the user where to grant it.
+    pub fn ensure_screen_capture_permission() -> bool {
+        if unsafe { CGPreflightScreenCaptureAccess() } {
+            return true;
+        }
+        static PROMPTED: AtomicBool = AtomicBool::new(false);
+        if !PROMPTED.swap(true, Ordering::SeqCst) {
+            let granted = unsafe { CGRequestScreenCaptureAccess() };
+            if granted {
+                return true;
+            }
+            crate::platform::send_notification(
+                "HoverDict 需要屏幕录制权限",
+                "请在「系统设置 → 隐私与安全性 → 屏幕录制」中允许 HoverDict，授权后重启生效",
+            );
+        }
+        false
+    }
 
     pub struct SilentCapturer;
 
@@ -971,6 +998,9 @@ mod imp {
             sw: i32,
             sh: i32,
         ) -> Option<(RgbImage, i32, i32, f32, f32)> {
+            if !ensure_screen_capture_permission() {
+                return None;
+            }
             // When the cursor is on the main display (0..sw, 0..sh), clamp the capture rect
             // to display bounds so `screencapture -R` never clips silently and skews `sx`/`sy`.
             let cx = x + w / 2;
@@ -1029,4 +1059,6 @@ mod imp {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub use imp::ensure_screen_capture_permission;
 pub use imp::SilentCapturer;
