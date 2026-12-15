@@ -270,8 +270,10 @@ fn extract_archive(archive_path: &Path, extract_dir: &Path) -> Result<PathBuf, S
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
+        // Use .NET ZipFile directly instead of Expand-Archive so mixed PS 5.1 / PS 7
+        // PSModulePath environments never fail with ExtractToDirectory overload errors.
         let ps = format!(
-            "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+            "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('{}', '{}')",
             esc(archive_path),
             esc(extract_dir)
         );
@@ -923,15 +925,15 @@ mod tests {
                 let archive = root.join(format!("{name}.zip"));
                 let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
                 let ps = format!(
-                    "Compress-Archive -Path '{}' -DestinationPath '{}' -Force",
-                    esc(&pkg_dir),
+                    "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory('{}', '{}')",
+                    esc(&src_dir),
                     esc(&archive)
                 );
                 let st = std::process::Command::new("powershell")
                     .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
                     .status()
-                    .expect("run Compress-Archive");
-                assert!(st.success(), "Compress-Archive failed");
+                    .expect("run ZipFile::CreateFromDirectory");
+                assert!(st.success(), "ZipFile::CreateFromDirectory failed");
                 archive
             }
             #[cfg(not(target_os = "windows"))]
