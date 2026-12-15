@@ -420,6 +420,11 @@ impl AppConfig {
             match serde_json::from_str::<AppConfig>(&raw) {
                 Ok(mut cfg) => {
                     cfg.normalize();
+                    for svc in cfg.services.values_mut() {
+                        if !svc.api_key.is_empty() {
+                            svc.api_key = crate::core::secrets::unprotect_secret(&svc.api_key);
+                        }
+                    }
                     return cfg;
                 }
                 Err(e) => {
@@ -543,17 +548,28 @@ impl AppConfig {
             .unwrap_or_else(|e| e.into_inner());
         let path = Self::config_path();
         let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
-        let text = serde_json::to_string_pretty(self)
+        let mut disk_cfg = self.clone();
+        for svc in disk_cfg.services.values_mut() {
+            if !svc.api_key.is_empty() {
+                svc.api_key = crate::core::secrets::protect_secret(&svc.api_key);
+            }
+        }
+        let text = serde_json::to_string_pretty(&disk_cfg)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         {
+            #[cfg(unix)]
+            let mut f = {
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)?
+            };
+            #[cfg(not(unix))]
             let mut f = fs::File::create(&tmp)?;
             f.write_all(text.as_bytes())?;
             let _ = f.sync_all();
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         }
         if let Err(e) = fs::rename(&tmp, &path) {
             let _ = fs::remove_file(&tmp);

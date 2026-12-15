@@ -5,7 +5,7 @@
   <p>
     <a href="https://github.com/IOputting/HoverDict/releases"><img src="https://img.shields.io/github/v/release/IOputting/HoverDict?color=2563eb&label=Release" alt="Release" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0" /></a>
-    <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-4b5563" alt="Platform" />
+    <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS%20(Experimental)-4b5563" alt="Platform" />
   </p>
 </div>
 
@@ -23,7 +23,7 @@
 - **本地离线悬浮 OCR 取词**：鼠标停在单词上（可配 `Ctrl` / `Alt` / `Shift` 或免修饰键）即可本地取词并弹出卡片；支持中英混排拆分、桌面图标识别、点击词头就地修改重查，以及可选多源拼写纠错。
 - **多引擎对照 & 自定义 AI**：内置 Bing / 有道词典、Google / Bing 翻译、Free Dictionary、MyMemory、DeepL / DeepLX，并支持接入任意 OpenAI 兼容模型（DeepSeek、OpenAI、Gemini、Ollama 等）流式输出。
 - **生词本、查词历史与刷词复习**：悬停卡片与主窗一键 `★` 收藏生词，跨窗口实时同步；内置卡片刷词模式（揭晓自动朗读、正反向记忆、短间隔巩固不熟词），支持一键导出 **Anki (`.tsv`) / CSV / Markdown**。
-- **轻量、本地优先**：无账号、无遥测，所有配置、生词、历史与 API Key 仅存本地；Windows 端采用事件驱动低级钩子监听，待机接近 0% CPU。
+- **轻量、本地优先**：无账号、无遥测，所有配置、生词、历史与 API Key 仅存本地（Windows 端使用 DPAPI 对 API Key 加密落盘，Unix 端配置文件以 `0600` 权限原子创建）；Windows 端采用事件驱动低级钩子监听，待机接近 0% CPU。
 
 ---
 
@@ -191,7 +191,7 @@ curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/un
 
 > GNOME Wayland 首次使用悬浮或截图 OCR 时会弹出一次「共享屏幕」授权提示，勾选所有显示器后会保存恢复令牌（重启无需重复授权）；若需在 Wayland 下使用修饰键悬停，可在托盘菜单点击「授权悬停取词权限」。
 
-### macOS（暂未实机测试）
+### macOS（Experimental · 暂未实机测试）
 
 macOS 使用系统自带 Apple Vision OCR，无需额外安装 Tesseract。
 

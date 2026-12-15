@@ -2,6 +2,7 @@ pub mod cache;
 pub mod config;
 pub mod lang;
 pub mod log;
+pub mod secrets;
 pub mod sync;
 pub mod text;
 pub mod updater;
