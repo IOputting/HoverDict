@@ -662,6 +662,23 @@ pub async fn check_for_update(http: &reqwest::Client) -> Result<CheckUpdateResul
 }
 
 /// Step 2: Download, verify SHA-256 (fail-closed), extract, replace executable, and schedule relaunch.
+fn is_allowed_update_url(u: &str) -> bool {
+    url::Url::parse(u)
+        .ok()
+        .map(|p| {
+            p.scheme() == "https"
+                && matches!(
+                    p.host_str(),
+                    Some(
+                        "github.com"
+                            | "objects.githubusercontent.com"
+                            | "release-assets.githubusercontent.com"
+                    )
+                )
+        })
+        .unwrap_or(false)
+}
+
 pub async fn download_and_apply_update(
     http: &reqwest::Client,
     open_settings_after: bool,
@@ -692,19 +709,7 @@ pub async fn download_and_apply_update(
         });
     }
 
-    let is_allowed_url = |u: &str| {
-        url::Url::parse(u)
-            .ok()
-            .map(|p| {
-                p.scheme() == "https"
-                    && matches!(
-                        p.host_str(),
-                        Some("github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com")
-                    )
-            })
-            .unwrap_or(false)
-    };
-    if !is_allowed_url(&info.download_url) {
+    if !is_allowed_update_url(&info.download_url) {
         return Err("更新包下载地址不受信任，已中止安装".into());
     }
 
@@ -736,7 +741,7 @@ pub async fn download_and_apply_update(
     let sum_url = info
         .sha256_url
         .as_deref()
-        .filter(|u| is_allowed_url(u))
+        .filter(|u| is_allowed_update_url(u))
         .ok_or_else(|| "未找到可信的 SHA256SUMS.txt 校验文件，已中止安装".to_string())?;
     let sum_resp = http
         .get(sum_url)
@@ -868,5 +873,97 @@ mod tests {
             extract_tag_from_release_url("https://github.com/IOputting/HoverDict/releases"),
             None
         );
+    }
+
+    #[test]
+    fn test_allowed_update_url_and_sha256_variants() {
+        assert!(is_allowed_update_url(
+            "https://github.com/IOputting/HoverDict/releases/download/v0.1.49/HoverDict-linux-x86_64.tar.gz"
+        ));
+        assert!(is_allowed_update_url(
+            "https://objects.githubusercontent.com/github-production-release-asset-123"
+        ));
+        assert!(is_allowed_update_url(
+            "https://release-assets.githubusercontent.com/some-asset"
+        ));
+        assert!(!is_allowed_update_url(
+            "http://github.com/IOputting/HoverDict/releases/download/v0.1.49/a.tar.gz"
+        ));
+        assert!(!is_allowed_update_url(
+            "https://github.com.evil.example/HoverDict.tar.gz"
+        ));
+        assert!(!is_allowed_update_url("file:///tmp/hoverdict"));
+
+        let sums = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *dist/HoverDict-macos-arm64.tar.gz\n";
+        assert_eq!(
+            find_expected_sha256(sums, "HoverDict-macos-arm64.tar.gz").as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert_eq!(find_expected_sha256(sums, "nonexistent.tar.gz"), None);
+    }
+
+    #[test]
+    fn test_extract_archive_end_to_end() {
+        let root = std::env::temp_dir()
+            .join(format!("hd_upd_test_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let make_archive = |name: &str, payload: Option<usize>| -> PathBuf {
+            let src_dir = root.join(format!("src_{name}"));
+            let pkg_dir = src_dir.join("HoverDict");
+            std::fs::create_dir_all(&pkg_dir).unwrap();
+            if let Some(sz) = payload {
+                std::fs::write(pkg_dir.join(binary_filename()), vec![0x7fu8; sz]).unwrap();
+            } else {
+                std::fs::write(pkg_dir.join("README.md"), b"empty").unwrap();
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                let archive = root.join(format!("{name}.zip"));
+                let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
+                let ps = format!(
+                    "Compress-Archive -Path '{}' -DestinationPath '{}' -Force",
+                    esc(&pkg_dir),
+                    esc(&archive)
+                );
+                let st = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+                    .status()
+                    .expect("run Compress-Archive");
+                assert!(st.success(), "Compress-Archive failed");
+                archive
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let archive = root.join(format!("{name}.tar.gz"));
+                let st = std::process::Command::new("tar")
+                    .args(["-czf"])
+                    .arg(&archive)
+                    .arg("-C")
+                    .arg(&src_dir)
+                    .arg("HoverDict")
+                    .status()
+                    .expect("run tar");
+                assert!(st.success(), "tar failed");
+                archive
+            }
+        };
+
+        // 1. Valid archive (>= 100KB binary)
+        let ok_arc = make_archive("valid", Some(128 * 1024));
+        let extracted = extract_archive(&ok_arc, &root.join("out_valid")).expect("valid extract");
+        assert!(extracted.is_file());
+        assert_eq!(std::fs::metadata(&extracted).unwrap().len(), 128 * 1024);
+
+        // 2. Undersized binary (< 100KB) must fail
+        let small_arc = make_archive("small", Some(1024));
+        assert!(extract_archive(&small_arc, &root.join("out_small")).is_err());
+
+        // 3. Missing binary must fail
+        let missing_arc = make_archive("missing", None);
+        assert!(extract_archive(&missing_arc, &root.join("out_missing")).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -29,12 +29,15 @@ pub fn clear_log() -> Result<(), String> {
     Ok(())
 }
 
-fn write_line(level: &str, tag: &str, msg: &str) {
-    if !ENABLED.load(Ordering::SeqCst) {
+fn write_line(level: &str, tag: &str, msg: &str, force: bool) {
+    if !force && !ENABLED.load(Ordering::SeqCst) {
         return;
     }
     let _g = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = log_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     if let Ok(meta) = fs::metadata(&path) {
         if meta.len() > MAX_LOG_BYTES {
             let _ = fs::remove_file(&path);
@@ -51,9 +54,14 @@ fn write_line(level: &str, tag: &str, msg: &str) {
 }
 
 pub fn info(tag: &str, msg: &str) {
-    write_line("INFO", tag, msg);
+    write_line("INFO", tag, msg, false);
 }
 
 pub fn warn(tag: &str, msg: &str) {
-    write_line("WARN", tag, msg);
+    write_line("WARN", tag, msg, false);
+}
+
+/// Always write critical errors / panic reports even when debug logging is disabled.
+pub fn error(tag: &str, msg: &str) {
+    write_line("ERROR", tag, msg, true);
 }

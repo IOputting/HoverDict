@@ -79,7 +79,32 @@ fn try_handle_cli() -> Option<i32> {
     None
 }
 
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("unnamed");
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.as_str()))
+            .unwrap_or("non-string panic payload");
+        crate::core::log::error(
+            "panic",
+            &format!("thread={thread_name} at={loc} msg={payload}"),
+        );
+        default_hook(info);
+    }));
+}
+
 fn main() {
+    install_panic_hook();
+
     if let Some(code) = try_handle_cli() {
         std::process::exit(code);
     }

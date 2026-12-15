@@ -332,4 +332,42 @@ mod tests {
         suppress_synthetic_input(120);
         assert!(is_synthetic_input_suppressed());
     }
+
+    #[test]
+    fn hotkey_parse_conflict_and_recording_state() {
+        // Normalization, deduplication, and alias canonicalization
+        assert_eq!(
+            parse_hotkey("Shift + Control + Alt + ctrl + S"),
+            (vec!["alt", "ctrl", "shift"], "s".to_string())
+        );
+        assert_eq!(
+            parse_hotkey("Win+Meta+D"),
+            (vec!["super"], "d".to_string())
+        );
+        assert_eq!(pure_modifier_hotkey("Ctrl"), Some("ctrl"));
+        assert_eq!(pure_modifier_hotkey("Super"), Some("super"));
+        assert_eq!(pure_modifier_hotkey("Ctrl+Alt"), None);
+        assert_eq!(pure_modifier_hotkey("Ctrl+C"), None);
+
+        // Conflict detection
+        let mut ok_map = HashMap::new();
+        ok_map.insert("toggle_mini".into(), "Ctrl+Alt+T".into());
+        ok_map.insert("ocr_translate".into(), "Ctrl+Alt+O".into());
+        assert!(check_hotkey_conflicts(&ok_map).is_empty());
+
+        let mut dup_map = HashMap::new();
+        dup_map.insert("toggle_mini".into(), "Alt+Ctrl+T".into());
+        dup_map.insert("ocr_translate".into(), "Control+Alt+t".into());
+        assert!(!check_hotkey_conflicts(&dup_map).is_empty());
+
+        // Recording pause flag and config version bump
+        let v0 = LISTENER_CFG_VER.load(Ordering::Acquire);
+        notify_listener_config_changed();
+        assert!(LISTENER_CFG_VER.load(Ordering::Acquire) > v0);
+
+        set_hotkey_recording(true);
+        assert!(is_hotkey_recording());
+        set_hotkey_recording(false);
+        assert!(!is_hotkey_recording());
+    }
 }

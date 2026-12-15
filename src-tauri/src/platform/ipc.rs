@@ -207,3 +207,140 @@ where
             .is_ok()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn dispatch_line_auth_and_normalization() {
+        let received: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_c = received.clone();
+        let handler = move |act: String, txt: Option<String>| {
+            rec_c.lock().unwrap().push((act, txt));
+        };
+
+        // Valid command with dash-to-underscore normalization
+        assert!(dispatch_line(
+            r#"{"action":"show-mini","text":"hello","token":"sec123"}"#,
+            Some("sec123"),
+            &handler
+        ));
+        // Ping is accepted without dispatching a command
+        assert!(dispatch_line(
+            r#"{"action":"ping","token":"sec123"}"#,
+            Some("sec123"),
+            &handler
+        ));
+        // Wrong or missing token is rejected
+        assert!(!dispatch_line(
+            r#"{"action":"quit","token":"wrong"}"#,
+            Some("sec123"),
+            &handler
+        ));
+        assert!(!dispatch_line(
+            r#"{"action":"quit"}"#,
+            Some("sec123"),
+            &handler
+        ));
+        // Invalid JSON is rejected
+        assert!(!dispatch_line("not-json", None, &handler));
+
+        let items = received.lock().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0], ("show_mini".to_string(), Some("hello".to_string())));
+    }
+
+    #[test]
+    fn ipc_loopback_roundtrip() {
+        use std::io::Read;
+
+        let received: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_c = received.clone();
+        let token = "tok_test_42".to_string();
+
+        #[cfg(unix)]
+        {
+            let sock_path = std::env::temp_dir()
+                .join(format!("hd_ipc_test_{}.sock", uuid::Uuid::new_v4().simple()));
+            let _ = std::fs::remove_file(&sock_path);
+            let listener = UnixListener::bind(&sock_path).expect("bind unix test socket");
+            let tok_srv = token.clone();
+            let srv = std::thread::spawn(move || {
+                for mut stream in listener.incoming().take(2).flatten() {
+                    let mut line = String::new();
+                    let ok = BufReader::new((&stream).take(64 * 1024))
+                        .read_line(&mut line)
+                        .is_ok()
+                        && dispatch_line(&line, Some(&tok_srv), &|a, t| {
+                            rec_c.lock().unwrap().push((a, t));
+                        });
+                    let resp: &[u8] = if ok { b"{\"ok\":true}\n" } else { b"{\"ok\":false}\n" };
+                    let _ = stream.write_all(resp);
+                }
+            });
+
+            // 1. Valid request
+            let mut c1 = UnixStream::connect(&sock_path).expect("connect c1");
+            c1.write_all(b"{\"action\":\"query\",\"text\":\"rust\",\"token\":\"tok_test_42\"}\n")
+                .unwrap();
+            let mut r1 = String::new();
+            BufReader::new(c1).read_line(&mut r1).unwrap();
+            assert!(r1.contains("\"ok\":true"));
+
+            // 2. Unauthorized request
+            let mut c2 = UnixStream::connect(&sock_path).expect("connect c2");
+            c2.write_all(b"{\"action\":\"quit\",\"token\":\"bad\"}\n")
+                .unwrap();
+            let mut r2 = String::new();
+            BufReader::new(c2).read_line(&mut r2).unwrap();
+            assert!(r2.contains("\"ok\":false"));
+
+            srv.join().unwrap();
+            let _ = std::fs::remove_file(&sock_path);
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind tcp test socket");
+            let port = listener.local_addr().unwrap().port();
+            let tok_srv = token.clone();
+            let srv = std::thread::spawn(move || {
+                for mut stream in listener.incoming().take(2).flatten() {
+                    let mut line = String::new();
+                    let ok = BufReader::new((&stream).take(64 * 1024))
+                        .read_line(&mut line)
+                        .is_ok()
+                        && dispatch_line(&line, Some(&tok_srv), &|a, t| {
+                            rec_c.lock().unwrap().push((a, t));
+                        });
+                    let resp: &[u8] = if ok { b"{\"ok\":true}\n" } else { b"{\"ok\":false}\n" };
+                    let _ = stream.write_all(resp);
+                }
+            });
+
+            // 1. Valid request
+            let mut c1 = TcpStream::connect(("127.0.0.1", port)).expect("connect c1");
+            c1.write_all(b"{\"action\":\"query\",\"text\":\"rust\",\"token\":\"tok_test_42\"}\n")
+                .unwrap();
+            let mut r1 = String::new();
+            BufReader::new(c1).read_line(&mut r1).unwrap();
+            assert!(r1.contains("\"ok\":true"));
+
+            // 2. Unauthorized request
+            let mut c2 = TcpStream::connect(("127.0.0.1", port)).expect("connect c2");
+            c2.write_all(b"{\"action\":\"quit\",\"token\":\"bad\"}\n")
+                .unwrap();
+            let mut r2 = String::new();
+            BufReader::new(c2).read_line(&mut r2).unwrap();
+            assert!(r2.contains("\"ok\":false"));
+
+            srv.join().unwrap();
+        }
+
+        let items = received.lock().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0], ("query".to_string(), Some("rust".to_string())));
+    }
+}

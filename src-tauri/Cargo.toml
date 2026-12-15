@@ -1,6 +1,6 @@
 [package]
 name = "hoverdict"
-version = "0.1.48"
+version = "0.1.49"
 description = "HoverDict — minimalist, fast Rust + Tauri v2 translator for Linux, Windows, and macOS"
 license = "GPL-3.0-only"
 edition = "2021"
@@ -58,6 +58,5 @@ windows-sys = { version = "0.59", features = [
 [profile.release]
 codegen-units = 1
 lto = true
-opt-level = "z"
-panic = "abort"
+opt-level = 3
 strip = true
