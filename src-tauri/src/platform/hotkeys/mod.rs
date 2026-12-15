@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use super::which;
 
+#[cfg(any(target_os = "windows", test))]
+mod state_machine;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -67,7 +69,7 @@ pub fn is_synthetic_input_suppressed() -> bool {
     (base.elapsed().as_millis() as u64) < until
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputAction {
     Hotkey(String),
     SelectionHotkeyTap,
