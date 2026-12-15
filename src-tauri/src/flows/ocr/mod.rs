@@ -25,6 +25,7 @@ impl Drop for OcrCaptureGuard {
             tokio::time::sleep(Duration::from_millis(250)).await;
             app_clear
                 .state::<AppState>()
+                .snip
                 .ocr_capturing
                 .store(false, Ordering::SeqCst);
         });
@@ -34,6 +35,7 @@ impl Drop for OcrCaptureGuard {
 pub fn run_ocr_flow(app: AppHandle, silent: bool) {
     if app
         .state::<AppState>()
+        .snip
         .ocr_capturing
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -55,9 +57,7 @@ pub fn run_ocr_flow(app: AppHandle, silent: bool) {
                         if lbl == "mini" {
                             hide_mini(&w, &st);
                         } else if lbl == "overlay" {
-                            st.overlay_pinned.store(false, Ordering::SeqCst);
-                            *st.latest_overlay_state.lock_safe() = None;
-                            st.latest_overlay_blocks.lock_safe().clear();
+                            st.overlay.reset();
                             let _ = w.destroy();
                         } else {
                             let _ = w.hide();

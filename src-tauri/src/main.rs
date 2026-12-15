@@ -9,7 +9,6 @@ mod state;
 mod window;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -37,7 +36,9 @@ use crate::platform::screencast::SilentCapturer;
 use crate::platform::selection;
 use crate::platform::send_notification;
 use crate::services::ServiceEngine;
-use crate::state::{AppState, PendingSelection};
+use crate::state::{
+    AppState, HoverState, MiniState, OverlayState, PendingSelection, SelectionState, SnipState,
+};
 use crate::window::{
     configure_popup_window, hide_mini, save_window_geom, show_managed_window, toggle_mini,
 };
@@ -159,28 +160,12 @@ fn main() {
         engine: Arc::new(ServiceEngine::new(&cfg.proxy_mode, &cfg.proxy_url)),
         config: Mutex::new(Arc::new(cfg)),
         listener_cfg: listener_cfg.clone(),
-        query_seq: AtomicU64::new(0),
-        hover_seq: AtomicU64::new(0),
-        overlay_seq: AtomicU64::new(0),
-        geom_save_gen: AtomicU64::new(0),
-        mini_pinned: AtomicBool::new(false),
-        overlay_pinned: AtomicBool::new(false),
-        hover_card_hovered: AtomicBool::new(false),
-        ocr_capturing: AtomicBool::new(false),
-        selection_probe_inflight: AtomicBool::new(false),
-        mini_shown_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-        mini_geom_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
+        mini: MiniState::new(),
+        hover: HoverState::new(),
+        overlay: OverlayState::new(),
+        selection: SelectionState::new(),
+        snip: SnipState::new(),
         internal_clicks: Mutex::new(HashMap::new()),
-        pending_selection: Mutex::new(PendingSelection::None),
-        last_primary_text: Mutex::new(String::new()),
-        last_selection_gesture_at: Mutex::new(Instant::now() - Duration::from_secs(60)),
-        snip_data_urls: Mutex::new(Vec::new()),
-        snip_geoms: Mutex::new(HashMap::new()),
-        snip_tx: Mutex::new(None),
-        active_query_tasks: Mutex::new(Vec::new()),
-        latest_hover_state: Mutex::new(None),
-        latest_overlay_state: Mutex::new(None),
-        latest_overlay_blocks: Mutex::new(Vec::new()),
         just_updated_version: Mutex::new(updated_open_ver.clone()),
         exe_path,
     };
@@ -242,7 +227,8 @@ fn main() {
                     if label.starts_with("snip") {
                         let st = win.app_handle().state::<AppState>();
                         if let Some(tx) = st
-                            .snip_tx
+                            .snip
+                            .tx
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .take()
@@ -258,9 +244,7 @@ fn main() {
                     }
                     if label == "overlay" {
                         let st = win.app_handle().state::<AppState>();
-                        st.overlay_pinned.store(false, Ordering::SeqCst);
-                        *st.latest_overlay_state.lock_safe() = None;
-                        st.latest_overlay_blocks.lock_safe().clear();
+                        st.overlay.reset();
                         return;
                     }
                     api.prevent_close();
@@ -276,7 +260,7 @@ fn main() {
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
                     if label == "mini" {
                         let st = win.app_handle().state::<AppState>();
-                        if let Ok(mut t) = st.mini_geom_at.try_lock() {
+                        if let Ok(mut t) = st.mini.geom_at.try_lock() {
                             *t = Instant::now();
                         }
                         if let Some(wv) = win.app_handle().get_webview_window("mini") {
@@ -290,14 +274,16 @@ fn main() {
                     }
                     if label == "mini" {
                         let st = win.app_handle().state::<AppState>();
-                        let pinned = st.mini_pinned.load(Ordering::SeqCst);
+                        let pinned = st.mini.pinned.load(std::sync::atomic::Ordering::SeqCst);
                         let shown_age = st
-                            .mini_shown_at
+                            .mini
+                            .shown_at
                             .try_lock()
                             .map(|t| t.elapsed())
                             .unwrap_or_default();
                         let geom_age = st
-                            .mini_geom_at
+                            .mini
+                            .geom_at
                             .try_lock()
                             .map(|t| t.elapsed())
                             .unwrap_or_default();
@@ -438,7 +424,7 @@ fn main() {
                 {
                     if !init_sel.is_empty() {
                         let st = h_pw.state::<AppState>();
-                        let mut prev = st.last_primary_text.lock_safe();
+                        let mut prev = st.selection.last_primary_text.lock_safe();
                         if prev.is_empty() {
                             *prev = init_sel;
                         }
@@ -513,7 +499,7 @@ fn main() {
                         clicks.retain(|_, ts| ts.elapsed() < INTERNAL_CLICK_TTL);
                     }
                     {
-                        let mut pending = st.pending_selection.lock_safe();
+                        let mut pending = st.selection.pending.lock_safe();
                         if pending.is_expired() {
                             *pending = PendingSelection::None;
                         }

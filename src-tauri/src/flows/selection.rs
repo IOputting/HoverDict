@@ -85,10 +85,10 @@ pub fn handle_selection_gesture(
             }
         }
         let st = app_c.state::<AppState>();
-        if st.ocr_capturing.load(Ordering::SeqCst) {
+        if st.snip.ocr_capturing.load(Ordering::SeqCst) {
             return;
         }
-        if let Ok(mut ts) = st.last_selection_gesture_at.try_lock() {
+        if let Ok(mut ts) = st.selection.last_gesture_at.try_lock() {
             *ts = Instant::now();
         }
         struct InflightGuard<'a>(&'a std::sync::atomic::AtomicBool);
@@ -97,8 +97,8 @@ pub fn handle_selection_gesture(
                 self.0.store(false, Ordering::SeqCst);
             }
         }
-        st.selection_probe_inflight.store(true, Ordering::SeqCst);
-        let _inflight_guard = InflightGuard(&st.selection_probe_inflight);
+        st.selection.probe_inflight.store(true, Ordering::SeqCst);
+        let _inflight_guard = InflightGuard(&st.selection.probe_inflight);
         let blacklist = st.config.lock_safe().app_blacklist.clone();
         if !blacklist.is_empty() {
             let blocked = tokio::task::spawn_blocking(move || {
@@ -116,7 +116,7 @@ pub fn handle_selection_gesture(
             let delay = if is_multi_click { 35 } else { 50 };
             tokio::time::sleep(Duration::from_millis(delay)).await;
 
-            let prev_text = st.last_primary_text.lock_safe().clone();
+            let prev_text = st.selection.last_primary_text.lock_safe().clone();
 
             let (text_res, pos_res) = tokio::join!(
                 tokio::task::spawn_blocking(|| selection::read_passive(None)),
@@ -139,11 +139,11 @@ pub fn handle_selection_gesture(
             let text = truncate_chars(&text, MAX_SELECTION_CHARS);
             // Record that a real drag/double-click gesture just occurred while PRIMARY is non-empty,
             // so tapping the selection hotkey immediately after re-selecting the SAME sentence works.
-            if let Ok(mut ts) = st.last_selection_gesture_at.try_lock() {
+            if let Ok(mut ts) = st.selection.last_gesture_at.try_lock() {
                 *ts = Instant::now();
             }
             {
-                let mut prev = st.last_primary_text.lock_safe();
+                let mut prev = st.selection.last_primary_text.lock_safe();
                 if *prev == text {
                     return;
                 }
@@ -151,7 +151,7 @@ pub fn handle_selection_gesture(
             }
             let cur_xy = pos_res.as_ref().ok().and_then(|o| o.map(|(x, y, _, _)| (x, y)));
             let sel_rect = compute_selection_rect(drag_span, cur_xy, None, &text);
-            *st.pending_selection.lock_safe() = PendingSelection::Ready {
+            *st.selection.pending.lock_safe() = PendingSelection::Ready {
                 text,
                 at: Instant::now(),
                 rect: sel_rect,
@@ -173,7 +173,7 @@ pub fn handle_selection_gesture(
             let delay = if is_multi_click { 40 } else { 38 };
             tokio::time::sleep(Duration::from_millis(delay)).await;
 
-            if st.ocr_capturing.load(Ordering::SeqCst) {
+            if st.snip.ocr_capturing.load(Ordering::SeqCst) {
                 return;
             }
 
@@ -219,7 +219,7 @@ pub fn handle_selection_gesture(
                 selection::PassiveSelection::Selected(raw_text) => {
                     let text = truncate_chars(&raw_text, MAX_SELECTION_CHARS);
                     {
-                        let mut prev = st.last_primary_text.lock_safe();
+                        let mut prev = st.selection.last_primary_text.lock_safe();
                         if *prev == text && !started_on_text && (is_multi_click || !likely_text) {
                             return;
                         }
@@ -235,14 +235,14 @@ pub fn handle_selection_gesture(
                         .flatten()
                     };
                     let sel_rect = compute_selection_rect(drag_span, Some((x, y)), container_rect, &text);
-                    *st.pending_selection.lock_safe() = PendingSelection::Ready {
+                    *st.selection.pending.lock_safe() = PendingSelection::Ready {
                         text,
                         at: Instant::now(),
                         rect: sel_rect,
                     };
                 }
                 selection::PassiveSelection::Empty => {
-                    st.last_primary_text.lock_safe().clear();
+                    st.selection.last_primary_text.lock_safe().clear();
                     return;
                 }
                 selection::PassiveSelection::Unavailable => {
@@ -261,7 +261,7 @@ pub fn handle_selection_gesture(
                         .flatten();
                         if let Some(raw_text) = probed.filter(|t| !t.is_empty()) {
                             let text = truncate_chars(&raw_text, MAX_SELECTION_CHARS);
-                            *st.last_primary_text.lock_safe() = text.clone();
+                            *st.selection.last_primary_text.lock_safe() = text.clone();
                             let container_rect = {
                                 let ctx_b = ctx.clone();
                                 tokio::task::spawn_blocking(move || {
@@ -272,13 +272,13 @@ pub fn handle_selection_gesture(
                                 .flatten()
                             };
                             let sel_rect = compute_selection_rect(drag_span, Some((x, y)), container_rect, &text);
-                            *st.pending_selection.lock_safe() = PendingSelection::Ready {
+                            *st.selection.pending.lock_safe() = PendingSelection::Ready {
                                 text,
                                 at: Instant::now(),
                                 rect: sel_rect,
                             };
                         } else {
-                            st.last_primary_text.lock_safe().clear();
+                            st.selection.last_primary_text.lock_safe().clear();
                             return;
                         }
                     } else {

@@ -57,7 +57,7 @@ fn spawn_hover_move_watcher(
 
         loop {
             let st = app.state::<AppState>();
-            if st.hover_seq.load(Ordering::SeqCst) != gen {
+            if st.hover.seq.load(Ordering::SeqCst) != gen {
                 return;
             }
             let card_rect = {
@@ -118,7 +118,7 @@ fn spawn_hover_move_watcher(
                         .flatten()
                 }
             };
-            if st.hover_card_hovered.load(Ordering::SeqCst) {
+            if st.hover.card_hovered.load(Ordering::SeqCst) {
                 let far_away = cur
                     .map(|(cx, cy)| {
                         rect_distance(cx, cy, card_rect.0, card_rect.1, card_rect.2, card_rect.3)
@@ -129,7 +129,7 @@ fn spawn_hover_move_watcher(
                     stale_hover_ticks = stale_hover_ticks.saturating_add(1);
                     if stale_hover_ticks >= 2 {
                         // Recover from missed webview mouseleave event
-                        st.hover_card_hovered.store(false, Ordering::SeqCst);
+                        st.hover.card_hovered.store(false, Ordering::SeqCst);
                         stale_hover_ticks = 0;
                     }
                 } else {
@@ -163,7 +163,7 @@ fn spawn_hover_move_watcher(
                         min_dist = Some(dist_now);
                     } else if dist_now > origin_dist + 18.0 {
                         // Moved away from the hover card: hide immediately.
-                        st.hover_seq.fetch_add(1, Ordering::SeqCst);
+                        st.hover.seq.fetch_add(1, Ordering::SeqCst);
                         maybe_stop_tts(&st);
                         let app_h = app.clone();
                         let _ = app.run_on_main_thread(move || {
@@ -183,7 +183,7 @@ fn spawn_hover_move_watcher(
 pub fn handle_hover_trigger(app_c: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let st = app_c.state::<AppState>();
-        if st.ocr_capturing.load(Ordering::SeqCst) {
+        if st.snip.ocr_capturing.load(Ordering::SeqCst) {
             return;
         }
         let blacklist = st.config.lock_safe().app_blacklist.clone();
@@ -212,7 +212,7 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
         // (e.g. both are Ctrl), active text selection takes priority over hover OCR.
         if sel_takes_priority {
             let pending_txt = {
-                let mut guard = st.pending_selection.lock_safe();
+                let mut guard = st.selection.pending.lock_safe();
                 match &*guard {
                     PendingSelection::Ready { text, at, rect }
                         if at.elapsed() < Duration::from_secs(15) && !text.is_empty() =>
@@ -227,10 +227,10 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
             };
             let selected = if let Some((t, r)) = pending_txt {
                 #[cfg(not(target_os = "linux"))]
-                st.last_primary_text.lock_safe().clear();
+                st.selection.last_primary_text.lock_safe().clear();
                 #[cfg(target_os = "linux")]
                 {
-                    *st.last_primary_text.lock_safe() = t.clone();
+                    *st.selection.last_primary_text.lock_safe() = t.clone();
                 }
                 Some((t, r))
             } else {
@@ -250,7 +250,7 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
                 #[cfg(target_os = "linux")]
                 let raw = raw.and_then(|t| {
                     let norm = truncate_chars(&t, MAX_SELECTION_CHARS);
-                    let mut prev = st.last_primary_text.lock_safe();
+                    let mut prev = st.selection.last_primary_text.lock_safe();
                     if *prev == norm {
                         None
                     } else {
@@ -287,7 +287,7 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
         };
 
         if is_none_mode {
-            if st.hover_card_hovered.load(Ordering::SeqCst) {
+            if st.hover.card_hovered.load(Ordering::SeqCst) {
                 return;
             }
             let over_own = ["mini", "settings"].iter().any(|lbl| {
@@ -337,7 +337,7 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
             }
         }
 
-        let gen = st.hover_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen = st.hover.seq.fetch_add(1, Ordering::SeqCst) + 1;
         if !is_none_mode {
             crate::window::emit_hover_state(&app_c, serde_json::json!({"state": "focusing"}));
         }
@@ -350,7 +350,7 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
         })
         .await
         .unwrap_or_default();
-        if st.hover_seq.load(Ordering::SeqCst) != gen {
+        if st.hover.seq.load(Ordering::SeqCst) != gen {
             return;
         }
 
@@ -382,7 +382,7 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
                 .capturer
                 .capture_region(x - cap_ox, y - cap_oy, cap_w, cap_h, sw, sh)
                 .await;
-            if st.hover_seq.load(Ordering::SeqCst) != gen {
+            if st.hover.seq.load(Ordering::SeqCst) != gen {
                 return;
             }
 
@@ -431,7 +431,7 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
                             rx,
                             ry,
                             &hints,
-                            Some((&st_ocr.hover_seq, gen)),
+                            Some((&st_ocr.hover.seq, gen)),
                         )
                     })
                     .await
@@ -441,7 +441,7 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
                 None => None,
             }
         };
-        if st.hover_seq.load(Ordering::SeqCst) != gen {
+        if st.hover.seq.load(Ordering::SeqCst) != gen {
             return;
         }
 
@@ -485,7 +485,7 @@ pub fn handle_hover_manual_lookup(app_c: AppHandle, raw_word: String) {
     }
     tauri::async_runtime::spawn(async move {
         let st = app_c.state::<AppState>();
-        let gen = st.hover_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen = st.hover.seq.fetch_add(1, Ordering::SeqCst) + 1;
         lookup_and_emit_hover(&app_c, gen, word, None, None, false, false).await;
     });
 }
@@ -567,7 +567,7 @@ async fn lookup_and_emit_hover(
 
             let st_now = app_h.state::<AppState>();
             if (res.error.is_some() || (res.translated_text.is_empty() && res.parts.is_empty()))
-                && st_now.hover_seq.load(Ordering::SeqCst) == gen
+                && st_now.hover.seq.load(Ordering::SeqCst) == gen
             {
                 let fallback_id = cfg_c
                     .service_order
@@ -607,7 +607,7 @@ async fn lookup_and_emit_hover(
         None => query_word_with_fallback(word.clone(), target.clone()).await,
     };
 
-    if st.hover_seq.load(Ordering::SeqCst) != gen {
+    if st.hover.seq.load(Ordering::SeqCst) != gen {
         return;
     }
 
@@ -622,11 +622,11 @@ async fn lookup_and_emit_hover(
         if let Some(sug) =
             crate::services::spell::fetch_spell_suggestion(&st.engine.http_client(), &word).await
         {
-            if st.hover_seq.load(Ordering::SeqCst) != gen {
+            if st.hover.seq.load(Ordering::SeqCst) != gen {
                 return;
             }
             let sug_res = query_word_with_fallback(sug.clone(), target.clone()).await;
-            if st.hover_seq.load(Ordering::SeqCst) != gen {
+            if st.hover.seq.load(Ordering::SeqCst) != gen {
                 return;
             }
             if !hover_result_lacks_meaning(&sug, &sug_res) {

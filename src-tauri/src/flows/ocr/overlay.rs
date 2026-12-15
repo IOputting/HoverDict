@@ -482,8 +482,8 @@ pub(super) async fn run_ocr_blocks_overlay(
     rh: i32,
 ) {
     let st = app.state::<AppState>();
-    let seq = st.overlay_seq.fetch_add(1, Ordering::SeqCst) + 1;
-    st.overlay_pinned.store(false, Ordering::SeqCst);
+    let seq = st.overlay.seq.fetch_add(1, Ordering::SeqCst) + 1;
+    st.overlay.pinned.store(false, Ordering::SeqCst);
 
     let cfg = st.config_snapshot();
     let iw = img_w.max(1) as f64;
@@ -629,13 +629,13 @@ pub(super) async fn run_ocr_blocks_overlay(
             let mut results: Vec<(usize, String)> = Vec::with_capacity(items.len());
             if items.len() == 1 {
                 let _permit = sem_c.acquire().await.ok();
-                if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
+                if app_c.state::<AppState>().overlay.seq.load(Ordering::SeqCst) != seq {
                     return results;
                 }
                 let (idx, text) = items.into_iter().next().unwrap();
                 let (translated, err) =
                     translate_fastest_race(eng, c, seq, text, from_lang, target).await;
-                if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
+                if app_c.state::<AppState>().overlay.seq.load(Ordering::SeqCst) != seq {
                     return results;
                 }
                 crate::window::emit_overlay_block_update(
@@ -660,7 +660,7 @@ pub(super) async fn run_ocr_blocks_overlay(
                 .join("\n");
             let batch_res = {
                 let _permit = sem_c.acquire().await.ok();
-                if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
+                if app_c.state::<AppState>().overlay.seq.load(Ordering::SeqCst) != seq {
                     return results;
                 }
                 translate_fastest_race(
@@ -673,7 +673,7 @@ pub(super) async fn run_ocr_blocks_overlay(
                 )
                 .await
             };
-            if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
+            if app_c.state::<AppState>().overlay.seq.load(Ordering::SeqCst) != seq {
                 return results;
             }
 
@@ -709,7 +709,7 @@ pub(super) async fn run_ocr_blocks_overlay(
 
             for (idx, text) in items {
                 let _permit = sem_c.acquire().await.ok();
-                if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
+                if app_c.state::<AppState>().overlay.seq.load(Ordering::SeqCst) != seq {
                     break;
                 }
                 let (translated, err) = translate_fastest_race(
@@ -721,7 +721,7 @@ pub(super) async fn run_ocr_blocks_overlay(
                     target.clone(),
                 )
                 .await;
-                if app_c.state::<AppState>().overlay_seq.load(Ordering::SeqCst) != seq {
+                if app_c.state::<AppState>().overlay.seq.load(Ordering::SeqCst) != seq {
                     break;
                 }
                 crate::window::emit_overlay_block_update(
@@ -746,7 +746,7 @@ pub(super) async fn run_ocr_blocks_overlay(
         .into_iter()
         .flatten()
         .collect();
-    if cfg.auto_copy_translation && st.overlay_seq.load(Ordering::SeqCst) == seq {
+    if cfg.auto_copy_translation && st.overlay.seq.load(Ordering::SeqCst) == seq {
         let mut sorted = done;
         sorted.sort_by_key(|(idx, _)| *idx);
         let all_txt = sorted
@@ -783,8 +783,8 @@ pub async fn show_selection_overlay(
     };
 
     let st = app.state::<AppState>();
-    let seq = st.overlay_seq.fetch_add(1, Ordering::SeqCst) + 1;
-    st.overlay_pinned.store(false, Ordering::SeqCst);
+    let seq = st.overlay.seq.fetch_add(1, Ordering::SeqCst) + 1;
+    st.overlay.pinned.store(false, Ordering::SeqCst);
     let cfg = st.config_snapshot();
 
     let fallback_colors = || {
@@ -866,7 +866,7 @@ pub async fn show_selection_overlay(
         target,
     )
     .await;
-    if st.overlay_seq.load(Ordering::SeqCst) != seq {
+    if st.overlay.seq.load(Ordering::SeqCst) != seq {
         return;
     }
     if cfg.auto_copy_translation && err.is_none() && !translated.is_empty() {

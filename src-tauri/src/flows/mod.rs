@@ -39,16 +39,16 @@ async fn run_translate_selection(app_c: AppHandle, allow_copy_fallback: bool) {
     let st = app_c.state::<AppState>();
     // If the user tapped the selection hotkey immediately after releasing the mouse,
     // wait briefly for the in-flight selection gesture probe to populate `pending_selection`.
-    if st.selection_probe_inflight.load(Ordering::SeqCst) {
+    if st.selection.probe_inflight.load(Ordering::SeqCst) {
         for _ in 0..11 {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            if !st.selection_probe_inflight.load(Ordering::SeqCst) {
+            if !st.selection.probe_inflight.load(Ordering::SeqCst) {
                 break;
             }
         }
     }
     let cached_pending = {
-        let mut guard = st.pending_selection.lock_safe();
+        let mut guard = st.selection.pending.lock_safe();
         let prev = std::mem::replace(&mut *guard, PendingSelection::None);
         match prev {
             PendingSelection::Ready { text, at, rect }
@@ -62,17 +62,18 @@ async fn run_translate_selection(app_c: AppHandle, allow_copy_fallback: bool) {
 
     let (txt, sel_rect) = if let Some((t, r)) = cached_pending {
         #[cfg(not(target_os = "linux"))]
-        st.last_primary_text.lock_safe().clear();
+        st.selection.last_primary_text.lock_safe().clear();
         #[cfg(target_os = "linux")]
         {
-            *st.last_primary_text.lock_safe() = t.clone();
+            *st.selection.last_primary_text.lock_safe() = t.clone();
         }
         (t, r)
     } else {
         #[cfg(not(target_os = "linux"))]
         let effective_copy_fallback = allow_copy_fallback
             || st
-                .last_selection_gesture_at
+                .selection
+                .last_gesture_at
                 .try_lock()
                 .map(|ts| ts.elapsed() < Duration::from_secs(3))
                 .unwrap_or(false);
@@ -95,23 +96,25 @@ async fn run_translate_selection(app_c: AppHandle, allow_copy_fallback: bool) {
         let t = if !allow_copy_fallback && !t.is_empty() {
             let norm = truncate_chars(&t, MAX_SELECTION_CHARS);
             let recent_gesture = st
-                .last_selection_gesture_at
+                .selection
+                .last_gesture_at
                 .try_lock()
                 .map(|ts| ts.elapsed() < Duration::from_secs(6))
                 .unwrap_or(false);
-            let mut prev = st.last_primary_text.lock_safe();
+            let mut prev = st.selection.last_primary_text.lock_safe();
             if *prev == norm && !recent_gesture {
                 String::new()
             } else {
                 *prev = norm.clone();
-                if let Ok(mut ts) = st.last_selection_gesture_at.try_lock() {
+                if let Ok(mut ts) = st.selection.last_gesture_at.try_lock() {
                     *ts = Instant::now() - Duration::from_secs(60);
                 }
                 norm
             }
         } else {
             if !t.is_empty() {
-                *st.last_primary_text.lock_safe() = truncate_chars(&t, MAX_SELECTION_CHARS);
+                *st.selection.last_primary_text.lock_safe() =
+                    truncate_chars(&t, MAX_SELECTION_CHARS);
             }
             t
         };
@@ -219,7 +222,7 @@ pub fn handle_outside_click(app_c: AppHandle) {
                 .unwrap_or((false, false, false, false));
 
             if !pop_recent {
-                if let Ok(mut pending) = st.pending_selection.try_lock() {
+                if let Ok(mut pending) = st.selection.pending.try_lock() {
                     *pending = PendingSelection::None;
                 }
             }
@@ -229,21 +232,19 @@ pub fn handle_outside_click(app_c: AppHandle) {
                 ("hover", hover_recent),
                 ("overlay", overlay_recent),
             ] {
-                if label == "overlay" && st.overlay_pinned.load(Ordering::SeqCst) {
+                if label == "overlay" && st.overlay.pinned.load(Ordering::SeqCst) {
                     continue;
                 }
                 if !recent {
                     if let Some(w) = app_m.get_webview_window(label) {
                         if w.is_visible().unwrap_or(false) {
                             if label == "overlay" {
-                                st.overlay_pinned.store(false, Ordering::SeqCst);
-                                *st.latest_overlay_state.lock_safe() = None;
-                                st.latest_overlay_blocks.lock_safe().clear();
+                                st.overlay.reset();
                                 let _ = w.destroy();
                             } else {
                                 if label == "hover" {
-                                    st.hover_seq.fetch_add(1, Ordering::SeqCst);
-                                    st.hover_card_hovered.store(false, Ordering::SeqCst);
+                                    st.hover.seq.fetch_add(1, Ordering::SeqCst);
+                                    st.hover.card_hovered.store(false, Ordering::SeqCst);
                                     maybe_stop_tts(&st);
                                 }
                                 let _ = w.hide();
@@ -253,13 +254,15 @@ pub fn handle_outside_click(app_c: AppHandle) {
                 }
             }
             let mini_geom_recent = st
-                .mini_geom_at
+                .mini
+                .geom_at
                 .try_lock()
                 .map(|t| t.elapsed() < Duration::from_millis(450))
                 .unwrap_or(true);
-            let mini_pinned = st.mini_pinned.load(Ordering::SeqCst);
+            let mini_pinned = st.mini.pinned.load(Ordering::SeqCst);
             let mini_age = st
-                .mini_shown_at
+                .mini
+                .shown_at
                 .try_lock()
                 .map(|t| t.elapsed())
                 .unwrap_or_default();
@@ -317,7 +320,7 @@ pub fn handle_overlay_peek(app_c: AppHandle, peeking: bool) {
         // When overlay is not visible, pressing Space behaves like normal Dismiss for pop/hover.
         if peeking {
             let st = app_m.state::<AppState>();
-            st.hover_card_hovered.store(false, Ordering::SeqCst);
+            st.hover.card_hovered.store(false, Ordering::SeqCst);
             for label in ["pop", "hover"] {
                 if let Some(w) = app_m.get_webview_window(label) {
                     if w.is_visible().unwrap_or(false) {
@@ -333,18 +336,16 @@ pub fn handle_dismiss(app_c: AppHandle) {
     let app_m = app_c.clone();
     let _ = app_c.run_on_main_thread(move || {
         let st = app_m.state::<AppState>();
-        st.hover_seq.fetch_add(1, Ordering::SeqCst);
-        st.hover_card_hovered.store(false, Ordering::SeqCst);
+        st.hover.seq.fetch_add(1, Ordering::SeqCst);
+        st.hover.card_hovered.store(false, Ordering::SeqCst);
         for label in ["pop", "hover", "overlay"] {
-            if label == "overlay" && st.overlay_pinned.load(Ordering::SeqCst) {
+            if label == "overlay" && st.overlay.pinned.load(Ordering::SeqCst) {
                 continue;
             }
             if let Some(w) = app_m.get_webview_window(label) {
                 if w.is_visible().unwrap_or(false) {
                     if label == "overlay" {
-                        st.overlay_pinned.store(false, Ordering::SeqCst);
-                        *st.latest_overlay_state.lock_safe() = None;
-                        st.latest_overlay_blocks.lock_safe().clear();
+                        st.overlay.reset();
                         let _ = w.destroy();
                     } else {
                         if label == "hover" {

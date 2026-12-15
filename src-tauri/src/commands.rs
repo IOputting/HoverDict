@@ -235,13 +235,13 @@ pub async fn start_translate(
 
     // Cancel any still-running translation/LLM streaming tasks from previous queries
     {
-        let mut tasks = state.active_query_tasks.lock_safe();
+        let mut tasks = state.mini.active_query_tasks.lock_safe();
         for h in tasks.drain(..) {
             h.abort();
         }
     }
 
-    let query_id = state.query_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let query_id = state.mini.query_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let detected = if from_lang == "auto" || from_lang.is_empty() {
         detect_language(&cleaned).to_string()
     } else {
@@ -309,7 +309,7 @@ pub async fn start_translate(
             bypass_cache,
         ));
     }
-    state.active_query_tasks.lock_safe().extend(spawned);
+    state.mini.active_query_tasks.lock_safe().extend(spawned);
 
     Ok(QueryMeta {
         query_id,
@@ -356,7 +356,7 @@ pub async fn translate_single_service(
         resolved_to,
         bypass_cache,
     );
-    state.active_query_tasks.lock_safe().push(handle);
+    state.mini.active_query_tasks.lock_safe().push(handle);
     Ok(())
 }
 
@@ -407,7 +407,7 @@ pub async fn hide_window(app: AppHandle, label: String) {
                 hide_mini(&win, &state);
             } else {
                 if label == "hover" {
-                    state.hover_card_hovered.store(false, Ordering::SeqCst);
+                    state.hover.card_hovered.store(false, Ordering::SeqCst);
                     maybe_stop_tts(&state);
                 }
                 let _ = win.hide();
@@ -427,7 +427,7 @@ pub async fn resize_mini_height(app: AppHandle, height: u32) {
                 let sf = win.scale_factor().unwrap_or(1.0).max(0.5);
                 let target_h = (clamped as f64 * sf).round() as u32;
                 if (cur.height as i32 - target_h as i32).abs() > 12 {
-                    if let Ok(mut t) = state.mini_geom_at.try_lock() {
+                    if let Ok(mut t) = state.mini.geom_at.try_lock() {
                         *t = Instant::now();
                     }
                     let _ = win.set_size(PhysicalSize::new(cur.width, target_h));
@@ -511,17 +511,17 @@ pub async fn resize_hover_height(app: AppHandle, height: u32) {
 
 #[tauri::command]
 pub fn set_mini_pinned(state: State<'_, AppState>, pinned: bool) {
-    state.mini_pinned.store(pinned, Ordering::SeqCst);
+    state.mini.pinned.store(pinned, Ordering::SeqCst);
 }
 
 #[tauri::command]
 pub fn set_overlay_pinned(state: State<'_, AppState>, pinned: bool) {
-    state.overlay_pinned.store(pinned, Ordering::SeqCst);
+    state.overlay.pinned.store(pinned, Ordering::SeqCst);
 }
 
 #[tauri::command]
 pub fn set_hover_card_hovered(state: State<'_, AppState>, hovered: bool) {
-    state.hover_card_hovered.store(hovered, Ordering::SeqCst);
+    state.hover.card_hovered.store(hovered, Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -543,7 +543,8 @@ pub async fn get_snip_image(
 ) -> Result<String, String> {
     let idx = index.unwrap_or(0);
     Ok(state
-        .snip_data_urls
+        .snip
+        .data_urls
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(idx)
@@ -559,7 +560,8 @@ pub async fn show_snip_window(
 ) -> Result<(), String> {
     let lbl = label.unwrap_or_else(|| "snip-0".into());
     let geom = state
-        .snip_geoms
+        .snip
+        .geoms
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&lbl)
@@ -597,7 +599,8 @@ pub async fn finish_snip(
 ) -> Result<(), String> {
     let idx = index.unwrap_or(0);
     if let Some(tx) = state
-        .snip_tx
+        .snip
+        .tx
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
@@ -650,7 +653,7 @@ pub async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) -> R
         clicks.insert("mini".into(), now);
     }
     let pending = std::mem::replace(
-        &mut *state.pending_selection.lock_safe(),
+        &mut *state.selection.pending.lock_safe(),
         PendingSelection::None,
     );
     let app_c = app.clone();
@@ -673,11 +676,11 @@ pub async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) -> R
 
     if !txt.is_empty() {
         #[cfg(not(target_os = "linux"))]
-        state.last_primary_text.lock_safe().clear();
+        state.selection.last_primary_text.lock_safe().clear();
         let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
         #[cfg(target_os = "linux")]
         {
-            *state.last_primary_text.lock_safe() = query.clone();
+            *state.selection.last_primary_text.lock_safe() = query.clone();
         }
         if state.config.lock_safe().selection_overlay_replace {
             crate::flows::show_selection_overlay(&app, query, sel_rect).await;
@@ -888,13 +891,13 @@ pub async fn clear_query_history(app: AppHandle) {
 
 #[tauri::command]
 pub fn get_hover_snapshot(state: State<'_, AppState>) -> Option<serde_json::Value> {
-    state.latest_hover_state.lock_safe().clone()
+    state.hover.latest_state.lock_safe().clone()
 }
 
 #[tauri::command]
 pub fn get_overlay_snapshot(state: State<'_, AppState>) -> crate::state::OverlaySnapshot {
     crate::state::OverlaySnapshot {
-        state: state.latest_overlay_state.lock_safe().clone(),
-        updates: state.latest_overlay_blocks.lock_safe().clone(),
+        state: state.overlay.latest_state.lock_safe().clone(),
+        updates: state.overlay.latest_blocks.lock_safe().clone(),
     }
 }

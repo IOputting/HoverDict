@@ -223,9 +223,9 @@ pub(super) async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<
         }
     }
 
-    *st.snip_data_urls.lock_safe() = data_urls;
+    *st.snip.data_urls.lock_safe() = data_urls;
     {
-        let mut gmap = st.snip_geoms.lock_safe();
+        let mut gmap = st.snip.geoms.lock_safe();
         gmap.clear();
         for (lbl, g) in &geoms {
             gmap.insert(lbl.clone(), *g);
@@ -233,7 +233,7 @@ pub(super) async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<
     }
 
     let (tx, rx) = tokio::sync::oneshot::channel();
-    *st.snip_tx.lock_safe() = Some(tx);
+    *st.snip.tx.lock_safe() = Some(tx);
 
     let (built_tx, built_rx) = tokio::sync::oneshot::channel::<usize>();
     let app_w = app.clone();
@@ -267,9 +267,8 @@ pub(super) async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<
     });
 
     if built_rx.await.unwrap_or(0) == 0 {
-        st.snip_tx.lock_safe().take();
-        st.snip_data_urls.lock_safe().clear();
-        st.snip_geoms.lock_safe().clear();
+        st.snip.tx.lock_safe().take();
+        st.snip.clear_buffers();
         return None;
     }
 
@@ -299,8 +298,7 @@ pub(super) async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<
             None
         }
     };
-    st.snip_data_urls.lock_safe().clear();
-    st.snip_geoms.lock_safe().clear();
+    st.snip.clear_buffers();
 
     let Some((mon_idx, [x0, y0, x1, y1])) = selection else {
         return Some(None);
