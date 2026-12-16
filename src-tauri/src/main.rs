@@ -99,6 +99,290 @@ fn install_panic_hook() {
     }));
 }
 
+fn handle_window_event(win: &tauri::Window, event: &WindowEvent) {
+    let label = win.label().to_string();
+    match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            if label.starts_with("snip") {
+                let st = win.app_handle().state::<AppState>();
+                if let Some(tx) = st.snip.take_tx() {
+                    let _ = tx.send(None);
+                }
+                return;
+            }
+            if label == "settings" {
+                set_hotkey_recording(false);
+                // Allow settings window to close and release its WebView2 process
+                return;
+            }
+            if label == "overlay" {
+                let st = win.app_handle().state::<AppState>();
+                st.overlay.reset();
+                return;
+            }
+            api.prevent_close();
+            if label == "mini" {
+                let st = win.app_handle().state::<AppState>();
+                if let Some(wv) = win.app_handle().get_webview_window("mini") {
+                    hide_mini(&wv, &st);
+                    return;
+                }
+            }
+            let _ = win.hide();
+        }
+        WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+            if label == "mini" {
+                let st = win.app_handle().state::<AppState>();
+                st.mini.mark_geom_changed();
+                if let Some(wv) = win.app_handle().get_webview_window("mini") {
+                    save_window_geom(win.app_handle(), &wv, &st, "mini", false);
+                }
+            }
+        }
+        WindowEvent::Focused(false) => {
+            if label == "settings" {
+                set_hotkey_recording(false);
+            }
+            if label == "mini" {
+                let st = win.app_handle().state::<AppState>();
+                let pinned = st.mini.pinned.load(std::sync::atomic::Ordering::SeqCst);
+                let shown_age = st.mini.shown_age();
+                let geom_age = st.mini.geom_age();
+                let auto_hide = st.config_snapshot().mini_auto_hide;
+                if auto_hide
+                    && !pinned
+                    && shown_age > Duration::from_millis(650)
+                    && geom_age > Duration::from_millis(650)
+                {
+                    if let Some(wv) = win.app_handle().get_webview_window("mini") {
+                        hide_mini(&wv, &st);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let m_mini = MenuItem::with_id(app, "show_mini", "显示翻译窗口", true, None::<&str>)?;
+    let m_sel = MenuItem::with_id(app, "translate_selection", "翻译选中文字", true, None::<&str>)?;
+    let m_ocr = MenuItem::with_id(app, "ocr_translate", "OCR 截图翻译", true, None::<&str>)?;
+    let m_set = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
+    let m_quit = MenuItem::with_id(app, "quit", "退出 HoverDict", true, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+
+    #[cfg(target_os = "linux")]
+    let menu = if !has_evdev_access() {
+        let m_perm = MenuItem::with_id(
+            app,
+            "grant_input_perm",
+            "授权悬停取词权限 (input 组)",
+            true,
+            None::<&str>,
+        )?;
+        Menu::with_items(
+            app,
+            &[&m_mini, &sep1, &m_sel, &m_ocr, &m_perm, &sep2, &m_set, &m_quit],
+        )?
+    } else {
+        Menu::with_items(app, &[&m_mini, &sep1, &m_sel, &m_ocr, &sep2, &m_set, &m_quit])?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let menu = Menu::with_items(app, &[&m_mini, &sep1, &m_sel, &m_ocr, &sep2, &m_set, &m_quit])?;
+
+    let _tray = TrayIconBuilder::new()
+        .icon(
+            app.default_window_icon()
+                .ok_or("missing default window icon")?
+                .clone(),
+        )
+        .menu(&menu)
+        .tooltip("HoverDict")
+        .on_menu_event(|app, event| {
+            handle_action(app, event.id.as_ref(), None);
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                toggle_mini(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+fn spawn_input_listener(handle: tauri::AppHandle, listener_cfg: Arc<Mutex<ListenerConfig>>) {
+    start_input_listener(listener_cfg, move |ev| {
+        let app_c = handle.clone();
+        match ev {
+            InputAction::Hotkey(act) => handle_action(&app_c, &act, None),
+            InputAction::SelectionHotkeyTap => handle_selection_hotkey_tap(app_c),
+            InputAction::SelectionGesture {
+                is_multi_click,
+                started_on_text,
+                drag_span,
+            } => handle_selection_gesture(app_c, is_multi_click, started_on_text, drag_span),
+            InputAction::HoverTrigger => handle_hover_trigger(app_c),
+            InputAction::HoverRelease => {
+                let _ = app_c.emit_to("hover", "hover-release", ());
+            }
+            InputAction::OverlayPeek(peeking) => handle_overlay_peek(app_c, peeking),
+            InputAction::OutsideClick => handle_outside_click(app_c),
+            InputAction::Dismiss => handle_dismiss(app_c),
+        }
+    });
+}
+
+fn spawn_background_prewarm(handle: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        #[cfg(target_os = "linux")]
+        {
+            let (hotkeys_snap, exe_path_snap) = {
+                let st = handle.state::<AppState>();
+                let hk = st.config_snapshot().effective_hotkeys();
+                (hk, st.exe_path.clone())
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                if crate::platform::desktop_env() == "gnome" {
+                    let _ = sync_gnome_hotkeys(&hotkeys_snap, &exe_path_snap);
+                }
+                if !has_evdev_access() {
+                    send_notification(
+                        "HoverDict 提示",
+                        "当前用户无 /dev/input 权限：划词翻译与快捷键已可用；如需悬停取词，请在托盘菜单点击「授权悬停取词权限」",
+                    );
+                }
+            })
+            .await;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(Some(init_sel)) =
+            tokio::task::spawn_blocking(|| selection::read_passive(None)).await
+        {
+            if !init_sel.is_empty() {
+                let st = handle.state::<AppState>();
+                st.selection.set_last_primary_if_empty(init_sel);
+            }
+        }
+        {
+            let st = handle.state::<AppState>();
+            let http = st.engine.http_client();
+            let cfg_snap = st.config_snapshot();
+            let mut warm_urls: Vec<&'static str> = Vec::new();
+            let primary_svc = if cfg_snap.hover_service != "auto" {
+                cfg_snap.hover_service.clone()
+            } else {
+                cfg_snap
+                    .service_order
+                    .iter()
+                    .find(|id| {
+                        cfg_snap
+                            .services
+                            .get(*id)
+                            .map(|s| s.enabled)
+                            .unwrap_or(false)
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| "youdao".into())
+            };
+            for svc in [primary_svc.as_str(), "bing_dict", "youdao"] {
+                let url = match svc {
+                    "bing_dict" | "bing" => {
+                        let ep = cfg_snap
+                            .services
+                            .get(svc)
+                            .map(|s| s.endpoint.as_str())
+                            .unwrap_or("");
+                        crate::services::bing::warm_url(ep)
+                    }
+                    "youdao" => "https://dict.youdao.com/",
+                    "google" => "https://translate.googleapis.com/",
+                    _ => continue,
+                };
+                if !warm_urls.contains(&url) {
+                    warm_urls.push(url);
+                }
+            }
+            for url in warm_urls.into_iter().take(2) {
+                let c = http.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = c.head(url).timeout(Duration::from_secs(4)).send().await;
+                });
+            }
+        }
+        let _ = tokio::task::spawn_blocking(crate::platform::ocr::prewarm_ocr).await;
+    });
+}
+
+fn spawn_periodic_janitor(handle: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(JANITOR_INITIAL_DELAY).await;
+        let mut ticker = tokio::time::interval(JANITOR_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let st = handle.state::<AppState>();
+            let keep_hover_cache = st.config_snapshot().keep_hover_cache;
+            if !keep_hover_cache {
+                st.engine.purge_expired_cache();
+            }
+            crate::services::bing::purge_expired_creds().await;
+            st.capturer.purge_stale_frame();
+            st.purge_expired_internal_clicks(INTERNAL_CLICK_TTL);
+            st.selection.purge_expired_pending();
+            let _ = tokio::task::spawn_blocking(move || {
+                // Always enforce TTS disk cache bounds even when hover word cache is preserved
+                purge_tts_disk_cache();
+                purge_temp_files();
+            })
+            .await;
+        }
+    });
+}
+
+fn handle_post_update_launch(
+    handle: &tauri::AppHandle,
+    updated_open_ver: Option<String>,
+    updated_silent_ver: Option<String>,
+    auto_update_enabled: bool,
+) {
+    let just_updated_any = updated_open_ver.is_some() || updated_silent_ver.is_some();
+    if let Some(ver) = updated_open_ver {
+        send_notification("HoverDict 更新完成", &format!("已成功更新至 v{ver}"));
+        let h_upd = handle.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            show_managed_window(&h_upd, "settings");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let _ = h_upd.emit_to("settings", "updated-notice", ver);
+        });
+    } else if let Some(ver) = updated_silent_ver {
+        send_notification("HoverDict 已自动更新", &format!("当前已是最新版本 v{ver}"));
+    } else if auto_update_enabled && !just_updated_any {
+        let h_auto = handle.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            let http = h_auto.state::<AppState>().engine.http_client();
+            if let Ok(res) =
+                crate::core::updater::download_and_apply_update(&http, false).await
+            {
+                if res.status == "updating" {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    h_auto.state::<AppState>().capturer.stop();
+                    let _ = std::fs::remove_file(crate::core::config::runtime_socket_path());
+                    h_auto.exit(0);
+                }
+            }
+        });
+    }
+}
+
 fn main() {
     install_panic_hook();
 
@@ -116,7 +400,6 @@ fn main() {
         .windows(2)
         .find(|w| w[0] == "--updated-silent")
         .map(|w| w[1].clone());
-    let just_updated_any = updated_open_ver.is_some() || updated_silent_ver.is_some();
 
     if ipc::is_instance_running() {
         let _ = ipc::send_command("show_mini", None);
@@ -213,70 +496,7 @@ fn main() {
             commands::get_hover_snapshot,
             commands::get_overlay_snapshot,
         ])
-        .on_window_event(|win, event| {
-            let label = win.label().to_string();
-            match event {
-                WindowEvent::CloseRequested { api, .. } => {
-                    if label.starts_with("snip") {
-                        let st = win.app_handle().state::<AppState>();
-                        if let Some(tx) = st.snip.take_tx() {
-                            let _ = tx.send(None);
-                        }
-                        return;
-                    }
-                    if label == "settings" {
-                        set_hotkey_recording(false);
-                        // Allow settings window to close and release its WebView2 process
-                        return;
-                    }
-                    if label == "overlay" {
-                        let st = win.app_handle().state::<AppState>();
-                        st.overlay.reset();
-                        return;
-                    }
-                    api.prevent_close();
-                    if label == "mini" {
-                        let st = win.app_handle().state::<AppState>();
-                        if let Some(wv) = win.app_handle().get_webview_window("mini") {
-                            hide_mini(&wv, &st);
-                            return;
-                        }
-                    }
-                    let _ = win.hide();
-                }
-                WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
-                    if label == "mini" {
-                        let st = win.app_handle().state::<AppState>();
-                        st.mini.mark_geom_changed();
-                        if let Some(wv) = win.app_handle().get_webview_window("mini") {
-                            save_window_geom(win.app_handle(), &wv, &st, "mini", false);
-                        }
-                    }
-                }
-                WindowEvent::Focused(false) => {
-                    if label == "settings" {
-                        set_hotkey_recording(false);
-                    }
-                    if label == "mini" {
-                        let st = win.app_handle().state::<AppState>();
-                        let pinned = st.mini.pinned.load(std::sync::atomic::Ordering::SeqCst);
-                        let shown_age = st.mini.shown_age();
-                        let geom_age = st.mini.geom_age();
-                        let auto_hide = st.config_snapshot().mini_auto_hide;
-                        if auto_hide
-                            && !pinned
-                            && shown_age > Duration::from_millis(650)
-                            && geom_age > Duration::from_millis(650)
-                        {
-                            if let Some(wv) = win.app_handle().get_webview_window("mini") {
-                                hide_mini(&wv, &st);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        })
+        .on_window_event(handle_window_event)
         .setup(move |app| {
             let handle = app.handle().clone();
 
@@ -289,220 +509,25 @@ fn main() {
                 }
             }
 
-            let m_mini = MenuItem::with_id(app, "show_mini", "显示翻译窗口", true, None::<&str>)?;
-            let m_sel =
-                MenuItem::with_id(app, "translate_selection", "翻译选中文字", true, None::<&str>)?;
-            let m_ocr = MenuItem::with_id(app, "ocr_translate", "OCR 截图翻译", true, None::<&str>)?;
-            let m_set = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
-            let m_quit = MenuItem::with_id(app, "quit", "退出 HoverDict", true, None::<&str>)?;
-            let sep1 = PredefinedMenuItem::separator(app)?;
-            let sep2 = PredefinedMenuItem::separator(app)?;
-            #[cfg(target_os = "linux")]
-            let menu = if !has_evdev_access() {
-                let m_perm = MenuItem::with_id(
-                    app,
-                    "grant_input_perm",
-                    "授权悬停取词权限 (input 组)",
-                    true,
-                    None::<&str>,
-                )?;
-                Menu::with_items(
-                    app,
-                    &[&m_mini, &sep1, &m_sel, &m_ocr, &m_perm, &sep2, &m_set, &m_quit],
-                )?
-            } else {
-                Menu::with_items(app, &[&m_mini, &sep1, &m_sel, &m_ocr, &sep2, &m_set, &m_quit])?
-            };
-            #[cfg(not(target_os = "linux"))]
-            let menu =
-                Menu::with_items(app, &[&m_mini, &sep1, &m_sel, &m_ocr, &sep2, &m_set, &m_quit])?;
-
-            let _tray = TrayIconBuilder::new()
-                .icon(
-                    app.default_window_icon()
-                        .ok_or("missing default window icon")?
-                        .clone(),
-                )
-                .menu(&menu)
-                .tooltip("HoverDict")
-                .on_menu_event(|app, event| {
-                    handle_action(app, event.id.as_ref(), None);
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        toggle_mini(tray.app_handle());
-                    }
-                })
-                .build(app)?;
+            setup_tray(app)?;
 
             let h_ipc = handle.clone();
             ipc::start_server(move |action, payload| {
                 handle_action(&h_ipc, &action, payload);
             });
 
-            let h_ev = handle.clone();
-            start_input_listener(listener_cfg, move |ev| {
-                let app_c = h_ev.clone();
-                match ev {
-                    InputAction::Hotkey(act) => handle_action(&app_c, &act, None),
-                    InputAction::SelectionHotkeyTap => handle_selection_hotkey_tap(app_c),
-                    InputAction::SelectionGesture {
-                        is_multi_click,
-                        started_on_text,
-                        drag_span,
-                    } => handle_selection_gesture(app_c, is_multi_click, started_on_text, drag_span),
-                    InputAction::HoverTrigger => handle_hover_trigger(app_c),
-                    InputAction::HoverRelease => {
-                        let _ = app_c.emit_to("hover", "hover-release", ());
-                    }
-                    InputAction::OverlayPeek(peeking) => handle_overlay_peek(app_c, peeking),
-                    InputAction::OutsideClick => handle_outside_click(app_c),
-                    InputAction::Dismiss => handle_dismiss(app_c),
-                }
-            });
+            spawn_input_listener(handle.clone(), listener_cfg);
+            spawn_background_prewarm(handle.clone());
+            spawn_periodic_janitor(handle.clone());
 
-            // Background warmup (GNOME hotkeys, TLS pool, OCR prewarm)
-            let h_pw = handle.clone();
-            tauri::async_runtime::spawn(async move {
-                #[cfg(target_os = "linux")]
-                {
-                    let (hotkeys_snap, exe_path_snap) = {
-                        let st = h_pw.state::<AppState>();
-                        let hk = st.config_snapshot().effective_hotkeys();
-                        (hk, st.exe_path.clone())
-                    };
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if crate::platform::desktop_env() == "gnome" {
-                            let _ = sync_gnome_hotkeys(&hotkeys_snap, &exe_path_snap);
-                        }
-                        if !has_evdev_access() {
-                            send_notification(
-                                "HoverDict 提示",
-                                "当前用户无 /dev/input 权限：划词翻译与快捷键已可用；如需悬停取词，请在托盘菜单点击「授权悬停取词权限」",
-                            );
-                        }
-                    })
-                    .await;
-                }
-                #[cfg(target_os = "linux")]
-                if let Ok(Some(init_sel)) =
-                    tokio::task::spawn_blocking(|| selection::read_passive(None)).await
-                {
-                    if !init_sel.is_empty() {
-                        let st = h_pw.state::<AppState>();
-                        st.selection.set_last_primary_if_empty(init_sel);
-                    }
-                }
-                {
-                    let st = h_pw.state::<AppState>();
-                    let http = st.engine.http_client();
-                    let cfg_snap = st.config_snapshot();
-                    let mut warm_urls: Vec<&'static str> = Vec::new();
-                    let primary_svc = if cfg_snap.hover_service != "auto" {
-                        cfg_snap.hover_service.clone()
-                    } else {
-                        cfg_snap
-                            .service_order
-                            .iter()
-                            .find(|id| {
-                                cfg_snap
-                                    .services
-                                    .get(*id)
-                                    .map(|s| s.enabled)
-                                    .unwrap_or(false)
-                            })
-                            .cloned()
-                            .unwrap_or_else(|| "youdao".into())
-                    };
-                    for svc in [primary_svc.as_str(), "bing_dict", "youdao"] {
-                        let url = match svc {
-                            "bing_dict" | "bing" => {
-                                let ep = cfg_snap
-                                    .services
-                                    .get(svc)
-                                    .map(|s| s.endpoint.as_str())
-                                    .unwrap_or("");
-                                crate::services::bing::warm_url(ep)
-                            }
-                            "youdao" => "https://dict.youdao.com/",
-                            "google" => "https://translate.googleapis.com/",
-                            _ => continue,
-                        };
-                        if !warm_urls.contains(&url) {
-                            warm_urls.push(url);
-                        }
-                    }
-                    for url in warm_urls.into_iter().take(2) {
-                        let c = http.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let _ = c.head(url).timeout(Duration::from_secs(4)).send().await;
-                        });
-                    }
-                }
-                let _ = tokio::task::spawn_blocking(crate::platform::ocr::prewarm_ocr).await;
-            });
-
-            // Periodic cache & temp-file janitor
-            let h_janitor = handle.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(JANITOR_INITIAL_DELAY).await;
-                let mut ticker = tokio::time::interval(JANITOR_INTERVAL);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    ticker.tick().await;
-                    let st = h_janitor.state::<AppState>();
-                    let keep_hover_cache = st.config_snapshot().keep_hover_cache;
-                    if !keep_hover_cache {
-                        st.engine.purge_expired_cache();
-                    }
-                    crate::services::bing::purge_expired_creds().await;
-                    st.capturer.purge_stale_frame();
-                    st.purge_expired_internal_clicks(INTERNAL_CLICK_TTL);
-                    st.selection.purge_expired_pending();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        // Always enforce TTS disk cache bounds even when hover word cache is preserved
-                        purge_tts_disk_cache();
-                        purge_temp_files();
-                    })
-                    .await;
-                }
-            });
-
-            if let Some(ver) = updated_open_ver.clone() {
-                send_notification("HoverDict 更新完成", &format!("已成功更新至 v{ver}"));
-                let h_upd = handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    show_managed_window(&h_upd, "settings");
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    let _ = h_upd.emit_to("settings", "updated-notice", ver);
-                });
-            } else if let Some(ver) = updated_silent_ver.clone() {
-                send_notification("HoverDict 已自动更新", &format!("当前已是最新版本 v{ver}"));
-            } else if auto_update_enabled && !just_updated_any {
-                let h_auto = handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(8)).await;
-                    let http = h_auto.state::<AppState>().engine.http_client();
-                    if let Ok(res) =
-                        crate::core::updater::download_and_apply_update(&http, false).await
-                    {
-                        if res.status == "updating" {
-                            tokio::time::sleep(Duration::from_millis(350)).await;
-                            h_auto.state::<AppState>().capturer.stop();
-                            let _ = std::fs::remove_file(crate::core::config::runtime_socket_path());
-                            h_auto.exit(0);
-                        }
-                    }
-                });
-            }
-
-            if !start_hidden && updated_open_ver.is_none() {
+            let should_show_mini = !start_hidden && updated_open_ver.is_none();
+            handle_post_update_launch(
+                &handle,
+                updated_open_ver,
+                updated_silent_ver,
+                auto_update_enabled,
+            );
+            if should_show_mini {
                 show_managed_window(&handle, "mini");
             }
             Ok(())

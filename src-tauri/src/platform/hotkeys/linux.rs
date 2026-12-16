@@ -193,6 +193,95 @@ fn rebuild_pressed(devices: &[EvdevDevice]) -> HashSet<u16> {
     all
 }
 
+fn build_pollfds(devices: &[EvdevDevice]) -> Vec<libc::pollfd> {
+    devices
+        .iter()
+        .map(|d| libc::pollfd {
+            fd: d.file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect()
+}
+
+/// Zero-privilege fallback when user is not in the `input` group:
+/// poll PRIMARY selection changes so text selection popup still works out of the box.
+fn run_primary_selection_fallback<F>(cfg: Arc<Mutex<ListenerConfig>>, on_event: F) -> !
+where
+    F: Fn(InputAction),
+{
+    let mut last_sel = crate::platform::selection::read_passive(None).unwrap_or_default();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        let enabled = cfg
+            .lock()
+            .map(|c| c.enable_mouse_selection)
+            .unwrap_or(true);
+        if !enabled {
+            continue;
+        }
+        let cur = crate::platform::selection::read_passive(None).unwrap_or_default();
+        if !cur.is_empty() && cur != last_sel {
+            last_sel = cur;
+            on_event(InputAction::SelectionGesture {
+                is_multi_click: false,
+                started_on_text: true,
+                drag_span: None,
+            });
+        }
+    }
+}
+
+/// Prune any stale keys (e.g. missed KEY_RELEASE across suspend/device reset)
+/// so a stuck key never permanently breaks global hotkeys or hover triggers.
+fn prune_stale_device_keys(devices: &mut [EvdevDevice], now: Instant) -> bool {
+    let mut pruned = false;
+    for dev in devices {
+        let before = dev.pressed.len();
+        dev.pressed.retain(|&code, ts| {
+            if is_modifier_code(code) {
+                now.duration_since(*ts).as_secs() < 60
+            } else {
+                now.duration_since(*ts).as_secs() < 15
+            }
+        });
+        if dev.pressed.len() != before {
+            pruned = true;
+        }
+    }
+    pruned
+}
+
+/// Drop disconnected devices and periodically scan for hot-plugged keyboards & mice.
+fn refresh_evdev_devices(
+    devices: &mut Vec<EvdevDevice>,
+    mut dead_indices: Vec<usize>,
+    last_dev_scan: &mut Instant,
+    now: Instant,
+) -> bool {
+    let mut devices_changed = false;
+    if !dead_indices.is_empty() {
+        dead_indices.sort_unstable();
+        dead_indices.dedup();
+        for idx in dead_indices.into_iter().rev() {
+            if idx < devices.len() {
+                devices.remove(idx);
+                devices_changed = true;
+            }
+        }
+    }
+    if devices_changed || now.duration_since(*last_dev_scan).as_secs() >= 4 {
+        *last_dev_scan = now;
+        let existing: HashSet<String> = devices.iter().map(|d| d.name.clone()).collect();
+        let added = scan_evdev_devices(&existing);
+        if !added.is_empty() {
+            devices.extend(added);
+            devices_changed = true;
+        }
+    }
+    devices_changed
+}
+
 pub fn start_input_listener<F>(cfg: Arc<Mutex<ListenerConfig>>, on_event: F)
 where
     F: Fn(InputAction) + Send + 'static,
@@ -202,29 +291,7 @@ where
         .spawn(move || {
             let mut devices = scan_evdev_devices(&HashSet::new());
             if devices.is_empty() {
-                // Zero-privilege fallback when user is not in the `input` group:
-                // poll PRIMARY selection changes so text selection popup still works out of the box!
-                let mut last_sel =
-                    crate::platform::selection::read_passive(None).unwrap_or_default();
-                loop {
-                    std::thread::sleep(std::time::Duration::from_millis(220));
-                    let enabled = cfg
-                        .lock()
-                        .map(|c| c.enable_mouse_selection)
-                        .unwrap_or(true);
-                    if !enabled {
-                        continue;
-                    }
-                    let cur = crate::platform::selection::read_passive(None).unwrap_or_default();
-                    if !cur.is_empty() && cur != last_sel {
-                        last_sel = cur;
-                        on_event(InputAction::SelectionGesture {
-                            is_multi_click: false,
-                            started_on_text: true,
-                            drag_span: None,
-                        });
-                    }
-                }
+                run_primary_selection_fallback(cfg, on_event);
             }
 
             let mut pressed: HashSet<u16> = HashSet::new();
@@ -252,14 +319,7 @@ where
 
             let ev_size = std::mem::size_of::<InputEvent>();
             let mut raw_buf = vec![0u8; ev_size * 32];
-            let mut pollfds: Vec<libc::pollfd> = devices
-                .iter()
-                .map(|d| libc::pollfd {
-                    fd: d.file.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                })
-                .collect();
+            let mut pollfds = build_pollfds(&devices);
 
             loop {
                 for p in &mut pollfds {
@@ -284,23 +344,7 @@ where
                     local_ver = cur_ver;
                 }
 
-                // Prune any stale non-modifier keys (e.g. missed KEY_RELEASE across suspend/device reset)
-                // so a stuck key never permanently breaks global hotkeys or hover triggers.
-                let mut pruned = false;
-                for dev in &mut devices {
-                    let before = dev.pressed.len();
-                    dev.pressed.retain(|&code, ts| {
-                        if is_modifier_code(code) {
-                            now.duration_since(*ts).as_secs() < 60
-                        } else {
-                            now.duration_since(*ts).as_secs() < 15
-                        }
-                    });
-                    if dev.pressed.len() != before {
-                        pruned = true;
-                    }
-                }
-                if pruned {
+                if prune_stale_device_keys(&mut devices, now) {
                     pressed = rebuild_pressed(&devices);
                 }
 
@@ -339,17 +383,20 @@ where
                     }
                 } else if !recording
                     && snap.enable_hover_lookup
-                    && hover_since.is_some()
                     && !hover_contaminated
                     && !hover_triggered
                     && !btn_down
                     && pressed.len() == 1
-                    && now.duration_since(hover_since.unwrap()).as_millis() as u64 >= 260
-                    && now.duration_since(last_mouse_move).as_millis() as u64
-                        >= snap.hover_delay_ms.max(150)
                 {
-                    hover_triggered = true;
-                    on_event(InputAction::HoverTrigger);
+                    if let Some(since) = hover_since {
+                        if now.duration_since(since).as_millis() as u64 >= 260
+                            && now.duration_since(last_mouse_move).as_millis() as u64
+                                >= snap.hover_delay_ms.max(150)
+                        {
+                            hover_triggered = true;
+                            on_event(InputAction::HoverTrigger);
+                        }
+                    }
                 }
 
                 let mut dead_indices: Vec<usize> = Vec::new();
@@ -634,38 +681,9 @@ where
                     }
                 }
 
-                // Drop disconnected devices & periodically scan for hot-plugged / reconnected keyboards & mice.
-                let mut devices_changed = false;
-                if !dead_indices.is_empty() {
-                    dead_indices.sort_unstable();
-                    dead_indices.dedup();
-                    for idx in dead_indices.into_iter().rev() {
-                        if idx < devices.len() {
-                            devices.remove(idx);
-                            devices_changed = true;
-                        }
-                    }
-                }
-                if devices_changed || now.duration_since(last_dev_scan).as_secs() >= 4 {
-                    last_dev_scan = now;
-                    let existing: HashSet<String> =
-                        devices.iter().map(|d| d.name.clone()).collect();
-                    let added = scan_evdev_devices(&existing);
-                    if !added.is_empty() {
-                        devices.extend(added);
-                        devices_changed = true;
-                    }
-                }
-                if devices_changed {
+                if refresh_evdev_devices(&mut devices, dead_indices, &mut last_dev_scan, now) {
                     pressed = rebuild_pressed(&devices);
-                    pollfds = devices
-                        .iter()
-                        .map(|d| libc::pollfd {
-                            fd: d.file.as_raw_fd(),
-                            events: libc::POLLIN,
-                            revents: 0,
-                        })
-                        .collect();
+                    pollfds = build_pollfds(&devices);
                 }
             }
         })
