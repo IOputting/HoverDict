@@ -39,7 +39,7 @@ use crate::window::{
     configure_popup_window, hide_mini, save_window_geom, show_managed_window, toggle_mini,
 };
 
-// ---- CLI --ctl mode (<2ms fast IPC) ----
+// ---- CLI --ctl mode (fast local IPC) ----
 fn try_handle_cli() -> Option<i32> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "--ctl" {
@@ -375,7 +375,7 @@ fn handle_post_update_launch(
                 if res.status == "updating" {
                     tokio::time::sleep(Duration::from_millis(350)).await;
                     h_auto.state::<AppState>().capturer.stop();
-                    let _ = std::fs::remove_file(crate::core::config::runtime_socket_path());
+                    ipc::cleanup_runtime();
                     h_auto.exit(0);
                 }
             }

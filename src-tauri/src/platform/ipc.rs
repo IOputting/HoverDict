@@ -1,150 +1,167 @@
-//! Single-instance IPC: Unix domain socket on Linux/macOS, localhost loopback TCP on Windows.
+//! Single-instance local IPC:
+//! - Unix (Linux/macOS): `0o600` Unix domain socket with concurrent per-connection workers.
+//! - Windows: per-user Named Pipe (`\\.\pipe\hoverdict-<SID>`) with explicit current-user DACL,
+//!   `first_pipe_instance` atomic single-instance lock, `reject_remote_clients`, and async
+//!   concurrent connection handling.
 
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Write};
+use std::sync::Arc;
 use std::time::Duration;
 
-use crate::core::config::runtime_socket_path;
+const MAX_IPC_LINE_BYTES: u64 = 64 * 1024;
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const PING_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_CONCURRENT_CONNS: usize = 32;
 
-#[cfg(unix)]
-use std::os::unix::net::{UnixListener, UnixStream};
+const OK_RESPONSE: &[u8] = b"{\"ok\":true}\n";
+const ERR_RESPONSE: &[u8] = b"{\"ok\":false}\n";
 
-#[cfg(target_os = "windows")]
-use std::net::{TcpListener, TcpStream};
-
-#[cfg(target_os = "windows")]
-fn read_port_and_token() -> Option<(u16, String)> {
-    let raw = std::fs::read_to_string(runtime_socket_path()).ok()?;
-    let mut lines = raw.lines();
-    let port: u16 = lines.next()?.trim().parse().ok()?;
-    let token = lines.next().unwrap_or("").trim().to_string();
-    Some((port, token))
+fn parse_ok_response(line: &str) -> bool {
+    serde_json::from_str::<Value>(line.trim())
+        .ok()
+        .and_then(|v| v.get("ok").and_then(|ok| ok.as_bool()))
+        .unwrap_or(false)
 }
 
-pub fn is_instance_running() -> bool {
-    #[cfg(unix)]
-    {
-        let path = runtime_socket_path();
-        if !path.exists() {
-            return false;
-        }
-        if let Ok(mut stream) = UnixStream::connect(&path) {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-            if stream.write_all(b"{\"action\":\"ping\"}\n").is_ok() {
-                let mut line = String::new();
-                let mut reader = BufReader::new(stream);
-                if reader.read_line(&mut line).is_ok() && line.contains("ok") {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let Some((port, token)) = read_port_and_token() else {
-            return false;
-        };
-        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-            let ping = format!("{}\n", serde_json::json!({"action": "ping", "token": token}));
-            if stream.write_all(ping.as_bytes()).is_ok() {
-                let mut line = String::new();
-                let mut reader = BufReader::new(stream);
-                if reader.read_line(&mut line).is_ok() && line.contains("\"ok\":true") {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-}
-
-pub fn send_command(action: &str, text: Option<&str>) -> bool {
-    #[cfg(unix)]
-    {
-        let msg = match text {
-            Some(t) => serde_json::json!({"action": action, "text": t}),
-            None => serde_json::json!({"action": action}),
-        };
-        let payload = format!("{msg}\n");
-        let path = runtime_socket_path();
-        if let Ok(mut stream) = UnixStream::connect(&path) {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-            if stream.write_all(payload.as_bytes()).is_ok() {
-                let mut line = String::new();
-                let mut reader = BufReader::new(stream);
-                return reader.read_line(&mut line).is_ok() && line.contains("ok");
-            }
-        }
-        false
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let Some((port, token)) = read_port_and_token() else {
-            return false;
-        };
-        let msg = match text {
-            Some(t) => serde_json::json!({"action": action, "text": t, "token": token}),
-            None => serde_json::json!({"action": action, "token": token}),
-        };
-        let payload = format!("{msg}\n");
-        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-            if stream.write_all(payload.as_bytes()).is_ok() {
-                let mut line = String::new();
-                let mut reader = BufReader::new(stream);
-                return reader.read_line(&mut line).is_ok() && line.contains("\"ok\":true");
-            }
-        }
-        false
-    }
-}
-
-fn dispatch_line<F>(line: &str, expected_token: Option<&str>, on_command: &F) -> bool
+fn dispatch_line<F>(line: &str, on_command: &F) -> bool
 where
     F: Fn(String, Option<String>),
 {
     let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
         return false;
     };
-    if let Some(expected) = expected_token {
-        let got = val.get("token").and_then(|v| v.as_str()).unwrap_or("");
-        if got != expected {
-            return false;
-        }
-    }
     let action = val
         .get("action")
         .and_then(|v| v.as_str())
         .unwrap_or("")
+        .trim()
         .replace('-', "_");
+    if action.is_empty() {
+        return false;
+    }
     let text = val
         .get("text")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    if !action.is_empty() && action != "ping" {
+    if action != "ping" {
         on_command(action, text);
     }
     true
 }
 
-pub fn start_server<F>(on_command: F) -> bool
-where
-    F: Fn(String, Option<String>) + Send + Sync + 'static,
-{
-    use std::io::Read;
-    const MAX_IPC_LINE_BYTES: u64 = 64 * 1024;
+fn format_request(action: &str, text: Option<&str>) -> String {
+    let msg = match text {
+        Some(t) => serde_json::json!({"action": action, "text": t}),
+        None => serde_json::json!({"action": action}),
+    };
+    format!("{msg}\n")
+}
 
+/// Remove any filesystem IPC artifact on shutdown (Unix socket file; no-op on Windows).
+pub fn cleanup_runtime() {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::remove_file(crate::core::config::runtime_socket_path());
+    }
+}
+
+#[cfg(unix)]
+mod imp {
+    use super::*;
+    use crate::core::config::runtime_socket_path;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct ConnGuard(Arc<AtomicUsize>);
+    impl Drop for ConnGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(super) fn send_request_to(path: &Path, payload: &str, timeout: Duration) -> bool {
+        let Ok(mut stream) = UnixStream::connect(path) else {
+            return false;
+        };
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        if stream.write_all(payload.as_bytes()).is_err() {
+            return false;
+        }
+        let mut line = String::new();
+        let mut reader = BufReader::new(stream.take(MAX_IPC_LINE_BYTES));
+        reader.read_line(&mut line).is_ok() && parse_ok_response(&line)
+    }
+
+    pub(super) fn is_instance_running() -> bool {
+        let path = runtime_socket_path();
+        if !path.exists() {
+            return false;
+        }
+        send_request_to(&path, &format_request("ping", None), PING_TIMEOUT)
+    }
+
+    pub(super) fn send_command(action: &str, text: Option<&str>) -> bool {
+        let path = runtime_socket_path();
+        send_request_to(&path, &format_request(action, text), IO_TIMEOUT)
+    }
+
+    fn handle_unix_client<F>(mut stream: UnixStream, on_command: Arc<F>)
+    where
+        F: Fn(String, Option<String>) + Send + Sync + 'static,
+    {
+        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+        let mut line = String::new();
+        let ok = BufReader::new((&stream).take(MAX_IPC_LINE_BYTES))
+            .read_line(&mut line)
+            .is_ok()
+            && dispatch_line(&line, on_command.as_ref());
+        let resp = if ok { OK_RESPONSE } else { ERR_RESPONSE };
+        let _ = stream.write_all(resp);
+    }
+
+    pub(super) fn serve_unix<F>(
+        listener: UnixListener,
+        on_command: Arc<F>,
+        stop: Option<Arc<AtomicBool>>,
+    ) where
+        F: Fn(String, Option<String>) + Send + Sync + 'static,
+    {
+        let active = Arc::new(AtomicUsize::new(0));
+        for stream in listener.incoming().flatten() {
+            if stop
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                break;
+            }
+            let prev = active.fetch_add(1, Ordering::AcqRel);
+            if prev >= MAX_CONCURRENT_CONNS {
+                active.fetch_sub(1, Ordering::AcqRel);
+                let mut stream = stream;
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                let _ = stream.write_all(ERR_RESPONSE);
+                continue;
+            }
+            let guard = ConnGuard(active.clone());
+            let handler = on_command.clone();
+            let _ = std::thread::Builder::new()
+                .name("hoverdict-ipc-conn".into())
+                .spawn(move || {
+                    let _guard = guard;
+                    handle_unix_client(stream, handler);
+                });
+        }
+    }
+
+    pub(super) fn start_server<F>(on_command: F) -> bool
+    where
+        F: Fn(String, Option<String>) + Send + Sync + 'static,
+    {
         let path = runtime_socket_path();
         if path.exists() {
             if is_instance_running() {
@@ -156,65 +173,350 @@ where
             return false;
         };
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let handler = Arc::new(on_command);
         std::thread::Builder::new()
             .name("hoverdict-ipc".into())
-            .spawn(move || {
-                for mut stream in listener.incoming().flatten() {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut line = String::new();
-                    if BufReader::new((&stream).take(MAX_IPC_LINE_BYTES))
-                        .read_line(&mut line)
-                        .is_ok()
-                    {
-                        dispatch_line(&line, None, &on_command);
-                    }
-                    let _ = stream.write_all(b"{\"ok\":true}\n");
-                }
-            })
+            .spawn(move || serve_unix(listener, handler, None))
             .is_ok()
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use super::*;
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use std::sync::mpsc;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+    use tokio::sync::{oneshot, Semaphore};
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_PIPE_BUSY, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    pub(super) struct OwnedSecurityDescriptor(*mut c_void);
+
+    // SAFETY: The Win32 self-relative security descriptor buffer allocated by
+    // ConvertStringSecurityDescriptorToSecurityDescriptorW is immutable once created
+    // and only freed via LocalFree on Drop.
+    unsafe impl Send for OwnedSecurityDescriptor {}
+    unsafe impl Sync for OwnedSecurityDescriptor {}
+
+    impl OwnedSecurityDescriptor {
+        pub(super) fn for_user_sid(sid: &str) -> Option<Self> {
+            // Protected DACL granting Generic All exclusively to the current user SID.
+            let sddl = format!("D:P(A;;GA;;;{sid})\0");
+            let wide: Vec<u16> = sddl.encode_utf16().collect();
+            let mut sd: *mut c_void = null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    null_mut(),
+                )
+            };
+            if ok != 0 && !sd.is_null() {
+                Some(Self(sd))
+            } else {
+                None
+            }
+        }
+
+        fn as_ptr(&self) -> *mut c_void {
+            self.0
+        }
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        if is_instance_running() {
-            return false;
+    impl Drop for OwnedSecurityDescriptor {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
         }
-        let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) else {
+    }
+
+    pub(super) fn current_user_sid() -> Option<String> {
+        unsafe {
+            let mut token: HANDLE = null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            let mut len: u32 = 0;
+            GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
+            if len == 0 {
+                CloseHandle(token);
+                return None;
+            }
+            let mut buf = vec![0u8; len as usize];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr() as *mut c_void,
+                len,
+                &mut len,
+            );
+            CloseHandle(token);
+            if ok == 0 {
+                return None;
+            }
+            let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut sid_ptr: *mut u16 = null_mut();
+            if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_ptr) == 0 || sid_ptr.is_null() {
+                return None;
+            }
+            let mut n = 0usize;
+            while *sid_ptr.add(n) != 0 {
+                n += 1;
+            }
+            let slice = std::slice::from_raw_parts(sid_ptr, n);
+            let sid = String::from_utf16_lossy(slice);
+            LocalFree(sid_ptr as *mut c_void);
+            if sid.is_empty() {
+                None
+            } else {
+                Some(sid)
+            }
+        }
+    }
+
+    fn default_pipe_name_and_sd() -> (String, Option<OwnedSecurityDescriptor>) {
+        if let Some(sid) = current_user_sid() {
+            let sd = OwnedSecurityDescriptor::for_user_sid(&sid);
+            (format!(r"\\.\pipe\hoverdict-{sid}"), sd)
+        } else {
+            let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
+            let clean: String = user
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            (format!(r"\\.\pipe\hoverdict-{clean}"), None)
+        }
+    }
+
+    pub(super) fn create_pipe_instance(
+        pipe_name: &str,
+        first: bool,
+        sd: Option<&OwnedSecurityDescriptor>,
+    ) -> std::io::Result<NamedPipeServer> {
+        let mut opts = ServerOptions::new();
+        opts.first_pipe_instance(first).reject_remote_clients(true);
+        if let Some(sd) = sd {
+            let mut sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.as_ptr(),
+                bInheritHandle: 0,
+            };
+            unsafe {
+                opts.create_with_security_attributes_raw(
+                    pipe_name,
+                    &mut sa as *mut SECURITY_ATTRIBUTES as *mut c_void,
+                )
+            }
+        } else {
+            opts.create(pipe_name)
+        }
+    }
+
+    async fn handle_windows_client<F>(
+        stream: NamedPipeServer,
+        on_command: Arc<F>,
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    ) where
+        F: Fn(String, Option<String>) + Send + Sync + 'static,
+    {
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut reader = BufReader::new(read_half.take(MAX_IPC_LINE_BYTES));
+        let mut line = String::new();
+        let read_ok = tokio::time::timeout(IO_TIMEOUT, reader.read_line(&mut line))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some();
+
+        let ok = if read_ok {
+            let handler = on_command.clone();
+            tokio::task::spawn_blocking(move || dispatch_line(&line, handler.as_ref()))
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
+        let resp = if ok { OK_RESPONSE } else { ERR_RESPONSE };
+        let _ = tokio::time::timeout(IO_TIMEOUT, async {
+            let _ = write_half.write_all(resp).await;
+            let _ = write_half.flush().await;
+        })
+        .await;
+    }
+
+    pub(super) async fn serve_windows_pipe<F>(
+        mut server: NamedPipeServer,
+        pipe_name: String,
+        sd: Option<OwnedSecurityDescriptor>,
+        on_command: Arc<F>,
+        mut shutdown: Option<oneshot::Receiver<()>>,
+    ) where
+        F: Fn(String, Option<String>) + Send + Sync + 'static,
+    {
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+        loop {
+            let connect_res = match shutdown.as_mut() {
+                Some(rx) => {
+                    tokio::select! {
+                        _ = rx => break,
+                        res = server.connect() => res,
+                    }
+                }
+                None => server.connect().await,
+            };
+            if connect_res.is_err() {
+                match create_pipe_instance(&pipe_name, false, sd.as_ref()) {
+                    Ok(next) => {
+                        server = next;
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let next_server = match create_pipe_instance(&pipe_name, false, sd.as_ref()) {
+                Ok(next) => next,
+                Err(_) => break,
+            };
+            let connected = std::mem::replace(&mut server, next_server);
+            let handler = on_command.clone();
+            if let Ok(permit) = sem.clone().try_acquire_owned() {
+                tokio::spawn(handle_windows_client(connected, handler, permit));
+            } else {
+                tokio::spawn(async move {
+                    let mut stream = connected;
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(200),
+                        stream.write_all(ERR_RESPONSE),
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+
+    pub(super) async fn send_request_async(
+        pipe_name: &str,
+        payload: &str,
+        timeout: Duration,
+    ) -> bool {
+        let fut = async {
+            let mut client = loop {
+                match ClientOptions::new().open(pipe_name) {
+                    Ok(c) => break c,
+                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(_) => return false,
+                }
+            };
+            if client.write_all(payload.as_bytes()).await.is_err() {
+                return false;
+            }
+            let _ = client.flush().await;
+            let (read_half, _write_half) = tokio::io::split(client);
+            let mut reader = BufReader::new(read_half.take(MAX_IPC_LINE_BYTES));
+            let mut line = String::new();
+            reader.read_line(&mut line).await.is_ok() && parse_ok_response(&line)
+        };
+        tokio::time::timeout(timeout, fut).await.unwrap_or(false)
+    }
+
+    pub(super) fn send_request_to(pipe_name: &str, payload: &str, timeout: Duration) -> bool {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
             return false;
         };
-        let token = uuid::Uuid::new_v4().simple().to_string();
-        if let Ok(addr) = listener.local_addr() {
-            let _ = std::fs::write(runtime_socket_path(), format!("{}\n{}", addr.port(), token));
-        }
-        std::thread::Builder::new()
+        rt.block_on(send_request_async(pipe_name, payload, timeout))
+    }
+
+    pub(super) fn is_instance_running() -> bool {
+        let (pipe_name, _) = default_pipe_name_and_sd();
+        send_request_to(&pipe_name, &format_request("ping", None), PING_TIMEOUT)
+    }
+
+    pub(super) fn send_command(action: &str, text: Option<&str>) -> bool {
+        let (pipe_name, _) = default_pipe_name_and_sd();
+        send_request_to(&pipe_name, &format_request(action, text), IO_TIMEOUT)
+    }
+
+    pub(super) fn start_server<F>(on_command: F) -> bool
+    where
+        F: Fn(String, Option<String>) + Send + Sync + 'static,
+    {
+        let (pipe_name, sd) = default_pipe_name_and_sd();
+        let (tx, rx) = mpsc::sync_channel::<bool>(1);
+        let handler = Arc::new(on_command);
+
+        let spawned = std::thread::Builder::new()
             .name("hoverdict-ipc".into())
             .spawn(move || {
-                for mut stream in listener.incoming().flatten() {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut line = String::new();
-                    let ok = BufReader::new((&stream).take(MAX_IPC_LINE_BYTES))
-                        .read_line(&mut line)
-                        .is_ok()
-                        && dispatch_line(&line, Some(&token), &on_command);
-                    let resp: &[u8] = if ok {
-                        b"{\"ok\":true}\n"
-                    } else {
-                        b"{\"ok\":false}\n"
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    let _ = tx.send(false);
+                    return;
+                };
+                rt.block_on(async move {
+                    let Ok(server) = create_pipe_instance(&pipe_name, true, sd.as_ref()) else {
+                        let _ = tx.send(false);
+                        return;
                     };
-                    let _ = stream.write_all(resp);
-                }
-            })
-            .is_ok()
+                    // Clean up legacy plaintext loopback port/token file from older versions.
+                    let legacy_port = crate::core::config::cache_dir().join("hoverdict-ipc.port");
+                    let _ = std::fs::remove_file(legacy_port);
+                    let _ = tx.send(true);
+                    serve_windows_pipe(server, pipe_name, sd, handler, None).await;
+                });
+            });
+
+        if spawned.is_err() {
+            return false;
+        }
+        rx.recv().unwrap_or(false)
     }
+}
+
+pub fn is_instance_running() -> bool {
+    imp::is_instance_running()
+}
+
+pub fn send_command(action: &str, text: Option<&str>) -> bool {
+    imp::send_command(action, text)
+}
+
+pub fn start_server<F>(on_command: F) -> bool
+where
+    F: Fn(String, Option<String>) + Send + Sync + 'static,
+{
+    imp::start_server(on_command)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
+    use std::time::Instant;
 
     #[test]
-    fn dispatch_line_auth_and_normalization() {
+    fn dispatch_line_normalization_and_validation() {
         let received = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
         let rec_c = received.clone();
         let handler = move |act: String, txt: Option<String>| {
@@ -223,29 +525,16 @@ mod tests {
 
         // Valid command with dash-to-underscore normalization
         assert!(dispatch_line(
-            r#"{"action":"show-mini","text":"hello","token":"sec123"}"#,
-            Some("sec123"),
+            r#"{"action":"show-mini","text":"hello"}"#,
             &handler
         ));
         // Ping is accepted without dispatching a command
-        assert!(dispatch_line(
-            r#"{"action":"ping","token":"sec123"}"#,
-            Some("sec123"),
-            &handler
-        ));
-        // Wrong or missing token is rejected
-        assert!(!dispatch_line(
-            r#"{"action":"quit","token":"wrong"}"#,
-            Some("sec123"),
-            &handler
-        ));
-        assert!(!dispatch_line(
-            r#"{"action":"quit"}"#,
-            Some("sec123"),
-            &handler
-        ));
+        assert!(dispatch_line(r#"{"action":"ping"}"#, &handler));
+        // Missing or empty action is rejected
+        assert!(!dispatch_line(r#"{"text":"orphan"}"#, &handler));
+        assert!(!dispatch_line(r#"{"action":"   "}"#, &handler));
         // Invalid JSON is rejected
-        assert!(!dispatch_line("not-json", None, &handler));
+        assert!(!dispatch_line("not-json", &handler));
 
         let items = received.lock().unwrap();
         assert_eq!(items.len(), 1);
@@ -253,89 +542,119 @@ mod tests {
     }
 
     #[test]
-    fn ipc_loopback_roundtrip() {
-        use std::io::Read;
+    fn parse_ok_response_distinguishes_true_and_false() {
+        assert!(parse_ok_response("{\"ok\":true}\n"));
+        assert!(!parse_ok_response("{\"ok\":false}\n"));
+        assert!(!parse_ok_response("ok"));
+        assert!(!parse_ok_response(""));
+    }
 
+    #[test]
+    fn ipc_server_roundtrip_and_concurrent_non_blocking() {
         let received = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
         let rec_c = received.clone();
-        let token = "tok_test_42".to_string();
+        let handler = Arc::new(move |a: String, t: Option<String>| {
+            rec_c.lock().unwrap().push((a, t));
+        });
 
         #[cfg(unix)]
         {
+            use std::os::unix::net::{UnixListener, UnixStream};
+            use std::sync::atomic::{AtomicBool, Ordering};
+
             let sock_path = std::env::temp_dir()
                 .join(format!("hd_ipc_test_{}.sock", uuid::Uuid::new_v4().simple()));
             let _ = std::fs::remove_file(&sock_path);
             let listener = UnixListener::bind(&sock_path).expect("bind unix test socket");
-            let tok_srv = token.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = stop.clone();
             let srv = std::thread::spawn(move || {
-                for mut stream in listener.incoming().take(2).flatten() {
-                    let mut line = String::new();
-                    let ok = BufReader::new((&stream).take(64 * 1024))
-                        .read_line(&mut line)
-                        .is_ok()
-                        && dispatch_line(&line, Some(&tok_srv), &|a, t| {
-                            rec_c.lock().unwrap().push((a, t));
-                        });
-                    let resp: &[u8] = if ok { b"{\"ok\":true}\n" } else { b"{\"ok\":false}\n" };
-                    let _ = stream.write_all(resp);
-                }
+                imp::serve_unix(listener, handler, Some(stop_srv));
             });
 
-            // 1. Valid request
-            let mut c1 = UnixStream::connect(&sock_path).expect("connect c1");
-            c1.write_all(b"{\"action\":\"query\",\"text\":\"rust\",\"token\":\"tok_test_42\"}\n")
-                .unwrap();
-            let mut r1 = String::new();
-            BufReader::new(c1).read_line(&mut r1).unwrap();
-            assert!(r1.contains("\"ok\":true"));
+            // Open a stalled client that sends nothing (would block a serial server for 2s).
+            let _stalled = UnixStream::connect(&sock_path).expect("connect stalled client");
 
-            // 2. Unauthorized request
-            let mut c2 = UnixStream::connect(&sock_path).expect("connect c2");
-            c2.write_all(b"{\"action\":\"quit\",\"token\":\"bad\"}\n")
-                .unwrap();
-            let mut r2 = String::new();
-            BufReader::new(c2).read_line(&mut r2).unwrap();
-            assert!(r2.contains("\"ok\":false"));
+            // A second client must still complete quickly (< 200ms) while the first is stalled.
+            let t0 = Instant::now();
+            assert!(imp::send_request_to(
+                &sock_path,
+                &format_request("query", Some("rust")),
+                IO_TIMEOUT
+            ));
+            assert!(
+                t0.elapsed() < Duration::from_millis(300),
+                "second client was blocked by stalled connection: {:?}",
+                t0.elapsed()
+            );
 
+            // Invalid JSON must return ok:false (rejected by parse_ok_response).
+            assert!(!imp::send_request_to(&sock_path, "not-json\n", IO_TIMEOUT));
+
+            stop.store(true, Ordering::Release);
+            let _ = UnixStream::connect(&sock_path);
             srv.join().unwrap();
             let _ = std::fs::remove_file(&sock_path);
         }
 
         #[cfg(target_os = "windows")]
         {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind tcp test socket");
-            let port = listener.local_addr().unwrap().port();
-            let tok_srv = token.clone();
+            use tokio::net::windows::named_pipe::ClientOptions;
+            use tokio::sync::oneshot;
+
+            let pipe_name = format!(r"\\.\pipe\hoverdict-test-{}", uuid::Uuid::new_v4().simple());
+            let sd = imp::current_user_sid()
+                .and_then(|sid| imp::OwnedSecurityDescriptor::for_user_sid(&sid));
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            let pipe_srv = pipe_name.clone();
+
             let srv = std::thread::spawn(move || {
-                for mut stream in listener.incoming().take(2).flatten() {
-                    let mut line = String::new();
-                    let ok = BufReader::new((&stream).take(64 * 1024))
-                        .read_line(&mut line)
-                        .is_ok()
-                        && dispatch_line(&line, Some(&tok_srv), &|a, t| {
-                            rec_c.lock().unwrap().push((a, t));
-                        });
-                    let resp: &[u8] = if ok { b"{\"ok\":true}\n" } else { b"{\"ok\":false}\n" };
-                    let _ = stream.write_all(resp);
-                }
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let server = imp::create_pipe_instance(&pipe_srv, true, sd.as_ref())
+                        .expect("create first test pipe");
+                    // Second first_pipe_instance bind on the same name must fail atomically.
+                    assert!(imp::create_pipe_instance(&pipe_srv, true, sd.as_ref()).is_err());
+                    ready_tx.send(true).unwrap();
+                    imp::serve_windows_pipe(server, pipe_srv, sd, handler, Some(stop_rx)).await;
+                });
             });
+            assert!(ready_rx.recv().unwrap());
 
-            // 1. Valid request
-            let mut c1 = TcpStream::connect(("127.0.0.1", port)).expect("connect c1");
-            c1.write_all(b"{\"action\":\"query\",\"text\":\"rust\",\"token\":\"tok_test_42\"}\n")
+            // Open a stalled client that connects and sends nothing.
+            let stalled_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
                 .unwrap();
-            let mut r1 = String::new();
-            BufReader::new(c1).read_line(&mut r1).unwrap();
-            assert!(r1.contains("\"ok\":true"));
+            let _stalled = stalled_rt.block_on(async {
+                ClientOptions::new()
+                    .open(&pipe_name)
+                    .expect("open stalled pipe client")
+            });
+            // Brief yield so the server accepts the stalled client and creates the next instance.
+            std::thread::sleep(Duration::from_millis(30));
 
-            // 2. Unauthorized request
-            let mut c2 = TcpStream::connect(("127.0.0.1", port)).expect("connect c2");
-            c2.write_all(b"{\"action\":\"quit\",\"token\":\"bad\"}\n")
-                .unwrap();
-            let mut r2 = String::new();
-            BufReader::new(c2).read_line(&mut r2).unwrap();
-            assert!(r2.contains("\"ok\":false"));
+            // A second client must still complete quickly while the first is stalled.
+            let t0 = Instant::now();
+            assert!(imp::send_request_to(
+                &pipe_name,
+                &format_request("query", Some("rust")),
+                IO_TIMEOUT
+            ));
+            assert!(
+                t0.elapsed() < Duration::from_millis(300),
+                "second client was blocked by stalled connection: {:?}",
+                t0.elapsed()
+            );
 
+            // Invalid JSON must return ok:false.
+            assert!(!imp::send_request_to(&pipe_name, "not-json\n", IO_TIMEOUT));
+
+            let _ = stop_tx.send(());
             srv.join().unwrap();
         }
 

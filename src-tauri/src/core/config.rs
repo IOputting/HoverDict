@@ -90,21 +90,15 @@ pub fn cache_dir() -> PathBuf {
     dir
 }
 
+#[cfg(unix)]
 pub fn runtime_socket_path() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    {
-        cache_dir().join("hoverdict-ipc.port")
-    }
-    #[cfg(unix)]
-    {
-        if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR") {
-            let p = PathBuf::from(rt);
-            if p.is_dir() {
-                return p.join("hoverdict.sock");
-            }
+    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let p = PathBuf::from(rt);
+        if p.is_dir() {
+            return p.join("hoverdict.sock");
         }
-        std::env::temp_dir().join(format!("hoverdict-{}.sock", unsafe { libc::getuid() }))
     }
+    std::env::temp_dir().join(format!("hoverdict-{}.sock", unsafe { libc::getuid() }))
 }
 
 /// Dedicated atomic file for Wayland ScreenCast `restore_token` so token rotations inside

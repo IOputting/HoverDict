@@ -722,7 +722,7 @@ pub async fn apply_update(
             crate::core::cache::flush_hover_word_cache();
             crate::core::vocab::flush_pending_writes();
             app_c.state::<AppState>().capturer.stop();
-            let _ = std::fs::remove_file(crate::core::config::runtime_socket_path());
+            crate::platform::ipc::cleanup_runtime();
             app_c.exit(0);
         });
     }
