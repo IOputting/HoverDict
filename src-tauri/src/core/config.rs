@@ -420,9 +420,16 @@ impl AppConfig {
             match serde_json::from_str::<AppConfig>(&raw) {
                 Ok(mut cfg) => {
                     cfg.normalize();
+                    let mut should_migrate_secrets = false;
                     for (sid, svc) in cfg.services.iter_mut() {
-                        svc.api_key =
-                            crate::core::secrets::unprotect_secret_for(sid, &svc.api_key);
+                        let raw = svc.api_key.clone();
+                        if crate::core::secrets::needs_migration(&raw) {
+                            should_migrate_secrets = true;
+                        }
+                        svc.api_key = crate::core::secrets::unprotect_secret_for(sid, &raw);
+                    }
+                    if should_migrate_secrets {
+                        let _ = cfg.save();
                     }
                     return cfg;
                 }

@@ -2,12 +2,17 @@
 //!
 //! - On Windows, API keys are encrypted with Win32 DPAPI (`CryptProtectData`, tied to the
 //!   current Windows user account, zero UI prompts) and stored as `enc:dpapi:<base64>`.
-//! - On Unix (Linux / macOS), `config.json` is created atomically with `0o600` permissions
-//!   before writing; legacy plaintext keys remain seamlessly readable on all platforms.
-//! - If an encrypted token fails to decrypt (e.g. config copied from another Windows user),
-//!   its raw ciphertext is preserved in memory so unrelated config saves never silently wipe it.
+//! - On Unix (Linux Secret Service / macOS Keychain), API keys are stored in the OS keyring
+//!   and referenced in `config.json` as `keyring:<service_id>`. When no OS keyring daemon is
+//!   available (e.g. headless Linux), storage gracefully falls back to `0o600` plaintext in
+//!   `config.json` and reports `plaintext_0600` to the UI.
+//! - If an encrypted/keyring token fails to recover (e.g. config copied from another user or
+//!   deleted keyring entry), its raw reference is preserved in memory so unrelated config saves
+//!   never silently wipe it, while the UI offers an explicit clear action.
 
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 #[cfg(any(target_os = "windows", test))]
@@ -16,8 +21,50 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 #[cfg(any(target_os = "windows", test))]
 const DPAPI_PREFIX: &str = "enc:dpapi:";
 
+#[cfg(any(unix, test))]
+const KEYRING_PREFIX: &str = "keyring:";
+
+#[cfg(unix)]
+const KEYRING_SERVICE: &str = "HoverDict";
+
+#[cfg(unix)]
+static KEYRING_FALLBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 static UNDECRYPTABLE_KEYS: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(unix)]
+mod unix_keyring {
+    use super::{KEYRING_FALLBACK_ACTIVE, KEYRING_SERVICE};
+    use std::sync::atomic::Ordering;
+
+    pub fn set(service_id: &str, plain: &str) -> Result<(), keyring::Error> {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, service_id)?;
+        let res = entry.set_password(plain);
+        KEYRING_FALLBACK_ACTIVE.store(res.is_err(), Ordering::Relaxed);
+        res
+    }
+
+    pub fn get(service_id: &str) -> Result<String, keyring::Error> {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, service_id)?;
+        let res = entry.get_password();
+        if matches!(
+            res,
+            Err(keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_))
+        ) {
+            KEYRING_FALLBACK_ACTIVE.store(true, Ordering::Relaxed);
+        } else if res.is_ok() {
+            KEYRING_FALLBACK_ACTIVE.store(false, Ordering::Relaxed);
+        }
+        res
+    }
+
+    pub fn delete(service_id: &str) {
+        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, service_id) {
+            let _ = entry.delete_credential();
+        }
+    }
+}
 
 #[cfg(target_os = "windows")]
 mod win_dpapi {
@@ -129,9 +176,29 @@ pub fn storage_backend_name() -> &'static str {
     {
         "dpapi"
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
     {
-        "plaintext_0600"
+        if KEYRING_FALLBACK_ACTIVE.load(Ordering::Relaxed) {
+            "plaintext_0600"
+        } else {
+            "keyring"
+        }
+    }
+}
+
+/// Returns true if a non-empty persisted key string is legacy plaintext that should be migrated
+/// into the platform's protected storage backend.
+pub fn needs_migration(stored: &str) -> bool {
+    if stored.is_empty() {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        !stored.starts_with(DPAPI_PREFIX)
+    }
+    #[cfg(unix)]
+    {
+        !stored.starts_with(KEYRING_PREFIX) && !stored.starts_with("enc:dpapi:")
     }
 }
 
@@ -154,6 +221,8 @@ pub fn clear_undecryptable(service_id: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(service_id);
+    #[cfg(unix)]
+    unix_keyring::delete(service_id);
 }
 
 /// Protect a service API key before writing it to `config.json`.
@@ -169,18 +238,39 @@ pub fn protect_secret_for(service_id: &str, plain: &str) -> String {
         {
             return preserved;
         }
+        #[cfg(unix)]
+        unix_keyring::delete(service_id);
         return String::new();
     }
     UNDECRYPTABLE_KEYS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(service_id);
+    #[cfg(unix)]
+    {
+        if plain.starts_with(KEYRING_PREFIX) {
+            return plain.to_string();
+        }
+        match unix_keyring::set(service_id, plain) {
+            Ok(()) => return format!("{KEYRING_PREFIX}{service_id}"),
+            Err(e) => {
+                crate::core::log::warn(
+                    "config",
+                    &format!(
+                        "OS keyring unavailable for service `{service_id}` ({e}); falling back to 0600 plaintext"
+                    ),
+                );
+                return plain.to_string();
+            }
+        }
+    }
+    #[cfg(not(unix))]
     protect_secret(plain)
 }
 
 /// Recover a service API key after loading it from `config.json`.
-/// On Windows, if DPAPI decryption fails, preserves the raw ciphertext in `UNDECRYPTABLE_KEYS`
-/// so subsequent unrelated config saves do not overwrite the encrypted key with `""`.
+/// If decryption or keyring lookup fails, preserves the raw reference in `UNDECRYPTABLE_KEYS`
+/// so subsequent unrelated config saves do not overwrite it with `""`.
 pub fn unprotect_secret_for(service_id: &str, stored: &str) -> String {
     if stored.is_empty() {
         UNDECRYPTABLE_KEYS
@@ -214,6 +304,36 @@ pub fn unprotect_secret_for(service_id: &str, stored: &str) -> String {
             .insert(service_id.to_string(), stored.to_string());
         return String::new();
     }
+    #[cfg(unix)]
+    if let Some(account) = stored.strip_prefix(KEYRING_PREFIX) {
+        let acct = if account.is_empty() {
+            service_id
+        } else {
+            account
+        };
+        match unix_keyring::get(acct) {
+            Ok(secret) => {
+                UNDECRYPTABLE_KEYS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(service_id);
+                return secret;
+            }
+            Err(e) => {
+                crate::core::log::warn(
+                    "config",
+                    &format!(
+                        "failed to read OS keyring entry for service `{service_id}` ({e}); preserving reference on disk"
+                    ),
+                );
+                UNDECRYPTABLE_KEYS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(service_id.to_string(), stored.to_string());
+                return String::new();
+            }
+        }
+    }
     UNDECRYPTABLE_KEYS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -222,6 +342,7 @@ pub fn unprotect_secret_for(service_id: &str, stored: &str) -> String {
 }
 
 /// Protect a raw secret string (Windows DPAPI; passthrough on Unix).
+#[cfg(any(not(unix), test))]
 pub fn protect_secret(plain: &str) -> String {
     if plain.is_empty() {
         return String::new();
@@ -302,6 +423,16 @@ mod tests {
         clear_undecryptable(sid);
         assert!(!undecryptable_service_ids().iter().any(|x| x == sid));
         assert_eq!(protect_secret_for(sid, ""), "");
+    }
+
+    #[test]
+    fn needs_migration_identifies_legacy_plaintext() {
+        assert!(!needs_migration(""));
+        assert!(needs_migration("sk-legacy-plain"));
+        #[cfg(target_os = "windows")]
+        assert!(!needs_migration(&format!("{DPAPI_PREFIX}abc")));
+        #[cfg(unix)]
+        assert!(!needs_migration(&format!("{KEYRING_PREFIX}openai")));
     }
 
     #[cfg(target_os = "windows")]

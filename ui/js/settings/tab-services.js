@@ -56,12 +56,15 @@ export function renderServicesTab(pane, ctx) {
   const isDeepL = selectedSvc === "deepl";
   const isBing = selectedSvc === "bing" || selectedSvc === "bing_dict";
   const isKeyUndecryptable = (state.secretStatus?.undecryptable_services || []).includes(selectedSvc);
+  const isPlaintextFallback = state.secretStatus?.backend === "plaintext_0600";
   const undecryptableBanner = isKeyUndecryptable
     ? `<div class="form-row" style="align-items:center;gap:8px;padding:6px 10px;border-radius:6px;background:rgba(220,38,38,0.1);color:var(--danger);font-size:var(--fs-xs);">
         <span style="flex:1;">已保存的密钥无法在当前账户/环境下解密，修改其他设置时会保留原密文。请重新输入新密钥，或清除旧密钥。</span>
         <button class="btn btn-danger" id="svc-clear-key" style="padding:2px 8px;flex-shrink:0;">清除旧密钥</button>
       </div>`
-    : "";
+    : isPlaintextFallback
+      ? `<div class="muted" style="font-size:var(--fs-xs);">当前系统钥匙串不可用，API Key 以本机 0600 权限未加密存储。</div>`
+      : "";
 
   const listHtml = cfg.service_order
     .map((sid) => {

@@ -32,6 +32,10 @@ gstreamer-app = "0.23"
 gstreamer-video = "0.23"
 gtk = "0.19"
 gdk = "0.19"
+keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["apple-native"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
