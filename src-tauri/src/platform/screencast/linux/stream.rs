@@ -1,6 +1,7 @@
 //! GStreamer PipeWire frame extraction and multi-monitor frame grabbing.
 
 use gstreamer as gst;
+use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use image::RgbImage;
 use std::time::Instant;
