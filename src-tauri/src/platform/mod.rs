@@ -135,6 +135,22 @@ fn detect_system_dark_mode_uncached() -> bool {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn write_wide_buf(dst: &mut [u16], text: &str) {
+    dst.fill(0);
+    let max_units = dst.len().saturating_sub(1);
+    let mut written = 0usize;
+    let mut unit_buf = [0u16; 2];
+    for ch in text.chars() {
+        let units = ch.encode_utf16(&mut unit_buf);
+        if written + units.len() > max_units {
+            break;
+        }
+        dst[written..written + units.len()].copy_from_slice(units);
+        written += units.len();
+    }
+}
+
 pub fn send_notification(title: &str, body: &str) {
     #[cfg(target_os = "linux")]
     {
@@ -154,23 +170,60 @@ pub fn send_notification(title: &str, body: &str) {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let esc = |s: &str| s.replace('\'', "''");
-        let ps = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             $n = New-Object System.Windows.Forms.NotifyIcon; \
-             $n.Icon = [System.Drawing.SystemIcons]::Information; \
-             $n.Visible = $true; \
-             $n.ShowBalloonTip(2500, '{}', '{}', 'None'); \
-             Start-Sleep -Milliseconds 2600; $n.Dispose()",
-            esc(title),
-            esc(body)
-        );
-        let _ = Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::Duration;
+        use windows_sys::Win32::UI::Shell::{
+            Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_NONE, NIM_ADD, NIM_DELETE,
+            NOTIFYICONDATAW,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, LoadIconW, HWND_MESSAGE, IDI_INFORMATION,
+        };
+
+        static NOTIFY_ID: AtomicU32 = AtomicU32::new(1);
+        let uid = NOTIFY_ID.fetch_add(1, Ordering::Relaxed);
+        let title_owned = title.to_string();
+        let body_owned = body.to_string();
+
+        let _ = std::thread::Builder::new()
+            .name("hd-win-notify".into())
+            .spawn(move || unsafe {
+                let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
+                let hwnd = CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                );
+                if hwnd.is_null() {
+                    return;
+                }
+
+                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                nid.hWnd = hwnd;
+                nid.uID = uid;
+                nid.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
+                nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_INFORMATION);
+                nid.dwInfoFlags = NIIF_NONE;
+                write_wide_buf(&mut nid.szTip, "HoverDict");
+                write_wide_buf(&mut nid.szInfoTitle, &title_owned);
+                write_wide_buf(&mut nid.szInfo, &body_owned);
+
+                if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+                    std::thread::sleep(Duration::from_secs(4));
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                }
+                let _ = DestroyWindow(hwnd);
+            });
     }
 }
 
@@ -584,4 +637,24 @@ pub fn list_running_apps() -> Vec<String> {
     }
 
     set.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_write_wide_buf_truncates_safely() {
+        let mut buf = [0xFFFFu16; 5];
+        write_wide_buf(&mut buf, "HoverDict");
+        assert_eq!(buf[4], 0);
+        assert_eq!(String::from_utf16_lossy(&buf[..4]), "Hove");
+
+        // Surrogate pair (🎉 = 2 UTF-16 code units) must not be split across buffer end
+        let mut buf2 = [0u16; 4]; // capacity 3 units + NUL
+        write_wide_buf(&mut buf2, "ab🎉c");
+        assert_eq!(buf2[3], 0);
+        assert_eq!(String::from_utf16_lossy(&buf2[..2]), "ab");
+        assert_eq!(buf2[2], 0);
+    }
 }
