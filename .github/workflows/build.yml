@@ -137,6 +137,27 @@ jobs:
           cat release-assets/SHA256SUMS.txt
           cat release-assets/BUILD_COMMIT.txt
 
+      - name: Sign release assets with Minisign
+        shell: bash
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          if [ -z "${MINISIGN_SECRET_KEY}" ]; then
+            echo "ERROR: MINISIGN_SECRET_KEY secret is not configured" >&2
+            exit 1
+          fi
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          chmod 600 "$KEY_FILE"
+          printf '%s\n' "${MINISIGN_SECRET_KEY}" > "$KEY_FILE"
+          minisign -S -s "$KEY_FILE" -m release-assets/SHA256SUMS.txt -x release-assets/SHA256SUMS.txt.minisig
+          for f in release-assets/HoverDict-*; do
+            [ -f "$f" ] && minisign -S -s "$KEY_FILE" -m "$f" -x "${f}.minisig"
+          done
+          ls -la release-assets/
+
       - name: Create Release
         uses: softprops/action-gh-release@v3
         with:

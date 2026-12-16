@@ -7,7 +7,7 @@ use std::time::Duration;
 use install::{expected_asset_name, extract_archive, stage_and_schedule_replace};
 use verify::{
     extract_tag_from_release_url, find_expected_sha256, is_allowed_update_url, is_newer,
-    is_same_version, parse_iso8601_utc, sha256_hex, short_sha,
+    is_same_version, parse_iso8601_utc, sha256_hex, short_sha, verify_minisign,
 };
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -25,6 +25,7 @@ pub struct CheckUpdateResult {
     pub download_url: String,
     pub asset_name: String,
     pub sha256_url: Option<String>,
+    pub sha256_sig_url: Option<String>,
     pub message: String,
 }
 
@@ -80,6 +81,7 @@ async fn fetch_release_via_web_redirect(
     let assets = vec![
         mk_asset(asset_name),
         mk_asset("SHA256SUMS.txt"),
+        mk_asset("SHA256SUMS.txt.minisig"),
         mk_asset("BUILD_COMMIT.txt"),
     ];
     Ok(GhRelease {
@@ -144,6 +146,7 @@ pub async fn check_for_update(http: &reqwest::Client) -> Result<CheckUpdateResul
             download_url: String::new(),
             asset_name: asset_name.into(),
             sha256_url: None,
+            sha256_sig_url: None,
             message: format!("当前已是最新版本 (v{CURRENT_VERSION})"),
         });
     }
@@ -158,6 +161,11 @@ pub async fn check_for_update(http: &reqwest::Client) -> Result<CheckUpdateResul
         .assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .map(|a| a.browser_download_url.clone());
+    let sha256_sig_url = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt.minisig"))
         .map(|a| a.browser_download_url.clone());
 
     let mut rebuild_reason: Option<String> = None;
@@ -224,6 +232,7 @@ pub async fn check_for_update(http: &reqwest::Client) -> Result<CheckUpdateResul
                 download_url: String::new(),
                 asset_name: asset_name.into(),
                 sha256_url: None,
+                sha256_sig_url: None,
                 message: format!("当前已是最新版本 ({ver_label})"),
             });
         }
@@ -244,6 +253,7 @@ pub async fn check_for_update(http: &reqwest::Client) -> Result<CheckUpdateResul
         download_url: asset.browser_download_url.clone(),
         asset_name: asset_name.into(),
         sha256_url,
+        sha256_sig_url,
         message,
     })
 }
@@ -307,12 +317,21 @@ pub async fn download_and_apply_update(
         return Err("下载的安装包不完整".into());
     }
 
-    // Fail-closed SHA-256 verification: require SHA256SUMS.txt and a matching hash before installing.
+    // Fail-closed cryptographic verification:
+    // 1. Download SHA256SUMS.txt and its minisign signature SHA256SUMS.txt.minisig.
+    // 2. Verify SHA256SUMS.txt against the compiled-in Ed25519 public key.
+    // 3. Verify the downloaded archive matches the signed SHA-256 digest.
     let sum_url = info
         .sha256_url
         .as_deref()
         .filter(|u| is_allowed_update_url(u))
         .ok_or_else(|| "未找到可信的 SHA256SUMS.txt 校验文件，已中止安装".to_string())?;
+    let sig_url = info
+        .sha256_sig_url
+        .as_deref()
+        .filter(|u| is_allowed_update_url(u))
+        .ok_or_else(|| "未找到可信的发布签名文件 (SHA256SUMS.txt.minisig)，已中止安装".to_string())?;
+
     let sum_resp = http
         .get(sum_url)
         .header("User-Agent", format!("HoverDict/{CURRENT_VERSION}"))
@@ -326,11 +345,38 @@ pub async fn download_and_apply_update(
             sum_resp.status().as_u16()
         ));
     }
-    let sum_text = sum_resp
-        .text()
+    let sum_bytes = sum_resp
+        .bytes()
         .await
         .map_err(|e| format!("读取校验文件失败: {e}"))?;
-    let expected = find_expected_sha256(&sum_text, &info.asset_name)
+
+    let sig_resp = http
+        .get(sig_url)
+        .header("User-Agent", format!("HoverDict/{CURRENT_VERSION}"))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("下载发布签名文件失败: {e}"))?;
+    if !sig_resp.status().is_success() {
+        return Err(format!(
+            "下载发布签名文件失败 (HTTP {})，已中止安装",
+            sig_resp.status().as_u16()
+        ));
+    }
+    let sig_text = sig_resp
+        .text()
+        .await
+        .map_err(|e| format!("读取发布签名文件失败: {e}"))?;
+
+    verify_minisign(&sum_bytes, &sig_text).map_err(|e| {
+        crate::core::log::warn("updater", &format!("minisign verification failed: {e}"));
+        format!("{e}，已中止安装")
+    })?;
+    crate::core::log::info("updater", "minisign signature verified");
+
+    let sum_text = std::str::from_utf8(&sum_bytes)
+        .map_err(|_| "校验文件不是有效的 UTF-8 文本，已中止安装".to_string())?;
+    let expected = find_expected_sha256(sum_text, &info.asset_name)
         .ok_or_else(|| format!("校验文件中未找到 {} 的摘要，已中止安装", info.asset_name))?;
     let actual = sha256_hex(&bytes);
     if actual != expected {

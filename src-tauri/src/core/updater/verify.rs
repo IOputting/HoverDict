@@ -1,5 +1,18 @@
+use minisign_verify::{PublicKey, Signature};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
+
+/// Ed25519 minisign public key compiled into HoverDict for verifying GitHub Release `SHA256SUMS.txt.minisig`.
+pub(super) const RELEASE_PUBLIC_KEY: &str =
+    "RWQJBRmCOb1uX8bnluf/YWxPnx6ruYnZZyZfibbZSJ+9FA57INFmWwVs";
+
+pub(super) fn verify_minisign(data: &[u8], sig_text: &str) -> Result<(), String> {
+    let pk = PublicKey::from_base64(RELEASE_PUBLIC_KEY)
+        .map_err(|e| format!("内置发布公钥无效: {e}"))?;
+    let sig = Signature::decode(sig_text).map_err(|e| format!("签名文件格式无效: {e}"))?;
+    pk.verify(data, &sig, false)
+        .map_err(|e| format!("发布签名验证失败: {e}"))
+}
 
 pub fn parse_version(raw: &str) -> Option<(u64, u64, u64)> {
     let clean = raw.trim().trim_start_matches(['v', 'V']);
@@ -195,5 +208,18 @@ mod tests {
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
         assert_eq!(find_expected_sha256(sums, "nonexistent.tar.gz"), None);
+    }
+
+    #[test]
+    fn test_minisign_verify_valid_and_tampered() {
+        let sig = concat!(
+            "untrusted comment: signature from minisign secret key\n",
+            "RUQJBRmCOb1uXwhGoHIRFm/4RaUvp9nuH8iBGcOVZgE+pfyYGV9j5YAV+0AbaVjciSQmglqMYEVX4q/oK8AeVaVXgld2NhKs6wA=\n",
+            "trusted comment: timestamp:1797405136\tfile:sample.txt\thashed\n",
+            "EH3I6A69/7mBi3T2k4gkRS8GjMZZ3KXPomaVqDMSZ/uVjk7ZJmJjc+8iFb/nV2wIzJ3WBry6tLgypw4+zss3Dw==\n"
+        );
+        assert!(verify_minisign(b"hoverdict-minisign-test\n", sig).is_ok());
+        assert!(verify_minisign(b"hoverdict-minisign-tampered\n", sig).is_err());
+        assert!(verify_minisign(b"hoverdict-minisign-test\n", "invalid-sig").is_err());
     }
 }
