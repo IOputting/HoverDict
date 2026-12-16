@@ -1,0 +1,295 @@
+//! GStreamer PipeWire frame extraction and multi-monitor frame grabbing.
+
+use gstreamer as gst;
+use gstreamer_video as gst_video;
+use image::RgbImage;
+use std::time::Instant;
+
+use crate::core::sync::LockExt;
+use crate::platform::{desktop_env, is_wayland};
+
+use super::SilentCapturer;
+
+fn sample_to_rgb(sample: &gst::Sample) -> Option<RgbImage> {
+    let caps = sample.caps()?;
+    let info = gst_video::VideoInfo::from_caps(caps).ok()?;
+    let buf = sample.buffer()?;
+    let map = buf.map_readable().ok()?;
+    let w = info.width() as usize;
+    let h = info.height() as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let stride = info.stride()[0] as usize;
+    let data = map.as_slice();
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    match info.format() {
+        gst_video::VideoFormat::Rgb => {
+            let row_bytes = w * 3;
+            for y in 0..h {
+                let start = y * stride;
+                if start + row_bytes <= data.len() {
+                    rgb.extend_from_slice(&data[start..start + row_bytes]);
+                }
+            }
+        }
+        gst_video::VideoFormat::Bgr => {
+            let row_bytes = w * 3;
+            for y in 0..h {
+                let start = y * stride;
+                if start + row_bytes <= data.len() {
+                    for px in data[start..start + row_bytes].as_chunks::<3>().0 {
+                        rgb.push(px[2]);
+                        rgb.push(px[1]);
+                        rgb.push(px[0]);
+                    }
+                }
+            }
+        }
+        gst_video::VideoFormat::Bgrx | gst_video::VideoFormat::Bgra => {
+            let row_bytes = w * 4;
+            for y in 0..h {
+                let start = y * stride;
+                if start + row_bytes <= data.len() {
+                    for px in data[start..start + row_bytes].as_chunks::<4>().0 {
+                        rgb.push(px[2]);
+                        rgb.push(px[1]);
+                        rgb.push(px[0]);
+                    }
+                }
+            }
+        }
+        gst_video::VideoFormat::Rgbx | gst_video::VideoFormat::Rgba => {
+            let row_bytes = w * 4;
+            for y in 0..h {
+                let start = y * stride;
+                if start + row_bytes <= data.len() {
+                    for px in data[start..start + row_bytes].as_chunks::<4>().0 {
+                        rgb.push(px[0]);
+                        rgb.push(px[1]);
+                        rgb.push(px[2]);
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    RgbImage::from_raw(w as u32, h as u32, rgb)
+}
+
+impl SilentCapturer {
+    pub(super) async fn grab_stream_for_point(
+        &self,
+        cx: i32,
+        cy: i32,
+        screen_w: i32,
+        screen_h: i32,
+    ) -> Option<(RgbImage, i32, i32, i32, i32)> {
+        let state = self.state.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let (idx, appsink, has_cached, mx, my, mw, mh) = {
+                let mut g = state.lock_safe();
+                if g.streams.is_empty() {
+                    return None;
+                }
+                g.last_used = Instant::now();
+                let exact_idx = g.streams.iter().position(|s| {
+                    s.mon_w > 0
+                        && s.mon_h > 0
+                        && cx >= s.mon_x
+                        && cx < s.mon_x + s.mon_w
+                        && cy >= s.mon_y
+                        && cy < s.mon_y + s.mon_h
+                });
+                let picked_idx = if let Some(idx) = exact_idx {
+                    g.missing_monitor_auth = false;
+                    idx
+                } else {
+                    let any_has_geom = g.streams.iter().any(|s| s.mon_w > 0 && s.mon_h > 0);
+                    if any_has_geom {
+                        // Cursor is on a monitor that wasn't selected in the ScreenCast portal
+                        // (e.g. user authorized only the primary screen or plugged in a 2nd monitor).
+                        // Do NOT silently crop the wrong monitor — signal re-authorization instead.
+                        g.missing_monitor_auth = true;
+                        crate::core::log::warn(
+                            "screencast",
+                            &format!(
+                                "point ({cx},{cy}) outside all {} authorized PipeWire stream(s)",
+                                g.streams.len()
+                            ),
+                        );
+                        return None;
+                    }
+                    g.missing_monitor_auth = false;
+                    0
+                };
+                let s = &g.streams[picked_idx];
+                let eff_w = if s.mon_w > 0 { s.mon_w } else { screen_w };
+                let eff_h = if s.mon_h > 0 { s.mon_h } else { screen_h };
+                (
+                    picked_idx,
+                    s.appsink.clone(),
+                    s.last_frame.is_some(),
+                    s.mon_x,
+                    s.mon_y,
+                    eff_w,
+                    eff_h,
+                )
+            };
+
+            let initial_wait = if has_cached {
+                gst::ClockTime::from_mseconds(40)
+            } else {
+                gst::ClockTime::from_mseconds(1200)
+            };
+            let mut latest = appsink.try_pull_sample(initial_wait);
+            for _ in 0..3 {
+                match appsink.try_pull_sample(gst::ClockTime::from_mseconds(5)) {
+                    Some(newer) => latest = Some(newer),
+                    None => break,
+                }
+            }
+
+            if let Some(sample) = latest {
+                if let Some(img) = sample_to_rgb(&sample) {
+                    let mut g = state.lock_safe();
+                    g.last_used = Instant::now();
+                    if let Some(s) = g.streams.get_mut(idx) {
+                        s.last_frame = Some(img.clone());
+                    }
+                    let out_w = if mw > 0 { mw } else { img.width() as i32 };
+                    let out_h = if mh > 0 { mh } else { img.height() as i32 };
+                    return Some((img, mx, my, out_w, out_h));
+                }
+            }
+            let g = state.lock_safe();
+            let img = g.streams.get(idx).and_then(|s| s.last_frame.clone())?;
+            let out_w = if mw > 0 { mw } else { img.width() as i32 };
+            let out_h = if mh > 0 { mh } else { img.height() as i32 };
+            Some((img, mx, my, out_w, out_h))
+        })
+        .await
+        .ok()
+        .flatten();
+
+        // Hover OCR: keep the PipeWire stream warm for 2s so rapid consecutive word hovers
+        // stay instant (~40ms), then automatically tear it down once idle.
+        if !self.restore_token().is_empty() {
+            self.schedule_idle_stop_after(std::time::Duration::from_secs(2));
+        } else if res.is_some() {
+            self.schedule_idle_stop();
+        }
+        res
+    }
+
+
+    pub async fn grab_all_frames(
+        &self,
+        screen_w: i32,
+        screen_h: i32,
+    ) -> Option<Vec<(RgbImage, i32, i32, i32, i32)>> {
+        if !is_wayland() || matches!(desktop_env().as_str(), "sway" | "hyprland") {
+            return None;
+        }
+        self.ensure_session_started().await?;
+        let state = self.state.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            type FrameTarget = (usize, gst_app::AppSink, bool, i32, i32, i32, i32);
+            let targets: Vec<FrameTarget> = {
+                let mut g = state.lock_safe();
+                if g.streams.is_empty() {
+                    return None;
+                }
+                g.last_used = Instant::now();
+                g.streams
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, s)| {
+                        let eff_w = if s.mon_w > 0 { s.mon_w } else { screen_w };
+                        let eff_h = if s.mon_h > 0 { s.mon_h } else { screen_h };
+                        (
+                            idx,
+                            s.appsink.clone(),
+                            s.last_frame.is_some(),
+                            s.mon_x,
+                            s.mon_y,
+                            eff_w,
+                            eff_h,
+                        )
+                    })
+                    .collect()
+            };
+
+            type CapturedFrame = (RgbImage, i32, i32, i32, i32);
+            let mut results: Vec<Option<CapturedFrame>> =
+                vec![None; targets.len()];
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(targets.len());
+                for (slot, (idx, appsink, has_cached, mx, my, mw, mh)) in
+                    targets.into_iter().enumerate()
+                {
+                    let state_c = state.clone();
+                    handles.push((
+                        slot,
+                        s.spawn(move || {
+                            let initial_wait = if has_cached {
+                                gst::ClockTime::from_mseconds(60)
+                            } else {
+                                gst::ClockTime::from_mseconds(2200)
+                            };
+                            let mut latest = appsink.try_pull_sample(initial_wait);
+                            for _ in 0..3 {
+                                match appsink.try_pull_sample(gst::ClockTime::from_mseconds(5)) {
+                                    Some(newer) => latest = Some(newer),
+                                    None => break,
+                                }
+                            }
+                            let img_opt = if let Some(sample) = latest {
+                                if let Some(img) = sample_to_rgb(&sample) {
+                                    let mut g = state_c.lock_safe();
+                                    g.last_used = Instant::now();
+                                    if let Some(st) = g.streams.get_mut(idx) {
+                                        st.last_frame = Some(img.clone());
+                                    }
+                                    Some(img)
+                                } else {
+                                    let g = state_c.lock_safe();
+                                    g.streams.get(idx).and_then(|st| st.last_frame.clone())
+                                }
+                            } else {
+                                let g = state_c.lock_safe();
+                                g.streams.get(idx).and_then(|st| st.last_frame.clone())
+                            };
+                            img_opt.map(|img| {
+                                let out_w = if mw > 0 { mw } else { img.width() as i32 };
+                                let out_h = if mh > 0 { mh } else { img.height() as i32 };
+                                (img, mx, my, out_w, out_h)
+                            })
+                        }),
+                    ));
+                }
+                for (slot, h) in handles {
+                    if let Ok(item) = h.join() {
+                        results[slot] = item;
+                    }
+                }
+            });
+            let out: Vec<_> = results.into_iter().flatten().collect();
+            if out.is_empty() {
+                None
+            } else {
+                Some(out)
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if !self.restore_token().is_empty() {
+            self.schedule_idle_stop_after(std::time::Duration::from_secs(2));
+        } else if res.is_some() {
+            self.schedule_idle_stop();
+        }
+        res
+    }
+}

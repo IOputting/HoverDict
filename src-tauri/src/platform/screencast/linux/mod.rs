@@ -1,0 +1,291 @@
+//! Linux silent screen region capturer (Wayland PipeWire Portal / grim / X11 scrot).
+
+mod portal;
+mod stream;
+
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use image::RgbImage;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use crate::core::cache::PIPEWIRE_IDLE_TIMEOUT;
+use crate::core::sync::LockExt;
+use crate::platform::{desktop_env, is_wayland, which};
+
+use portal::close_portal_session;
+
+struct PwStream {
+    pipeline: gst::Pipeline,
+    appsink: gst_app::AppSink,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: i32,
+    mon_h: i32,
+    last_frame: Option<RgbImage>,
+}
+
+struct PwState {
+    dbus_conn: Option<zbus::Connection>,
+    session_path: Option<String>,
+    streams: Vec<PwStream>,
+    last_used: Instant,
+    restore_token: String,
+    missing_monitor_auth: bool,
+}
+
+pub struct SilentCapturer {
+    state: Arc<Mutex<PwState>>,
+    session_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl SilentCapturer {
+    pub fn new(restore_token: String) -> Self {
+        let _ = gst::init();
+        Self {
+            state: Arc::new(Mutex::new(PwState {
+                dbus_conn: None,
+                session_path: None,
+                streams: Vec::new(),
+                last_used: Instant::now(),
+                restore_token,
+                missing_monitor_auth: false,
+            })),
+            session_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    pub fn needs_wayland_auth(&self) -> bool {
+        if !is_wayland() || matches!(desktop_env().as_str(), "sway" | "hyprland") {
+            return false;
+        }
+        let guard = self.state.lock_safe();
+        guard.streams.is_empty() && guard.restore_token.is_empty()
+    }
+
+    pub fn needs_monitor_reauth(&self) -> bool {
+        if !is_wayland() || matches!(desktop_env().as_str(), "sway" | "hyprland") {
+            return false;
+        }
+        self.state.lock_safe().missing_monitor_auth
+    }
+
+    pub fn restore_token(&self) -> String {
+        self.state.lock_safe().restore_token.clone()
+    }
+
+    pub fn clear_restore_token(&self) {
+        let mut g = self.state.lock_safe();
+        g.restore_token.clear();
+        g.missing_monitor_auth = false;
+        crate::core::config::save_screencast_token("");
+    }
+
+
+    pub async fn capture_region(
+        &self,
+        rx: i32,
+        ry: i32,
+        rw: i32,
+        rh: i32,
+        screen_w: i32,
+        screen_h: i32,
+    ) -> Option<(RgbImage, i32, i32, f32, f32)> {
+        let rw = rw.max(16);
+        let rh = rh.max(12);
+        let cx = rx + rw / 2;
+        let cy = ry + rh / 2;
+
+        // 1. wlroots (Sway / Hyprland) — grim natively supports negative multi-monitor coordinates
+        if is_wayland() && matches!(desktop_env().as_str(), "sway" | "hyprland") && which("grim") {
+            if let Ok(out) = Command::new("grim")
+                .args(["-g", &format!("{rx},{ry} {rw}x{rh}"), "-"])
+                .output()
+            {
+                if out.status.success() {
+                    if let Ok(img) = image::load_from_memory(&out.stdout) {
+                        let rgb = img.to_rgb8();
+                        let sx = rgb.width() as f32 / rw as f32;
+                        let sy = rgb.height() as f32 / rh as f32;
+                        return Some((rgb, rx, ry, sx, sy));
+                    }
+                }
+            }
+        }
+
+        // 2. GNOME / KDE Wayland via on-demand PipeWire ScreenCast (multi-monitor aware)
+        if is_wayland() {
+            self.ensure_session_started().await?;
+            let (frame, mx, my, mw, mh) = self.grab_stream_for_point(cx, cy, screen_w, screen_h).await?;
+            let fw = frame.width() as i32;
+            let fh = frame.height() as i32;
+            let sx = if mw > 0 { fw as f32 / mw as f32 } else { 1.0 };
+            let sy = if mh > 0 { fh as f32 / mh as f32 } else { 1.0 };
+            let rel_rx = rx - mx;
+            let rel_ry = ry - my;
+            let x1 = ((rel_rx as f32 * sx).round() as i32).clamp(0, fw - 1);
+            let y1 = ((rel_ry as f32 * sy).round() as i32).clamp(0, fh - 1);
+            let x2 = (((rel_rx + rw) as f32 * sx).round() as i32).clamp(x1 + 1, fw);
+            let y2 = (((rel_ry + rh) as f32 * sy).round() as i32).clamp(y1 + 1, fh);
+            let crop = image::imageops::crop_imm(
+                &frame,
+                x1 as u32,
+                y1 as u32,
+                (x2 - x1) as u32,
+                (y2 - y1) as u32,
+            )
+            .to_image();
+            let actual_lx = mx + (x1 as f32 / sx).round() as i32;
+            let actual_ly = my + (y1 as f32 / sy).round() as i32;
+            return Some((crop, actual_lx, actual_ly, sx, sy));
+        }
+
+        // 3. X11 fallback via import (ImageMagick) or scrot
+        let crx = rx.max(0);
+        let cry = ry.max(0);
+        if which("import") {
+            if let Ok(out) = Command::new("import")
+                .args(["-window", "root", "-crop", &format!("{rw}x{rh}+{crx}+{cry}"), "png:-"])
+                .output()
+            {
+                if out.status.success() {
+                    if let Ok(img) = image::load_from_memory(&out.stdout) {
+                        return Some((img.to_rgb8(), crx, cry, 1.0, 1.0));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    async fn ensure_session_started(&self) -> Option<()> {
+        let _guard = self.session_lock.lock().await;
+        let needs_start = {
+            let g = self.state.lock_safe();
+            g.streams.is_empty() && !g.restore_token.is_empty()
+        };
+        if needs_start {
+            let mut last_err = String::new();
+            for attempt in 0..2 {
+                match self.start_portal_session().await {
+                    Ok(new_tok) => {
+                        if !new_tok.is_empty() {
+                            let mut cfg = crate::core::config::AppConfig::load();
+                            if cfg.screencast_restore_token != new_tok {
+                                cfg.screencast_restore_token = new_tok;
+                                let _ = cfg.save();
+                            }
+                        }
+                        return Some(());
+                    }
+                    Err(e) => {
+                        last_err = e;
+                        if last_err.contains("Portal rejected") {
+                            break;
+                        }
+                        if attempt == 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+                        }
+                    }
+                }
+            }
+            crate::core::log::warn(
+                "screencast",
+                &format!("PipeWire auto-restore failed: {last_err}"),
+            );
+            // Only clear restore_token if the portal explicitly rejected it;
+            // transient D-Bus/PipeWire hiccups must NOT permanently break Wayland OCR overlay!
+            if last_err.contains("Portal rejected") {
+                self.clear_restore_token();
+            }
+            return None;
+        }
+        Some(())
+    }
+
+    fn schedule_idle_stop(&self) {
+        self.schedule_idle_stop_after(PIPEWIRE_IDLE_TIMEOUT);
+    }
+
+    fn schedule_idle_stop_after(&self, delay: std::time::Duration) {
+        let state_idle = self.state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let taken = {
+                let mut g = state_idle.lock_safe();
+                if !g.streams.is_empty() && g.last_used.elapsed() >= delay {
+                    let streams: Vec<PwStream> = std::mem::take(&mut g.streams);
+                    let conn = g.dbus_conn.take();
+                    let sp = g.session_path.take();
+                    Some((streams, conn, sp))
+                } else {
+                    None
+                }
+            };
+            if let Some((streams, conn, sp)) = taken {
+                let _ = tokio::task::spawn_blocking(move || {
+                    for s in streams {
+                        let _ = s.pipeline.set_state(gst::State::Null);
+                    }
+                })
+                .await;
+                close_portal_session(conn, sp).await;
+            }
+        });
+    }
+
+    /// Immediately tear down the active PipeWire ScreenCast session once we have
+    /// captured the frame(s) and have a persisted `restore_token` for silent
+    /// re-entry next time, so GNOME/KDE never keeps the screen-sharing indicator
+    /// active after OCR/screenshot is already done.
+    pub async fn release_if_restorable(&self) {
+        let _guard = self.session_lock.lock().await;
+        let taken = {
+            let mut g = self.state.lock_safe();
+            if g.streams.is_empty() || g.restore_token.is_empty() {
+                None
+            } else {
+                let streams: Vec<PwStream> = std::mem::take(&mut g.streams);
+                let conn = g.dbus_conn.take();
+                let sp = g.session_path.take();
+                Some((streams, conn, sp))
+            }
+        };
+        if let Some((streams, conn, sp)) = taken {
+            let _ = tokio::task::spawn_blocking(move || {
+                for s in streams {
+                    let _ = s.pipeline.set_state(gst::State::Null);
+                }
+            })
+            .await;
+            close_portal_session(conn, sp).await;
+            crate::core::log::info("screencast", "released PipeWire session after capture");
+        }
+    }
+
+    pub fn purge_stale_frame(&self) {
+        let mut g = self.state.lock_safe();
+        if !g.streams.is_empty() && g.last_used.elapsed() >= PIPEWIRE_IDLE_TIMEOUT {
+            for s in g.streams.drain(..) {
+                let _ = s.pipeline.set_state(gst::State::Null);
+            }
+            g.dbus_conn = None;
+            g.session_path = None;
+        }
+    }
+
+    /// Grab a full-screen frame from EVERY authorized PipeWire monitor stream so OCR snip
+    /// can open an interactive overlay across all displays simultaneously.
+
+    pub fn stop(&self) {
+        let mut g = self.state.lock_safe();
+        for s in g.streams.drain(..) {
+            let _ = s.pipeline.set_state(gst::State::Null);
+        }
+        g.dbus_conn = None;
+        g.session_path = None;
+    }
+}
+}
