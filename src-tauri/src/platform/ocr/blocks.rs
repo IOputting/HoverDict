@@ -1,5 +1,6 @@
 //! Visual OCR block representation and line-to-paragraph grouping for overlay translation.
 
+use super::text_score::clean_ocr_text;
 use super::word_hit::is_cjk;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OcrBlock {
