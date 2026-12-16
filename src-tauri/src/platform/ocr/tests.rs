@@ -605,3 +605,21 @@ fn group_lines_keeps_paragraph_with_taller_superscript_line_together() {
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].line_count, 3);
 }
+
+#[test]
+fn hover_crop_fingerprint_and_cache_roundtrip() {
+    let mut img = RgbImage::from_pixel(200, 80, image::Rgb([245, 245, 245]));
+    let fp1 = crop_hover_fingerprint(&img, 100, 40, 1.0);
+    let fp2 = crop_hover_fingerprint(&img, 101, 40, 1.0); // within 3px quantization bucket
+    assert_eq!(fp1, fp2);
+
+    // Changing pixels around the cursor alters the fingerprint
+    for x in 90..110 {
+        img.put_pixel(x, 40, image::Rgb([15, 15, 15]));
+    }
+    let fp3 = crop_hover_fingerprint(&img, 100, 40, 1.0);
+    assert_ne!(fp1, fp3);
+
+    hover_crop_cache_put(fp3, Some("hoverdict".into()));
+    assert_eq!(hover_crop_cache_get(fp3), Some(Some("hoverdict".into())));
+}

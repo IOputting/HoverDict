@@ -12,9 +12,12 @@ mod word_hit;
 
 use image::{imageops, RgbImage};
 use regex::Regex;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::process::Command;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 pub use word_hit::HoverOcrHints;
 
@@ -42,6 +45,72 @@ use word_hit::{clean_word_token, hit_test, merge_tight_fragments};
 use word_hit::{
     has_consensus_early_return, hit_test_candidate, is_cjk, select_best_candidate, HitCandidate,
 };
+const HOVER_CROP_CACHE_CAP: usize = 16;
+const HOVER_CROP_CACHE_TTL: Duration = Duration::from_secs(15);
+
+static HOVER_CROP_CACHE: LazyLock<Mutex<VecDeque<(u64, Instant, Option<String>)>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::with_capacity(HOVER_CROP_CACHE_CAP)));
+
+/// Fast FNV-1a spatial fingerprint around `(rel_x, rel_y)` so repeated hovers on the exact
+/// same static region hit memory in <1ms without spawning OCR subprocesses.
+pub(super) fn crop_hover_fingerprint(
+    crop: &RgbImage,
+    rel_x: i32,
+    rel_y: i32,
+    dpi_scale: f32,
+) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x100000001b3);
+    };
+    mix(crop.width() as u64);
+    mix(crop.height() as u64);
+    mix((rel_x / 3) as u64);
+    mix((rel_y / 3) as u64);
+    mix((dpi_scale * 10.0).round() as u64);
+
+    let x0 = (rel_x - 80).max(0) as u32;
+    let x1 = (rel_x + 80).clamp(0, crop.width() as i32) as u32;
+    let y0 = (rel_y - 28).max(0) as u32;
+    let y1 = (rel_y + 28).clamp(0, crop.height() as i32) as u32;
+    let step_x = ((x1.saturating_sub(x0)) / 20).max(2);
+    let step_y = ((y1.saturating_sub(y0)) / 10).max(2);
+
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let p = crop.get_pixel(x, y);
+            let packed = ((p[0] as u64) << 16) | ((p[1] as u64) << 8) | (p[2] as u64);
+            mix(packed);
+            x += step_x;
+        }
+        y += step_y;
+    }
+    h
+}
+
+fn hover_crop_cache_get(fp: u64) -> Option<Option<String>> {
+    let mut cache = HOVER_CROP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    cache.retain(|(_, ts, _)| now.duration_since(*ts) < HOVER_CROP_CACHE_TTL);
+    cache
+        .iter()
+        .rev()
+        .find(|(k, _, _)| *k == fp)
+        .map(|(_, _, val)| val.clone())
+}
+
+fn hover_crop_cache_put(fp: u64, val: Option<String>) {
+    let mut cache = HOVER_CROP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(k, _, _)| *k != fp);
+    if cache.len() >= HOVER_CROP_CACHE_CAP {
+        cache.pop_front();
+    }
+    cache.push_back((fp, Instant::now(), val));
+}
+
 #[allow(dead_code)]
 pub fn ocr_word_at_crop_with_hints(
     crop: &RgbImage,
@@ -67,6 +136,33 @@ pub fn ocr_word_at_crop_cancellable(
     if crop.width() == 0 || crop.height() == 0 || is_cancelled() {
         return None;
     }
+
+    let cache_fp = if hints.uia_words.is_empty() {
+        let fp = crop_hover_fingerprint(crop, rel_x, rel_y, hints.dpi_scale);
+        if let Some(hit) = hover_crop_cache_get(fp) {
+            return hit;
+        }
+        Some(fp)
+    } else {
+        None
+    };
+
+    let result = ocr_word_at_crop_inner(crop, rel_x, rel_y, hints, &is_cancelled);
+    if let Some(fp) = cache_fp {
+        if !is_cancelled() {
+            hover_crop_cache_put(fp, result.clone());
+        }
+    }
+    result
+}
+
+fn ocr_word_at_crop_inner(
+    crop: &RgbImage,
+    rel_x: i32,
+    rel_y: i32,
+    hints: &HoverOcrHints,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<String> {
 
     let mut candidates: Vec<HitCandidate> = Vec::new();
 
@@ -518,166 +614,197 @@ pub fn ocr_word_at_crop_cancellable(
 
     // Tesseract path (primary on Linux; cached-availability fallback on Windows/macOS so
     // systems without tesseract never spawn failed processes or waste PNG encoding).
-    // Always add a white border (pad=12), use local-polarity preprocessing around the cursor,
-    // and combine a tight single-line band (--psm 7) with medium-strip (--psm 6), adaptive
-    // binarization, and sparse-text full-crop (--psm 11) passes.
-    if tesseract_available() && (candidates.is_empty() || cfg!(target_os = "linux")) {
-        const PAD: u32 = 12;
-        let def_lang = tesseract_default_lang();
-        let tess_tol = 10 * dpi_mult;
-        let full_tol = 8 * dpi_mult;
-
-        // Focused narrow single-line band around the cursor so adjacent lines above/below
-        // don't bleed into Tesseract `--psm 7` (single text line mode).
-        let tight_opt = {
-            let tx1 = ((rel_x - 160 * dpi_mult).max(0) as u32).min(crop.width());
-            let tx2 = ((rel_x + 160 * dpi_mult).max(0) as u32).min(crop.width());
-            let ty1 = ((rel_y - 18 * dpi_mult).max(0) as u32).min(crop.height());
-            let ty2 = ((rel_y + 18 * dpi_mult).max(0) as u32).min(crop.height());
-            if tx2 > tx1 + 20 && ty2 > ty1 + 10 {
-                let sub = imageops::crop_imm(crop, tx1, ty1, tx2 - tx1, ty2 - ty1).to_image();
-                Some((sub, rel_x - tx1 as i32, rel_y - ty1 as i32))
-            } else {
-                None
-            }
-        };
-
-        let tess_scale: u32 = if dpi_mult >= 2 { 2 } else { 3 };
-        let tess_scale_i = tess_scale as i32;
-
-        // Pre-encode tight & strip PGMs once so `eng` and `chi_sim+eng` share the exact same
-        // preprocessed bytes with zero PNG compression overhead.
-        let tight_png: Option<(Vec<u8>, i32, i32)> = tight_opt.as_ref().map(|(sub, rx, ry)| {
-            let proc_img = pad_white(&preprocess_crop_around(sub, tess_scale, *rx, *ry), PAD);
-            (encode_pgm(&proc_img), *rx, *ry)
-        });
-        let strip_png: Option<(Vec<u8>, i32)> = strip_opt.as_ref().map(|(strip, sry)| {
-            let proc2 = pad_white(&preprocess_crop_around(strip, tess_scale, rel_x, *sry), PAD);
-            (encode_pgm(&proc2), *sry)
-        });
-
-        // Phase 1: fast tight single-line (--psm 7) + medium strip (--psm 6) in parallel.
-        // Pure-`eng` passes require higher confidence (>= 45) so they never hallucinate
-        // low-confidence ASCII words over Chinese text; `chi_sim+eng` gets priority weight.
-        std::thread::scope(|s| {
-            let h_tight_eng = s.spawn(|| {
-                let (png, rx, ry) = tight_png.as_ref()?;
-                let tsv = run_tesseract_lang(png, "eng", "7", true)?;
-                let boxes = parse_tsv(&tsv, tess_scale_i, PAD as i32, 45.0);
-                hit_test_candidate(&boxes, *rx, *ry, tess_tol, 20).map(|mut c| {
-                    c.pass_id = 1;
-                    c
-                })
-            });
-            let h_tight_def = s.spawn(|| {
-                if def_lang == "eng" {
-                    return None;
-                }
-                let (png, rx, ry) = tight_png.as_ref()?;
-                let tsv = run_tesseract_lang(png, def_lang, "7", true)?;
-                let boxes = parse_tsv(&tsv, tess_scale_i, PAD as i32, 15.0);
-                hit_test_candidate(&boxes, *rx, *ry, tess_tol, 24).map(|mut c| {
-                    c.pass_id = 1;
-                    c
-                })
-            });
-            let h_strip_eng = s.spawn(|| {
-                let (png2, sry) = strip_png.as_ref()?;
-                let tsv2 = run_tesseract_lang(png2, "eng", "6", true)?;
-                let boxes2 = parse_tsv(&tsv2, tess_scale_i, PAD as i32, 45.0);
-                hit_test_candidate(&boxes2, rel_x, *sry, tess_tol, 18).map(|mut c| {
-                    c.pass_id = 2;
-                    c
-                })
-            });
-            let h_strip_def = s.spawn(|| {
-                if def_lang == "eng" {
-                    return None;
-                }
-                let (png2, sry) = strip_png.as_ref()?;
-                let tsv2 = run_tesseract_lang(png2, def_lang, "6", true)?;
-                let boxes2 = parse_tsv(&tsv2, tess_scale_i, PAD as i32, 15.0);
-                hit_test_candidate(&boxes2, rel_x, *sry, tess_tol, 22).map(|mut c| {
-                    c.pass_id = 2;
-                    c
-                })
-            });
-
-            for h in [h_tight_eng, h_tight_def, h_strip_eng, h_strip_def] {
-                if let Ok(Some(c)) = h.join() {
-                    candidates.push(c);
-                }
-            }
-        });
-
-        if let Some(early) = has_consensus_early_return(&candidates) {
-            return select_best_candidate(&candidates, hints).or(Some(early));
+    // Staged execution minimizes subprocess CPU spikes on Linux:
+    // - Stage 1 spawns at most 2 passes (tight --psm 7 + strip --psm 6) and returns immediately
+    //   on consensus.
+    // - Stage 2 runs only when Stage 1 lacks consensus and the hover has not been cancelled.
+    if !is_cancelled()
+        && tesseract_available()
+        && (candidates.is_empty() || cfg!(target_os = "linux"))
+    {
+        if let Some(early) = run_tesseract_hover_passes(
+            crop,
+            strip_opt.as_ref(),
+            rel_x,
+            rel_y,
+            dpi_mult,
+            hints,
+            &mut candidates,
+            is_cancelled,
+        ) {
+            return Some(early);
         }
+    }
 
-        // Phase 2: color-distance contrast + adaptive binarization + white-text mask + sparse full-crop (--psm 11)
-        let full_scale: u32 = if dpi_mult >= 2 { 1 } else { 2 };
-        let full_png = encode_pgm(&pad_white(
-            &preprocess_crop_around(crop, full_scale, rel_x, rel_y),
-            PAD,
-        ));
+    select_best_candidate(&candidates, hints)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tesseract_hover_passes(
+    crop: &RgbImage,
+    strip_opt: Option<&(RgbImage, i32)>,
+    rel_x: i32,
+    rel_y: i32,
+    dpi_mult: i32,
+    hints: &HoverOcrHints,
+    candidates: &mut Vec<HitCandidate>,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<String> {
+    const PAD: u32 = 12;
+    let def_lang = tesseract_default_lang();
+    let def_min_conf = if def_lang == "eng" { 45.0 } else { 15.0 };
+    let tess_tol = 10 * dpi_mult;
+    let full_tol = 8 * dpi_mult;
+
+    // Focused narrow single-line band around the cursor so adjacent lines above/below
+    // don't bleed into Tesseract `--psm 7` (single text line mode).
+    let tight_opt = {
+        let tx1 = ((rel_x - 160 * dpi_mult).max(0) as u32).min(crop.width());
+        let tx2 = ((rel_x + 160 * dpi_mult).max(0) as u32).min(crop.width());
+        let ty1 = ((rel_y - 18 * dpi_mult).max(0) as u32).min(crop.height());
+        let ty2 = ((rel_y + 18 * dpi_mult).max(0) as u32).min(crop.height());
+        if tx2 > tx1 + 20 && ty2 > ty1 + 10 {
+            let sub = imageops::crop_imm(crop, tx1, ty1, tx2 - tx1, ty2 - ty1).to_image();
+            Some((sub, rel_x - tx1 as i32, rel_y - ty1 as i32))
+        } else {
+            None
+        }
+    };
+
+    let tess_scale: u32 = if dpi_mult >= 2 { 2 } else { 3 };
+    let tess_scale_i = tess_scale as i32;
+
+    // Pre-encode tight & strip PGMs once (zero PNG compression overhead).
+    let tight_pgm: Option<(Vec<u8>, i32, i32)> = tight_opt.as_ref().map(|(sub, rx, ry)| {
+        let proc_img = pad_white(&preprocess_crop_around(sub, tess_scale, *rx, *ry), PAD);
+        (encode_pgm(&proc_img), *rx, *ry)
+    });
+    let strip_pgm: Option<(Vec<u8>, i32)> = strip_opt.map(|(strip, sry)| {
+        let proc2 = pad_white(&preprocess_crop_around(strip, tess_scale, rel_x, *sry), PAD);
+        (encode_pgm(&proc2), *sry)
+    });
+
+    // Stage 1: run only 2 fast passes in parallel (tight --psm 7 + strip --psm 6).
+    // On normal legible UI/web text both agree and trigger immediate consensus early return.
+    std::thread::scope(|s| {
+        let h_tight = s.spawn(|| {
+            let (pgm, rx, ry) = tight_pgm.as_ref()?;
+            let tsv = run_tesseract_lang(pgm, def_lang, "7", true)?;
+            let boxes = parse_tsv(&tsv, tess_scale_i, PAD as i32, def_min_conf);
+            hit_test_candidate(&boxes, *rx, *ry, tess_tol, 24).map(|mut c| {
+                c.pass_id = 1;
+                c
+            })
+        });
+        let h_strip = s.spawn(|| {
+            let (pgm2, sry) = strip_pgm.as_ref()?;
+            let tsv2 = run_tesseract_lang(pgm2, def_lang, "6", true)?;
+            let boxes2 = parse_tsv(&tsv2, tess_scale_i, PAD as i32, def_min_conf);
+            hit_test_candidate(&boxes2, rel_x, *sry, tess_tol, 22).map(|mut c| {
+                c.pass_id = 2;
+                c
+            })
+        });
+
+        for h in [h_tight, h_strip] {
+            if let Ok(Some(c)) = h.join() {
+                candidates.push(c);
+            }
+        }
+    });
+
+    if is_cancelled() {
+        return None;
+    }
+    if let Some(early) = has_consensus_early_return(candidates) {
+        return select_best_candidate(candidates, hints).or(Some(early));
+    }
+
+    // Stage 2: low-contrast / mixed-script fallback (capped at 3 parallel passes:
+    // optional pure-`eng` tight disambiguation + color-contrast + sparse full-crop).
+    let full_scale: u32 = if dpi_mult >= 2 { 1 } else { 2 };
+    let full_pgm = encode_pgm(&pad_white(
+        &preprocess_crop_around(crop, full_scale, rel_x, rel_y),
+        PAD,
+    ));
+    std::thread::scope(|s| {
+        let h_tight_eng = s.spawn(|| {
+            if def_lang == "eng" {
+                return None;
+            }
+            let (pgm, rx, ry) = tight_pgm.as_ref()?;
+            let tsv = run_tesseract_lang(pgm, "eng", "7", true)?;
+            let boxes = parse_tsv(&tsv, tess_scale_i, PAD as i32, 45.0);
+            hit_test_candidate(&boxes, *rx, *ry, tess_tol, 20).map(|mut c| {
+                c.pass_id = 1;
+                c
+            })
+        });
+        let h_cc = s.spawn(|| {
+            let (strip, sry) = strip_opt?;
+            let cc = pad_white(
+                &extract_color_contrast_crop(strip, tess_scale, rel_x, *sry),
+                PAD,
+            );
+            let cc_pgm = encode_pgm(&cc);
+            let tsv_cc = run_tesseract_lang(&cc_pgm, def_lang, "6", true)?;
+            let boxes_cc = parse_tsv(&tsv_cc, tess_scale_i, PAD as i32, def_min_conf);
+            hit_test_candidate(&boxes_cc, rel_x, *sry, tess_tol, 24).map(|mut c| {
+                c.pass_id = 3;
+                c
+            })
+        });
+        let h_full = s.spawn(|| {
+            let tsv = run_tesseract_lang(&full_pgm, def_lang, "11", true)?;
+            let boxes = parse_tsv(&tsv, full_scale as i32, PAD as i32, def_min_conf);
+            hit_test_candidate(&boxes, rel_x, rel_y, full_tol, 20).map(|mut c| {
+                c.pass_id = 6;
+                c
+            })
+        });
+
+        for h in [h_tight_eng, h_cc, h_full] {
+            if let Ok(Some(c)) = h.join() {
+                candidates.push(c);
+            }
+        }
+    });
+
+    if is_cancelled() {
+        return None;
+    }
+    if let Some(early) = has_consensus_early_return(candidates) {
+        return select_best_candidate(candidates, hints).or(Some(early));
+    }
+
+    // Stage 3: last-resort binarization & white-text mask only when zero candidates were found
+    // (e.g. light wallpaper desktop icons or stylized UI badges).
+    if candidates.is_empty() {
         std::thread::scope(|s| {
-            let h_cc = s.spawn(|| {
-                let (strip, sry) = strip_opt.as_ref()?;
-                let cc = pad_white(
-                    &extract_color_contrast_crop(strip, tess_scale, rel_x, *sry),
-                    PAD,
-                );
-                let cc_png = encode_pgm(&cc);
-                let tsv_cc = run_tesseract_lang(&cc_png, def_lang, "6", true)?;
-                let boxes_cc = parse_tsv(&tsv_cc, tess_scale_i, PAD as i32, 15.0);
-                hit_test_candidate(&boxes_cc, rel_x, *sry, tess_tol, 24).map(|mut c| {
-                    c.pass_id = 3;
-                    c
-                })
-            });
             let h_bin = s.spawn(|| {
-                let (strip, sry) = strip_opt.as_ref()?;
+                let (strip, sry) = strip_opt?;
                 let bin = pad_white(&binarize_crop_adaptive(strip, tess_scale), PAD);
-                let bin_png = encode_pgm(&bin);
-                let tsv_bin = run_tesseract_lang(&bin_png, def_lang, "6", true)?;
-                let boxes_bin = parse_tsv(&tsv_bin, tess_scale_i, PAD as i32, 15.0);
+                let bin_pgm = encode_pgm(&bin);
+                let tsv_bin = run_tesseract_lang(&bin_pgm, def_lang, "6", true)?;
+                let boxes_bin = parse_tsv(&tsv_bin, tess_scale_i, PAD as i32, def_min_conf);
                 hit_test_candidate(&boxes_bin, rel_x, *sry, tess_tol, 20).map(|mut c| {
                     c.pass_id = 4;
                     c
                 })
             });
             let h_wm = s.spawn(|| {
-                let (strip, sry) = strip_opt.as_ref()?;
+                let (strip, sry) = strip_opt?;
                 let wm2 = pad_white(&extract_white_text_mask(strip, tess_scale), PAD);
-                let wm2_png = encode_pgm(&wm2);
-                let tsv_wm = run_tesseract_lang(&wm2_png, def_lang, "6", true)?;
-                let boxes_wm = parse_tsv(&tsv_wm, tess_scale_i, PAD as i32, 15.0);
+                let wm2_pgm = encode_pgm(&wm2);
+                let tsv_wm = run_tesseract_lang(&wm2_pgm, def_lang, "6", true)?;
+                let boxes_wm = parse_tsv(&tsv_wm, tess_scale_i, PAD as i32, def_min_conf);
                 hit_test_candidate(&boxes_wm, rel_x, *sry, tess_tol, 18).map(|mut c| {
                     c.pass_id = 5;
                     c
                 })
             });
-            let h_full_eng = s.spawn(|| {
-                let tsv = run_tesseract_lang(&full_png, "eng", "11", true)?;
-                let boxes = parse_tsv(&tsv, full_scale as i32, PAD as i32, 45.0);
-                hit_test_candidate(&boxes, rel_x, rel_y, full_tol, 16).map(|mut c| {
-                    c.pass_id = 6;
-                    c
-                })
-            });
-            let h_full_def = s.spawn(|| {
-                if def_lang == "eng" {
-                    return None;
-                }
-                let tsv = run_tesseract_lang(&full_png, def_lang, "11", true)?;
-                let boxes = parse_tsv(&tsv, full_scale as i32, PAD as i32, 15.0);
-                hit_test_candidate(&boxes, rel_x, rel_y, full_tol, 20).map(|mut c| {
-                    c.pass_id = 6;
-                    c
-                })
-            });
 
-            for h in [h_cc, h_bin, h_wm, h_full_eng, h_full_def] {
+            for h in [h_bin, h_wm] {
                 if let Ok(Some(c)) = h.join() {
                     candidates.push(c);
                 }
@@ -685,7 +812,7 @@ pub fn ocr_word_at_crop_cancellable(
         });
     }
 
-    select_best_candidate(&candidates, hints)
+    None
 }
 
 pub fn clean_ocr_text(raw: &str) -> String {
