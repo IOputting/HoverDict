@@ -48,7 +48,9 @@ use word_hit::{
 const HOVER_CROP_CACHE_CAP: usize = 16;
 const HOVER_CROP_CACHE_TTL: Duration = Duration::from_secs(15);
 
-static HOVER_CROP_CACHE: LazyLock<Mutex<VecDeque<(u64, Instant, Option<String>)>>> =
+type HoverCropCacheEntry = (u64, Instant, Option<String>);
+
+static HOVER_CROP_CACHE: LazyLock<Mutex<VecDeque<HoverCropCacheEntry>>> =
     LazyLock::new(|| Mutex::new(VecDeque::with_capacity(HOVER_CROP_CACHE_CAP)));
 
 /// Fast FNV-1a spatial fingerprint around `(rel_x, rel_y)` so repeated hovers on the exact
