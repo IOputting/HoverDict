@@ -21,7 +21,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 #[cfg(any(target_os = "windows", test))]
 const DPAPI_PREFIX: &str = "enc:dpapi:";
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 const KEYRING_PREFIX: &str = "keyring:";
 
 #[cfg(unix)]
@@ -252,7 +252,7 @@ pub fn protect_secret_for(service_id: &str, plain: &str) -> String {
             return plain.to_string();
         }
         match unix_keyring::set(service_id, plain) {
-            Ok(()) => return format!("{KEYRING_PREFIX}{service_id}"),
+            Ok(()) => format!("{KEYRING_PREFIX}{service_id}"),
             Err(e) => {
                 crate::core::log::warn(
                     "config",
@@ -260,7 +260,7 @@ pub fn protect_secret_for(service_id: &str, plain: &str) -> String {
                         "OS keyring unavailable for service `{service_id}` ({e}); falling back to 0600 plaintext"
                     ),
                 );
-                return plain.to_string();
+                plain.to_string()
             }
         }
     }
