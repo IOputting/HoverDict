@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn dispatch_line_auth_and_normalization() {
-        let received: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let received = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
         let rec_c = received.clone();
         let handler = move |act: String, txt: Option<String>| {
             rec_c.lock().unwrap().push((act, txt));
@@ -256,7 +256,7 @@ mod tests {
     fn ipc_loopback_roundtrip() {
         use std::io::Read;
 
-        let received: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let received = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
         let rec_c = received.clone();
         let token = "tok_test_42".to_string();
 

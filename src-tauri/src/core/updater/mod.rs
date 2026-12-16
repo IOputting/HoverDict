@@ -6,10 +6,9 @@ use std::time::Duration;
 
 use install::{expected_asset_name, extract_archive, stage_and_schedule_replace};
 use verify::{
-    extract_tag_from_release_url, find_expected_sha256, is_allowed_update_url, short_sha,
+    extract_tag_from_release_url, find_expected_sha256, is_allowed_update_url, is_newer,
+    is_same_version, parse_iso8601_utc, sha256_hex, short_sha,
 };
-
-pub use verify::{is_newer, is_same_version, parse_iso8601_utc, parse_version, sha256_hex};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const BUILD_COMMIT: &str = env!("HOVERDICT_BUILD_COMMIT");

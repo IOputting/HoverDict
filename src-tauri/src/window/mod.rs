@@ -12,13 +12,13 @@ use crate::platform::tts::stop_speaking;
 use crate::state::AppState;
 
 pub use geometry::{
-    apply_geometry, clamp_pos, clamp_pos_for_app, clamp_rect_to_work_area, monitor_rect_at,
-    monitor_scale_at, pick_monitor_rect, place_avoiding_cursor, save_window_geom, MonitorRect,
+    clamp_pos, clamp_pos_for_app, clamp_rect_to_work_area, monitor_rect_at, monitor_scale_at,
+    pick_monitor_rect, place_avoiding_cursor, save_window_geom, MonitorRect,
 };
 #[cfg(target_os = "linux")]
 pub use geometry::phys_to_gdk_logical;
 pub use managed::{hide_mini, query_in_mini, show_managed_window, show_popup_at, toggle_mini};
-pub use overlay::{show_overlay_rect, OverlayLayout};
+pub use overlay::show_overlay_rect;
 pub use platform::{apply_native_win_icon, configure_popup_window};
 
 pub fn resolve_dark(cfg: &AppConfig) -> bool {

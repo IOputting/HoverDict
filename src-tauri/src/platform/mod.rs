@@ -180,12 +180,12 @@ pub fn which(bin: &str) -> bool {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
-        return Command::new("where")
+        Command::new("where")
             .arg(bin)
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map(|o| o.status.success())
-            .unwrap_or(false);
+            .unwrap_or(false)
     }
     #[cfg(not(target_os = "windows"))]
     {

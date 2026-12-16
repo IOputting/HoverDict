@@ -311,7 +311,7 @@ fn query_uia_selection_bounds(uia: &IUIAutomation, cursor: Option<(i32, i32)>) -
         let r = unsafe { elem.CurrentBoundingRectangle().ok()? };
         let w = r.right - r.left;
         let h = r.bottom - r.top;
-        if w >= 40 && w <= 2400 && h >= 12 && h <= 1600 {
+        if (40..=2400).contains(&w) && (12..=1600).contains(&h) {
             Some([r.left, r.top, w, h])
         } else {
             None

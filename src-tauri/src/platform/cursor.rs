@@ -452,8 +452,7 @@ mod imp {
         CG_API
             .get_or_init(|| unsafe {
                 let cg = libc::dlopen(
-                    b"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics\0".as_ptr()
-                        as *const c_char,
+                    c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics".as_ptr(),
                     libc::RTLD_LAZY,
                 );
                 if cg.is_null() {

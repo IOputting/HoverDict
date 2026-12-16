@@ -920,7 +920,7 @@ mod imp {
                     return None;
                 }
                 let mut rgb = Vec::with_capacity((aw as usize) * (ah as usize) * 3);
-                for px in bgra.chunks_exact(4) {
+                for px in bgra.as_chunks::<4>().0 {
                     rgb.push(px[2]);
                     rgb.push(px[1]);
                     rgb.push(px[0]);

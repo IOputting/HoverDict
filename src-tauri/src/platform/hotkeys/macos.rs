@@ -35,8 +35,7 @@ where
         .name("hoverdict-mac-input".into())
         .spawn(move || unsafe {
             let cg = libc::dlopen(
-                b"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics\0".as_ptr()
-                    as *const c_char,
+                c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics".as_ptr(),
                 libc::RTLD_LAZY,
             );
             if cg.is_null() {
@@ -274,18 +273,23 @@ where
                         if any_other_key {
                             hover_contaminated = true;
                         }
-                        if hover_since.is_none() {
-                            hover_since = Some(now);
-                            hover_contaminated = any_other_key;
-                            hover_triggered = false;
-                        } else if !hover_contaminated && !hover_triggered {
-                            if now.duration_since(hover_since.unwrap()).as_millis() as u64 >= 260
-                                && now.duration_since(last_mouse_move).as_millis() as u64
-                                    >= snap.hover_delay_ms.max(150)
+                        match hover_since {
+                            None => {
+                                hover_since = Some(now);
+                                hover_contaminated = any_other_key;
+                                hover_triggered = false;
+                            }
+                            Some(since)
+                                if !hover_contaminated
+                                    && !hover_triggered
+                                    && now.duration_since(since).as_millis() as u64 >= 260
+                                    && now.duration_since(last_mouse_move).as_millis() as u64
+                                        >= snap.hover_delay_ms.max(150) =>
                             {
                                 hover_triggered = true;
                                 on_event(InputAction::HoverTrigger);
                             }
+                            Some(_) => {}
                         }
                     } else {
                         if hover_triggered {

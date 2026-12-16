@@ -860,7 +860,7 @@ pub(super) mod win_snip {
             );
 
             let mut dim_bgra = orig_bgra.clone();
-            for px in dim_bgra.chunks_exact_mut(4) {
+            for px in dim_bgra.as_chunks_mut::<4>().0 {
                 px[0] = ((px[0] as u16 * 165) >> 8) as u8;
                 px[1] = ((px[1] as u16 * 165) >> 8) as u8;
                 px[2] = ((px[2] as u16 * 165) >> 8) as u8;

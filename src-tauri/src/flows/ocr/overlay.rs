@@ -3,7 +3,6 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
 use crate::core::lang::{detect_language, resolve_target_language};
-use crate::core::sync::LockExt;
 use crate::core::text::{is_single_word_query, remove_pdf_line_breaks};
 use crate::platform::clipboard::write_clipboard;
 use crate::platform::ocr::OcrBlock;
