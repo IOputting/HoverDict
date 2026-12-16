@@ -3,7 +3,6 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
 use crate::core::lang::{detect_language, resolve_target_language};
-use crate::core::sync::LockExt;
 use crate::core::text::truncate_chars;
 use crate::platform::cursor::{probe_exact_cursor, query_pointer_fast};
 use crate::platform::hotkeys::pure_modifier_hotkey;
@@ -186,7 +185,7 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
         if st.snip.ocr_capturing.load(Ordering::SeqCst) {
             return;
         }
-        let blacklist = st.config.lock_safe().app_blacklist.clone();
+        let blacklist = st.config_snapshot().app_blacklist.clone();
         if !blacklist.is_empty() {
             let blocked = tokio::task::spawn_blocking(move || {
                 crate::platform::is_app_blacklisted(&blacklist)
@@ -198,7 +197,7 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
             }
         }
         let (is_none_mode, sel_takes_priority) = {
-            let cfg = st.config.lock_safe();
+            let cfg = st.config_snapshot();
             let sel_same_mod = cfg.selection_hotkey_enabled()
                 && cfg
                     .hotkeys
@@ -250,7 +249,7 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
                     }
                 });
                 let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
-                if st.config.lock_safe().selection_overlay_replace {
+                if st.config_snapshot().selection_overlay_replace {
                     crate::flows::show_selection_overlay(&app_c, query, sel_rect).await;
                 } else {
                     query_in_mini(&app_c, &query);

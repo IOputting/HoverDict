@@ -1,12 +1,11 @@
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, PhysicalSize, State};
 
 use crate::core::cache::PENDING_SELECTION_TTL;
 use crate::core::config::{AppConfig, ServiceConfig};
 use crate::core::lang::{detect_language, lang_label, resolve_target_language};
-use crate::core::sync::LockExt;
 use crate::core::text::{
     is_single_word_query, remove_pdf_line_breaks, split_code_identifier, truncate_chars,
 };
@@ -29,7 +28,7 @@ use crate::window::{hide_mini, maybe_stop_tts, query_in_mini, resolve_dark, show
 
 #[tauri::command]
 pub fn get_theme(state: State<'_, AppState>) -> ThemeInfo {
-    let cfg = state.config.lock_safe();
+    let cfg = state.config_snapshot();
     ThemeInfo {
         dark: resolve_dark(&cfg),
         font_size: cfg.font_size,
@@ -78,7 +77,7 @@ pub fn get_service_catalog() -> Vec<ServiceMeta> {
 
 #[tauri::command]
 pub fn resolve_service_icons(state: State<'_, AppState>) -> HashMap<String, String> {
-    let cfg = state.config.lock_safe();
+    let cfg = state.config_snapshot();
     cfg.services
         .iter()
         .map(|(sid, scfg)| (sid.clone(), resolve_service_icon(sid, scfg)))
@@ -115,35 +114,25 @@ pub async fn save_config(
         });
     }
 
-    let (proxy_changed, theme_info, cfg_to_persist) = {
-        let live_tok = state.capturer.restore_token();
-        let mut cfg = state.config.lock_safe();
+    let live_tok = state.capturer.restore_token();
+    let (prev_cfg, cfg_to_persist) = state.replace_config(|cfg| {
         if !live_tok.is_empty() {
             new_cfg.screencast_restore_token = live_tok;
         } else if new_cfg.screencast_restore_token.is_empty() {
             new_cfg.screencast_restore_token = cfg.screencast_restore_token.clone();
         }
         new_cfg.window_geometry = cfg.window_geometry.clone();
-        let proxy_changed = cfg.proxy_mode != new_cfg.proxy_mode || cfg.proxy_url != new_cfg.proxy_url;
-        let theme_info = ThemeInfo {
-            dark: resolve_dark(&new_cfg),
-            font_size: new_cfg.font_size,
-            theme_mode: new_cfg.theme.clone(),
-        };
-        let cfg_to_persist = std::sync::Arc::new(new_cfg);
-        *cfg = std::sync::Arc::clone(&cfg_to_persist);
-        (proxy_changed, theme_info, cfg_to_persist)
+        new_cfg
+    });
+    let proxy_changed =
+        prev_cfg.proxy_mode != cfg_to_persist.proxy_mode || prev_cfg.proxy_url != cfg_to_persist.proxy_url;
+    let theme_info = ThemeInfo {
+        dark: resolve_dark(&cfg_to_persist),
+        font_size: cfg_to_persist.font_size,
+        theme_mode: cfg_to_persist.theme.clone(),
     };
 
-    {
-        let mut lc = state.listener_cfg.lock_safe();
-        lc.hotkeys = effective_hk.clone();
-        lc.enable_mouse_selection =
-            cfg_to_persist.selection_popup_enabled() || cfg_to_persist.selection_hotkey_enabled();
-        lc.enable_hover_lookup = cfg_to_persist.enable_hover_lookup;
-        lc.hover_modifier = cfg_to_persist.hover_lookup_modifier.clone();
-        lc.hover_delay_ms = cfg_to_persist.hover_lookup_delay_ms;
-    }
+    state.sync_listener_config(&cfg_to_persist);
     notify_listener_config_changed();
     crate::core::log::set_enabled(cfg_to_persist.enable_debug_log);
 
@@ -642,19 +631,12 @@ pub fn can_reauth_screencast() -> bool {
 
 #[tauri::command]
 pub fn mark_internal_click(state: State<'_, AppState>, label: String) {
-    if let Ok(mut map) = state.internal_clicks.try_lock() {
-        map.insert(label, Instant::now());
-    }
+    state.mark_internal_click(label);
 }
 
 #[tauri::command]
 pub async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    {
-        let now = Instant::now();
-        let mut clicks = state.internal_clicks.lock_safe();
-        clicks.insert("pop".into(), now);
-        clicks.insert("mini".into(), now);
-    }
+    state.mark_internal_clicks(&["pop", "mini"]);
     let pending = state.selection.take_pending_for_trigger(PENDING_SELECTION_TTL);
     let app_c = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -665,7 +647,7 @@ pub async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) -> R
 
     if let Some((txt, sel_rect)) = pending {
         let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
-        if state.config.lock_safe().selection_overlay_replace {
+        if state.config_snapshot().selection_overlay_replace {
             crate::flows::show_selection_overlay(&app, query, sel_rect).await;
         } else {
             query_in_mini(&app, &query);
@@ -715,7 +697,7 @@ pub fn get_app_version() -> String {
 
 #[tauri::command]
 pub fn take_just_updated(state: State<'_, AppState>) -> Option<String> {
-    state.just_updated_version.lock_safe().take()
+    state.take_just_updated_version()
 }
 
 #[tauri::command]

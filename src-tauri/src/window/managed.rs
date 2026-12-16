@@ -1,6 +1,6 @@
 #[cfg(target_os = "linux")]
 use gtk::prelude::{GtkWindowExt, WidgetExt};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 #[cfg(not(target_os = "macos"))]
 use tauri::{PhysicalPosition, PhysicalSize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -15,9 +15,7 @@ use crate::platform::cursor::probe_exact_cursor;
 use crate::state::AppState;
 
 pub fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
-    if let Ok(mut clicks) = app.state::<AppState>().internal_clicks.try_lock() {
-        clicks.insert(label.to_string(), Instant::now());
-    }
+    app.state::<AppState>().mark_internal_click(label);
     let app_c = app.clone();
     let lbl = label.to_string();
     let _ = app.run_on_main_thread(move || {
@@ -72,13 +70,7 @@ pub fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
 pub fn show_managed_window(app: &AppHandle, label: &str) {
     let app_c = app.clone();
     let lbl = label.to_string();
-    let follow_cursor = lbl == "mini"
-        && app
-            .state::<AppState>()
-            .config
-            .try_lock()
-            .map(|c| c.mini_follow_cursor)
-            .unwrap_or(false);
+    let follow_cursor = lbl == "mini" && app.state::<AppState>().config_snapshot().mini_follow_cursor;
     let cursor_opt = if follow_cursor {
         probe_exact_cursor()
     } else {
@@ -91,11 +83,7 @@ pub fn show_managed_window(app: &AppHandle, label: &str) {
             let saved_mini = if lbl == "mini" {
                 state.mini.mark_shown();
                 state.mini.mark_geom_changed();
-                state
-                    .config
-                    .try_lock()
-                    .ok()
-                    .and_then(|cfg| cfg.window_geometry.get("mini").copied())
+                state.config_snapshot().window_geometry.get("mini").copied()
             } else {
                 None
             };

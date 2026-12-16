@@ -265,18 +265,7 @@ pub fn save_window_geom(
     if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) {
         if size.width >= 240 && size.height >= 160 && size.width <= 3840 && size.height <= 2400 {
             let geom = [pos.x, pos.y, size.width as i32, size.height as i32];
-            let changed = if let Ok(mut cfg) = state.config.try_lock() {
-                if cfg.window_geometry.get(key) != Some(&geom) {
-                    let mut next = (**cfg).clone();
-                    next.window_geometry.insert(key.to_string(), geom);
-                    *cfg = std::sync::Arc::new(next);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
+            let changed = state.try_update_window_geom(key, geom);
             if changed {
                 let gen = state.mini.geom_save_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 if immediate {

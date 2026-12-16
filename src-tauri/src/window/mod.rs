@@ -143,12 +143,7 @@ pub fn emit_overlay_block_update(app: &AppHandle, payload: serde_json::Value) {
 }
 
 pub fn maybe_stop_tts(state: &AppState) {
-    if state
-        .config
-        .try_lock()
-        .map(|c| c.stop_tts_on_hide)
-        .unwrap_or(true)
-    {
+    if state.config_snapshot().stop_tts_on_hide {
         stop_speaking();
     }
 }

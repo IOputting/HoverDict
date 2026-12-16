@@ -2,7 +2,6 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::core::sync::LockExt;
 use crate::core::text::truncate_chars;
 use crate::platform::cursor::probe_exact_cursor;
 #[cfg(not(target_os = "linux"))]
@@ -97,7 +96,7 @@ pub fn handle_selection_gesture(
         }
         st.selection.probe_inflight.store(true, Ordering::SeqCst);
         let _inflight_guard = InflightGuard(&st.selection.probe_inflight);
-        let blacklist = st.config.lock_safe().app_blacklist.clone();
+        let blacklist = st.config_snapshot().app_blacklist.clone();
         if !blacklist.is_empty() {
             let blocked = tokio::task::spawn_blocking(move || {
                 crate::platform::is_app_blacklisted(&blacklist)
@@ -144,7 +143,7 @@ pub fn handle_selection_gesture(
             let cur_xy = pos_res.as_ref().ok().and_then(|o| o.map(|(x, y, _, _)| (x, y)));
             let sel_rect = compute_selection_rect(drag_span, cur_xy, None, &text);
             st.selection.set_pending(text, sel_rect);
-            if st.config.lock_safe().selection_popup_enabled() {
+            if st.config_snapshot().selection_popup_enabled() {
                 if let Ok(Some((x, y, sw, sh))) = pos_res {
                     let (mut px, mut py) = clamp_pos_for_app(&app_c, x + 6, y + 8, 36, 36, sw, sh);
                     if x >= px - 2 && x <= px + 38 && y >= py - 2 && y <= py + 38 {
@@ -264,7 +263,7 @@ pub fn handle_selection_gesture(
                 }
             }
 
-            if st.config.lock_safe().selection_popup_enabled() {
+            if st.config_snapshot().selection_popup_enabled() {
                 let (mut px, mut py) = clamp_pos_for_app(&app_c, x + 6, y + 8, 36, 36, sw, sh);
                 if x >= px - 2 && x <= px + 38 && y >= py - 2 && y <= py + 38 {
                     (px, py) = clamp_pos_for_app(&app_c, x - 44, y - 44, 36, 36, sw, sh);

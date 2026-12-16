@@ -6,7 +6,6 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
-use crate::core::sync::LockExt;
 use crate::platform::clipboard::write_clipboard;
 use crate::platform::ocr::{capture_interactive_area, ocr_image_blocks, ocr_image_file};
 use crate::platform::send_notification;
@@ -114,7 +113,7 @@ pub fn run_ocr_flow(app: AppHandle, silent: bool) {
         });
         let use_overlay = !silent
             && rect_opt.is_some()
-            && app.state::<AppState>().config.lock_safe().ocr_overlay_replace;
+            && app.state::<AppState>().config_snapshot().ocr_overlay_replace;
 
         if use_overlay {
             let parsed = tokio::task::spawn_blocking({

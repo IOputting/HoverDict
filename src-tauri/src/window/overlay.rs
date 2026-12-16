@@ -3,7 +3,6 @@ use gtk::prelude::{GtkWindowExt, WidgetExt};
 use std::sync::atomic::Ordering;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
-use std::time::Instant;
 #[cfg(not(target_os = "macos"))]
 use tauri::{PhysicalPosition, PhysicalSize};
 use tauri::{AppHandle, Manager};
@@ -74,9 +73,7 @@ fn overlay_monitor_bounds(app: &AppHandle, cx: i32, cy: i32) -> (i32, i32, i32, 
 }
 
 pub fn show_overlay_rect(app: &AppHandle, rx: i32, ry: i32, rw: i32, rh: i32) -> OverlayLayout {
-    if let Ok(mut clicks) = app.state::<AppState>().internal_clicks.try_lock() {
-        clicks.insert("overlay".to_string(), Instant::now());
-    }
+    app.state::<AppState>().mark_internal_click("overlay");
     let cw = rw.clamp(40, 7680);
     let ch = rh.clamp(24, 4320);
     let (mon_x, mon_y, mon_w, mon_h, coord_scale, is_primary) =

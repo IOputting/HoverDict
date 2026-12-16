@@ -9,10 +9,9 @@ pub use ocr::{run_ocr_flow, show_selection_overlay};
 pub use selection::handle_selection_gesture;
 
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::core::sync::LockExt;
 use crate::core::text::truncate_chars;
 use crate::platform::cursor::query_pointer_fast;
 use crate::platform::selection as sel_platform;
@@ -94,7 +93,7 @@ async fn run_translate_selection(app_c: AppHandle, allow_copy_fallback: bool) {
     };
     if !txt.is_empty() {
         let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
-        if st.config.lock_safe().selection_overlay_replace {
+        if st.config_snapshot().selection_overlay_replace {
             show_selection_overlay(&app_c, query, sel_rect).await;
         } else {
             query_in_mini(&app_c, &query);
@@ -174,24 +173,7 @@ pub fn handle_outside_click(app_c: AppHandle) {
         let app_m = app_c.clone();
         let _ = app_c.run_on_main_thread(move || {
             let st = app_m.state::<AppState>();
-            let now = Instant::now();
-            let (pop_recent, hover_recent, overlay_recent, mini_recent) = st
-                .internal_clicks
-                .try_lock()
-                .map(|m| {
-                    let check = |k: &str, ms: u64| {
-                        m.get(k)
-                            .map(|t| now.duration_since(*t) < Duration::from_millis(ms))
-                            .unwrap_or(false)
-                    };
-                    (
-                        check("pop", 220),
-                        check("hover", 220),
-                        check("overlay", 220),
-                        check("mini", 260),
-                    )
-                })
-                .unwrap_or((false, false, false, false));
+            let (pop_recent, hover_recent, overlay_recent, mini_recent) = st.recent_popup_clicks();
 
             if !pop_recent {
                 st.selection.clear_pending();
@@ -226,11 +208,7 @@ pub fn handle_outside_click(app_c: AppHandle) {
             let mini_geom_recent = st.mini.geom_age() < Duration::from_millis(450);
             let mini_pinned = st.mini.pinned.load(Ordering::SeqCst);
             let mini_age = st.mini.shown_age();
-            let auto_hide = st
-                .config
-                .try_lock()
-                .map(|c| c.mini_auto_hide)
-                .unwrap_or(true);
+            let auto_hide = st.config_snapshot().mini_auto_hide;
             if auto_hide
                 && !mini_pinned
                 && !mini_recent

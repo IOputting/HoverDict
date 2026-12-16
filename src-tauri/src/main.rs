@@ -8,7 +8,6 @@ mod services;
 mod state;
 mod window;
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -20,7 +19,6 @@ use crate::core::cache::{
     JANITOR_INTERVAL,
 };
 use crate::core::config::AppConfig;
-use crate::core::sync::LockExt;
 use crate::flows::{
     handle_action, handle_dismiss, handle_hover_trigger, handle_outside_click,
     handle_overlay_peek, handle_selection_gesture, handle_selection_hotkey_tap,
@@ -36,9 +34,7 @@ use crate::platform::screencast::SilentCapturer;
 use crate::platform::selection;
 use crate::platform::send_notification;
 use crate::services::ServiceEngine;
-use crate::state::{
-    AppState, HoverState, MiniState, OverlayState, SelectionState, SnipState,
-};
+use crate::state::AppState;
 use crate::window::{
     configure_popup_window, hide_mini, save_window_geom, show_managed_window, toggle_mini,
 };
@@ -155,20 +151,15 @@ fn main() {
     }));
 
     let initial_sc_token = crate::core::config::load_screencast_token(&cfg.screencast_restore_token);
-    let state = AppState {
-        capturer: Arc::new(SilentCapturer::new(initial_sc_token)),
-        engine: Arc::new(ServiceEngine::new(&cfg.proxy_mode, &cfg.proxy_url)),
-        config: Mutex::new(Arc::new(cfg)),
-        listener_cfg: listener_cfg.clone(),
-        mini: MiniState::new(),
-        hover: HoverState::new(),
-        overlay: OverlayState::new(),
-        selection: SelectionState::new(),
-        snip: SnipState::new(),
-        internal_clicks: Mutex::new(HashMap::new()),
-        just_updated_version: Mutex::new(updated_open_ver.clone()),
+    let engine = Arc::new(ServiceEngine::new(&cfg.proxy_mode, &cfg.proxy_url));
+    let state = AppState::new(
+        cfg,
+        engine,
+        Arc::new(SilentCapturer::new(initial_sc_token)),
+        listener_cfg.clone(),
+        updated_open_ver.clone(),
         exe_path,
-    };
+    );
 
     tauri::Builder::default()
         .manage(state)
@@ -271,11 +262,7 @@ fn main() {
                         let pinned = st.mini.pinned.load(std::sync::atomic::Ordering::SeqCst);
                         let shown_age = st.mini.shown_age();
                         let geom_age = st.mini.geom_age();
-                        let auto_hide = st
-                            .config
-                            .try_lock()
-                            .map(|c| c.mini_auto_hide)
-                            .unwrap_or(true);
+                        let auto_hide = st.config_snapshot().mini_auto_hide;
                         if auto_hide
                             && !pinned
                             && shown_age > Duration::from_millis(650)
@@ -386,7 +373,7 @@ fn main() {
                 {
                     let (hotkeys_snap, exe_path_snap) = {
                         let st = h_pw.state::<AppState>();
-                        let hk = st.config.lock_safe().effective_hotkeys();
+                        let hk = st.config_snapshot().effective_hotkeys();
                         (hk, st.exe_path.clone())
                     };
                     let _ = tokio::task::spawn_blocking(move || {
@@ -469,16 +456,13 @@ fn main() {
                 loop {
                     ticker.tick().await;
                     let st = h_janitor.state::<AppState>();
-                    let keep_hover_cache = st.config.lock_safe().keep_hover_cache;
+                    let keep_hover_cache = st.config_snapshot().keep_hover_cache;
                     if !keep_hover_cache {
                         st.engine.purge_expired_cache();
                     }
                     crate::services::bing::purge_expired_creds().await;
                     st.capturer.purge_stale_frame();
-                    {
-                        let mut clicks = st.internal_clicks.lock_safe();
-                        clicks.retain(|_, ts| ts.elapsed() < INTERNAL_CLICK_TTL);
-                    }
+                    st.purge_expired_internal_clicks(INTERNAL_CLICK_TTL);
                     st.selection.purge_expired_pending();
                     let _ = tokio::task::spawn_blocking(move || {
                         // Always enforce TTS disk cache bounds even when hover word cache is preserved

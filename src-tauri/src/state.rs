@@ -1,7 +1,20 @@
+//! Application-wide shared state and concurrency invariants.
+//!
+//! ## Locking & Concurrency Invariants
+//! 1. **All state locks are leaf locks.** No method in this module acquires a second state lock
+//!    while holding one, and callers cannot hold any domain lock across external calls because
+//!    every `Mutex` / `RwLock` field is private.
+//! 2. **Never hold a lock across `.await`, `app.emit`, or `run_on_main_thread`.** Read paths on
+//!    `AppConfig` clone the `Arc<AppConfig>` under a brief `RwLock::read` guard and release it
+//!    immediately.
+//! 3. **Monotonic timestamps (`MiniState::shown_at_ms`, `geom_at_ms`) are lock-free `AtomicU64`.**
+//! 4. **`listener_cfg`** is shared via `Arc<Mutex<ListenerConfig>>` with the OS input listener
+//!    thread; mutations go through `AppState::sync_listener_config` and never nest with `config`.
+
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::core::cache::PENDING_SELECTION_TTL;
@@ -411,32 +424,135 @@ impl Default for SnipState {
 }
 
 pub struct AppState {
-    pub config: Mutex<Arc<AppConfig>>,
+    config: RwLock<Arc<AppConfig>>,
     pub engine: Arc<ServiceEngine>,
     pub capturer: Arc<SilentCapturer>,
-    pub listener_cfg: Arc<Mutex<ListenerConfig>>,
+    listener_cfg: Arc<Mutex<ListenerConfig>>,
     pub mini: MiniState,
     pub hover: HoverState,
     pub overlay: OverlayState,
     pub selection: SelectionState,
     pub snip: SnipState,
-    pub internal_clicks: Mutex<HashMap<String, Instant>>,
-    pub just_updated_version: Mutex<Option<String>>,
+    internal_clicks: Mutex<HashMap<String, Instant>>,
+    just_updated_version: Mutex<Option<String>>,
     pub exe_path: String,
 }
 
 impl AppState {
+    pub fn new(
+        cfg: AppConfig,
+        engine: Arc<ServiceEngine>,
+        capturer: Arc<SilentCapturer>,
+        listener_cfg: Arc<Mutex<ListenerConfig>>,
+        just_updated_version: Option<String>,
+        exe_path: String,
+    ) -> Self {
+        Self {
+            config: RwLock::new(Arc::new(cfg)),
+            engine,
+            capturer,
+            listener_cfg,
+            mini: MiniState::new(),
+            hover: HoverState::new(),
+            overlay: OverlayState::new(),
+            selection: SelectionState::new(),
+            snip: SnipState::new(),
+            internal_clicks: Mutex::new(HashMap::new()),
+            just_updated_version: Mutex::new(just_updated_version),
+            exe_path,
+        }
+    }
+
     pub fn config_snapshot(&self) -> Arc<AppConfig> {
-        Arc::clone(&self.config.lock_safe())
+        let guard = self.config.read().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&guard)
     }
 
     pub fn update_config<F: FnOnce(&mut AppConfig)>(&self, f: F) -> Arc<AppConfig> {
-        let mut guard = self.config.lock_safe();
+        let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
         let mut next = (**guard).clone();
         f(&mut next);
         let arc = Arc::new(next);
         *guard = Arc::clone(&arc);
         arc
+    }
+
+    pub fn replace_config<F: FnOnce(&AppConfig) -> AppConfig>(
+        &self,
+        f: F,
+    ) -> (Arc<AppConfig>, Arc<AppConfig>) {
+        let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+        let prev = Arc::clone(&guard);
+        let next = Arc::new(f(&prev));
+        *guard = Arc::clone(&next);
+        (prev, next)
+    }
+
+    pub fn try_update_window_geom(&self, key: &str, geom: [i32; 4]) -> bool {
+        let Ok(mut guard) = self.config.try_write() else {
+            return false;
+        };
+        if guard.window_geometry.get(key) == Some(&geom) {
+            return false;
+        }
+        let mut next = (**guard).clone();
+        next.window_geometry.insert(key.to_string(), geom);
+        *guard = Arc::new(next);
+        true
+    }
+
+    pub fn sync_listener_config(&self, cfg: &AppConfig) {
+        let mut lc = self.listener_cfg.lock_safe();
+        lc.hotkeys = cfg.effective_hotkeys();
+        lc.enable_mouse_selection =
+            cfg.selection_popup_enabled() || cfg.selection_hotkey_enabled();
+        lc.enable_hover_lookup = cfg.enable_hover_lookup;
+        lc.hover_modifier = cfg.hover_lookup_modifier.clone();
+        lc.hover_delay_ms = cfg.hover_lookup_delay_ms;
+    }
+
+    pub fn mark_internal_click(&self, label: impl Into<String>) {
+        if let Ok(mut map) = self.internal_clicks.try_lock() {
+            map.insert(label.into(), Instant::now());
+        }
+    }
+
+    pub fn mark_internal_clicks(&self, labels: &[&str]) {
+        let now = Instant::now();
+        let mut map = self.internal_clicks.lock_safe();
+        for &lbl in labels {
+            map.insert(lbl.to_string(), now);
+        }
+    }
+
+    pub fn recent_popup_clicks(&self) -> (bool, bool, bool, bool) {
+        let now = Instant::now();
+        self.internal_clicks
+            .try_lock()
+            .map(|m| {
+                let check = |k: &str, ms: u64| {
+                    m.get(k)
+                        .map(|t| now.duration_since(*t) < Duration::from_millis(ms))
+                        .unwrap_or(false)
+                };
+                (
+                    check("pop", 220),
+                    check("hover", 220),
+                    check("overlay", 220),
+                    check("mini", 260),
+                )
+            })
+            .unwrap_or((false, false, false, false))
+    }
+
+    pub fn purge_expired_internal_clicks(&self, ttl: Duration) {
+        self.internal_clicks
+            .lock_safe()
+            .retain(|_, ts| ts.elapsed() < ttl);
+    }
+
+    pub fn take_just_updated_version(&self) -> Option<String> {
+        self.just_updated_version.lock_safe().take()
     }
 }
 
