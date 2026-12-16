@@ -212,7 +212,7 @@ export function patchVocabListInPlace(pane, state) {
 }
 
 export function renderVocabTab(pane, ctx) {
-  const { state, review, render } = ctx;
+  const { cfg, state, review, autoSave, render } = ctx;
   const curCard = state.vocabSubTab === "review" ? state.reviewQueue[0] || null : null;
   const unmasteredCount = state.vocabItems.filter((v) => (v.review_count || 0) < 3).length;
   const progressPct =
@@ -387,10 +387,9 @@ export function renderVocabTab(pane, ctx) {
     if (chkRevAutoSpk) {
       chkRevAutoSpk.onchange = (e) => {
         state.reviewAutoSpeak = e.target.checked;
+        cfg.review_auto_speak = state.reviewAutoSpeak;
         e.target.blur();
-        try {
-          localStorage.setItem("hd_review_auto_speak", state.reviewAutoSpeak ? "1" : "0");
-        } catch {}
+        autoSave();
       };
     }
     const btnRevAll = document.getElementById("vb-rev-all");

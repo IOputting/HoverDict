@@ -19,6 +19,8 @@ Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContin
 Write-Host "Removing config and cache directories..."
 Remove-Item -LiteralPath (Join-Path $env:APPDATA "HoverDict") -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "HoverDict") -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "io.github.hoverdict") -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "io.github.hoverdict.linux") -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Host "Removing temporary files..."
 Get-ChildItem -Path $env:TEMP -Filter "hd_*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue

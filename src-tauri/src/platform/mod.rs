@@ -261,7 +261,9 @@ pub fn sync_autostart(enabled: bool, exe_path: &str, start_hidden: bool) {
                     .join(".config")
             })
             .join("autostart");
-        let file = dir.join("io.github.hoverdict.linux.desktop");
+        let file = dir.join("io.github.hoverdict.desktop");
+        let legacy_file = dir.join("io.github.hoverdict.linux.desktop");
+        let _ = std::fs::remove_file(legacy_file);
         if !enabled {
             let _ = std::fs::remove_file(file);
             return;
@@ -273,7 +275,7 @@ pub fn sync_autostart(enabled: bool, exe_path: &str, start_hidden: bool) {
             exe_path.to_string()
         };
         let desktop = format!(
-            "[Desktop Entry]\nType=Application\nName=HoverDict\nExec={exec}\nIcon=io.github.hoverdict.linux\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+            "[Desktop Entry]\nType=Application\nName=HoverDict\nExec={exec}\nIcon=io.github.hoverdict\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
         );
         let _ = std::fs::write(file, desktop);
     }

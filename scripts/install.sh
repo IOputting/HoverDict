@@ -103,21 +103,23 @@ if [[ "${OS}" == "Linux" ]]; then
   mkdir -p "${APP_DIR}" "${ICON_DIR}"
 
   if [[ -f "${TMP_DIR}/HoverDict/hoverdict.png" ]]; then
-    cp "${TMP_DIR}/HoverDict/hoverdict.png" "${ICON_DIR}/io.github.hoverdict.linux.png"
+    cp "${TMP_DIR}/HoverDict/hoverdict.png" "${ICON_DIR}/io.github.hoverdict.png"
+    rm -f "${ICON_DIR}/io.github.hoverdict.linux.png"
   fi
 
-  cat > "${APP_DIR}/io.github.hoverdict.linux.desktop" << EOF
+  rm -f "${APP_DIR}/io.github.hoverdict.linux.desktop"
+  cat > "${APP_DIR}/io.github.hoverdict.desktop" << EOF
 [Desktop Entry]
 Name=HoverDict
 Comment=Hover OCR & selection translator
 Exec="${BIN_PATH}"
-Icon=io.github.hoverdict.linux
+Icon=io.github.hoverdict
 Terminal=false
 Type=Application
 Categories=Utility;Office;Dictionary;
 StartupWMClass=hoverdict
 EOF
-  echo "Installed desktop entry: ${APP_DIR}/io.github.hoverdict.linux.desktop"
+  echo "Installed desktop entry: ${APP_DIR}/io.github.hoverdict.desktop"
 fi
 
 case ":${PATH}:" in

@@ -100,13 +100,7 @@ export async function mountSettings() {
     reviewScope: "all",
     reviewOrder: "weakest",
     reviewMode: "en2zh",
-    reviewAutoSpeak: (() => {
-      try {
-        return localStorage.getItem("hd_review_auto_speak") !== "0";
-      } catch {
-        return true;
-      }
-    })(),
+    reviewAutoSpeak: cfg.review_auto_speak !== false,
   };
 
   let saveTimer = null;

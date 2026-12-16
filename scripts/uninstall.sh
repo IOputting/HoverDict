@@ -19,11 +19,15 @@ rm -f "${INSTALL_DIR}/hoverdict"
 if [[ "${OS}" == "Linux" ]]; then
   CFG_BASE="${XDG_CONFIG_HOME:-${HOME}/.config}"
   CACHE_BASE="${XDG_CACHE_HOME:-${HOME}/.cache}"
+  DATA_BASE="${XDG_DATA_HOME:-${HOME}/.local/share}"
 
   echo "Removing desktop entry, icon, and autostart..."
-  rm -f "${HOME}/.local/share/applications/io.github.hoverdict.linux.desktop" \
+  rm -f "${HOME}/.local/share/applications/io.github.hoverdict.desktop" \
+        "${HOME}/.local/share/applications/io.github.hoverdict.linux.desktop" \
         "${HOME}/.local/share/applications/io.github.easydict.linux.desktop" \
+        "${HOME}/.local/share/icons/hicolor/512x512/apps/io.github.hoverdict.png" \
         "${HOME}/.local/share/icons/hicolor/512x512/apps/io.github.hoverdict.linux.png" \
+        "${CFG_BASE}/autostart/io.github.hoverdict.desktop" \
         "${CFG_BASE}/autostart/io.github.hoverdict.linux.desktop"
 
   if command -v gsettings >/dev/null 2>&1; then
@@ -55,7 +59,11 @@ print(kept)
          "${CFG_BASE}/HoverDict" \
          "${CACHE_BASE}/hoverdict" \
          "${CACHE_BASE}/easydict-linux" \
-         "${CACHE_BASE}/HoverDict"
+         "${CACHE_BASE}/HoverDict" \
+         "${CACHE_BASE}/io.github.hoverdict" \
+         "${CACHE_BASE}/io.github.hoverdict.linux" \
+         "${DATA_BASE}/io.github.hoverdict" \
+         "${DATA_BASE}/io.github.hoverdict.linux"
 
   if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
     rm -f "${XDG_RUNTIME_DIR}/hoverdict.sock"
@@ -64,7 +72,13 @@ elif [[ "${OS}" == "Darwin" ]]; then
   echo "Removing LaunchAgent, config, and cache directories..."
   rm -f "${HOME}/Library/LaunchAgents/io.github.hoverdict.macos.plist"
   rm -rf "${HOME}/Library/Application Support/HoverDict" \
-         "${HOME}/Library/Caches/HoverDict"
+         "${HOME}/Library/Application Support/io.github.hoverdict" \
+         "${HOME}/Library/Application Support/io.github.hoverdict.linux" \
+         "${HOME}/Library/Caches/HoverDict" \
+         "${HOME}/Library/Caches/io.github.hoverdict" \
+         "${HOME}/Library/Caches/io.github.hoverdict.linux" \
+         "${HOME}/Library/WebKit/io.github.hoverdict" \
+         "${HOME}/Library/WebKit/io.github.hoverdict.linux"
 fi
 
 echo "Removing temporary files..."

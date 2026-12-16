@@ -350,6 +350,8 @@ pub struct AppConfig {
     pub auto_split_code_identifier: bool,
     #[serde(default)]
     pub auto_copy_translation: bool,
+    #[serde(default = "default_true")]
+    pub review_auto_speak: bool,
     #[serde(default)]
     pub app_blacklist: Vec<String>,
     pub proxy_mode: String, // "system" | "custom" | "none"
@@ -392,6 +394,7 @@ impl Default for AppConfig {
             auto_remove_line_breaks: false,
             auto_split_code_identifier: true,
             auto_copy_translation: false,
+            review_auto_speak: true,
             app_blacklist: Vec::new(),
             proxy_mode: "system".into(),
             proxy_url: String::new(),
