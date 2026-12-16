@@ -6,7 +6,7 @@ use super::{clean_word_token, is_cjk, is_strong_hit, refine_word, OcrBox};
 /// Merge tightly-touching horizontal Latin/alphanumeric OCR fragments on the same line
 /// (e.g. when an engine splits a single word at a low-contrast stroke), without merging
 /// distinct space-separated words or CJK phrases.
-pub(super) fn merge_tight_fragments(boxes: &[OcrBox]) -> Vec<OcrBox> {
+pub fn merge_tight_fragments(boxes: &[OcrBox]) -> Vec<OcrBox> {
     if boxes.len() <= 1 {
         return boxes.to_vec();
     }
@@ -101,7 +101,7 @@ pub(super) fn merge_tight_fragments(boxes: &[OcrBox]) -> Vec<OcrBox> {
     merged
 }
 
-pub(super) fn hit_test_candidate(
+pub fn hit_test_candidate(
     boxes: &[OcrBox],
     rel_x: i32,
     rel_y: i32,
@@ -221,7 +221,7 @@ pub(super) fn hit_test_candidate(
 /// Fallback hit-test for when the cursor rests on an icon graphic above its label:
 /// finds the closest substantial label directly below rel_x inside the lower strip.
 #[cfg(any(target_os = "windows", test))]
-pub(super) fn hit_test_below_icon(boxes: &[OcrBox], rel_x: i32, weight: i32) -> Option<HitCandidate> {
+pub fn hit_test_below_icon(boxes: &[OcrBox], rel_x: i32, weight: i32) -> Option<HitCandidate> {
     let boxes = merge_tight_fragments(boxes);
     let best = boxes
         .iter()
@@ -247,7 +247,7 @@ pub(super) fn hit_test_below_icon(boxes: &[OcrBox], rel_x: i32, weight: i32) -> 
 }
 
 #[cfg(test)]
-pub(super) fn hit_test(boxes: &[OcrBox], rel_x: i32, rel_y: i32, tol: i32) -> Option<String> {
+pub fn hit_test(boxes: &[OcrBox], rel_x: i32, rel_y: i32, tol: i32) -> Option<String> {
     hit_test_candidate(boxes, rel_x, rel_y, tol, 10).map(|c| c.word)
 }
 

@@ -4,11 +4,11 @@ use super::super::{looks_garbled_latin, score_ocr_text};
 use super::{clean_word_token, is_cjk, is_strong_hit, HoverOcrHints};
 
 #[derive(Debug, Clone)]
-pub(super) struct HitCandidate {
-    pub(super) word: String,
-    pub(super) direct: bool,
-    pub(super) weight: i32,
-    pub(super) pass_id: u8,
+pub struct HitCandidate {
+    pub word: String,
+    pub direct: bool,
+    pub weight: i32,
+    pub pass_id: u8,
 }
 
 pub(super) fn normalize_vote_key(word: &str) -> String {
@@ -165,7 +165,7 @@ fn build_vote_groups(candidates: &[HitCandidate]) -> Vec<VoteGroup> {
 }
 
 /// Early return only when at least 2 independent passes agree on a clean, substantial word.
-pub(super) fn has_consensus_early_return(candidates: &[HitCandidate]) -> Option<String> {
+pub fn has_consensus_early_return(candidates: &[HitCandidate]) -> Option<String> {
     if candidates.len() < 2 {
         return None;
     }
@@ -186,7 +186,7 @@ pub(super) fn has_consensus_early_return(candidates: &[HitCandidate]) -> Option<
     None
 }
 
-pub(super) fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOcrHints) -> Option<String> {
+pub fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOcrHints) -> Option<String> {
     let groups = build_vote_groups(candidates);
     if groups.is_empty() {
         return None;
