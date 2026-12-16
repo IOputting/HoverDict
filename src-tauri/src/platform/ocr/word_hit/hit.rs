@@ -1,7 +1,7 @@
 //! Spatial OCR fragment merging and cursor hit-testing.
 
 use super::vote::HitCandidate;
-use super::{clean_word_token, is_cjk, is_strong_hit, refine_word, OcrBox};
+use super::{clean_word_token, is_cjk, is_strong_hit, refine_word, split_mixed_script_boxes, OcrBox};
 
 /// Merge tightly-touching horizontal Latin/alphanumeric OCR fragments on the same line
 /// (e.g. when an engine splits a single word at a low-contrast stroke), without merging
