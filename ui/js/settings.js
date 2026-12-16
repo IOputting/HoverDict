@@ -286,20 +286,6 @@ export async function mountSettings() {
     };
   }
 
-  // Disable default browser right-click menu in settings except inside editable inputs or text selections
-  window.addEventListener("contextmenu", (ev) => {
-    const target = ev.target;
-    if (
-      target instanceof Element &&
-      target.closest("input:not([readonly]):not([type='checkbox']):not([type='range']), textarea")
-    ) {
-      return;
-    }
-    const sel = window.getSelection?.()?.toString?.() || "";
-    if (sel.trim().length > 0) return;
-    ev.preventDefault();
-  });
-
   window.addEventListener("blur", () => setRecording(false));
   window.addEventListener("focus", () => {
     if (state.tab === "vocab") refreshVocabData();

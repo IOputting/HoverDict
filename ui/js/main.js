@@ -16,6 +16,21 @@ if (["mini", "pop", "hover", "overlay"].includes(ROUTE)) {
   );
 }
 
+// Disable default browser right-click menu across all windows except inside editable inputs or text selections
+window.addEventListener("contextmenu", (ev) => {
+  if (ev.defaultPrevented) return;
+  const target = ev.target;
+  if (
+    target instanceof Element &&
+    target.closest("input:not([readonly]):not([type='checkbox']):not([type='range']), textarea")
+  ) {
+    return;
+  }
+  const sel = window.getSelection?.()?.toString?.() || "";
+  if (sel.trim().length > 0) return;
+  ev.preventDefault();
+});
+
 async function boot() {
   let themeMode = "auto";
   let lastFontSize = 14;
