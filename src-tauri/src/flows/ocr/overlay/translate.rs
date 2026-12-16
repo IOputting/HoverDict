@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::core::text::is_single_word_query;
 
-fn strip_leading_pos_tag(s: &str) -> (&str, bool) {
+pub(super) fn strip_leading_pos_tag(s: &str) -> (&str, bool) {
     let t = s.trim();
     const POS_TAGS: &[&str] = &[
         "n.", "v.", "vt.", "vi.", "adj.", "adv.", "prep.", "conj.", "pron.", "art.", "num.",
@@ -22,7 +22,7 @@ fn strip_leading_pos_tag(s: &str) -> (&str, bool) {
     (t, false)
 }
 
-fn extract_concise_word_meaning(raw: &str) -> String {
+pub(super) fn extract_concise_word_meaning(raw: &str) -> String {
     let (without_pos, _) = strip_leading_pos_tag(raw);
     for seg in without_pos.split(['\n', '；', ';', '，', ',', '、']) {
         let mut s = seg.trim();
@@ -209,10 +209,6 @@ pub(super) async fn translate_fastest_race(
 pub(super) fn has_translatable_chars(s: &str) -> bool {
     s.chars().any(|c| c.is_alphabetic())
 }
-
-/// Strip WinRT/Tesseract radio-button & checkbox OCR artifacts (e.g. `C) Small`,
-/// `O Standard`, `O Large`, `o Light`, `O Dark`) from short single-line UI labels so
-/// translation engines don't translate `O` as "氧" or `o` as "哦".
 
 #[cfg(test)]
 mod tests {

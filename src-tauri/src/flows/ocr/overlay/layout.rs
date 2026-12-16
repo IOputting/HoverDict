@@ -2,6 +2,9 @@
 
 use crate::core::lang::{detect_language, resolve_target_language};
 
+/// Strip WinRT/Tesseract radio-button & checkbox OCR artifacts (e.g. `C) Small`,
+/// `O Standard`, `O Large`, `o Light`, `O Dark`) from short single-line UI labels so
+/// translation engines don't translate `O` as "氧" or `o` as "哦".
 pub(super) fn strip_ui_bullet_ocr_artifacts(s: &str) -> String {
     let t = s.trim();
     if t.chars().count() > 48 || t.contains('\n') {
@@ -133,8 +136,6 @@ pub(super) fn resolve_overlay_block_langs(
     let target = resolve_target_language(detected, "auto");
     Some((detected, target))
 }
-
-#[allow(clippy::too_many_arguments)]
 
 #[cfg(test)]
 mod tests {

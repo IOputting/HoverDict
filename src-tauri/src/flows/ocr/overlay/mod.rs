@@ -20,8 +20,12 @@ use layout::{
     clamp_overlay_rects, count_cjk_and_latin, resolve_overlay_block_langs,
     strip_ui_bullet_ocr_artifacts,
 };
-use translate::{has_translatable_chars, translate_fastest_race};
+use translate::{
+    extract_concise_word_meaning, has_translatable_chars, strip_leading_pos_tag,
+    translate_fastest_race,
+};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_ocr_blocks_overlay(
     app: &AppHandle,
     full_original: String,
