@@ -61,7 +61,7 @@ pub(super) fn short_sha(s: &str) -> &str {
 pub fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     let mut out = String::with_capacity(64);
-    for b in digest {
+    for b in digest.as_slice() {
         let _ = write!(&mut out, "{b:02x}");
     }
     out

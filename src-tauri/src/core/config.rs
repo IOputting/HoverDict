@@ -420,10 +420,9 @@ impl AppConfig {
             match serde_json::from_str::<AppConfig>(&raw) {
                 Ok(mut cfg) => {
                     cfg.normalize();
-                    for svc in cfg.services.values_mut() {
-                        if !svc.api_key.is_empty() {
-                            svc.api_key = crate::core::secrets::unprotect_secret(&svc.api_key);
-                        }
+                    for (sid, svc) in cfg.services.iter_mut() {
+                        svc.api_key =
+                            crate::core::secrets::unprotect_secret_for(sid, &svc.api_key);
                     }
                     return cfg;
                 }
@@ -549,10 +548,8 @@ impl AppConfig {
         let path = Self::config_path();
         let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
         let mut disk_cfg = self.clone();
-        for svc in disk_cfg.services.values_mut() {
-            if !svc.api_key.is_empty() {
-                svc.api_key = crate::core::secrets::protect_secret(&svc.api_key);
-            }
+        for (sid, svc) in disk_cfg.services.iter_mut() {
+            svc.api_key = crate::core::secrets::protect_secret_for(sid, &svc.api_key);
         }
         let text = serde_json::to_string_pretty(&disk_cfg)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;

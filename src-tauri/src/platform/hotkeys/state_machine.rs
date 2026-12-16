@@ -70,30 +70,30 @@ pub fn is_modifier_vk(vk: u32) -> bool {
 }
 
 pub struct WinInputStateMachine {
-    pub snap: ListenerConfig,
-    pub lbtn: bool,
-    pub rbtn: bool,
-    pub cur_pos: (i32, i32),
-    pub down_pos: (i32, i32),
-    pub last_click_pos: (i32, i32),
-    pub down_on_text: bool,
-    pub last_click_up: Instant,
-    pub last_mouse_move: Instant,
-    pub last_selection_gesture: Instant,
+    snap: ListenerConfig,
+    lbtn: bool,
+    rbtn: bool,
+    cur_pos: (i32, i32),
+    down_pos: (i32, i32),
+    last_click_pos: (i32, i32),
+    down_on_text: bool,
+    last_click_up: Instant,
+    last_mouse_move: Instant,
+    last_selection_gesture: Instant,
 
-    pub down_vks: HashSet<u32>,
-    pub last_fire: HashMap<String, Instant>,
-    pub active_hotkeys: HashSet<String>,
+    down_vks: HashSet<u32>,
+    last_fire: HashMap<String, Instant>,
+    active_hotkeys: HashSet<String>,
 
-    pub hover_since: Option<Instant>,
-    pub hover_contaminated: bool,
-    pub hover_triggered: bool,
-    pub hover_none_armed: bool,
-    pub hover_none_anchor: (i32, i32),
+    hover_since: Option<Instant>,
+    hover_contaminated: bool,
+    hover_triggered: bool,
+    hover_none_armed: bool,
+    hover_none_anchor: (i32, i32),
 
-    pub sel_mod_down: bool,
-    pub sel_mod_contaminated: bool,
-    pub sel_mod_since: Option<Instant>,
+    sel_mod_down: bool,
+    sel_mod_contaminated: bool,
+    sel_mod_since: Option<Instant>,
 }
 
 impl WinInputStateMachine {

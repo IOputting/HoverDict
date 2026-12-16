@@ -1760,8 +1760,9 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hoverdict"
-version = "0.1.47"
+version = "0.1.49"
 dependencies = [
+ "base64 0.22.1",
  "futures-util",
  "gdk",
  "gstreamer",
@@ -1774,6 +1775,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tokio",

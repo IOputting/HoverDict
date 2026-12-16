@@ -4,73 +4,20 @@
 //!   current Windows user account, zero UI prompts) and stored as `enc:dpapi:<base64>`.
 //! - On Unix (Linux / macOS), `config.json` is created atomically with `0o600` permissions
 //!   before writing; legacy plaintext keys remain seamlessly readable on all platforms.
+//! - If an encrypted token fails to decrypt (e.g. config copied from another Windows user),
+//!   its raw ciphertext is preserved in memory so unrelated config saves never silently wipe it.
 
-#[cfg(target_os = "windows")]
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
+#[cfg(any(target_os = "windows", test))]
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+
+#[cfg(any(target_os = "windows", test))]
 const DPAPI_PREFIX: &str = "enc:dpapi:";
 
-#[cfg(any(target_os = "windows", test))]
-fn b64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn b64_decode(input: &str) -> Option<Vec<u8>> {
-    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if (bytes.len() & 3) != 0 {
-        return None;
-    }
-    let val = |c: u8| -> Option<u32> {
-        match c {
-            b'A'..=b'Z' => Some((c - b'A') as u32),
-            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
-            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    };
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for chunk in bytes.chunks_exact(4) {
-        let v0 = val(chunk[0])?;
-        let v1 = val(chunk[1])?;
-        let pad2 = chunk[2] == b'=';
-        let pad3 = chunk[3] == b'=';
-        if pad2 && !pad3 {
-            return None;
-        }
-        let v2 = if pad2 { 0 } else { val(chunk[2])? };
-        let v3 = if pad3 { 0 } else { val(chunk[3])? };
-        let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
-        out.push(((n >> 16) & 0xFF) as u8);
-        if !pad2 {
-            out.push(((n >> 8) & 0xFF) as u8);
-        }
-        if !pad3 {
-            out.push((n & 0xFF) as u8);
-        }
-    }
-    Some(out)
-}
+static UNDECRYPTABLE_KEYS: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[cfg(target_os = "windows")]
 mod win_dpapi {
@@ -176,7 +123,72 @@ mod win_dpapi {
     }
 }
 
-/// Protect a secret before writing it to `config.json`.
+/// Protect a service API key before writing it to `config.json`.
+/// If `plain` is empty and a previously undecryptable token was preserved for `service_id`,
+/// returns that preserved token instead of wiping it from disk.
+pub fn protect_secret_for(service_id: &str, plain: &str) -> String {
+    if plain.is_empty() {
+        if let Some(preserved) = UNDECRYPTABLE_KEYS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(service_id)
+            .cloned()
+        {
+            return preserved;
+        }
+        return String::new();
+    }
+    UNDECRYPTABLE_KEYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(service_id);
+    protect_secret(plain)
+}
+
+/// Recover a service API key after loading it from `config.json`.
+/// On Windows, if DPAPI decryption fails, preserves the raw ciphertext in `UNDECRYPTABLE_KEYS`
+/// so subsequent unrelated config saves do not overwrite the encrypted key with `""`.
+pub fn unprotect_secret_for(service_id: &str, stored: &str) -> String {
+    if stored.is_empty() {
+        UNDECRYPTABLE_KEYS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(service_id);
+        return String::new();
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(b64) = stored.strip_prefix(DPAPI_PREFIX) {
+        if let Ok(cipher) = B64.decode(b64.trim()) {
+            if let Some(plain) = win_dpapi::decrypt(&cipher) {
+                if let Ok(s) = String::from_utf8(plain) {
+                    UNDECRYPTABLE_KEYS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(service_id);
+                    return s;
+                }
+            }
+        }
+        crate::core::log::warn(
+            "config",
+            &format!(
+                "failed to decrypt DPAPI-protected API key for service `{service_id}` (preserving ciphertext on disk)"
+            ),
+        );
+        UNDECRYPTABLE_KEYS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(service_id.to_string(), stored.to_string());
+        return String::new();
+    }
+    UNDECRYPTABLE_KEYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(service_id);
+    stored.to_string()
+}
+
+/// Protect a raw secret string (Windows DPAPI; passthrough on Unix).
 pub fn protect_secret(plain: &str) -> String {
     if plain.is_empty() {
         return String::new();
@@ -187,33 +199,14 @@ pub fn protect_secret(plain: &str) -> String {
             return plain.to_string();
         }
         if let Some(cipher) = win_dpapi::encrypt(plain.as_bytes()) {
-            return format!("{DPAPI_PREFIX}{}", b64_encode(&cipher));
-        }
-    }
-    plain.to_string()
-}
-
-/// Recover a secret after loading it from `config.json`.
-pub fn unprotect_secret(stored: &str) -> String {
-    if stored.is_empty() {
-        return String::new();
-    }
-    #[cfg(target_os = "windows")]
-    if let Some(b64) = stored.strip_prefix(DPAPI_PREFIX) {
-        if let Some(cipher) = b64_decode(b64) {
-            if let Some(plain) = win_dpapi::decrypt(&cipher) {
-                if let Ok(s) = String::from_utf8(plain) {
-                    return s;
-                }
-            }
+            return format!("{DPAPI_PREFIX}{}", B64.encode(&cipher));
         }
         crate::core::log::warn(
             "config",
-            "failed to decrypt DPAPI-protected API key (possibly copied from another Windows user)",
+            "Windows DPAPI CryptProtectData failed; falling back to plaintext API key storage",
         );
-        return String::new();
     }
-    stored.to_string()
+    plain.to_string()
 }
 
 #[cfg(test)]
@@ -221,27 +214,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn base64_roundtrip_all_padding_cases() {
-        for sample in [
-            b"".as_slice(),
-            b"a",
-            b"ab",
-            b"abc",
-            b"sk-test-1234567890-!@#$%",
-        ] {
-            let enc = b64_encode(sample);
-            let dec = b64_decode(&enc).expect("valid base64");
-            assert_eq!(dec.as_slice(), sample);
-        }
-        assert!(b64_decode("abc").is_none());
-        assert!(b64_decode("a=bc").is_none());
+    fn base64_rejects_malformed_padding() {
+        assert!(B64.decode("ab==cd==").is_err());
+        assert!(B64.decode("abc").is_err());
+        assert_eq!(B64.decode(B64.encode(b"sk-test-key")).unwrap(), b"sk-test-key");
     }
 
     #[test]
     fn unprotect_passes_through_plaintext_and_empty() {
         assert_eq!(protect_secret(""), "");
-        assert_eq!(unprotect_secret(""), "");
-        assert_eq!(unprotect_secret("sk-legacy-plain"), "sk-legacy-plain");
+        assert_eq!(unprotect_secret_for("openai", ""), "");
+        assert_eq!(
+            unprotect_secret_for("openai", "sk-legacy-plain"),
+            "sk-legacy-plain"
+        );
+    }
+
+    #[test]
+    fn preserved_undecryptable_token_survives_empty_save_and_clears_on_new_key() {
+        let sid = "test_preserve_svc";
+        let fake_cipher = format!("{DPAPI_PREFIX}not-valid-base64!!!");
+        UNDECRYPTABLE_KEYS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sid.to_string(), fake_cipher.clone());
+
+        // Saving while in-memory key is empty preserves the original encrypted token
+        assert_eq!(protect_secret_for(sid, ""), fake_cipher);
+
+        // Saving a brand-new key replaces it and clears the preserved entry
+        let updated = protect_secret_for(sid, "sk-new-key");
+        assert!(!updated.is_empty());
+        assert_ne!(updated, fake_cipher);
+        assert_eq!(protect_secret_for(sid, ""), "");
     }
 
     #[cfg(target_os = "windows")]
@@ -253,6 +258,13 @@ mod tests {
         assert!(!protected.contains(raw));
         // Re-protecting an already-protected token is idempotent
         assert_eq!(protect_secret(&protected), protected);
-        assert_eq!(unprotect_secret(&protected), raw);
+        assert_eq!(unprotect_secret_for("dpapi_test", &protected), raw);
+
+        // Corrupt DPAPI token returns empty in memory but preserves ciphertext on save
+        let bad = format!("{DPAPI_PREFIX}AAAA");
+        assert_eq!(unprotect_secret_for("dpapi_corrupt", &bad), "");
+        assert_eq!(protect_secret_for("dpapi_corrupt", ""), bad);
+        // Clean up global state
+        let _ = protect_secret_for("dpapi_corrupt", "sk-reset");
     }
 }
