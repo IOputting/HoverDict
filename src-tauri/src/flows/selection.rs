@@ -1,5 +1,5 @@
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::core::sync::LockExt;
@@ -8,7 +8,7 @@ use crate::platform::cursor::probe_exact_cursor;
 #[cfg(not(target_os = "linux"))]
 use crate::platform::selection::TargetCtx;
 use crate::platform::selection;
-use crate::state::{AppState, PendingSelection, MAX_SELECTION_CHARS};
+use crate::state::{AppState, MAX_SELECTION_CHARS};
 use crate::window::{clamp_pos_for_app, show_popup_at};
 pub fn estimate_selection_rect(cx: i32, cy: i32, text: &str) -> [i32; 4] {
     let chars = text.chars().count() as i32;
@@ -88,9 +88,7 @@ pub fn handle_selection_gesture(
         if st.snip.ocr_capturing.load(Ordering::SeqCst) {
             return;
         }
-        if let Ok(mut ts) = st.selection.last_gesture_at.try_lock() {
-            *ts = Instant::now();
-        }
+        st.selection.record_gesture();
         struct InflightGuard<'a>(&'a std::sync::atomic::AtomicBool);
         impl Drop for InflightGuard<'_> {
             fn drop(&mut self) {
@@ -116,7 +114,7 @@ pub fn handle_selection_gesture(
             let delay = if is_multi_click { 35 } else { 50 };
             tokio::time::sleep(Duration::from_millis(delay)).await;
 
-            let prev_text = st.selection.last_primary_text.lock_safe().clone();
+            let prev_text = st.selection.last_primary_text();
 
             let (text_res, pos_res) = tokio::join!(
                 tokio::task::spawn_blocking(|| selection::read_passive(None)),
@@ -139,23 +137,13 @@ pub fn handle_selection_gesture(
             let text = truncate_chars(&text, MAX_SELECTION_CHARS);
             // Record that a real drag/double-click gesture just occurred while PRIMARY is non-empty,
             // so tapping the selection hotkey immediately after re-selecting the SAME sentence works.
-            if let Ok(mut ts) = st.selection.last_gesture_at.try_lock() {
-                *ts = Instant::now();
-            }
-            {
-                let mut prev = st.selection.last_primary_text.lock_safe();
-                if *prev == text {
-                    return;
-                }
-                *prev = text.clone();
+            st.selection.record_gesture();
+            if !st.selection.accept_if_changed(&text, false) {
+                return;
             }
             let cur_xy = pos_res.as_ref().ok().and_then(|o| o.map(|(x, y, _, _)| (x, y)));
             let sel_rect = compute_selection_rect(drag_span, cur_xy, None, &text);
-            *st.selection.pending.lock_safe() = PendingSelection::Ready {
-                text,
-                at: Instant::now(),
-                rect: sel_rect,
-            };
+            st.selection.set_pending(text, sel_rect);
             if st.config.lock_safe().selection_popup_enabled() {
                 if let Ok(Some((x, y, sw, sh))) = pos_res {
                     let (mut px, mut py) = clamp_pos_for_app(&app_c, x + 6, y + 8, 36, 36, sw, sh);
@@ -218,12 +206,9 @@ pub fn handle_selection_gesture(
             match passive {
                 selection::PassiveSelection::Selected(raw_text) => {
                     let text = truncate_chars(&raw_text, MAX_SELECTION_CHARS);
-                    {
-                        let mut prev = st.selection.last_primary_text.lock_safe();
-                        if *prev == text && !started_on_text && (is_multi_click || !likely_text) {
-                            return;
-                        }
-                        *prev = text.clone();
+                    let allow_same = started_on_text || (!is_multi_click && likely_text);
+                    if !st.selection.accept_if_changed(&text, allow_same) {
+                        return;
                     }
                     let container_rect = {
                         let ctx_b = ctx.clone();
@@ -235,14 +220,10 @@ pub fn handle_selection_gesture(
                         .flatten()
                     };
                     let sel_rect = compute_selection_rect(drag_span, Some((x, y)), container_rect, &text);
-                    *st.selection.pending.lock_safe() = PendingSelection::Ready {
-                        text,
-                        at: Instant::now(),
-                        rect: sel_rect,
-                    };
+                    st.selection.set_pending(text, sel_rect);
                 }
                 selection::PassiveSelection::Empty => {
-                    st.selection.last_primary_text.lock_safe().clear();
+                    st.selection.clear_last_primary_text();
                     return;
                 }
                 selection::PassiveSelection::Unavailable => {
@@ -261,7 +242,7 @@ pub fn handle_selection_gesture(
                         .flatten();
                         if let Some(raw_text) = probed.filter(|t| !t.is_empty()) {
                             let text = truncate_chars(&raw_text, MAX_SELECTION_CHARS);
-                            *st.selection.last_primary_text.lock_safe() = text.clone();
+                            st.selection.set_last_primary_text(text.clone());
                             let container_rect = {
                                 let ctx_b = ctx.clone();
                                 tokio::task::spawn_blocking(move || {
@@ -272,13 +253,9 @@ pub fn handle_selection_gesture(
                                 .flatten()
                             };
                             let sel_rect = compute_selection_rect(drag_span, Some((x, y)), container_rect, &text);
-                            *st.selection.pending.lock_safe() = PendingSelection::Ready {
-                                text,
-                                at: Instant::now(),
-                                rect: sel_rect,
-                            };
+                            st.selection.set_pending(text, sel_rect);
                         } else {
-                            st.selection.last_primary_text.lock_safe().clear();
+                            st.selection.clear_last_primary_text();
                             return;
                         }
                     } else {

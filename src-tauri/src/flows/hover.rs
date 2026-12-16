@@ -10,7 +10,7 @@ use crate::platform::hotkeys::pure_modifier_hotkey;
 use crate::platform::ocr::{ocr_word_at_crop_cancellable, HoverOcrHints};
 use crate::platform::selection;
 use crate::platform::tts::speak_start;
-use crate::state::{AppState, PendingSelection, MAX_SELECTION_CHARS};
+use crate::state::{AppState, MAX_SELECTION_CHARS};
 use crate::window::{
     maybe_stop_tts, monitor_scale_at, place_avoiding_cursor, query_in_mini, show_popup_at,
 };
@@ -211,27 +211,10 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
         // When the selection-translation hotkey is the same single modifier as hover lookup
         // (e.g. both are Ctrl), active text selection takes priority over hover OCR.
         if sel_takes_priority {
-            let pending_txt = {
-                let mut guard = st.selection.pending.lock_safe();
-                match &*guard {
-                    PendingSelection::Ready { text, at, rect }
-                        if at.elapsed() < Duration::from_secs(15) && !text.is_empty() =>
-                    {
-                        let t = text.clone();
-                        let r = *rect;
-                        *guard = PendingSelection::None;
-                        Some((t, r))
-                    }
-                    _ => None,
-                }
-            };
+            let pending_txt = st
+                .selection
+                .take_pending_for_trigger(Duration::from_secs(15));
             let selected = if let Some((t, r)) = pending_txt {
-                #[cfg(not(target_os = "linux"))]
-                st.selection.last_primary_text.lock_safe().clear();
-                #[cfg(target_os = "linux")]
-                {
-                    *st.selection.last_primary_text.lock_safe() = t.clone();
-                }
                 Some((t, r))
             } else {
                 let raw = tokio::task::spawn_blocking(|| {
@@ -250,12 +233,10 @@ pub fn handle_hover_trigger(app_c: AppHandle) {
                 #[cfg(target_os = "linux")]
                 let raw = raw.and_then(|t| {
                     let norm = truncate_chars(&t, MAX_SELECTION_CHARS);
-                    let mut prev = st.selection.last_primary_text.lock_safe();
-                    if *prev == norm {
-                        None
-                    } else {
-                        *prev = norm.clone();
+                    if st.selection.accept_if_changed(&norm, false) {
                         Some(norm)
+                    } else {
+                        None
                     }
                 });
 

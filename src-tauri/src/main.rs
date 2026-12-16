@@ -10,7 +10,7 @@ mod window;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, WindowEvent};
@@ -37,7 +37,7 @@ use crate::platform::selection;
 use crate::platform::send_notification;
 use crate::services::ServiceEngine;
 use crate::state::{
-    AppState, HoverState, MiniState, OverlayState, PendingSelection, SelectionState, SnipState,
+    AppState, HoverState, MiniState, OverlayState, SelectionState, SnipState,
 };
 use crate::window::{
     configure_popup_window, hide_mini, save_window_geom, show_managed_window, toggle_mini,
@@ -228,13 +228,7 @@ fn main() {
                 WindowEvent::CloseRequested { api, .. } => {
                     if label.starts_with("snip") {
                         let st = win.app_handle().state::<AppState>();
-                        if let Some(tx) = st
-                            .snip
-                            .tx
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take()
-                        {
+                        if let Some(tx) = st.snip.take_tx() {
                             let _ = tx.send(None);
                         }
                         return;
@@ -262,9 +256,7 @@ fn main() {
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
                     if label == "mini" {
                         let st = win.app_handle().state::<AppState>();
-                        if let Ok(mut t) = st.mini.geom_at.try_lock() {
-                            *t = Instant::now();
-                        }
+                        st.mini.mark_geom_changed();
                         if let Some(wv) = win.app_handle().get_webview_window("mini") {
                             save_window_geom(win.app_handle(), &wv, &st, "mini", false);
                         }
@@ -277,18 +269,8 @@ fn main() {
                     if label == "mini" {
                         let st = win.app_handle().state::<AppState>();
                         let pinned = st.mini.pinned.load(std::sync::atomic::Ordering::SeqCst);
-                        let shown_age = st
-                            .mini
-                            .shown_at
-                            .try_lock()
-                            .map(|t| t.elapsed())
-                            .unwrap_or_default();
-                        let geom_age = st
-                            .mini
-                            .geom_at
-                            .try_lock()
-                            .map(|t| t.elapsed())
-                            .unwrap_or_default();
+                        let shown_age = st.mini.shown_age();
+                        let geom_age = st.mini.geom_age();
                         let auto_hide = st
                             .config
                             .try_lock()
@@ -426,10 +408,7 @@ fn main() {
                 {
                     if !init_sel.is_empty() {
                         let st = h_pw.state::<AppState>();
-                        let mut prev = st.selection.last_primary_text.lock_safe();
-                        if prev.is_empty() {
-                            *prev = init_sel;
-                        }
+                        st.selection.set_last_primary_if_empty(init_sel);
                     }
                 }
                 {
@@ -500,12 +479,7 @@ fn main() {
                         let mut clicks = st.internal_clicks.lock_safe();
                         clicks.retain(|_, ts| ts.elapsed() < INTERNAL_CLICK_TTL);
                     }
-                    {
-                        let mut pending = st.selection.pending.lock_safe();
-                        if pending.is_expired() {
-                            *pending = PendingSelection::None;
-                        }
-                    }
+                    st.selection.purge_expired_pending();
                     let _ = tokio::task::spawn_blocking(move || {
                         // Always enforce TTS disk cache bounds even when hover word cache is preserved
                         purge_tts_disk_cache();

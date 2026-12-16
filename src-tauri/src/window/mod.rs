@@ -6,7 +6,6 @@ mod platform;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::core::config::AppConfig;
-use crate::core::sync::LockExt;
 use crate::platform::detect_system_dark_mode;
 use crate::platform::tts::stop_speaking;
 use crate::state::AppState;
@@ -127,20 +126,19 @@ pub fn destroy_window(app: &AppHandle, label: &str) {
 
 pub fn emit_hover_state(app: &AppHandle, payload: serde_json::Value) {
     let state = app.state::<AppState>();
-    *state.hover.latest_state.lock_safe() = Some(payload.clone());
+    state.hover.set_latest_state(payload.clone());
     let _ = app.emit_to("hover", "hover-state", payload);
 }
 
 pub fn emit_overlay_state(app: &AppHandle, payload: serde_json::Value) {
     let state = app.state::<AppState>();
-    *state.overlay.latest_state.lock_safe() = Some(payload.clone());
-    state.overlay.latest_blocks.lock_safe().clear();
+    state.overlay.set_state(payload.clone());
     let _ = app.emit_to("overlay", "overlay-state", payload);
 }
 
 pub fn emit_overlay_block_update(app: &AppHandle, payload: serde_json::Value) {
     let state = app.state::<AppState>();
-    state.overlay.latest_blocks.lock_safe().push(payload.clone());
+    state.overlay.push_block(payload.clone());
     let _ = app.emit_to("overlay", "overlay-block-update", payload);
 }
 

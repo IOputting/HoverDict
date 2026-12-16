@@ -22,8 +22,8 @@ use crate::services::{
     builtin_service_catalog, resolve_service_icon, FetchedIcon, ServiceMeta, TranslationResult,
 };
 use crate::state::{
-    AppState, LogInfo, PendingSelection, QueryMeta, SaveConfigResponse, SecretStatus,
-    ServiceCardInit, ThemeInfo, MAX_SELECTION_CHARS,
+    AppState, LogInfo, QueryMeta, SaveConfigResponse, SecretStatus, ServiceCardInit, ThemeInfo,
+    MAX_SELECTION_CHARS,
 };
 use crate::window::{hide_mini, maybe_stop_tts, query_in_mini, resolve_dark, show_managed_window};
 
@@ -263,12 +263,7 @@ pub async fn start_translate(
     }
 
     // Cancel any still-running translation/LLM streaming tasks from previous queries
-    {
-        let mut tasks = state.mini.active_query_tasks.lock_safe();
-        for h in tasks.drain(..) {
-            h.abort();
-        }
-    }
+    state.mini.abort_query_tasks();
 
     let query_id = state.mini.query_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let detected = if from_lang == "auto" || from_lang.is_empty() {
@@ -338,7 +333,7 @@ pub async fn start_translate(
             bypass_cache,
         ));
     }
-    state.mini.active_query_tasks.lock_safe().extend(spawned);
+    state.mini.extend_query_tasks(spawned);
 
     Ok(QueryMeta {
         query_id,
@@ -385,7 +380,7 @@ pub async fn translate_single_service(
         resolved_to,
         bypass_cache,
     );
-    state.mini.active_query_tasks.lock_safe().push(handle);
+    state.mini.push_query_task(handle);
     Ok(())
 }
 
@@ -456,9 +451,7 @@ pub async fn resize_mini_height(app: AppHandle, height: u32) {
                 let sf = win.scale_factor().unwrap_or(1.0).max(0.5);
                 let target_h = (clamped as f64 * sf).round() as u32;
                 if (cur.height as i32 - target_h as i32).abs() > 12 {
-                    if let Ok(mut t) = state.mini.geom_at.try_lock() {
-                        *t = Instant::now();
-                    }
+                    state.mini.mark_geom_changed();
                     let _ = win.set_size(PhysicalSize::new(cur.width, target_h));
                     // Keep bottom edge inside the current monitor's work area when growing
                     if let (Ok(pos), Ok(monitors)) =
@@ -571,14 +564,7 @@ pub async fn get_snip_image(
     index: Option<usize>,
 ) -> Result<String, String> {
     let idx = index.unwrap_or(0);
-    Ok(state
-        .snip
-        .data_urls
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(idx)
-        .cloned()
-        .unwrap_or_default())
+    Ok(state.snip.get_image(idx))
 }
 
 #[tauri::command]
@@ -588,13 +574,7 @@ pub async fn show_snip_window(
     label: Option<String>,
 ) -> Result<(), String> {
     let lbl = label.unwrap_or_else(|| "snip-0".into());
-    let geom = state
-        .snip
-        .geoms
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&lbl)
-        .copied();
+    let geom = state.snip.get_geom(&lbl);
     let app_c = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(w) = app_c.get_webview_window(&lbl) {
@@ -627,13 +607,7 @@ pub async fn finish_snip(
     rect: Option<[f64; 4]>,
 ) -> Result<(), String> {
     let idx = index.unwrap_or(0);
-    if let Some(tx) = state
-        .snip
-        .tx
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
+    if let Some(tx) = state.snip.take_tx() {
         let _ = tx.send(rect.map(|r| (idx, r)));
     }
     let app_c = app.clone();
@@ -681,10 +655,7 @@ pub async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) -> R
         clicks.insert("pop".into(), now);
         clicks.insert("mini".into(), now);
     }
-    let pending = std::mem::replace(
-        &mut *state.selection.pending.lock_safe(),
-        PendingSelection::None,
-    );
+    let pending = state.selection.take_pending_for_trigger(PENDING_SELECTION_TTL);
     let app_c = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(w) = app_c.get_webview_window("pop") {
@@ -692,25 +663,8 @@ pub async fn pop_button_clicked(app: AppHandle, state: State<'_, AppState>) -> R
         }
     });
 
-    let (txt, sel_rect) = match pending {
-        PendingSelection::None => (String::new(), None),
-        PendingSelection::Ready { text, at, rect } => {
-            if at.elapsed() < PENDING_SELECTION_TTL {
-                (text, rect)
-            } else {
-                (String::new(), None)
-            }
-        }
-    };
-
-    if !txt.is_empty() {
-        #[cfg(not(target_os = "linux"))]
-        state.selection.last_primary_text.lock_safe().clear();
+    if let Some((txt, sel_rect)) = pending {
         let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
-        #[cfg(target_os = "linux")]
-        {
-            *state.selection.last_primary_text.lock_safe() = query.clone();
-        }
         if state.config.lock_safe().selection_overlay_replace {
             crate::flows::show_selection_overlay(&app, query, sel_rect).await;
         } else {
@@ -920,13 +874,10 @@ pub async fn clear_query_history(app: AppHandle) {
 
 #[tauri::command]
 pub fn get_hover_snapshot(state: State<'_, AppState>) -> Option<serde_json::Value> {
-    state.hover.latest_state.lock_safe().clone()
+    state.hover.latest_state_snapshot()
 }
 
 #[tauri::command]
 pub fn get_overlay_snapshot(state: State<'_, AppState>) -> crate::state::OverlaySnapshot {
-    crate::state::OverlaySnapshot {
-        state: state.overlay.latest_state.lock_safe().clone(),
-        updates: state.overlay.latest_blocks.lock_safe().clone(),
-    }
+    state.overlay.snapshot()
 }

@@ -18,7 +18,7 @@ use crate::platform::cursor::query_pointer_fast;
 use crate::platform::selection as sel_platform;
 #[cfg(target_os = "linux")]
 use crate::platform::send_notification;
-use crate::state::{AppState, PendingSelection, MAX_SELECTION_CHARS};
+use crate::state::{AppState, MAX_SELECTION_CHARS};
 use crate::window::{hide_mini, maybe_stop_tts, query_in_mini, show_managed_window, toggle_mini};
 pub fn handle_selection_hotkey_tap(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
@@ -47,36 +47,16 @@ async fn run_translate_selection(app_c: AppHandle, allow_copy_fallback: bool) {
             }
         }
     }
-    let cached_pending = {
-        let mut guard = st.selection.pending.lock_safe();
-        let prev = std::mem::replace(&mut *guard, PendingSelection::None);
-        match prev {
-            PendingSelection::Ready { text, at, rect }
-                if at.elapsed() < Duration::from_secs(15) && !text.is_empty() =>
-            {
-                Some((text, rect))
-            }
-            _ => None,
-        }
-    };
+    let cached_pending = st
+        .selection
+        .take_pending_for_trigger(Duration::from_secs(15));
 
     let (txt, sel_rect) = if let Some((t, r)) = cached_pending {
-        #[cfg(not(target_os = "linux"))]
-        st.selection.last_primary_text.lock_safe().clear();
-        #[cfg(target_os = "linux")]
-        {
-            *st.selection.last_primary_text.lock_safe() = t.clone();
-        }
         (t, r)
     } else {
         #[cfg(not(target_os = "linux"))]
-        let effective_copy_fallback = allow_copy_fallback
-            || st
-                .selection
-                .last_gesture_at
-                .try_lock()
-                .map(|ts| ts.elapsed() < Duration::from_secs(3))
-                .unwrap_or(false);
+        let effective_copy_fallback =
+            allow_copy_fallback || st.selection.last_gesture_within(Duration::from_secs(3));
         #[cfg(target_os = "linux")]
         let effective_copy_fallback = allow_copy_fallback;
         let t = tokio::task::spawn_blocking(move || {
@@ -95,26 +75,18 @@ async fn run_translate_selection(app_c: AppHandle, allow_copy_fallback: bool) {
         #[cfg(target_os = "linux")]
         let t = if !allow_copy_fallback && !t.is_empty() {
             let norm = truncate_chars(&t, MAX_SELECTION_CHARS);
-            let recent_gesture = st
+            if st
                 .selection
-                .last_gesture_at
-                .try_lock()
-                .map(|ts| ts.elapsed() < Duration::from_secs(6))
-                .unwrap_or(false);
-            let mut prev = st.selection.last_primary_text.lock_safe();
-            if *prev == norm && !recent_gesture {
-                String::new()
-            } else {
-                *prev = norm.clone();
-                if let Ok(mut ts) = st.selection.last_gesture_at.try_lock() {
-                    *ts = Instant::now() - Duration::from_secs(60);
-                }
+                .accept_linux_hotkey_selection(&norm, Duration::from_secs(6))
+            {
                 norm
+            } else {
+                String::new()
             }
         } else {
             if !t.is_empty() {
-                *st.selection.last_primary_text.lock_safe() =
-                    truncate_chars(&t, MAX_SELECTION_CHARS);
+                st.selection
+                    .set_last_primary_text(truncate_chars(&t, MAX_SELECTION_CHARS));
             }
             t
         };
@@ -222,9 +194,7 @@ pub fn handle_outside_click(app_c: AppHandle) {
                 .unwrap_or((false, false, false, false));
 
             if !pop_recent {
-                if let Ok(mut pending) = st.selection.pending.try_lock() {
-                    *pending = PendingSelection::None;
-                }
+                st.selection.clear_pending();
             }
 
             for (label, recent) in [
@@ -253,19 +223,9 @@ pub fn handle_outside_click(app_c: AppHandle) {
                     }
                 }
             }
-            let mini_geom_recent = st
-                .mini
-                .geom_at
-                .try_lock()
-                .map(|t| t.elapsed() < Duration::from_millis(450))
-                .unwrap_or(true);
+            let mini_geom_recent = st.mini.geom_age() < Duration::from_millis(450);
             let mini_pinned = st.mini.pinned.load(Ordering::SeqCst);
-            let mini_age = st
-                .mini
-                .shown_at
-                .try_lock()
-                .map(|t| t.elapsed())
-                .unwrap_or_default();
+            let mini_age = st.mini.shown_age();
             let auto_hide = st
                 .config
                 .try_lock()

@@ -89,12 +89,8 @@ pub fn show_managed_window(app: &AppHandle, label: &str) {
         if let Some(win) = ensure_window_on_main_thread(&app_c, &lbl) {
             let state = app_c.state::<AppState>();
             let saved_mini = if lbl == "mini" {
-                if let Ok(mut t) = state.mini.shown_at.try_lock() {
-                    *t = Instant::now();
-                }
-                if let Ok(mut t) = state.mini.geom_at.try_lock() {
-                    *t = Instant::now();
-                }
+                state.mini.mark_shown();
+                state.mini.mark_geom_changed();
                 state
                     .config
                     .try_lock()
@@ -154,12 +150,7 @@ pub fn toggle_mini(app: &AppHandle) {
         if let Some(win) = app_c.get_webview_window("mini") {
             let state = app_c.state::<AppState>();
             if win.is_visible().unwrap_or(false) {
-                let shown_age = state
-                    .mini
-                    .shown_at
-                    .try_lock()
-                    .map(|t| t.elapsed())
-                    .unwrap_or_default();
+                let shown_age = state.mini.shown_age();
                 if shown_age < Duration::from_millis(450) {
                     return;
                 }

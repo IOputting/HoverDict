@@ -1,8 +1,6 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
-
-use crate::core::sync::LockExt;
 use crate::core::text::encode_base64;
 use crate::platform::cursor::probe_exact_cursor;
 use crate::platform::ocr::CapturedArea;
@@ -223,17 +221,8 @@ pub(super) async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<
         }
     }
 
-    *st.snip.data_urls.lock_safe() = data_urls;
-    {
-        let mut gmap = st.snip.geoms.lock_safe();
-        gmap.clear();
-        for (lbl, g) in &geoms {
-            gmap.insert(lbl.clone(), *g);
-        }
-    }
-
     let (tx, rx) = tokio::sync::oneshot::channel();
-    *st.snip.tx.lock_safe() = Some(tx);
+    st.snip.begin_session(data_urls, &geoms, tx);
 
     let (built_tx, built_rx) = tokio::sync::oneshot::channel::<usize>();
     let app_w = app.clone();
@@ -267,7 +256,7 @@ pub(super) async fn capture_via_pipewire_snip(app: &AppHandle) -> Option<Option<
     });
 
     if built_rx.await.unwrap_or(0) == 0 {
-        st.snip.tx.lock_safe().take();
+        st.snip.take_tx();
         st.snip.clear_buffers();
         return None;
     }
