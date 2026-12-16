@@ -1312,6 +1312,10 @@ mod tests {
             [InputAction::Dismiss]
         ));
 
+        // Syncing empty pressed codes (after device disconnect/prune) clears stuck keys
+        sm.sync_pressed_codes(&HashSet::new());
+        assert!(sm.down_codes.is_empty());
+
         // Evdev stale key map pruning: non-modifier expires at 15s, modifier at 60s
         let mut dev_pressed: HashMap<u16, Instant> = HashMap::new();
         dev_pressed.insert(k_a as u16, t0);

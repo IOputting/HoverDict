@@ -100,7 +100,10 @@ async fn run_translate_selection(app_c: AppHandle, allow_copy_fallback: bool) {
     let cached_pending = st
         .selection
         .take_pending_for_trigger(Duration::from_secs(15));
+    #[cfg(not(target_os = "linux"))]
     let recent_gesture = st.selection.last_gesture_within(Duration::from_secs(3));
+    #[cfg(target_os = "linux")]
+    let recent_gesture = false;
     let plan = plan_selection_read(
         cached_pending,
         allow_copy_fallback,
