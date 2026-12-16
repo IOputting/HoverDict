@@ -234,11 +234,13 @@ curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/un
   sudo apt install libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
     librsvg2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
   ```
-- 编译：
+- 编译与单元测试：
   ```bash
   cd src-tauri
+  cargo test
   cargo build --release
   ```
+  > 单元测试覆盖三平台共享的输入状态机（修饰键防误触、漏键清理、划词后轻按修饰键竞态）、IPC 并发回环、划词读取策略与 OCR 文本/选词逻辑；操作系统级钩子超时等底层交互仍需实机验证。
 
 ---
 

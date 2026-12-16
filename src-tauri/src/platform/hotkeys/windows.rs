@@ -12,7 +12,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
 };
 
-use super::state_machine::WinInputStateMachine;
+use super::state_machine::win_keys::WinKeyMap;
+use super::state_machine::InputStateMachine;
 use super::{
     is_hotkey_recording, is_synthetic_input_suppressed, InputAction, ListenerConfig,
     LISTENER_CFG_VER,
@@ -28,7 +29,7 @@ struct HookAdapter {
     timer_id: usize,
     down_fg_hwnd: isize,
     down_fg_rect: (i32, i32, i32, i32),
-    sm: WinInputStateMachine,
+    sm: InputStateMachine,
 }
 
 impl HookAdapter {
@@ -65,7 +66,7 @@ impl HookAdapter {
     fn on_timer(&mut self) {
         self.sync_cfg();
         let suppressed = is_hotkey_recording() || is_synthetic_input_suppressed();
-        let acts = self.sm.on_timer(Instant::now(), suppressed);
+        let acts = self.sm.on_timer::<WinKeyMap>(Instant::now(), suppressed);
         self.emit_all(acts);
         self.sync_timer();
     }
@@ -83,12 +84,18 @@ impl HookAdapter {
             return;
         }
         let suppressed = is_hotkey_recording() || is_synthetic_input_suppressed();
-        let acts = self
-            .sm
-            .on_key(kb.vkCode, is_down, Instant::now(), suppressed, |vk| {
+        let acts = self.sm.on_key::<WinKeyMap>(
+            kb.vkCode,
+            is_down,
+            Instant::now(),
+            suppressed,
+            |vk| {
                 // SAFETY: `GetAsyncKeyState` is a stateless Win32 query safe for any virtual key code.
                 unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
-            });
+            },
+            None,
+            false,
+        );
         self.emit_all(acts);
         self.sync_timer();
     }
@@ -163,9 +170,19 @@ impl HookAdapter {
                 } else {
                     crate::platform::selection::is_text_cursor()
                 };
-                let acts = self
+                let ctrl_or_alt_held = self
                     .sm
-                    .on_lbutton_up(pos, now, window_moved, on_text_now, recording);
+                    .active_mods::<WinKeyMap>()
+                    .iter()
+                    .any(|&m| m != "shift");
+                let acts = self.sm.on_lbutton_up(
+                    pos,
+                    now,
+                    window_moved,
+                    on_text_now,
+                    ctrl_or_alt_held,
+                    recording,
+                );
                 self.emit_all(acts);
                 self.sync_timer();
             }
@@ -241,7 +258,7 @@ where
                 timer_id: 0,
                 down_fg_hwnd: 0,
                 down_fg_rect: (0, 0, 0, 0),
-                sm: WinInputStateMachine::new(snap, Instant::now()),
+                sm: InputStateMachine::new(snap, Instant::now()),
             };
             HOOK_ADAPTER.with(|cell| {
                 *cell.borrow_mut() = Some(adapter);

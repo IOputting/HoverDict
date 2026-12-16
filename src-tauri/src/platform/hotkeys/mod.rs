@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use super::which;
 
-#[cfg(any(target_os = "windows", test))]
 mod state_machine;
 #[cfg(target_os = "linux")]
 mod linux;

@@ -25,6 +25,57 @@ pub fn handle_selection_hotkey_tap(app: AppHandle) {
     });
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SelectionReadPlan {
+    UseCached(String, Option<[i32; 4]>),
+    ReadWithCopyFallback,
+    ReadPassive,
+}
+
+fn plan_selection_read(
+    cached_pending: Option<(String, Option<[i32; 4]>)>,
+    allow_copy_fallback: bool,
+    is_linux: bool,
+    recent_gesture: bool,
+) -> SelectionReadPlan {
+    if let Some((text, rect)) = cached_pending {
+        return SelectionReadPlan::UseCached(text, rect);
+    }
+    let effective_copy_fallback = if is_linux {
+        allow_copy_fallback
+    } else {
+        allow_copy_fallback || recent_gesture
+    };
+    if effective_copy_fallback {
+        SelectionReadPlan::ReadWithCopyFallback
+    } else {
+        SelectionReadPlan::ReadPassive
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn apply_linux_hotkey_filter(
+    raw_text: String,
+    allow_copy_fallback: bool,
+    max_chars: usize,
+    accept_recent_or_new: impl FnOnce(&str) -> bool,
+    record_primary: impl FnOnce(String),
+) -> String {
+    if !allow_copy_fallback && !raw_text.is_empty() {
+        let norm = truncate_chars(&raw_text, max_chars);
+        if accept_recent_or_new(&norm) {
+            norm
+        } else {
+            String::new()
+        }
+    } else {
+        if !raw_text.is_empty() {
+            record_primary(truncate_chars(&raw_text, max_chars));
+        }
+        raw_text
+    }
+}
+
 async fn run_translate_selection(app_c: AppHandle, allow_copy_fallback: bool) {
     let app_pop = app_c.clone();
     let _ = app_c.run_on_main_thread(move || {
@@ -49,47 +100,44 @@ async fn run_translate_selection(app_c: AppHandle, allow_copy_fallback: bool) {
     let cached_pending = st
         .selection
         .take_pending_for_trigger(Duration::from_secs(15));
+    let recent_gesture = st.selection.last_gesture_within(Duration::from_secs(3));
+    let plan = plan_selection_read(
+        cached_pending,
+        allow_copy_fallback,
+        cfg!(target_os = "linux"),
+        recent_gesture,
+    );
 
-    let (txt, sel_rect) = if let Some((t, r)) = cached_pending {
-        (t, r)
-    } else {
-        #[cfg(not(target_os = "linux"))]
-        let effective_copy_fallback =
-            allow_copy_fallback || st.selection.last_gesture_within(Duration::from_secs(3));
-        #[cfg(target_os = "linux")]
-        let effective_copy_fallback = allow_copy_fallback;
-        let t = tokio::task::spawn_blocking(move || {
-            let ctx = sel_platform::capture_target_ctx(None);
-            if effective_copy_fallback {
-                sel_platform::read_with_copy_fallback(Some(&ctx)).unwrap_or_default()
-            } else {
-                sel_platform::read_passive(Some(&ctx)).unwrap_or_default()
-            }
-        })
-        .await
-        .unwrap_or_default();
-        // On Linux, a bare single-modifier tap (`allow_copy_fallback == false`) must NOT
-        // re-trigger on a stale PRIMARY selection from minutes ago — EXCEPT when the user
-        // just performed a drag/double-click gesture (< 6s ago) re-selecting the same text.
-        #[cfg(target_os = "linux")]
-        let t = if !allow_copy_fallback && !t.is_empty() {
-            let norm = truncate_chars(&t, MAX_SELECTION_CHARS);
-            if st
-                .selection
-                .accept_linux_hotkey_selection(&norm, Duration::from_secs(6))
-            {
-                norm
-            } else {
-                String::new()
-            }
-        } else {
-            if !t.is_empty() {
-                st.selection
-                    .set_last_primary_text(truncate_chars(&t, MAX_SELECTION_CHARS));
-            }
-            t
-        };
-        (t, None)
+    let (txt, sel_rect) = match plan {
+        SelectionReadPlan::UseCached(t, r) => (t, r),
+        SelectionReadPlan::ReadWithCopyFallback | SelectionReadPlan::ReadPassive => {
+            let use_copy_fallback = matches!(plan, SelectionReadPlan::ReadWithCopyFallback);
+            let t = tokio::task::spawn_blocking(move || {
+                let ctx = sel_platform::capture_target_ctx(None);
+                if use_copy_fallback {
+                    sel_platform::read_with_copy_fallback(Some(&ctx)).unwrap_or_default()
+                } else {
+                    sel_platform::read_passive(Some(&ctx)).unwrap_or_default()
+                }
+            })
+            .await
+            .unwrap_or_default();
+            // On Linux, a bare single-modifier tap (`allow_copy_fallback == false`) must NOT
+            // re-trigger on a stale PRIMARY selection from minutes ago — EXCEPT when the user
+            // just performed a drag/double-click gesture (< 6s ago) re-selecting the same text.
+            #[cfg(target_os = "linux")]
+            let t = apply_linux_hotkey_filter(
+                t,
+                allow_copy_fallback,
+                MAX_SELECTION_CHARS,
+                |norm| {
+                    st.selection
+                        .accept_linux_hotkey_selection(norm, Duration::from_secs(6))
+                },
+                |norm| st.selection.set_last_primary_text(norm),
+            );
+            (t, None)
+        }
     };
     if !txt.is_empty() {
         let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
@@ -295,4 +343,87 @@ pub fn handle_dismiss(app_c: AppHandle) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_selection_read_matrix() {
+        // Cached pending selection always wins regardless of platform or fallback flags.
+        assert_eq!(
+            plan_selection_read(
+                Some(("hello".into(), Some([1, 2, 3, 4]))),
+                false,
+                false,
+                false
+            ),
+            SelectionReadPlan::UseCached("hello".into(), Some([1, 2, 3, 4]))
+        );
+
+        // Explicit copy fallback (e.g. multi-key hotkey) always reads with copy fallback.
+        assert_eq!(
+            plan_selection_read(None, true, false, false),
+            SelectionReadPlan::ReadWithCopyFallback
+        );
+        assert_eq!(
+            plan_selection_read(None, true, true, false),
+            SelectionReadPlan::ReadWithCopyFallback
+        );
+
+        // Single-modifier tap (`allow_copy_fallback = false`) right after a selection gesture:
+        // non-Linux upgrades to copy fallback (avoiding the Ctrl-after-drag race),
+        // while Linux stays passive (PRIMARY selection).
+        assert_eq!(
+            plan_selection_read(None, false, false, true),
+            SelectionReadPlan::ReadWithCopyFallback
+        );
+        assert_eq!(
+            plan_selection_read(None, false, false, false),
+            SelectionReadPlan::ReadPassive
+        );
+        assert_eq!(
+            plan_selection_read(None, false, true, true),
+            SelectionReadPlan::ReadPassive
+        );
+    }
+
+    #[test]
+    fn linux_hotkey_filter_rejects_stale_primary_on_bare_tap() {
+        let mut recorded = Vec::<String>::new();
+
+        // Bare single-modifier tap (`allow_copy_fallback = false`) with stale PRIMARY -> dropped.
+        let dropped = apply_linux_hotkey_filter(
+            "stale text".into(),
+            false,
+            100,
+            |_| false,
+            |s| recorded.push(s),
+        );
+        assert!(dropped.is_empty());
+        assert!(recorded.is_empty());
+
+        // Bare single-modifier tap with fresh gesture or new PRIMARY -> accepted.
+        let accepted = apply_linux_hotkey_filter(
+            "fresh text".into(),
+            false,
+            100,
+            |s| s == "fresh text",
+            |s| recorded.push(s),
+        );
+        assert_eq!(accepted, "fresh text");
+        assert!(recorded.is_empty());
+
+        // Explicit copy fallback (`allow_copy_fallback = true`) always accepts and records.
+        let forced = apply_linux_hotkey_filter(
+            "explicit".into(),
+            true,
+            100,
+            |_| false,
+            |s| recorded.push(s),
+        );
+        assert_eq!(forced, "explicit");
+        assert_eq!(recorded, vec!["explicit".to_string()]);
+    }
 }
