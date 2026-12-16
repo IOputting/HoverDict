@@ -1,4 +1,4 @@
-import { invoke, esc, DEFAULT_PROMPT_HINT } from "../shared.js";
+import { invoke, DEFAULT_PROMPT_HINT, html, setHtml } from "../shared.js";
 
 async function tryFetchCustomIcon(ctx, sid, showFeedback = false) {
   const { cfg, state, iconDisplayMap, root, autoSave } = ctx;
@@ -58,96 +58,97 @@ export function renderServicesTab(pane, ctx) {
   const isKeyUndecryptable = (state.secretStatus?.undecryptable_services || []).includes(selectedSvc);
   const isPlaintextFallback = state.secretStatus?.backend === "plaintext_0600";
   const undecryptableBanner = isKeyUndecryptable
-    ? `<div class="form-row" style="align-items:center;gap:8px;padding:6px 10px;border-radius:6px;background:rgba(220,38,38,0.1);color:var(--danger);font-size:var(--fs-xs);">
+    ? html`<div class="form-row" style="align-items:center;gap:8px;padding:6px 10px;border-radius:6px;background:rgba(220,38,38,0.1);color:var(--danger);font-size:var(--fs-xs);">
         <span style="flex:1;">已保存的密钥无法在当前账户/环境下解密，修改其他设置时会保留原密文。请重新输入新密钥，或清除旧密钥。</span>
         <button class="btn btn-danger" id="svc-clear-key" style="padding:2px 8px;flex-shrink:0;">清除旧密钥</button>
       </div>`
     : isPlaintextFallback
-      ? `<div class="muted" style="font-size:var(--fs-xs);">当前系统钥匙串不可用，API Key 以本机 0600 权限未加密存储。</div>`
+      ? html`<div class="muted" style="font-size:var(--fs-xs);">当前系统钥匙串不可用，API Key 以本机 0600 权限未加密存储。</div>`
       : "";
 
-  const listHtml = cfg.service_order
-    .map((sid) => {
-      const s = cfg.services[sid] || {};
-      const ic = svcIcon(sid);
-      return `
-        <div class="svc-item ${sid === selectedSvc ? "active" : ""}" data-sid="${esc(sid)}" role="button" tabindex="0" title="按住上下拖动可调整翻译显示与取词优先级顺序">
-          <span class="svc-grip">⋮⋮</span>
-          <img src="${esc(ic)}" data-fallback-icon="1" draggable="false" />
-          <span class="svc-item-name">${esc(s.name || sid)}</span>
-          <span class="svc-dot ${s.enabled ? (s.auto_translate === false ? "manual" : "on") : ""}" title="${s.enabled ? (s.auto_translate === false ? "已启用（点击展开再翻译）" : "已启用（自动翻译）") : "未启用"}"></span>
-        </div>
-      `;
-    })
-    .join("");
+  const listHtml = cfg.service_order.map((sid) => {
+    const s = cfg.services[sid] || {};
+    const ic = svcIcon(sid);
+    return html`
+      <div class="svc-item ${sid === selectedSvc ? "active" : ""}" data-sid="${sid}" role="button" tabindex="0" title="按住上下拖动可调整翻译显示与取词优先级顺序">
+        <span class="svc-grip">⋮⋮</span>
+        <img src="${ic}" data-fallback-icon="1" draggable="false" />
+        <span class="svc-item-name">${s.name || sid}</span>
+        <span class="svc-dot ${s.enabled ? (s.auto_translate === false ? "manual" : "on") : ""}" title="${s.enabled ? (s.auto_translate === false ? "已启用（点击展开再翻译）" : "已启用（自动翻译）") : "未启用"}"></span>
+      </div>
+    `;
+  });
 
-  pane.innerHTML = `
-    <div class="svc-split">
-      <div class="svc-list-col">
-        <div class="svc-list">${listHtml}</div>
-        <div style="display:flex;gap:4px;">
-          <button class="btn" id="svc-add" style="flex:1;">+ 自定义 AI</button>
-          <button class="btn" id="svc-up" title="上移">↑</button>
-          <button class="btn" id="svc-dn" title="下移">↓</button>
-        </div>
-      </div>
-      <div class="svc-detail">
-        <div class="settings-section">
-          <div style="display:flex;align-items:center;gap:8px;">
-            <img src="${esc(svcIcon(selectedSvc))}" data-fallback-icon="1" style="width:20px;height:20px;border-radius:4px;object-fit:contain;" />
-            <span style="font-weight:700;font-size:var(--fs-lg);">${esc(scfg.name || selectedSvc)}</span>
-          </div>
-          <label class="check-row"><input type="checkbox" id="svc-en" ${scfg.enabled ? "checked" : ""} /> 启用此服务</label>
-          <div class="sub-group ${scfg.enabled ? "" : "is-disabled"}" style="gap:7px;">
-            <label class="check-row"><input type="checkbox" id="svc-auto" ${scfg.auto_translate !== false ? "checked" : ""} /> 自动翻译（关闭后折叠显示，点击卡片再触发翻译）</label>
-            <div class="check-inline-group">
-              <label class="check-row"><input type="checkbox" id="svc-word" ${scfg.query_word !== false ? "checked" : ""} /> 单词查询</label>
-              <label class="check-row"><input type="checkbox" id="svc-sent" ${scfg.query_sentence !== false ? "checked" : ""} /> 句子 / 段落翻译</label>
-            </div>
-          </div>
-          ${meta && meta.description ? `<div class="muted">${esc(meta.description)}</div>` : ""}
-          ${
-            isDeepL
-              ? `
-            <div class="form-row"><span class="form-label">Auth Key</span><input class="text-input" type="password" id="svc-key" value="${esc(scfg.api_key)}" placeholder="DeepL Auth Key（使用自建 DeepLX 可留空）" /></div>
-            ${undecryptableBanner}
-            <div class="form-row"><span class="form-label">接口地址</span><input class="text-input" id="svc-ep" value="${esc(scfg.endpoint)}" placeholder="留空自动识别官方 Free/Pro，或填 DeepLX 地址" /></div>
-          `
-              : isBing
-                ? `
-            <div class="form-row">
-              <span class="form-label">线路域名</span>
-              <select class="select" id="svc-bing-host">
-                <option value="" ${!scfg.endpoint ? "selected" : ""}>自动（失败时自动切换）</option>
-                <option value="cn.bing.com" ${scfg.endpoint === "cn.bing.com" ? "selected" : ""}>cn.bing.com（国内直连推荐）</option>
-                <option value="www.bing.com" ${scfg.endpoint === "www.bing.com" ? "selected" : ""}>www.bing.com（海外 / 代理推荐）</option>
-              </select>
-            </div>
-          `
-                : isAi
-                  ? `
-            ${!isBuiltin ? `<div class="form-row"><span class="form-label">名称</span><input class="text-input" id="svc-name" value="${esc(scfg.name)}" placeholder="例如 Groq / Kimi / 智谱 / OpenRouter" /></div>` : ""}
-            <div class="form-row"><span class="form-label">接口地址</span><input class="text-input" id="svc-ep" value="${esc(scfg.endpoint)}" placeholder="https://api.openai.com/v1/chat/completions" /></div>
-            <div class="form-row"><span class="form-label">API Key</span><input class="text-input" type="password" id="svc-key" value="${esc(scfg.api_key)}" placeholder="${selectedSvc === "ollama" ? "本地服务可留空" : "填入 API Key"}" /></div>
-            ${undecryptableBanner}
-            <div class="form-row"><span class="form-label">模型</span><input class="text-input" id="svc-model" value="${esc(scfg.model)}" placeholder="gpt-4o-mini / deepseek-chat" /></div>
-            <div style="display:flex;flex-direction:column;gap:4px;">
-              <span class="form-label" style="width:auto;">自定义 Prompt（可选）</span>
-              <textarea class="prompt-input" id="svc-prompt" placeholder="${esc(DEFAULT_PROMPT_HINT)}">${esc(scfg.prompt || "")}</textarea>
-            </div>
-          `
-                  : ""
-          }
-          <div class="svc-action-bar">
-            <button class="btn" id="svc-test">测试连接</button>
-            ${!isBuiltin ? `<button class="btn" id="svc-fetch-icon">获取图标</button>` : ""}
-            ${!isBuiltin ? `<button class="btn btn-danger" id="svc-del">删除</button>` : ""}
-            <span class="svc-test-inline" id="svc-test-out"></span>
+  setHtml(
+    pane,
+    html`
+      <div class="svc-split">
+        <div class="svc-list-col">
+          <div class="svc-list">${listHtml}</div>
+          <div style="display:flex;gap:4px;">
+            <button class="btn" id="svc-add" style="flex:1;">+ 自定义 AI</button>
+            <button class="btn" id="svc-up" title="上移">↑</button>
+            <button class="btn" id="svc-dn" title="下移">↓</button>
           </div>
         </div>
+        <div class="svc-detail">
+          <div class="settings-section">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <img src="${svcIcon(selectedSvc)}" data-fallback-icon="1" style="width:20px;height:20px;border-radius:4px;object-fit:contain;" />
+              <span style="font-weight:700;font-size:var(--fs-lg);">${scfg.name || selectedSvc}</span>
+            </div>
+            <label class="check-row"><input type="checkbox" id="svc-en" ${scfg.enabled ? "checked" : ""} /> 启用此服务</label>
+            <div class="sub-group ${scfg.enabled ? "" : "is-disabled"}" style="gap:7px;">
+              <label class="check-row"><input type="checkbox" id="svc-auto" ${scfg.auto_translate !== false ? "checked" : ""} /> 自动翻译（关闭后折叠显示，点击卡片再触发翻译）</label>
+              <div class="check-inline-group">
+                <label class="check-row"><input type="checkbox" id="svc-word" ${scfg.query_word !== false ? "checked" : ""} /> 单词查询</label>
+                <label class="check-row"><input type="checkbox" id="svc-sent" ${scfg.query_sentence !== false ? "checked" : ""} /> 句子 / 段落翻译</label>
+              </div>
+            </div>
+            ${meta && meta.description ? html`<div class="muted">${meta.description}</div>` : ""}
+            ${
+              isDeepL
+                ? html`
+              <div class="form-row"><span class="form-label">Auth Key</span><input class="text-input" type="password" id="svc-key" value="${scfg.api_key}" placeholder="DeepL Auth Key（使用自建 DeepLX 可留空）" /></div>
+              ${undecryptableBanner}
+              <div class="form-row"><span class="form-label">接口地址</span><input class="text-input" id="svc-ep" value="${scfg.endpoint}" placeholder="留空自动识别官方 Free/Pro，或填 DeepLX 地址" /></div>
+            `
+                : isBing
+                  ? html`
+              <div class="form-row">
+                <span class="form-label">线路域名</span>
+                <select class="select" id="svc-bing-host">
+                  <option value="" ${!scfg.endpoint ? "selected" : ""}>自动（失败时自动切换）</option>
+                  <option value="cn.bing.com" ${scfg.endpoint === "cn.bing.com" ? "selected" : ""}>cn.bing.com（国内直连推荐）</option>
+                  <option value="www.bing.com" ${scfg.endpoint === "www.bing.com" ? "selected" : ""}>www.bing.com（海外 / 代理推荐）</option>
+                </select>
+              </div>
+            `
+                  : isAi
+                    ? html`
+              ${!isBuiltin ? html`<div class="form-row"><span class="form-label">名称</span><input class="text-input" id="svc-name" value="${scfg.name}" placeholder="例如 Groq / Kimi / 智谱 / OpenRouter" /></div>` : ""}
+              <div class="form-row"><span class="form-label">接口地址</span><input class="text-input" id="svc-ep" value="${scfg.endpoint}" placeholder="https://api.openai.com/v1/chat/completions" /></div>
+              <div class="form-row"><span class="form-label">API Key</span><input class="text-input" type="password" id="svc-key" value="${scfg.api_key}" placeholder="${selectedSvc === "ollama" ? "本地服务可留空" : "填入 API Key"}" /></div>
+              ${undecryptableBanner}
+              <div class="form-row"><span class="form-label">模型</span><input class="text-input" id="svc-model" value="${scfg.model}" placeholder="gpt-4o-mini / deepseek-chat" /></div>
+              <div style="display:flex;flex-direction:column;gap:4px;">
+                <span class="form-label" style="width:auto;">自定义 Prompt（可选）</span>
+                <textarea class="prompt-input" id="svc-prompt" placeholder="${DEFAULT_PROMPT_HINT}">${scfg.prompt || ""}</textarea>
+              </div>
+            `
+                    : ""
+            }
+            <div class="svc-action-bar">
+              <button class="btn" id="svc-test">测试连接</button>
+              ${!isBuiltin ? html`<button class="btn" id="svc-fetch-icon">获取图标</button>` : ""}
+              ${!isBuiltin ? html`<button class="btn btn-danger" id="svc-del">删除</button>` : ""}
+              <span class="svc-test-inline" id="svc-test-out"></span>
+            </div>
+          </div>
+        </div>
       </div>
-    </div>
-  `;
+    `
+  );
 
   const listEl = pane.querySelector(".svc-list");
   let dragEl = null;

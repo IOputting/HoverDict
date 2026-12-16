@@ -1,3 +1,4 @@
+import { html, setHtml } from "../shared.js";
 import { getSelectionMode, renderHotkeyRow, bindHotkeyRecorders } from "./hotkey-recorder.js";
 
 export function renderHotkeysTab(pane, ctx) {
@@ -11,24 +12,25 @@ export function renderHotkeysTab(pane, ctx) {
     ["ocr_silent", "静默 OCR 仅复制"],
   ];
 
-  pane.innerHTML = `
-    <div class="settings-section">
-      <div class="section-header">
-        <div class="section-title">全局快捷键</div>
-        <button type="button" class="link-btn" id="hk-reset-defaults">恢复推荐预设</button>
-      </div>
-      ${hkDefs
-        .map(([k, lbl]) => {
+  setHtml(
+    pane,
+    html`
+      <div class="settings-section">
+        <div class="section-header">
+          <div class="section-title">全局快捷键</div>
+          <button type="button" class="link-btn" id="hk-reset-defaults">恢复推荐预设</button>
+        </div>
+        ${hkDefs.map(([k, lbl]) => {
           const extra =
             k === "translate_selection" && !selHkOn
-              ? `<div class="muted">当前划词触发方式未启用快捷键，可前往 <button type="button" class="link-btn" id="jump-capture">取词设置</button> 开启。</div>`
+              ? html`<div class="muted">当前划词触发方式未启用快捷键，可前往 <button type="button" class="link-btn" id="jump-capture">取词设置</button> 开启。</div>`
               : "";
           return renderHotkeyRow(cfg, k, lbl, extra);
-        })
-        .join("")}
-      <div class="muted">点击输入框按键录入（录入时自动暂停取词）；「划词与双击翻译」支持单修饰键（如 Ctrl）。</div>
-    </div>
-  `;
+        })}
+        <div class="muted">点击输入框按键录入（录入时自动暂停取词）；「划词与双击翻译」支持单修饰键（如 Ctrl）。</div>
+      </div>
+    `
+  );
 
   bindHotkeyRecorders(pane, ctx);
   document.getElementById("hk-reset-defaults").onclick = () => {

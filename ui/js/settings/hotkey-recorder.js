@@ -1,4 +1,4 @@
-import { invoke, esc } from "../shared.js";
+import { invoke, html } from "../shared.js";
 
 export function getSelectionMode(cfg) {
   if (["hotkey", "popup", "both", "none"].includes(cfg.selection_trigger_mode)) {
@@ -55,11 +55,11 @@ export function formatKeyEvent(ev) {
 }
 
 export function renderHotkeyRow(cfg, k, lbl, extraHint = "") {
-  return `
+  return html`
     <div class="form-row">
       <span class="form-label">${lbl}</span>
       <div class="hk-box">
-        <input class="text-input hk-input" data-hk="${k}" value="${esc(cfg.hotkeys[k] || "")}" readonly placeholder="点击录入快捷键" title="点击后直接按下组合键录入，按 Backspace 清空" />
+        <input class="text-input hk-input" data-hk="${k}" value="${cfg.hotkeys[k] || ""}" readonly placeholder="点击录入快捷键" title="点击后直接按下组合键录入，按 Backspace 清空" />
         <button type="button" class="hk-clear" data-hk-clear="${k}" title="清空快捷键">×</button>
       </div>
     </div>

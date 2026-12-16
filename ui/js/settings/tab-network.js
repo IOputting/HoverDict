@@ -1,4 +1,4 @@
-import { invoke, esc } from "../shared.js";
+import { invoke, html, setHtml } from "../shared.js";
 
 export function renderNetworkTab(pane, ctx) {
   const { cfg, state, appVersion, render, autoSave } = ctx;
@@ -6,55 +6,58 @@ export function renderNetworkTab(pane, ctx) {
     ? `${Math.max(1, Math.round(state.logInfo.size_bytes / 1024))} KB`
     : "0 KB";
 
-  pane.innerHTML = `
-    <div class="settings-section">
-      <div class="section-title">网络代理</div>
-      <div class="form-row">
-        <span class="form-label">代理模式</span>
-        <select id="s-proxy-mode" class="select">
-          <option value="system" ${!cfg.proxy_mode || cfg.proxy_mode === "system" ? "selected" : ""}>跟随系统代理（默认）</option>
-          <option value="custom" ${cfg.proxy_mode === "custom" ? "selected" : ""}>自定义代理</option>
-          <option value="none" ${cfg.proxy_mode === "none" ? "selected" : ""}>直连（不使用代理）</option>
-        </select>
-      </div>
-      ${
-        cfg.proxy_mode === "custom"
-          ? `
-      <div class="form-row">
-        <span class="form-label">代理地址</span>
-        <input id="s-proxy-url" class="text-input" value="${esc(cfg.proxy_url || "")}" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" />
-      </div>
-      `
-          : ""
-      }
-      <div class="muted">翻译请求、图标获取与应用更新均会自动使用此处配置的代理。</div>
-    </div>
-
-    <div class="settings-section">
-      <div class="section-title">版本与更新</div>
-      <div class="form-row">
-        <span class="form-label">当前版本</span>
-        <div style="display:flex;align-items:center;gap:8px;flex:1;justify-content:flex-end;flex-wrap:wrap;">
-          <span style="font-weight:600;">${appVersion ? `v${esc(appVersion)}` : "未知"}</span>
-          <button class="btn" id="s-check-btn" ${state.checkingUpdate || state.applyingUpdate ? "disabled" : ""}>${state.checkingUpdate ? "检查中…" : "检查更新"}</button>
-          ${state.availableUpdate ? `<button class="btn btn-primary" id="s-apply-btn" ${state.applyingUpdate ? "disabled" : ""}>${state.applyingUpdate ? "下载更新中…" : `一键更新到 v${esc(state.availableUpdate.latest_version)}`}</button>` : ""}
+  setHtml(
+    pane,
+    html`
+      <div class="settings-section">
+        <div class="section-title">网络代理</div>
+        <div class="form-row">
+          <span class="form-label">代理模式</span>
+          <select id="s-proxy-mode" class="select">
+            <option value="system" ${!cfg.proxy_mode || cfg.proxy_mode === "system" ? "selected" : ""}>跟随系统代理（默认）</option>
+            <option value="custom" ${cfg.proxy_mode === "custom" ? "selected" : ""}>自定义代理</option>
+            <option value="none" ${cfg.proxy_mode === "none" ? "selected" : ""}>直连（不使用代理）</option>
+          </select>
         </div>
+        ${
+          cfg.proxy_mode === "custom"
+            ? html`
+        <div class="form-row">
+          <span class="form-label">代理地址</span>
+          <input id="s-proxy-url" class="text-input" value="${cfg.proxy_url || ""}" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" />
+        </div>
+        `
+            : ""
+        }
+        <div class="muted">翻译请求、图标获取与应用更新均会自动使用此处配置的代理。</div>
       </div>
-      ${state.updateMsg ? `<div class="muted" style="${state.updateMsgColor ? `color:${state.updateMsgColor};font-weight:500;` : ""}">${esc(state.updateMsg)}</div>` : ""}
-      <label class="check-row"><input type="checkbox" id="s-auto-update" ${cfg.auto_update ? "checked" : ""} /> 启动时自动检查并静默更新</label>
-    </div>
 
-    <div class="settings-section">
-      <div class="section-title">诊断日志</div>
-      <label class="check-row"><input type="checkbox" id="s-debug-log" ${cfg.enable_debug_log ? "checked" : ""} /> 启用本地诊断日志</label>
-      <div class="form-row">
-        <span class="muted" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(state.logInfo.path)}">${esc(state.logInfo.path)} (${kb})</span>
-        <button class="btn" id="s-copy-log-path">复制路径</button>
-        <button class="btn" id="s-clear-log">清空</button>
+      <div class="settings-section">
+        <div class="section-title">版本与更新</div>
+        <div class="form-row">
+          <span class="form-label">当前版本</span>
+          <div style="display:flex;align-items:center;gap:8px;flex:1;justify-content:flex-end;flex-wrap:wrap;">
+            <span style="font-weight:600;">${appVersion ? `v${appVersion}` : "未知"}</span>
+            <button class="btn" id="s-check-btn" ${state.checkingUpdate || state.applyingUpdate ? "disabled" : ""}>${state.checkingUpdate ? "检查中…" : "检查更新"}</button>
+            ${state.availableUpdate ? html`<button class="btn btn-primary" id="s-apply-btn" ${state.applyingUpdate ? "disabled" : ""}>${state.applyingUpdate ? "下载更新中…" : `一键更新到 v${state.availableUpdate.latest_version}`}</button>` : ""}
+          </div>
+        </div>
+        ${state.updateMsg ? html`<div class="muted" style="${state.updateMsgColor ? `color:${state.updateMsgColor};font-weight:500;` : ""}">${state.updateMsg}</div>` : ""}
+        <label class="check-row"><input type="checkbox" id="s-auto-update" ${cfg.auto_update ? "checked" : ""} /> 启动时自动检查并静默更新</label>
       </div>
-      ${state.logMsg ? `<div class="muted">${esc(state.logMsg)}</div>` : ""}
-    </div>
-  `;
+
+      <div class="settings-section">
+        <div class="section-title">诊断日志</div>
+        <label class="check-row"><input type="checkbox" id="s-debug-log" ${cfg.enable_debug_log ? "checked" : ""} /> 启用本地诊断日志</label>
+        <div class="form-row">
+          <span class="muted" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${state.logInfo.path}">${state.logInfo.path} (${kb})</span>
+          <button class="btn" id="s-copy-log-path">复制路径</button>
+          <button class="btn" id="s-clear-log">清空</button>
+        </div>
+        ${state.logMsg ? html`<div class="muted">${state.logMsg}</div>` : ""}
+      </div>
+    `
+  );
 
   document.getElementById("s-proxy-mode").onchange = (e) => {
     cfg.proxy_mode = e.target.value;

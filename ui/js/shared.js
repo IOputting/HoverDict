@@ -43,10 +43,40 @@ export const DEFAULT_PROMPT_HINT =
   "留空使用默认提示词。支持 {target_lang} 占位符，例如：你是专业翻译助手，请将用户输入精准翻译为{target_lang}，只输出译文。";
 
 export function esc(s) {
-  return String(s || "").replace(
+  return String(s ?? "").replace(
     /[&<>"']/g,
     (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])
   );
+}
+
+const SAFE_HTML = Symbol("SafeHtml");
+
+export function raw(s) {
+  return { [SAFE_HTML]: true, value: String(s ?? "") };
+}
+
+function renderHtmlValue(v) {
+  if (v === null || v === undefined || v === false) return "";
+  if (Array.isArray(v)) return v.map(renderHtmlValue).join("");
+  if (typeof v === "object" && v[SAFE_HTML]) return v.value;
+  return esc(v);
+}
+
+export function html(strings, ...values) {
+  let out = strings[0];
+  for (let i = 0; i < values.length; i++) {
+    out += renderHtmlValue(values[i]) + strings[i + 1];
+  }
+  return raw(out);
+}
+
+export function setHtml(el, safe) {
+  if (!el) return;
+  if (safe && typeof safe === "object" && safe[SAFE_HTML]) {
+    el.innerHTML = safe.value;
+  } else {
+    el.textContent = String(safe ?? "");
+  }
 }
 
 export function applyTheme(info) {
@@ -70,11 +100,11 @@ export function extractResultText(d, fallback = "") {
 
 export function flashCopySuccess(btn, ms = 1100) {
   if (!btn) return;
-  btn.innerHTML = SVG.check;
+  setHtml(btn, raw(SVG.check));
   btn.style.color = "#22c55e";
   clearTimeout(btn._copyTimer);
   btn._copyTimer = setTimeout(() => {
-    btn.innerHTML = SVG.copy;
+    setHtml(btn, raw(SVG.copy));
     btn.style.color = "";
   }, ms);
 }

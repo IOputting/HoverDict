@@ -1,4 +1,4 @@
-import { invoke, listen, SVG, esc, extractResultText, flashCopySuccess } from "./shared.js";
+import { invoke, listen, SVG, extractResultText, flashCopySuccess, html, raw, setHtml } from "./shared.js";
 
 export function mountHover() {
   document.documentElement.classList.add("transparent-mode");
@@ -73,13 +73,16 @@ export function mountHover() {
     clearTimeout(hideTimer);
 
     if (p.state === "focusing") {
-      root.innerHTML = `
-        <div class="hover-wrap">
-          <div class="hover-card">
-            <div class="focus-row">${SVG.reticle}<span class="muted">正在取词…</span></div>
+      setHtml(
+        root,
+        html`
+          <div class="hover-wrap">
+            <div class="hover-card">
+              <div class="focus-row">${raw(SVG.reticle)}<span class="muted">正在取词…</span></div>
+            </div>
           </div>
-        </div>
-      `;
+        `
+      );
       fitHoverHeight();
       return;
     }
@@ -87,18 +90,21 @@ export function mountHover() {
     if (p.state === "need_auth") {
       const title = p.title || "需要一次静默截屏授权";
       const message = p.message || "悬浮取词通过本地 OCR 识别单词，多屏请在弹窗中勾选所有显示器，授权一次后永久记住。";
-      root.innerHTML = `
-        <div class="hover-wrap">
-          <div class="hover-card">
-            <div style="font-weight:600;font-size:var(--fs-sm);">${esc(title)}</div>
-            <div class="muted">${esc(message)}</div>
-            <div style="display:flex;justify-content:flex-end;gap:6px;margin-top:4px;">
-              <button class="btn" id="auth-cancel">取消</button>
-              <button class="btn btn-primary" id="auth-ok">立即授权</button>
+      setHtml(
+        root,
+        html`
+          <div class="hover-wrap">
+            <div class="hover-card">
+              <div style="font-weight:600;font-size:var(--fs-sm);">${title}</div>
+              <div class="muted">${message}</div>
+              <div style="display:flex;justify-content:flex-end;gap:6px;margin-top:4px;">
+                <button class="btn" id="auth-cancel">取消</button>
+                <button class="btn btn-primary" id="auth-ok">立即授权</button>
+              </div>
             </div>
           </div>
-        </div>
-      `;
+        `
+      );
       document.getElementById("auth-cancel").onclick = () => invoke("hide_window", { label: "hover" });
       document.getElementById("auth-ok").onclick = () => invoke("authorize_screencast");
       fitHoverHeight();
@@ -106,39 +112,48 @@ export function mountHover() {
     }
 
     if (p.state === "miss") {
-      root.innerHTML = `
-        <div class="hover-wrap">
-          <div class="hover-card">
-            <div class="focus-row">${SVG.fail}<span class="muted">${esc(p.message || "未识别到单词")}</span></div>
+      setHtml(
+        root,
+        html`
+          <div class="hover-wrap">
+            <div class="hover-card">
+              <div class="focus-row">${raw(SVG.fail)}<span class="muted">${p.message || "未识别到单词"}</span></div>
+            </div>
           </div>
-        </div>
-      `;
+        `
+      );
       fitHoverHeight();
       hideTimer = setTimeout(() => invoke("hide_window", { label: "hover" }), 1100);
       return;
     }
 
     if (p.state === "loading") {
-      root.innerHTML = `
-        <div class="hover-wrap">
-          <div class="hover-card">
-            <div class="hover-head"><span class="hover-word">${esc(p.word)}</span></div>
-            <div class="muted">正在查询释义…</div>
+      setHtml(
+        root,
+        html`
+          <div class="hover-wrap">
+            <div class="hover-card">
+              <div class="hover-head"><span class="hover-word">${p.word}</span></div>
+              <div class="muted">正在查询释义…</div>
+            </div>
           </div>
-        </div>
-      `;
+        `
+      );
       fitHoverHeight();
       hideTimer = setTimeout(() => {
         if (currentState === "loading") {
           currentState = "miss";
-          root.innerHTML = `
-            <div class="hover-wrap">
-              <div class="hover-card">
-                <div class="hover-head"><span class="hover-word">${esc(p.word)}</span></div>
-                <div class="muted">查询超时，请重试</div>
+          setHtml(
+            root,
+            html`
+              <div class="hover-wrap">
+                <div class="hover-card">
+                  <div class="hover-head"><span class="hover-word">${p.word}</span></div>
+                  <div class="muted">查询超时，请重试</div>
+                </div>
               </div>
-            </div>
-          `;
+            `
+          );
           fitHoverHeight();
           hideTimer = setTimeout(() => invoke("hide_window", { label: "hover" }), 1400);
         }
@@ -152,47 +167,48 @@ export function mountHover() {
         .slice(0, 2)
         .map((x) => `${x.accent ? x.accent + " " : ""}${x.text}`)
         .join("  ");
-      let bodyHtml = "";
+      let bodyHtml;
       if (r.error) {
-        bodyHtml = `<span class="result-error">${esc(r.error)}</span>`;
+        bodyHtml = html`<span class="result-error">${r.error}</span>`;
       } else if (r.parts && r.parts.length) {
         const slicedParts = r.parts.slice(0, 3);
         const truncated = r.parts.length > 3 || slicedParts.some((pt) => (pt.means || []).length > 3);
-        bodyHtml =
-          slicedParts
-            .map(
-              (pt) =>
-                `<div>${pt.pos ? `<span class="part-pos">${esc(pt.pos)}</span>` : ""}${esc(pt.means.slice(0, 3).join("；"))}${(pt.means || []).length > 3 ? "…" : ""}</div>`
-            )
-            .join("") + (truncated ? `<div class="muted" style="font-size:var(--fs-xxs);margin-top:2px;">更多释义可点击右上角展开</div>` : "");
+        bodyHtml = html`${slicedParts.map(
+          (pt) =>
+            html`<div>${pt.pos ? html`<span class="part-pos">${pt.pos}</span>` : ""}${pt.means.slice(0, 3).join("；")}${(pt.means || []).length > 3 ? "…" : ""}</div>`
+        )}${truncated ? html`<div class="muted" style="font-size:var(--fs-xxs);margin-top:2px;">更多释义可点击右上角展开</div>` : ""}`;
       } else {
-        bodyHtml = esc(r.translated_text || "(无结果)").replace(/\n/g, "<br>");
+        const lines = String(r.translated_text || "(无结果)").split("\n");
+        bodyHtml = lines.map((line, idx) => (idx === 0 ? html`${line}` : html`<br>${line}`));
       }
 
       const audioUrl = (r.phonetics && r.phonetics.find((x) => x.audio_url)?.audio_url) || null;
       const correctedBadge = p.corrected_from
-        ? `<span class="badge" title="已自动将 ${esc(p.corrected_from)} 纠错为 ${esc(p.word)}" style="font-size:var(--fs-xxs);padding:0 5px;">已纠错</span>`
+        ? html`<span class="badge" title="已自动将 ${p.corrected_from} 纠错为 ${p.word}" style="font-size:var(--fs-xxs);padding:0 5px;">已纠错</span>`
         : "";
-      root.innerHTML = `
-        <div class="hover-wrap">
-          <div class="hover-card">
-            <div class="hover-head">
-              <span class="hover-word editable" id="hv-word" title="点击可手动修改单词并回车重查">${esc(p.word)}</span>
-              ${correctedBadge}
-              ${r.service_name ? `<span class="muted" style="font-size:var(--fs-xxs);">${esc(r.service_name)}</span>` : ""}
-              <div class="result-tools">
-                <button class="icon-btn" id="hv-star" title="收藏到生词本">${SVG.star}</button>
-                <button class="icon-btn" id="hv-spk" title="朗读 / 停止">${SVG.volume}</button>
-                <button class="icon-btn" id="hv-cp" title="复制">${SVG.copy}</button>
-                <button class="icon-btn" id="hv-open" title="在翻译窗口打开">${SVG.expand}</button>
-                <button class="icon-btn" id="hv-x" title="关闭">${SVG.clear}</button>
+      setHtml(
+        root,
+        html`
+          <div class="hover-wrap">
+            <div class="hover-card">
+              <div class="hover-head">
+                <span class="hover-word editable" id="hv-word" title="点击可手动修改单词并回车重查">${p.word}</span>
+                ${correctedBadge}
+                ${r.service_name ? html`<span class="muted" style="font-size:var(--fs-xxs);">${r.service_name}</span>` : ""}
+                <div class="result-tools">
+                  <button class="icon-btn" id="hv-star" title="收藏到生词本">${raw(SVG.star)}</button>
+                  <button class="icon-btn" id="hv-spk" title="朗读 / 停止">${raw(SVG.volume)}</button>
+                  <button class="icon-btn" id="hv-cp" title="复制">${raw(SVG.copy)}</button>
+                  <button class="icon-btn" id="hv-open" title="在翻译窗口打开">${raw(SVG.expand)}</button>
+                  <button class="icon-btn" id="hv-x" title="关闭">${raw(SVG.clear)}</button>
+                </div>
               </div>
+              ${phHtml ? html`<div class="muted">${phHtml}</div>` : ""}
+              <div class="hover-body">${bodyHtml}</div>
             </div>
-            ${phHtml ? `<div class="muted">${esc(phHtml)}</div>` : ""}
-            <div class="hover-body">${bodyHtml}</div>
           </div>
-        </div>
-      `;
+        `
+      );
 
       const wordEl = document.getElementById("hv-word");
       wordEl.onclick = () => {
@@ -226,7 +242,7 @@ export function mountHover() {
 
       const starBtn = document.getElementById("hv-star");
       const updateStarUi = (saved) => {
-        starBtn.innerHTML = saved ? SVG.starFilled : SVG.star;
+        setHtml(starBtn, raw(saved ? SVG.starFilled : SVG.star));
         starBtn.classList.toggle("starred", !!saved);
         starBtn.title = saved ? "已收藏（点击取消）" : "收藏到生词本";
       };

@@ -1,4 +1,4 @@
-import { invoke, listen, SVG } from "./shared.js";
+import { invoke, listen, SVG, html, raw, setHtml } from "./shared.js";
 import { setRecording } from "./settings/hotkey-recorder.js";
 import { renderGeneralTab } from "./settings/tab-general.js";
 import { renderServicesTab } from "./settings/tab-services.js";
@@ -113,22 +113,25 @@ export async function mountSettings() {
   let lastRenderedTab = null;
 
   // Mount static shell once so nav & footer are never torn down on pane re-renders
-  root.innerHTML = `
-    <div class="settings-wrap">
-      <div class="settings-body">
-        <div class="settings-nav">
-          ${NAV_ITEMS.map(
-            ([id, label, icon]) =>
-              `<button class="nav-item" data-tab="${id}">${icon}<span>${label}</span></button>`
-          ).join("")}
+  setHtml(
+    root,
+    html`
+      <div class="settings-wrap">
+        <div class="settings-body">
+          <div class="settings-nav">
+            ${NAV_ITEMS.map(
+              ([id, label, icon]) =>
+                html`<button class="nav-item" data-tab="${id}">${raw(icon)}<span>${label}</span></button>`
+            )}
+          </div>
+          <div class="settings-pane" id="pane"></div>
         </div>
-        <div class="settings-pane" id="pane"></div>
+        <div class="settings-footer">
+          <span class="muted" id="save-status" role="status" aria-live="polite"></span>
+        </div>
       </div>
-      <div class="settings-footer">
-        <span class="muted" id="save-status" role="status" aria-live="polite"></span>
-      </div>
-    </div>
-  `;
+    `
+  );
 
   const pane = document.getElementById("pane");
   const navButtons = Array.from(root.querySelectorAll(".nav-item"));

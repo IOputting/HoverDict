@@ -54,6 +54,14 @@ jobs:
         shell: bash
         run: jq empty src-tauri/tauri.conf.json
 
+      - name: Verify UI safe HTML policy
+        shell: bash
+        run: |
+          if grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML' ui/js --exclude='shared.js'; then
+            echo "ERROR: Direct innerHTML/outerHTML/insertAdjacentHTML usage is forbidden outside ui/js/shared.js::setHtml" >&2
+            exit 1
+          fi
+
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:

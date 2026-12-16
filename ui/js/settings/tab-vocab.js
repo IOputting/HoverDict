@@ -1,4 +1,10 @@
-import { invoke, SVG, esc } from "../shared.js";
+import { invoke, SVG, html, raw, setHtml } from "../shared.js";
+
+function linesWithBreaks(text) {
+  return String(text || "")
+    .split("\n")
+    .map((line, idx) => (idx === 0 ? html`${line}` : html`<br>${line}`));
+}
 
 export function createReviewController(state, render) {
   function speakReviewCard(card) {
@@ -127,27 +133,25 @@ function buildVocabListHtml(state) {
         (v.meaning || "").toLowerCase().includes(q)
     );
     if (!filteredVocab.length) {
-      return `<div class="muted" style="padding:14px 0;text-align:center;">暂无收藏生词，可在悬停卡片或主翻译窗点击 ★ 收藏</div>`;
+      return html`<div class="muted" style="padding:14px 0;text-align:center;">暂无收藏生词，可在悬停卡片或主翻译窗点击 ★ 收藏</div>`;
     }
-    return filteredVocab
-      .map(
-        (v) => `
-          <div class="vocab-item">
-            <div class="vocab-main">
-              <div class="vocab-head">
-                <button class="link-btn vocab-word" data-open="${esc(v.word)}">${esc(v.word)}</button>
-                ${v.phonetic ? `<span class="muted">${esc(v.phonetic)}</span>` : ""}
-                <span class="badge" style="font-size:var(--fs-xxs);">复习 ${v.review_count || 0}</span>
-              </div>
-              <div class="vocab-meaning">${esc(v.meaning || "(无释义)")}</div>
+    return html`${filteredVocab.map(
+      (v) => html`
+        <div class="vocab-item">
+          <div class="vocab-main">
+            <div class="vocab-head">
+              <button class="link-btn vocab-word" data-open="${v.word}">${v.word}</button>
+              ${v.phonetic ? html`<span class="muted">${v.phonetic}</span>` : ""}
+              <span class="badge" style="font-size:var(--fs-xxs);">复习 ${v.review_count || 0}</span>
             </div>
-            <div class="vocab-actions">
-              <button class="btn" data-rev="${esc(v.word)}" style="padding:2px 7px;font-size:var(--fs-xxs);">+1 复习</button>
-              <button class="btn" data-del="${esc(v.word)}" style="padding:2px 7px;font-size:var(--fs-xxs);">删除</button>
-            </div>
-          </div>`
-      )
-      .join("");
+            <div class="vocab-meaning">${v.meaning || "(无释义)"}</div>
+          </div>
+          <div class="vocab-actions">
+            <button class="btn" data-rev="${v.word}" style="padding:2px 7px;font-size:var(--fs-xxs);">+1 复习</button>
+            <button class="btn" data-del="${v.word}" style="padding:2px 7px;font-size:var(--fs-xxs);">删除</button>
+          </div>
+        </div>`
+    )}`;
   }
 
   const filteredHistory = state.historyItems.filter(
@@ -157,21 +161,19 @@ function buildVocabListHtml(state) {
       (h.summary || "").toLowerCase().includes(q)
   );
   if (!filteredHistory.length) {
-    return `<div class="muted" style="padding:14px 0;text-align:center;">暂无持久化查词历史</div>`;
+    return html`<div class="muted" style="padding:14px 0;text-align:center;">暂无持久化查词历史</div>`;
   }
-  return filteredHistory
-    .map(
-      (h) => `
-        <div class="vocab-item">
-          <div class="vocab-main">
-            <div class="vocab-head">
-              <button class="link-btn vocab-word" data-open="${esc(h.text)}">${esc(h.text.slice(0, 60))}${h.text.length > 60 ? "…" : ""}</button>
-            </div>
-            <div class="vocab-meaning">${esc(h.summary || "")}</div>
+  return html`${filteredHistory.map(
+    (h) => html`
+      <div class="vocab-item">
+        <div class="vocab-main">
+          <div class="vocab-head">
+            <button class="link-btn vocab-word" data-open="${h.text}">${h.text.slice(0, 60)}${h.text.length > 60 ? "…" : ""}</button>
           </div>
-        </div>`
-    )
-    .join("");
+          <div class="vocab-meaning">${h.summary || ""}</div>
+        </div>
+      </div>`
+  )}`;
 }
 
 function bindVocabListActions(listEl, state, updateListInPlace) {
@@ -204,7 +206,7 @@ export function patchVocabListInPlace(pane, state) {
 
   const listEl = pane.querySelector("#vb-list");
   if (!listEl) return false;
-  listEl.innerHTML = buildVocabListHtml(state);
+  setHtml(listEl, buildVocabListHtml(state));
   bindVocabListActions(listEl, state, () => patchVocabListInPlace(pane, state));
   return true;
 }
@@ -216,7 +218,7 @@ export function renderVocabTab(pane, ctx) {
   const progressPct =
     state.reviewTotal > 0 ? Math.min(100, Math.round((state.reviewMastered / state.reviewTotal) * 100)) : 0;
 
-  const reviewControlsHtml = `
+  const reviewControlsHtml = html`
     <div class="flashcard-toolbar">
       <select id="vb-rev-scope" class="select select-compact" title="复习范围">
         <option value="all" ${state.reviewScope === "all" ? "selected" : ""}>全部生词 (${state.vocabItems.length})</option>
@@ -236,100 +238,103 @@ export function renderVocabTab(pane, ctx) {
     </div>
   `;
 
-  pane.innerHTML = `
-    <div class="settings-section">
-      <div class="section-header">
-        <div class="section-title">生词本与查词历史</div>
-        <div style="display:flex;gap:6px;">
-          <button class="btn ${state.vocabSubTab === "vocab" ? "btn-primary" : ""}" id="vb-tab-vocab" style="padding:3px 10px;">生词本 (${state.vocabItems.length})</button>
-          <button class="btn ${state.vocabSubTab === "review" ? "btn-primary" : ""}" id="vb-tab-review" style="padding:3px 10px;">刷词复习</button>
-          <button class="btn ${state.vocabSubTab === "history" ? "btn-primary" : ""}" id="vb-tab-hist" style="padding:3px 10px;">历史记录 (${state.historyItems.length})</button>
+  setHtml(
+    pane,
+    html`
+      <div class="settings-section">
+        <div class="section-header">
+          <div class="section-title">生词本与查词历史</div>
+          <div style="display:flex;gap:6px;">
+            <button class="btn ${state.vocabSubTab === "vocab" ? "btn-primary" : ""}" id="vb-tab-vocab" style="padding:3px 10px;">生词本 (${state.vocabItems.length})</button>
+            <button class="btn ${state.vocabSubTab === "review" ? "btn-primary" : ""}" id="vb-tab-review" style="padding:3px 10px;">刷词复习</button>
+            <button class="btn ${state.vocabSubTab === "history" ? "btn-primary" : ""}" id="vb-tab-hist" style="padding:3px 10px;">历史记录 (${state.historyItems.length})</button>
+          </div>
         </div>
-      </div>
-      ${
-        state.vocabSubTab === "review"
-          ? !state.vocabItems.length
-            ? `<div class="muted" style="padding:36px 0;text-align:center;">生词本为空，先在悬停卡片或主翻译窗点击 ★ 收藏单词后再开始刷词</div>`
-            : `${reviewControlsHtml}
-              ${
-                !curCard
-                  ? state.reviewTotal === 0 && state.reviewScope === "unmastered"
-                    ? `<div class="flashcard-done">
-                         <div class="flashcard-done-title">✨ 所有生词均已复习 3 次以上</div>
-                         <div class="muted">可切换为「全部生词」继续巩固复习</div>
-                         <button class="btn btn-primary" id="vb-rev-all">复习全部生词</button>
-                       </div>`
-                    : `<div class="flashcard-done">
-                         <div class="flashcard-done-title">🎉 本轮 ${state.reviewTotal} 个生词已全部复习完成</div>
-                         <div class="muted">本轮标记不熟 ${state.reviewAgainCount} 次（涉及 ${state.reviewWeakWords.size} 个词）</div>
-                         <div style="display:flex;gap:8px;margin-top:4px;">
+        ${
+          state.vocabSubTab === "review"
+            ? !state.vocabItems.length
+              ? html`<div class="muted" style="padding:36px 0;text-align:center;">生词本为空，先在悬停卡片或主翻译窗点击 ★ 收藏单词后再开始刷词</div>`
+              : html`${reviewControlsHtml}
+                ${
+                  !curCard
+                    ? state.reviewTotal === 0 && state.reviewScope === "unmastered"
+                      ? html`<div class="flashcard-done">
+                           <div class="flashcard-done-title">✨ 所有生词均已复习 3 次以上</div>
+                           <div class="muted">可切换为「全部生词」继续巩固复习</div>
+                           <button class="btn btn-primary" id="vb-rev-all">复习全部生词</button>
+                         </div>`
+                      : html`<div class="flashcard-done">
+                           <div class="flashcard-done-title">🎉 本轮 ${state.reviewTotal} 个生词已全部复习完成</div>
+                           <div class="muted">本轮标记不熟 ${state.reviewAgainCount} 次（涉及 ${state.reviewWeakWords.size} 个词）</div>
+                           <div style="display:flex;gap:8px;margin-top:4px;">
+                             ${
+                               state.reviewWeakWords.size > 0
+                                 ? html`<button class="btn btn-primary" id="vb-rev-weak">重刷不熟词 (${state.reviewWeakWords.size})</button>`
+                                 : ""
+                             }
+                             <button class="btn ${state.reviewWeakWords.size > 0 ? "" : "btn-primary"}" id="vb-rev-restart">再来一轮</button>
+                           </div>
+                         </div>`
+                    : html`<div class="flashcard-wrap">
+                         <div class="flashcard-progress" title="本轮进度 ${progressPct}%">
+                           <div class="flashcard-progress-bar" style="width:${progressPct}%;"></div>
+                         </div>
+                         <div class="flashcard-meta">
+                           <span class="muted">进度 ${Math.min(state.reviewMastered + 1, state.reviewTotal)} / ${state.reviewTotal} · 剩余 ${state.reviewQueue.length} 张 · 已复习 ${curCard.review_count || 0} 次</span>
+                           <div style="display:flex;gap:4px;align-items:center;">
+                             <button class="icon-btn" id="vb-rev-spk" title="朗读 (R)">${raw(SVG.volume)}</button>
+                             <button class="icon-btn" id="vb-rev-open" title="在主翻译窗查看完整释义与例句">${raw(SVG.expand)}</button>
+                             ${state.reviewQueue.length > 1 ? html`<button class="btn" id="vb-rev-skip" style="padding:2px 8px;font-size:var(--fs-xxs);" title="跳过到队尾 (S)">跳过</button>` : ""}
+                             <button class="btn" id="vb-rev-restart" style="padding:2px 8px;font-size:var(--fs-xxs);">重来</button>
+                           </div>
+                         </div>
+                         <div class="flashcard-box ${state.reviewRevealed ? "is-revealed" : "is-clickable"}" id="vb-rev-card">
                            ${
-                             state.reviewWeakWords.size > 0
-                               ? `<button class="btn btn-primary" id="vb-rev-weak">重刷不熟词 (${state.reviewWeakWords.size})</button>`
-                               : ""
+                             state.reviewMode === "zh2en"
+                               ? html`<div class="flashcard-prompt">${linesWithBreaks(curCard.meaning || "(暂无释义)")}</div>
+                                  ${
+                                    state.reviewRevealed
+                                      ? html`<div class="flashcard-meaning">
+                                           <div class="flashcard-word">${curCard.word}</div>
+                                           ${curCard.phonetic ? html`<div class="muted" style="font-size:var(--fs-sm);margin-top:4px;">${curCard.phonetic}</div>` : ""}
+                                         </div>`
+                                      : html`<button class="btn btn-primary" id="vb-rev-show" style="margin-top:10px;">显示单词并朗读 (Space)</button>`
+                                  }`
+                               : html`<div class="flashcard-word">${curCard.word}</div>
+                                  ${curCard.phonetic ? html`<div class="muted" style="font-size:var(--fs-sm);">${curCard.phonetic}</div>` : ""}
+                                  ${
+                                    state.reviewRevealed
+                                      ? html`<div class="flashcard-meaning">${linesWithBreaks(curCard.meaning || "(暂无释义)")}</div>`
+                                      : html`<button class="btn btn-primary" id="vb-rev-show" style="margin-top:10px;">显示释义并朗读 (Space)</button>`
+                                  }`
                            }
-                           <button class="btn ${state.reviewWeakWords.size > 0 ? "" : "btn-primary"}" id="vb-rev-restart">再来一轮</button>
                          </div>
-                       </div>`
-                  : `<div class="flashcard-wrap">
-                       <div class="flashcard-progress" title="本轮进度 ${progressPct}%">
-                         <div class="flashcard-progress-bar" style="width:${progressPct}%;"></div>
-                       </div>
-                       <div class="flashcard-meta">
-                         <span class="muted">进度 ${Math.min(state.reviewMastered + 1, state.reviewTotal)} / ${state.reviewTotal} · 剩余 ${state.reviewQueue.length} 张 · 已复习 ${curCard.review_count || 0} 次</span>
-                         <div style="display:flex;gap:4px;align-items:center;">
-                           <button class="icon-btn" id="vb-rev-spk" title="朗读 (R)">${SVG.volume}</button>
-                           <button class="icon-btn" id="vb-rev-open" title="在主翻译窗查看完整释义与例句">${SVG.expand}</button>
-                           ${state.reviewQueue.length > 1 ? `<button class="btn" id="vb-rev-skip" style="padding:2px 8px;font-size:var(--fs-xxs);" title="跳过到队尾 (S)">跳过</button>` : ""}
-                           <button class="btn" id="vb-rev-restart" style="padding:2px 8px;font-size:var(--fs-xxs);">重来</button>
-                         </div>
-                       </div>
-                       <div class="flashcard-box ${state.reviewRevealed ? "is-revealed" : "is-clickable"}" id="vb-rev-card">
                          ${
-                           state.reviewMode === "zh2en"
-                             ? `<div class="flashcard-prompt">${esc(curCard.meaning || "(暂无释义)").replace(/\n/g, "<br>")}</div>
-                                ${
-                                  state.reviewRevealed
-                                    ? `<div class="flashcard-meaning">
-                                         <div class="flashcard-word">${esc(curCard.word)}</div>
-                                         ${curCard.phonetic ? `<div class="muted" style="font-size:var(--fs-sm);margin-top:4px;">${esc(curCard.phonetic)}</div>` : ""}
-                                       </div>`
-                                    : `<button class="btn btn-primary" id="vb-rev-show" style="margin-top:10px;">显示单词并朗读 (Space)</button>`
-                                }`
-                             : `<div class="flashcard-word">${esc(curCard.word)}</div>
-                                ${curCard.phonetic ? `<div class="muted" style="font-size:var(--fs-sm);">${esc(curCard.phonetic)}</div>` : ""}
-                                ${
-                                  state.reviewRevealed
-                                    ? `<div class="flashcard-meaning">${esc(curCard.meaning || "(暂无释义)").replace(/\n/g, "<br>")}</div>`
-                                    : `<button class="btn btn-primary" id="vb-rev-show" style="margin-top:10px;">显示释义并朗读 (Space)</button>`
-                                }`
+                           state.reviewRevealed
+                             ? html`<div class="flashcard-actions">
+                                  <button class="btn" id="vb-rev-again">不熟，稍后重来 (1 / ←)</button>
+                                  <button class="btn btn-primary" id="vb-rev-know">记住了 +1 (2 / → / Enter)</button>
+                                </div>`
+                             : html`<div class="muted" style="text-align:center;">Space 揭晓并朗读 · R 重听 · S 跳过 · 1/← 不熟 · 2/→/Enter 记住了</div>`
                          }
-                       </div>
-                       ${
-                         state.reviewRevealed
-                           ? `<div class="flashcard-actions">
-                                <button class="btn" id="vb-rev-again">不熟，稍后重来 (1 / ←)</button>
-                                <button class="btn btn-primary" id="vb-rev-know">记住了 +1 (2 / → / Enter)</button>
-                              </div>`
-                           : `<div class="muted" style="text-align:center;">Space 揭晓并朗读 · R 重听 · S 跳过 · 1/← 不熟 · 2/→/Enter 记住了</div>`
-                       }
-                     </div>`
-              }`
-          : `<div class="form-row">
-              <input class="text-input" id="vb-search" value="${esc(state.vocabSearch)}" placeholder="搜索单词、释义或历史记录…" />
-              ${
-                state.vocabSubTab === "vocab"
-                  ? `<button class="btn" id="vb-exp-anki" title="复制并下载 Anki TSV">导出 Anki</button>
-                     <button class="btn" id="vb-exp-csv" title="复制并下载 CSV">CSV</button>
-                     <button class="btn" id="vb-exp-md" title="复制并下载 Markdown">MD</button>`
-                  : `<button class="btn" id="vb-clear-hist">清空历史</button>`
-              }
-            </div>
-            <div class="muted" id="vb-msg" style="color:var(--accent);${state.vocabMsg ? "" : "display:none;"}">${esc(state.vocabMsg)}</div>
-            <div class="vocab-list" id="vb-list"></div>`
-      }
-    </div>
-  `;
+                       </div>`
+                }`
+            : html`<div class="form-row">
+                <input class="text-input" id="vb-search" value="${state.vocabSearch}" placeholder="搜索单词、释义或历史记录…" />
+                ${
+                  state.vocabSubTab === "vocab"
+                    ? html`<button class="btn" id="vb-exp-anki" title="复制并下载 Anki TSV">导出 Anki</button>
+                       <button class="btn" id="vb-exp-csv" title="复制并下载 CSV">CSV</button>
+                       <button class="btn" id="vb-exp-md" title="复制并下载 Markdown">MD</button>`
+                    : html`<button class="btn" id="vb-clear-hist">清空历史</button>`
+                }
+              </div>
+              <div class="muted" id="vb-msg" style="color:var(--accent);${state.vocabMsg ? "" : "display:none;"}">${state.vocabMsg}</div>
+              <div class="vocab-list" id="vb-list"></div>`
+        }
+      </div>
+    `
+  );
 
   document.getElementById("vb-tab-vocab").onclick = () => {
     state.vocabSubTab = "vocab";

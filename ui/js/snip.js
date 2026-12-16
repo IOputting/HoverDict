@@ -1,4 +1,4 @@
-import { invoke, ROUTE } from "./shared.js";
+import { invoke, ROUTE, html, setHtml } from "./shared.js";
 
 export async function mountSnip() {
   const parts = ROUTE.startsWith("snip-") ? ROUTE.split("-") : [];
@@ -15,10 +15,13 @@ export async function mountSnip() {
     "margin:0;padding:0;overflow:hidden;width:100vw;height:100vh;cursor:crosshair;user-select:none;background:#000;";
   const root = document.getElementById("app");
   root.style.cssText = "width:100vw;height:100vh;margin:0;padding:0;overflow:hidden;position:relative;";
-  root.innerHTML = `
-    <canvas id="snip-cv" style="display:block;width:100vw;height:100vh;cursor:crosshair;"></canvas>
-    <div id="snip-hint" style="position:fixed;top:16px;left:50%;transform:translateX(-50%);padding:6px 14px;border-radius:999px;background:rgba(15,23,42,0.78);color:#f8fafc;font-size:12px;letter-spacing:0.01em;pointer-events:none;box-shadow:0 4px 16px rgba(0,0,0,0.3);backdrop-filter:blur(6px);">拖拽框选区域，松开即识别 · 右键 / Esc 取消</div>
-  `;
+  setHtml(
+    root,
+    html`
+      <canvas id="snip-cv" style="display:block;width:100vw;height:100vh;cursor:crosshair;"></canvas>
+      <div id="snip-hint" style="position:fixed;top:16px;left:50%;transform:translateX(-50%);padding:6px 14px;border-radius:999px;background:rgba(15,23,42,0.78);color:#f8fafc;font-size:12px;letter-spacing:0.01em;pointer-events:none;box-shadow:0 4px 16px rgba(0,0,0,0.3);backdrop-filter:blur(6px);">拖拽框选区域，松开即识别 · 右键 / Esc 取消</div>
+    `
+  );
 
   const cv = document.getElementById("snip-cv");
   const hint = document.getElementById("snip-hint");

@@ -1,50 +1,53 @@
-import { invoke, listen, SVG, LANGUAGES, esc, extractResultText, flashCopySuccess } from "./shared.js";
+import { invoke, listen, SVG, LANGUAGES, extractResultText, flashCopySuccess, html, raw, setHtml } from "./shared.js";
 
 export function mountMini() {
   const root = document.getElementById("app");
-  const langOpts = LANGUAGES.map(([k, v]) => `<option value="${k}">${v}</option>`).join("");
+  const langOpts = LANGUAGES.map(([k, v]) => html`<option value="${k}">${v}</option>`);
 
-  root.innerHTML = `
-    <div class="topbar">
-      <div class="brand">
-        <img src="app-icon.png" alt="" />
-        <span class="brand-name">HoverDict</span>
-        <button id="detected-badge" class="badge badge-btn" title="点击切换翻译语种">中英自动</button>
-      </div>
-      <div class="toolbar">
-        <span class="nav-group" id="nav-group" style="display:none;">
-          <button class="icon-btn" id="btn-back" title="返回上一个 (← / Alt+←)" disabled>${SVG.arrowLeft}</button>
-          <button class="icon-btn" id="btn-fwd" title="前进下一个 (→ / Alt+→)" disabled>${SVG.arrowRight}</button>
-        </span>
-        <button class="icon-btn" id="btn-pin" title="置顶锁定（开启后失焦不自动关闭）">${SVG.pin}</button>
-        <button class="icon-btn" id="btn-settings" title="设置">${SVG.settings}</button>
-      </div>
-    </div>
-    <div class="query-wrap" id="query-wrap">
-      <div class="input-pane" id="input-pane">
-        <div class="card input-card">
-          <textarea id="src" class="source-input" rows="1" placeholder="输入或粘贴要翻译的文本… (Enter 翻译)"></textarea>
-          <div class="lang-drawer" id="lang-drawer" style="display:none;">
-            <select id="from-lang" class="select-compact">${langOpts}</select>
-            <button class="icon-btn" id="btn-swap" title="互换语种" style="width:24px;height:24px;">${SVG.swap}</button>
-            <select id="to-lang" class="select-compact">${langOpts}</select>
-          </div>
-          <div class="input-footer">
-            <div class="input-actions">
-              <button class="icon-btn" id="btn-star-src" title="收藏到生词本">${SVG.star}</button>
-              <button class="icon-btn" id="btn-speak-src" title="朗读 / 停止">${SVG.volume}</button>
-              <button class="icon-btn" id="btn-copy-src" title="复制原文">${SVG.copy}</button>
-              <button class="icon-btn" id="btn-ocr" title="OCR 截图翻译">${SVG.ocr}</button>
-              <button class="icon-btn" id="btn-clear" title="清空">${SVG.clear}</button>
-            </div>
-            <button class="btn btn-primary" id="btn-go" style="padding:4px 12px;">翻译</button>
-          </div>
+  setHtml(
+    root,
+    html`
+      <div class="topbar">
+        <div class="brand">
+          <img src="app-icon.png" alt="" />
+          <span class="brand-name">HoverDict</span>
+          <button id="detected-badge" class="badge badge-btn" title="点击切换翻译语种">中英自动</button>
+        </div>
+        <div class="toolbar">
+          <span class="nav-group" id="nav-group" style="display:none;">
+            <button class="icon-btn" id="btn-back" title="返回上一个 (← / Alt+←)" disabled>${raw(SVG.arrowLeft)}</button>
+            <button class="icon-btn" id="btn-fwd" title="前进下一个 (→ / Alt+→)" disabled>${raw(SVG.arrowRight)}</button>
+          </span>
+          <button class="icon-btn" id="btn-pin" title="置顶锁定（开启后失焦不自动关闭）">${raw(SVG.pin)}</button>
+          <button class="icon-btn" id="btn-settings" title="设置">${raw(SVG.settings)}</button>
         </div>
       </div>
-      <div class="splitter" id="splitter" title="拖动调整原文区域高度"></div>
-      <div id="results" class="results-list"></div>
-    </div>
-  `;
+      <div class="query-wrap" id="query-wrap">
+        <div class="input-pane" id="input-pane">
+          <div class="card input-card">
+            <textarea id="src" class="source-input" rows="1" placeholder="输入或粘贴要翻译的文本… (Enter 翻译)"></textarea>
+            <div class="lang-drawer" id="lang-drawer" style="display:none;">
+              <select id="from-lang" class="select-compact">${langOpts}</select>
+              <button class="icon-btn" id="btn-swap" title="互换语种" style="width:24px;height:24px;">${raw(SVG.swap)}</button>
+              <select id="to-lang" class="select-compact">${langOpts}</select>
+            </div>
+            <div class="input-footer">
+              <div class="input-actions">
+                <button class="icon-btn" id="btn-star-src" title="收藏到生词本">${raw(SVG.star)}</button>
+                <button class="icon-btn" id="btn-speak-src" title="朗读 / 停止">${raw(SVG.volume)}</button>
+                <button class="icon-btn" id="btn-copy-src" title="复制原文">${raw(SVG.copy)}</button>
+                <button class="icon-btn" id="btn-ocr" title="OCR 截图翻译">${raw(SVG.ocr)}</button>
+                <button class="icon-btn" id="btn-clear" title="清空">${raw(SVG.clear)}</button>
+              </div>
+              <button class="btn btn-primary" id="btn-go" style="padding:4px 12px;">翻译</button>
+            </div>
+          </div>
+        </div>
+        <div class="splitter" id="splitter" title="拖动调整原文区域高度"></div>
+        <div id="results" class="results-list"></div>
+      </div>
+    `
+  );
 
   const queryWrap = document.getElementById("query-wrap");
   const inputPane = document.getElementById("input-pane");
@@ -74,7 +77,7 @@ export function mountMini() {
 
   function setMiniStarUi(saved) {
     if (!starSrcBtn) return;
-    starSrcBtn.innerHTML = saved ? SVG.starFilled : SVG.star;
+    setHtml(starSrcBtn, raw(saved ? SVG.starFilled : SVG.star));
     starSrcBtn.classList.toggle("starred", !!saved);
     starSrcBtn.title = saved ? "已收藏（点击取消）" : "收藏到生词本";
   }
@@ -244,13 +247,13 @@ export function mountMini() {
     if (metaEl) metaEl.textContent = "翻译中…";
     if (bodyEl) {
       bodyEl.style.display = "block";
-      bodyEl.innerHTML = `<span class="muted">…</span>`;
+      setHtml(bodyEl, html`<span class="muted">…</span>`);
     }
     for (const sel of ["[data-ph]", "[data-parts]", "[data-exchanges]", "[data-examples]"]) {
       const el = card.querySelector(sel);
       if (el) {
         el.style.display = "none";
-        el.innerHTML = "";
+        el.replaceChildren();
       }
     }
     invoke("translate_single_service", {
@@ -306,13 +309,16 @@ export function mountMini() {
       }
       for (const el of [phEl, partsEl, exchEl, exEl]) {
         el.style.display = "none";
-        el.innerHTML = "";
+        el.replaceChildren();
       }
       bodyEl.style.display = "block";
       if (hasPartial) {
-        bodyEl.innerHTML = `${esc(r.translated_text)}<div class="result-error" style="margin-top:6px">流式传输中断：${esc(r.error)}</div>`;
+        setHtml(
+          bodyEl,
+          html`${r.translated_text}<div class="result-error" style="margin-top:6px">流式传输中断：${r.error}</div>`
+        );
       } else {
-        bodyEl.innerHTML = `<span class="result-error">${esc(r.error)}</span>`;
+        setHtml(bodyEl, html`<span class="result-error">${r.error}</span>`);
       }
       reorderResultCards();
       scheduleFitWindow();
@@ -349,12 +355,13 @@ export function mountMini() {
 
     if (r.phonetics && r.phonetics.length) {
       phEl.style.display = "flex";
-      phEl.innerHTML = r.phonetics
-        .map(
+      setHtml(
+        phEl,
+        html`${r.phonetics.map(
           (p) =>
-            `<button class="phonetic-pill" data-audio="${esc(p.audio_url)}">${esc(p.accent ? p.accent + " " : "")}${esc(p.text)}</button>`
-        )
-        .join("");
+            html`<button class="phonetic-pill" data-audio="${p.audio_url}">${p.accent ? p.accent + " " : ""}${p.text}</button>`
+        )}`
+      );
       phEl.querySelectorAll("button").forEach((b) => {
         b.onclick = () =>
           invoke("speak_text", { text: r.original_text, lang: "en", audioUrl: b.dataset.audio || null });
@@ -362,12 +369,13 @@ export function mountMini() {
     }
     if (r.parts && r.parts.length) {
       partsEl.style.display = "flex";
-      partsEl.innerHTML = r.parts
-        .map(
+      setHtml(
+        partsEl,
+        html`${r.parts.map(
           (pt) =>
-            `<div class="part-row">${pt.pos ? `<span class="part-pos">${esc(pt.pos)}</span>` : ""}<span>${esc(pt.means.join("；"))}</span></div>`
-        )
-        .join("");
+            html`<div class="part-row">${pt.pos ? html`<span class="part-pos">${pt.pos}</span>` : ""}<span>${pt.means.join("；")}</span></div>`
+        )}`
+      );
       bodyEl.style.display = "none";
     } else {
       bodyEl.style.display = "block";
@@ -375,19 +383,22 @@ export function mountMini() {
     }
     if (r.exchanges && r.exchanges.length) {
       exchEl.style.display = "flex";
-      exchEl.innerHTML = r.exchanges
-        .map((x) => `<span class="exchange-tag"><b>${esc(x.name)}</b> ${esc(x.value)}</span>`)
-        .join("");
+      setHtml(
+        exchEl,
+        html`${r.exchanges.map((x) => html`<span class="exchange-tag"><b>${x.name}</b> ${x.value}</span>`)}`
+      );
     }
     if (r.examples && r.examples.length) {
       exEl.style.display = "flex";
-      exEl.innerHTML = r.examples
-        .slice(0, 3)
-        .map(
-          (ex) =>
-            `<div class="example-item"><div class="example-src">${esc(ex.source)}</div>${ex.target ? `<div class="example-tgt">${esc(ex.target)}</div>` : ""}</div>`
-        )
-        .join("");
+      setHtml(
+        exEl,
+        html`${r.examples
+          .slice(0, 3)
+          .map(
+            (ex) =>
+              html`<div class="example-item"><div class="example-src">${ex.source}</div>${ex.target ? html`<div class="example-tgt">${ex.target}</div>` : ""}</div>`
+          )}`
+      );
     }
     reorderResultCards();
     scheduleFitWindow();
@@ -414,10 +425,13 @@ export function mountMini() {
       badgeEl.textContent = `${meta.detected_label} → ${meta.target_label}`;
       badgeEl.style.display = "inline-block";
 
-      resultsEl.innerHTML = "";
+      resultsEl.replaceChildren();
       cardMap.clear();
       if (!meta.services.length) {
-        resultsEl.innerHTML = `<div class="muted" style="padding:12px;display:flex;align-items:center;gap:8px;"><span>没有启用的翻译服务，请在设置中启用。</span><button class="btn" id="btn-empty-settings" style="padding:3px 10px;">前往设置</button></div>`;
+        setHtml(
+          resultsEl,
+          html`<div class="muted" style="padding:12px;display:flex;align-items:center;gap:8px;"><span>没有启用的翻译服务，请在设置中启用。</span><button class="btn" id="btn-empty-settings" style="padding:3px 10px;">前往设置</button></div>`
+        );
         const goSet = document.getElementById("btn-empty-settings");
         if (goSet) goSet.onclick = () => invoke("open_window", { label: "settings", query: null });
         return;
@@ -439,24 +453,27 @@ export function mountMini() {
             }
           });
         }
-        card.innerHTML = `
-          <div class="result-head">
-            <img src="${esc(svc.icon)}" data-fallback-icon="1" />
-            <span class="result-title">${esc(svc.service_name)}</span>
-            <span class="result-meta" data-meta>${isManual ? "" : "翻译中…"}</span>
-            <span class="result-expand-hint" data-expand-hint style="display:${isManual ? "inline-flex" : "none"};">点击展开翻译 ${SVG.chevron}</span>
-            <div class="result-tools">
-              <button class="icon-btn" data-act="speak" title="朗读 / 停止">${SVG.volume}</button>
-              <button class="icon-btn" data-act="copy" title="复制">${SVG.copy}</button>
-              <button class="icon-btn" data-act="retry" title="重试">${SVG.retry}</button>
+        setHtml(
+          card,
+          html`
+            <div class="result-head">
+              <img src="${svc.icon}" data-fallback-icon="1" />
+              <span class="result-title">${svc.service_name}</span>
+              <span class="result-meta" data-meta>${isManual ? "" : "翻译中…"}</span>
+              <span class="result-expand-hint" data-expand-hint style="display:${isManual ? "inline-flex" : "none"};">点击展开翻译 ${raw(SVG.chevron)}</span>
+              <div class="result-tools">
+                <button class="icon-btn" data-act="speak" title="朗读 / 停止">${raw(SVG.volume)}</button>
+                <button class="icon-btn" data-act="copy" title="复制">${raw(SVG.copy)}</button>
+                <button class="icon-btn" data-act="retry" title="重试">${raw(SVG.retry)}</button>
+              </div>
             </div>
-          </div>
-          <div class="phonetics-row" data-ph style="display:none;"></div>
-          <div class="result-body" data-body style="display:${isManual ? "none" : "block"};"><span class="muted">…</span></div>
-          <div class="parts-list" data-parts style="display:none;"></div>
-          <div class="exchanges-row" data-exchanges style="display:none;"></div>
-          <div class="examples-list" data-examples style="display:none;"></div>
-        `;
+            <div class="phonetics-row" data-ph style="display:none;"></div>
+            <div class="result-body" data-body style="display:${isManual ? "none" : "block"};"><span class="muted">…</span></div>
+            <div class="parts-list" data-parts style="display:none;"></div>
+            <div class="exchanges-row" data-exchanges style="display:none;"></div>
+            <div class="examples-list" data-examples style="display:none;"></div>
+          `
+        );
         const iconImg = card.querySelector("img[data-fallback-icon]");
         if (iconImg) {
           iconImg.addEventListener("error", () => {
@@ -499,7 +516,10 @@ export function mountMini() {
       }
       scheduleFitWindow();
     } catch (err) {
-      resultsEl.innerHTML = `<div class="card result-card"><div class="result-error" style="padding:4px 0;">翻译启动失败：${esc(String(err))}</div></div>`;
+      setHtml(
+        resultsEl,
+        html`<div class="card result-card"><div class="result-error" style="padding:4px 0;">翻译启动失败：${String(err)}</div></div>`
+      );
       scheduleFitWindow();
     }
   }
@@ -658,7 +678,7 @@ export function mountMini() {
     cardMap.clear();
     pendingResults.clear();
     srcEl.value = "";
-    resultsEl.innerHTML = "";
+    resultsEl.replaceChildren();
     badgeEl.textContent = "中英自动";
     autoFitInput();
     scheduleFitWindow();

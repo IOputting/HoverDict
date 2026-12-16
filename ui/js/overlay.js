@@ -1,4 +1,4 @@
-import { invoke, listen, SVG, esc, flashCopySuccess } from "./shared.js";
+import { invoke, listen, SVG, flashCopySuccess, html, raw, setHtml } from "./shared.js";
 
 export function mountOverlay() {
   document.documentElement.classList.add("transparent-mode");
@@ -82,41 +82,42 @@ export function mountOverlay() {
     const toolsBg = dark ? "rgba(15,23,42,0.92)" : "rgba(255,255,255,0.96)";
     const toolsFg = dark ? "#f1f5f9" : "#0f172a";
 
-    const blocksHtml = blocks
-      .map(
-        (b, i) => `
-      <div
-        class="overlay-block"
-        data-bidx="${i}"
-        data-lines="${Math.max(1, Number(b.lines) || 1)}"
-        title="${esc(b.original || "")}"
-        style="left:${(b.x * 100).toFixed(3)}%;top:${(b.y * 100).toFixed(3)}%;width:${(b.w * 100).toFixed(3)}%;height:${(b.h * 100).toFixed(3)}%;background:${esc(b.bg || "#ffffff")};color:${esc(b.fg || "#0f172a")};"
-      >
-        <div class="overlay-block-text" data-btxt="${i}"><span class="overlay-dot">…</span></div>
-      </div>
-    `
-      )
-      .join("");
+    const blocksHtml = blocks.map(
+      (b, i) => html`
+        <div
+          class="overlay-block"
+          data-bidx="${i}"
+          data-lines="${Math.max(1, Number(b.lines) || 1)}"
+          title="${b.original || ""}"
+          style="left:${(b.x * 100).toFixed(3)}%;top:${(b.y * 100).toFixed(3)}%;width:${(b.w * 100).toFixed(3)}%;height:${(b.h * 100).toFixed(3)}%;background:${b.bg || "#ffffff"};color:${b.fg || "#0f172a"};"
+        >
+          <div class="overlay-block-text" data-btxt="${i}"><span class="overlay-dot">…</span></div>
+        </div>
+      `
+    );
 
     const contentStyle =
       content.w > 1.5 && content.h > 1.5
         ? `left:${content.x.toFixed(2)}px;top:${content.y.toFixed(2)}px;width:${content.w.toFixed(2)}px;height:${content.h.toFixed(2)}px;`
         : `left:${(content.x * 100).toFixed(4)}%;top:${(content.y * 100).toFixed(4)}%;width:${(content.w * 100).toFixed(4)}%;height:${(content.h * 100).toFixed(4)}%;`;
 
-    root.innerHTML = `
-      <div class="overlay-stage tools-${toolsPos}" id="ov-stage" tabindex="-1" style="outline:none;" title="右键关闭 · 悬停显示工具栏 · 按住眼睛或空格隐藏译文看原文">
-        <div class="overlay-content" style="${contentStyle}">
-          ${blocksHtml}
+    setHtml(
+      root,
+      html`
+        <div class="overlay-stage tools-${toolsPos}" id="ov-stage" tabindex="-1" style="outline:none;" title="右键关闭 · 悬停显示工具栏 · 按住眼睛或空格隐藏译文看原文">
+          <div class="overlay-content" style="${contentStyle}">
+            ${blocksHtml}
+          </div>
+          <div class="overlay-tools" style="background:${toolsBg};color:${toolsFg};border-color:${borderColor};">
+            <button class="icon-btn" id="ov-peek" title="按住完全隐藏译文与工具栏以查看原文 (空格)">${raw(SVG.eye)}</button>
+            <button class="icon-btn" id="ov-copy" title="复制全部译文">${raw(SVG.copy)}</button>
+            <button class="icon-btn" id="ov-open" title="在翻译窗口打开">${raw(SVG.expand)}</button>
+            <button class="icon-btn" id="ov-pin" title="固定贴片">${raw(SVG.pin)}</button>
+            <button class="icon-btn" id="ov-close" title="关闭 (右键 / Esc)">${raw(SVG.clear)}</button>
+          </div>
         </div>
-        <div class="overlay-tools" style="background:${toolsBg};color:${toolsFg};border-color:${borderColor};">
-          <button class="icon-btn" id="ov-peek" title="按住完全隐藏译文与工具栏以查看原文 (空格)">${SVG.eye}</button>
-          <button class="icon-btn" id="ov-copy" title="复制全部译文">${SVG.copy}</button>
-          <button class="icon-btn" id="ov-open" title="在翻译窗口打开">${SVG.expand}</button>
-          <button class="icon-btn" id="ov-pin" title="固定贴片">${SVG.pin}</button>
-          <button class="icon-btn" id="ov-close" title="关闭 (右键 / Esc)">${SVG.clear}</button>
-        </div>
-      </div>
-    `;
+      `
+    );
 
     const stage = document.getElementById("ov-stage");
     const toolsEl = stage.querySelector(".overlay-tools");
@@ -193,7 +194,7 @@ export function mountOverlay() {
     const text = p.text || "";
     blockTexts[idx] = p.error ? "" : text;
     if (p.error && !text) {
-      textEl.innerHTML = `<span class="result-error">${esc(p.error)}</span>`;
+      setHtml(textEl, html`<span class="result-error">${p.error}</span>`);
     } else {
       textEl.textContent = text;
     }
