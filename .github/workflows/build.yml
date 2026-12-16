@@ -82,9 +82,8 @@ jobs:
             libgstreamer-plugins-base1.0-dev
 
       - name: Run clippy lints (Linux / Windows / macOS)
-        if: matrix.name != 'macos-x86_64'
         working-directory: src-tauri
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --target ${{ matrix.target }} --all-targets -- -D warnings
 
       - name: Run unit tests (Linux / Windows / macOS)
         if: matrix.name != 'macos-x86_64'
