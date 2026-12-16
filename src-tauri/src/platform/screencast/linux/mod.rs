@@ -276,9 +276,6 @@ impl SilentCapturer {
         }
     }
 
-    /// Grab a full-screen frame from EVERY authorized PipeWire monitor stream so OCR snip
-    /// can open an interactive overlay across all displays simultaneously.
-
     pub fn stop(&self) {
         let mut g = self.state.lock_safe();
         for s in g.streams.drain(..) {
@@ -287,5 +284,4 @@ impl SilentCapturer {
         g.dbus_conn = None;
         g.session_path = None;
     }
-}
 }
