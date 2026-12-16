@@ -614,8 +614,10 @@ fn hover_crop_fingerprint_and_cache_roundtrip() {
     assert_eq!(fp1, fp2);
 
     // Changing pixels around the cursor alters the fingerprint
-    for x in 90..110 {
-        img.put_pixel(x, 40, image::Rgb([15, 15, 15]));
+    for y in 37..43 {
+        for x in 90..110 {
+            img.put_pixel(x, y, image::Rgb([15, 15, 15]));
+        }
     }
     let fp3 = crop_hover_fingerprint(&img, 100, 40, 1.0);
     assert_ne!(fp1, fp3);

@@ -66,18 +66,20 @@ pub(super) fn crop_hover_fingerprint(
         h ^= v;
         h = h.wrapping_mul(0x100000001b3);
     };
+    let qx = (rel_x / 3) * 3;
+    let qy = (rel_y / 3) * 3;
     mix(crop.width() as u64);
     mix(crop.height() as u64);
-    mix((rel_x / 3) as u64);
-    mix((rel_y / 3) as u64);
+    mix(qx as u64);
+    mix(qy as u64);
     mix((dpi_scale * 10.0).round() as u64);
 
-    let x0 = (rel_x - 80).max(0) as u32;
-    let x1 = (rel_x + 80).clamp(0, crop.width() as i32) as u32;
-    let y0 = (rel_y - 28).max(0) as u32;
-    let y1 = (rel_y + 28).clamp(0, crop.height() as i32) as u32;
-    let step_x = ((x1.saturating_sub(x0)) / 20).max(2);
-    let step_y = ((y1.saturating_sub(y0)) / 10).max(2);
+    let x0 = (qx - 80).max(0) as u32;
+    let x1 = (qx + 80).clamp(0, crop.width() as i32) as u32;
+    let y0 = (qy - 28).max(0) as u32;
+    let y1 = (qy + 28).clamp(0, crop.height() as i32) as u32;
+    let step_x = 4u32;
+    let step_y = 2u32;
 
     let mut y = y0;
     while y < y1 {
