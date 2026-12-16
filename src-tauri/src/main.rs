@@ -516,6 +516,7 @@ mod tests {
     use super::*;
     use crate::core::lang::{detect_language, resolve_target_language};
     use crate::platform::hotkeys::check_hotkey_conflicts;
+    use std::collections::HashMap;
 
     #[test]
     fn test_lang_detect_and_target() {
