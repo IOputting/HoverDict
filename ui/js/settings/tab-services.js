@@ -55,6 +55,13 @@ export function renderServicesTab(pane, ctx) {
   const isAi = (meta && meta.is_ai) || !isBuiltin;
   const isDeepL = selectedSvc === "deepl";
   const isBing = selectedSvc === "bing" || selectedSvc === "bing_dict";
+  const isKeyUndecryptable = (state.secretStatus?.undecryptable_services || []).includes(selectedSvc);
+  const undecryptableBanner = isKeyUndecryptable
+    ? `<div class="form-row" style="align-items:center;gap:8px;padding:6px 10px;border-radius:6px;background:rgba(220,38,38,0.1);color:var(--danger);font-size:var(--fs-xs);">
+        <span style="flex:1;">已保存的密钥无法在当前账户/环境下解密，修改其他设置时会保留原密文。请重新输入新密钥，或清除旧密钥。</span>
+        <button class="btn btn-danger" id="svc-clear-key" style="padding:2px 8px;flex-shrink:0;">清除旧密钥</button>
+      </div>`
+    : "";
 
   const listHtml = cfg.service_order
     .map((sid) => {
@@ -100,6 +107,7 @@ export function renderServicesTab(pane, ctx) {
             isDeepL
               ? `
             <div class="form-row"><span class="form-label">Auth Key</span><input class="text-input" type="password" id="svc-key" value="${esc(scfg.api_key)}" placeholder="DeepL Auth Key（使用自建 DeepLX 可留空）" /></div>
+            ${undecryptableBanner}
             <div class="form-row"><span class="form-label">接口地址</span><input class="text-input" id="svc-ep" value="${esc(scfg.endpoint)}" placeholder="留空自动识别官方 Free/Pro，或填 DeepLX 地址" /></div>
           `
               : isBing
@@ -118,6 +126,7 @@ export function renderServicesTab(pane, ctx) {
             ${!isBuiltin ? `<div class="form-row"><span class="form-label">名称</span><input class="text-input" id="svc-name" value="${esc(scfg.name)}" placeholder="例如 Groq / Kimi / 智谱 / OpenRouter" /></div>` : ""}
             <div class="form-row"><span class="form-label">接口地址</span><input class="text-input" id="svc-ep" value="${esc(scfg.endpoint)}" placeholder="https://api.openai.com/v1/chat/completions" /></div>
             <div class="form-row"><span class="form-label">API Key</span><input class="text-input" type="password" id="svc-key" value="${esc(scfg.api_key)}" placeholder="${selectedSvc === "ollama" ? "本地服务可留空" : "填入 API Key"}" /></div>
+            ${undecryptableBanner}
             <div class="form-row"><span class="form-label">模型</span><input class="text-input" id="svc-model" value="${esc(scfg.model)}" placeholder="gpt-4o-mini / deepseek-chat" /></div>
             <div style="display:flex;flex-direction:column;gap:4px;">
               <span class="form-label" style="width:auto;">自定义 Prompt（可选）</span>
@@ -323,6 +332,26 @@ export function renderServicesTab(pane, ctx) {
         autoSave(true);
       };
     }
+  }
+
+  const clearKeyBtn = document.getElementById("svc-clear-key");
+  if (clearKeyBtn) {
+    clearKeyBtn.onclick = async () => {
+      clearKeyBtn.disabled = true;
+      try {
+        const nextStatus = await invoke("clear_service_api_key", { serviceId: selectedSvc });
+        scfg.api_key = "";
+        if (nextStatus) state.secretStatus = nextStatus;
+        render();
+      } catch (err) {
+        clearKeyBtn.disabled = false;
+        const out = document.getElementById("svc-test-out");
+        if (out) {
+          out.style.color = "var(--danger)";
+          out.textContent = "清除旧密钥失败：" + String(err);
+        }
+      }
+    };
   }
 
   document.getElementById("svc-add").onclick = () => {

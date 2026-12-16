@@ -262,3 +262,9 @@ pub struct OverlaySnapshot {
     pub state: Option<serde_json::Value>,
     pub updates: Vec<serde_json::Value>,
 }
+
+#[derive(Serialize, Clone)]
+pub struct SecretStatus {
+    pub backend: String,
+    pub undecryptable_services: Vec<String>,
+}

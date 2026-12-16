@@ -175,6 +175,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::get_theme,
             commands::get_config,
+            commands::get_secret_status,
+            commands::clear_service_api_key,
             commands::get_service_catalog,
             commands::resolve_service_icons,
             commands::save_config,

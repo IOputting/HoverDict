@@ -22,8 +22,8 @@ use crate::services::{
     builtin_service_catalog, resolve_service_icon, FetchedIcon, ServiceMeta, TranslationResult,
 };
 use crate::state::{
-    AppState, LogInfo, PendingSelection, QueryMeta, SaveConfigResponse, ServiceCardInit, ThemeInfo,
-    MAX_SELECTION_CHARS,
+    AppState, LogInfo, PendingSelection, QueryMeta, SaveConfigResponse, SecretStatus,
+    ServiceCardInit, ThemeInfo, MAX_SELECTION_CHARS,
 };
 use crate::window::{hide_mini, maybe_stop_tts, query_in_mini, resolve_dark, show_managed_window};
 
@@ -40,6 +40,35 @@ pub fn get_theme(state: State<'_, AppState>) -> ThemeInfo {
 #[tauri::command]
 pub fn get_config(state: State<'_, AppState>) -> AppConfig {
     (*state.config_snapshot()).clone()
+}
+
+#[tauri::command]
+pub fn get_secret_status() -> SecretStatus {
+    SecretStatus {
+        backend: crate::core::secrets::storage_backend_name().to_string(),
+        undecryptable_services: crate::core::secrets::undecryptable_service_ids(),
+    }
+}
+
+#[tauri::command]
+pub async fn clear_service_api_key(
+    state: State<'_, AppState>,
+    service_id: String,
+) -> Result<SecretStatus, String> {
+    crate::core::secrets::clear_undecryptable(&service_id);
+    let cfg_to_persist = state.update_config(|cfg| {
+        if let Some(svc) = cfg.services.get_mut(&service_id) {
+            svc.api_key.clear();
+        }
+    });
+    tokio::task::spawn_blocking(move || {
+        cfg_to_persist
+            .save()
+            .map_err(|e| format!("保存配置文件失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("保存配置线程异常: {e}"))??;
+    Ok(get_secret_status())
 }
 
 #[tauri::command]

@@ -123,6 +123,39 @@ mod win_dpapi {
     }
 }
 
+/// Returns the name of the active at-rest secret storage backend on this platform.
+pub fn storage_backend_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "dpapi"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "plaintext_0600"
+    }
+}
+
+/// Returns sorted service IDs whose persisted API keys failed to decrypt on load.
+pub fn undecryptable_service_ids() -> Vec<String> {
+    let mut ids: Vec<String> = UNDECRYPTABLE_KEYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Explicitly discards any preserved undecryptable ciphertext for `service_id`,
+/// allowing a subsequent empty save to wipe the persisted key.
+pub fn clear_undecryptable(service_id: &str) {
+    UNDECRYPTABLE_KEYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(service_id);
+}
+
 /// Protect a service API key before writing it to `config.json`.
 /// If `plain` is empty and a previously undecryptable token was preserved for `service_id`,
 /// returns that preserved token instead of wiping it from disk.
@@ -213,6 +246,13 @@ pub fn protect_secret(plain: &str) -> String {
 mod tests {
     use super::*;
 
+    fn insert_undecryptable_for_test(sid: &str, token: &str) {
+        UNDECRYPTABLE_KEYS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sid.to_string(), token.to_string());
+    }
+
     #[test]
     fn base64_rejects_malformed_padding() {
         assert!(B64.decode("ab==cd==").is_err());
@@ -234,10 +274,9 @@ mod tests {
     fn preserved_undecryptable_token_survives_empty_save_and_clears_on_new_key() {
         let sid = "test_preserve_svc";
         let fake_cipher = format!("{DPAPI_PREFIX}not-valid-base64!!!");
-        UNDECRYPTABLE_KEYS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(sid.to_string(), fake_cipher.clone());
+        insert_undecryptable_for_test(sid, &fake_cipher);
+
+        assert!(undecryptable_service_ids().iter().any(|x| x == sid));
 
         // Saving while in-memory key is empty preserves the original encrypted token
         assert_eq!(protect_secret_for(sid, ""), fake_cipher);
@@ -246,6 +285,22 @@ mod tests {
         let updated = protect_secret_for(sid, "sk-new-key");
         assert!(!updated.is_empty());
         assert_ne!(updated, fake_cipher);
+        assert!(!undecryptable_service_ids().iter().any(|x| x == sid));
+        assert_eq!(protect_secret_for(sid, ""), "");
+    }
+
+    #[test]
+    fn explicit_clear_removes_preserved_undecryptable_token() {
+        let sid = "test_explicit_clear_svc";
+        let fake_cipher = format!("{DPAPI_PREFIX}corrupt-blob");
+        insert_undecryptable_for_test(sid, &fake_cipher);
+
+        // Unrelated empty save still preserves ciphertext
+        assert_eq!(protect_secret_for(sid, ""), fake_cipher);
+
+        // Explicit user clear drops the preserved ciphertext so saving writes ""
+        clear_undecryptable(sid);
+        assert!(!undecryptable_service_ids().iter().any(|x| x == sid));
         assert_eq!(protect_secret_for(sid, ""), "");
     }
 

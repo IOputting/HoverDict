@@ -46,16 +46,25 @@ const TAB_RENDERERS = {
 };
 
 export async function mountSettings() {
-  const [cfg, appVersion, justUpdated, catalogList, resolvedIcons, initialLogInfo, canReauthScreencast] =
-    await Promise.all([
-      invoke("get_config"),
-      invoke("get_app_version").catch(() => ""),
-      invoke("take_just_updated").catch(() => null),
-      invoke("get_service_catalog").catch(() => []),
-      invoke("resolve_service_icons").catch(() => ({})),
-      invoke("get_log_info").catch(() => ({ path: "", size_bytes: 0 })),
-      invoke("can_reauth_screencast").catch(() => false),
-    ]);
+  const [
+    cfg,
+    appVersion,
+    justUpdated,
+    catalogList,
+    resolvedIcons,
+    initialLogInfo,
+    canReauthScreencast,
+    initialSecretStatus,
+  ] = await Promise.all([
+    invoke("get_config"),
+    invoke("get_app_version").catch(() => ""),
+    invoke("take_just_updated").catch(() => null),
+    invoke("get_service_catalog").catch(() => []),
+    invoke("resolve_service_icons").catch(() => ({})),
+    invoke("get_log_info").catch(() => ({ path: "", size_bytes: 0 })),
+    invoke("can_reauth_screencast").catch(() => false),
+    invoke("get_secret_status").catch(() => ({ backend: "", undecryptable_services: [] })),
+  ]);
 
   const catalogMap = new Map((catalogList || []).map((m) => [m.id, m]));
   const iconDisplayMap = { ...(resolvedIcons || {}) };
@@ -65,6 +74,7 @@ export async function mountSettings() {
     tab: justUpdated ? "network" : "general",
     selectedSvc: cfg.service_order[0] || "youdao",
     logInfo: initialLogInfo || { path: "", size_bytes: 0 },
+    secretStatus: initialSecretStatus || { backend: "", undecryptable_services: [] },
     checkingUpdate: false,
     applyingUpdate: false,
     availableUpdate: null,
@@ -151,6 +161,15 @@ export async function mountSettings() {
         state.saveStatusColor = "var(--success, #16a34a)";
         state.saveStatusText = "✓ 已自动保存并生效";
         applySaveStatusEl();
+        invoke("get_secret_status")
+          .then((st) => {
+            if (!st) return;
+            const prevCount = (state.secretStatus?.undecryptable_services || []).length;
+            const nextCount = (st.undecryptable_services || []).length;
+            state.secretStatus = st;
+            if (state.tab === "services" && prevCount !== nextCount) render();
+          })
+          .catch(() => {});
       }
     } catch (err) {
       state.saveStatusColor = "var(--danger)";
