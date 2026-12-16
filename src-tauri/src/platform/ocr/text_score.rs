@@ -33,7 +33,7 @@ pub(super) fn score_ocr_text(text: &str) -> i32 {
     let cjk_count = trimmed.chars().filter(|&c| is_cjk(c)).count();
     let ascii_alpha_count = trimmed.chars().filter(|c| c.is_ascii_alphabetic()).count();
     // When a predominantly English paragraph has a handful of stray CJK characters
-    // (e.g. zh-Hans OCR misreading underlined blue links as "é˜¡", "æ—¦", "é£ž"), penalize them
+    // (e.g. zh-Hans OCR misreading underlined blue links as "阡", "旦", "飞"), penalize them
     // instead of rewarding them as valid Chinese.
     let stray_cjk_in_english =
         ascii_alpha_count >= 20 && cjk_count > 0 && cjk_count * 10 < ascii_alpha_count;
@@ -52,12 +52,12 @@ pub(super) fn score_ocr_text(text: &str) -> i32 {
             score += 0;
         } else if matches!(
             ch,
-            '.' | ',' | '!' | '?' | ';' | ':' | '-' | '\'' | '"' | '(' | ')' | '/' | 'ï¼Œ' | 'ã€‚'
-                | 'ï¼' | 'ï¼Ÿ' | 'ï¼š' | 'ï¼›' | 'ï¼ˆ' | 'ï¼‰' | 'ã€' | 'â€¢' | 'Â·'
+            '.' | ',' | '!' | '?' | ';' | ':' | '-' | '\'' | '"' | '(' | ')' | '/' | '，' | '。'
+                | '！' | '？' | '：' | '；' | '（' | '）' | '、' | '•' | '·'
         ) {
             score += 0;
         } else if ('\u{00c0}'..='\u{024f}').contains(&ch) {
-            // Latin-extended diacritics (e.g. Ã„, Ã¯, ÃŸ) are a classic sign of an English
+            // Latin-extended diacritics (e.g. Ä, ï, ß) are a classic sign of an English
             // OCR engine misreading CJK strokes as garbled Latin.
             score -= 6;
         } else {
@@ -78,7 +78,7 @@ pub(super) fn score_ocr_text(text: &str) -> i32 {
             ('\u{00c0}'..='\u{024f}').contains(&c)
                 || matches!(
                     c,
-                    '|' | ')' | '(' | ']' | '[' | '_' | '"' | '`' | '%' | 'â„ƒ' | 'ã€Š' | 'ã€‹'
+                    '|' | ')' | '(' | ']' | '[' | '_' | '"' | '`' | '%' | '℃' | '《' | '》'
                 )
         });
         if has_alpha && has_weird {
@@ -125,7 +125,7 @@ pub(super) fn looks_garbled_latin(text: &str) -> bool {
         return true;
     }
     // Single-token OCR garbage checks (e.g. English OCR misreading adjacent CJK as
-    // "Forbric0F" or "fiÃ©5modloaderiELiquidBounce%ÃŸjJClQÃ¶70").
+    // "Forbric0F" or "fié5modloaderiELiquidBounce%ßjJClQö70").
     if !trimmed.chars().any(|c| c.is_whitespace()) && !trimmed.chars().any(is_cjk) {
         let alpha_cnt = trimmed.chars().filter(|c| c.is_ascii_alphabetic()).count();
         let has_digit = trimmed.chars().any(|c| c.is_ascii_digit());

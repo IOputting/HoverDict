@@ -19,7 +19,7 @@ fn starts_with_list_marker(s: &str) -> bool {
     };
     if matches!(
         first,
-        'â€¢' | 'Â·' | 'â–ª' | 'â–«' | 'â–¸' | 'â–º' | 'â—¦' | 'â—‹' | 'â—' | 'â˜' | 'â˜‘' | 'âœ“' | 'âœ”' | 'âœ—' | 'âœ˜'
+        '•' | '·' | '▪' | '▫' | '▸' | '►' | '◦' | '○' | '●' | '☐' | '☑' | '✓' | '✔' | '✗' | '✘'
     ) {
         return true;
     }
@@ -29,7 +29,7 @@ fn starts_with_list_marker(s: &str) -> bool {
     // Numbered or lettered option prefix like "1. ", "2) ", "(1) ", "A. ", "B) "
     if first.is_ascii_digit() {
         let rest = t.trim_start_matches(|c: char| c.is_ascii_digit());
-        if rest.starts_with(". ") || rest.starts_with(") ") || rest.starts_with("ã€") {
+        if rest.starts_with(". ") || rest.starts_with(") ") || rest.starts_with("、") {
             return true;
         }
     }
@@ -114,7 +114,7 @@ pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock>
                     && b.last_line_w * 100 < (b.right - b.x) * 72
                     && b.text
                         .trim_end()
-                        .ends_with(['.', '!', '?', 'ã€‚', 'ï¼', 'ï¼Ÿ'])
+                        .ends_with(['.', '!', '?', '。', '！', '？'])
                     && gap_y > (ref_h * 25) / 100;
                 if prev_ended_short {
                     continue;
@@ -127,8 +127,8 @@ pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock>
                         is_cjk(c)
                             || matches!(
                                 c,
-                                'ï¼Œ' | 'ã€‚' | 'ï¼' | 'ï¼Ÿ' | 'ï¼›' | 'ï¼š' | 'ã€' | 'ï¼ˆ' | 'ï¼‰' | 'ã€Š'
-                                    | 'ã€‹' | 'ã€Œ' | 'ã€' | 'ã€Ž' | 'ã€' | 'ã€' | 'ã€‘' | 'â€œ' | 'â€'
+                                '，' | '。' | '！' | '？' | '；' | '：' | '、' | '（' | '）' | '《'
+                                    | '》' | '「' | '」' | '『' | '』' | '【' | '】' | '“' | '”'
                             )
                     };
                     let prev_cjk = b.text.chars().last().map(is_cjk_or_punct).unwrap_or(false);

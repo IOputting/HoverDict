@@ -94,7 +94,7 @@ pub fn ocr_image_blocks(path: &PathBuf) -> Result<(String, Vec<OcrBlock>, u32, u
         .unwrap_or_default();
     if lines.is_empty() {
         let tsv = run_tesseract_region(&pgm, "6", true)
-            .ok_or_else(|| "Tesseract OCR å¤±è´¥ï¼Œè¯·ç¡®è®¤å·²å®‰è£… tesseract-ocr".to_string())?;
+            .ok_or_else(|| "Tesseract OCR 失败，请确认已安装 tesseract-ocr".to_string())?;
         lines = parse_tsv_lines(&tsv, scale, 12);
     }
     let blocks = group_lines_into_blocks(lines);
@@ -133,7 +133,7 @@ pub fn ocr_image_file(path: &PathBuf) -> Result<String, String> {
     let raw = run_tesseract_region(&pgm, "3", false)
         .filter(|s| !s.trim().is_empty())
         .or_else(|| run_tesseract_region(&pgm, "6", false))
-        .ok_or_else(|| "Tesseract OCR å¤±è´¥ï¼Œè¯·ç¡®è®¤å·²å®‰è£… tesseract-ocr".to_string())?;
+        .ok_or_else(|| "Tesseract OCR 失败，请确认已安装 tesseract-ocr".to_string())?;
     Ok(clean_ocr_text(&raw))
 }
 
