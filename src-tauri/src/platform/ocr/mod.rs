@@ -160,6 +160,75 @@ pub fn ocr_word_at_crop_cancellable(
     result
 }
 
+/// Tunable geometry & hit-test tolerances for hover OCR, scaled by display DPI.
+#[allow(dead_code)]
+struct HoverOcrTuning {
+    /// Display DPI scale factor clamped to `[1.0, 3.0]`.
+    dpi_scale: f32,
+    /// Rounded integer DPI multiplier (`>= 1`).
+    dpi_mult: i32,
+    /// Half-height (px) of the horizontal single-line strip cropped around the cursor.
+    strip_half_h: i32,
+    /// Half-width (px) of the tight band around the cursor for Tesseract `--psm 7`.
+    tight_half_w: i32,
+    /// Half-height (px) of the tight band around the cursor for Tesseract `--psm 7`.
+    tight_half_h: i32,
+    /// Cursor-to-word-box tolerance (px) on full-crop OCR passes.
+    full_hit_tol: i32,
+    /// Cursor-to-word-box tolerance (px) on horizontal strip OCR passes.
+    strip_hit_tol: i32,
+    /// Relaxed tolerance (px) for large headings / fallback full-crop passes.
+    wide_hit_tol: i32,
+    /// Vertical offsets (px below cursor) when scanning desktop icon labels beneath an icon.
+    below_icon_y1_off: i32,
+    below_icon_y2_off: i32,
+    /// White border padding (px) around preprocessed PGM images passed to Tesseract.
+    tess_pad: u32,
+    /// Minimum Tesseract word confidence for pure-English passes (prevents ASCII hallucinations on CJK).
+    tess_eng_min_conf: f32,
+    /// Minimum Tesseract word confidence for multilingual (`chi_sim+eng`) passes.
+    tess_cjk_min_conf: f32,
+}
+
+impl HoverOcrTuning {
+    fn from_crop_and_hints(crop: &RgbImage, hints: &HoverOcrHints) -> Self {
+        let dpi_scale: f32 = if hints.dpi_scale > 0.5 {
+            hints.dpi_scale.clamp(1.0, 3.0)
+        } else if crop.width() >= 640 {
+            2.0
+        } else {
+            1.0
+        };
+        let dpi_mult = dpi_scale.round().max(1.0) as i32;
+        Self {
+            dpi_scale,
+            dpi_mult,
+            strip_half_h: (28.0 * dpi_scale).round() as i32,
+            tight_half_w: 160 * dpi_mult,
+            tight_half_h: 18 * dpi_mult,
+            full_hit_tol: (8.0 * dpi_scale).round() as i32,
+            strip_hit_tol: (10.0 * dpi_scale).round() as i32,
+            wide_hit_tol: (12.0 * dpi_scale).round() as i32,
+            below_icon_y1_off: (8.0 * dpi_scale).round() as i32,
+            below_icon_y2_off: (74.0 * dpi_scale).round() as i32,
+            tess_pad: 12,
+            tess_eng_min_conf: 45.0,
+            tess_cjk_min_conf: 15.0,
+        }
+    }
+}
+
+fn extract_cursor_strip(crop: &RgbImage, rel_y: i32, tuning: &HoverOcrTuning) -> Option<(RgbImage, i32)> {
+    let sy1 = ((rel_y - tuning.strip_half_h).max(0) as u32).min(crop.height());
+    let sy2 = ((rel_y + tuning.strip_half_h).max(0) as u32).min(crop.height());
+    if sy2 > sy1 + 14 && sy1 < crop.height() {
+        let strip = imageops::crop_imm(crop, 0, sy1, crop.width(), sy2 - sy1).to_image();
+        Some((strip, rel_y - sy1 as i32))
+    } else {
+        None
+    }
+}
+
 fn ocr_word_at_crop_inner(
     crop: &RgbImage,
     rel_x: i32,
@@ -167,471 +236,51 @@ fn ocr_word_at_crop_inner(
     hints: &HoverOcrHints,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<String> {
-
+    let tuning = HoverOcrTuning::from_crop_and_hints(crop, hints);
+    let strip_opt = extract_cursor_strip(crop, rel_y, &tuning);
     let mut candidates: Vec<HitCandidate> = Vec::new();
 
-    // Scale vertical strip & hit-test tolerances using the real display DPI scale factor
-    // (falling back to width heuristic only when callers leave `dpi_scale` unset).
-    let dpi_scale: f32 = if hints.dpi_scale > 0.5 {
-        hints.dpi_scale.clamp(1.0, 3.0)
-    } else if crop.width() >= 640 {
-        2.0
-    } else {
-        1.0
-    };
-    #[allow(unused_variables)]
-    let dpi_mult: i32 = dpi_scale.round().max(1.0) as i32;
-    let strip_half_h = (28.0 * dpi_scale).round() as i32;
-
-    // Tight single-line strip around rel_y
-    let sy1 = ((rel_y - strip_half_h).max(0) as u32).min(crop.height());
-    let sy2 = ((rel_y + strip_half_h).max(0) as u32).min(crop.height());
-    let strip_opt = if sy2 > sy1 + 14 && sy1 < crop.height() {
-        let strip = imageops::crop_imm(crop, 0, sy1, crop.width(), sy2 - sy1).to_image();
-        Some((strip, rel_y - sy1 as i32))
-    } else {
-        None
-    };
-
-    // Windows native WinRT OCR (parallel multi-pass + per-language local hit-test + consensus voting)
     #[cfg(target_os = "windows")]
-    {
-        let collect_hits = |sets: Vec<Vec<OcrBox>>,
-                            rx: i32,
-                            ry: i32,
-                            tol: i32,
-                            weight: i32,
-                            pass_id: u8|
-         -> Vec<HitCandidate> {
-            sets.into_iter()
-                .filter_map(|b| {
-                    hit_test_candidate(&b, rx, ry, tol, weight).map(|mut c| {
-                        c.pass_id = pass_id;
-                        c
-                    })
-                })
-                .collect()
-        };
-
-        let win_full_tol = (8.0 * dpi_scale).round() as i32;
-        let win_strip_tol = (10.0 * dpi_scale).round() as i32;
-        let win_p1_scale: u32 = if dpi_scale >= 1.75 { 1 } else { 2 };
-        let win_p2_scale: u32 = if dpi_scale >= 1.75 { 2 } else { 3 };
-
-        if hints.is_desktop {
-            // Desktop wallpaper / icon labels: prioritize white-text mask in parallel
-            std::thread::scope(|s| {
-                let h_full = s.spawn(|| {
-                    collect_hits(
-                        run_windows_ocr_boxes_rgb(crop, win_p1_scale),
-                        rel_x,
-                        rel_y,
-                        win_full_tol,
-                        10,
-                        1,
-                    )
-                });
-                let h_wm3 = s.spawn(|| match strip_opt.as_ref() {
-                    Some((strip, sry)) => {
-                        let wm = extract_white_text_mask(strip, win_p2_scale);
-                        collect_hits(
-                            run_windows_ocr_boxes_gray(&wm, win_p2_scale as i32),
-                            rel_x,
-                            *sry,
-                            win_strip_tol,
-                            28,
-                            2,
-                        )
-                    }
-                    None => Vec::new(),
-                });
-                let h_wm2 = s.spawn(|| match strip_opt.as_ref() {
-                    Some((strip, sry)) => {
-                        let wm = extract_white_text_mask(strip, win_p1_scale.max(1));
-                        collect_hits(
-                            run_windows_ocr_boxes_gray(&wm, win_p1_scale.max(1) as i32),
-                            rel_x,
-                            *sry,
-                            win_strip_tol,
-                            24,
-                            3,
-                        )
-                    }
-                    None => Vec::new(),
-                });
-                let h_bin = s.spawn(|| match strip_opt.as_ref() {
-                    Some((strip, sry)) => {
-                        let bin = binarize_crop_adaptive(strip, win_p1_scale.max(1));
-                        collect_hits(
-                            run_windows_ocr_boxes_gray(&bin, win_p1_scale.max(1) as i32),
-                            rel_x,
-                            *sry,
-                            win_strip_tol,
-                            14,
-                            4,
-                        )
-                    }
-                    None => Vec::new(),
-                });
-
-                let h_strip_rgb = s.spawn(|| match strip_opt.as_ref() {
-                    Some((strip, sry)) => collect_hits(
-                        run_windows_ocr_boxes_rgb(strip, win_p2_scale),
-                        rel_x,
-                        *sry,
-                        win_strip_tol,
-                        26,
-                        5,
-                    ),
-                    None => Vec::new(),
-                });
-                let h_cc = s.spawn(|| match strip_opt.as_ref() {
-                    Some((strip, sry)) => {
-                        let cc = extract_color_contrast_crop(strip, win_p2_scale, rel_x, *sry);
-                        collect_hits(
-                            run_windows_ocr_boxes_gray(&cc, win_p2_scale as i32),
-                            rel_x,
-                            *sry,
-                            win_strip_tol,
-                            24,
-                            6,
-                        )
-                    }
-                    None => Vec::new(),
-                });
-
-                for h in [h_wm3, h_wm2, h_strip_rgb, h_cc, h_bin, h_full] {
-                    if let Ok(mut list) = h.join() {
-                        candidates.append(&mut list);
-                    }
-                }
-            });
-        } else {
-            // Normal UI: Phase 1 runs full RGB + strip RGB in parallel across installed languages.
-            // Return immediately only when >= 2 distinct passes agree on a clean word.
-            std::thread::scope(|s| {
-                let h_full = s.spawn(|| {
-                    collect_hits(
-                        run_windows_ocr_boxes_rgb(crop, win_p1_scale),
-                        rel_x,
-                        rel_y,
-                        win_full_tol,
-                        18,
-                        1,
-                    )
-                });
-                let h_strip = s.spawn(|| match strip_opt.as_ref() {
-                    Some((strip, sry)) => collect_hits(
-                        run_windows_ocr_boxes_rgb(strip, win_p1_scale),
-                        rel_x,
-                        *sry,
-                        win_strip_tol,
-                        18,
-                        2,
-                    ),
-                    None => Vec::new(),
-                });
-
-                for h in [h_full, h_strip] {
-                    if let Ok(mut list) = h.join() {
-                        candidates.append(&mut list);
-                    }
-                }
-            });
-
-            if is_cancelled() {
-                return None;
-            }
-            if let Some(early) = has_consensus_early_return(&candidates) {
-                return select_best_candidate(&candidates, hints).or(Some(early));
-            }
-
-            // Phase 2A (high-yield tier): run local-polarity prep + color contrast + high-scale RGB
-            // first and exit early as soon as consensus is reached or the hover is cancelled.
-            if let Some((ref strip, sry)) = strip_opt {
-                std::thread::scope(|s| {
-                    let h_prep = s.spawn(|| {
-                        if is_cancelled() {
-                            return Vec::new();
-                        }
-                        let prep = preprocess_crop_around(strip, win_p2_scale, rel_x, sry);
-                        collect_hits(
-                            run_windows_ocr_boxes_gray(&prep, win_p2_scale as i32),
-                            rel_x,
-                            sry,
-                            win_strip_tol,
-                            26,
-                            9,
-                        )
-                    });
-                    let h_cc = s.spawn(|| {
-                        if is_cancelled() {
-                            return Vec::new();
-                        }
-                        let cc = extract_color_contrast_crop(strip, win_p2_scale, rel_x, sry);
-                        collect_hits(
-                            run_windows_ocr_boxes_gray(&cc, win_p2_scale as i32),
-                            rel_x,
-                            sry,
-                            win_strip_tol,
-                            24,
-                            3,
-                        )
-                    });
-                    let h_rgb3 = s.spawn(|| {
-                        if is_cancelled() {
-                            return Vec::new();
-                        }
-                        collect_hits(
-                            run_windows_ocr_boxes_rgb(strip, win_p2_scale),
-                            rel_x,
-                            sry,
-                            win_strip_tol,
-                            22,
-                            4,
-                        )
-                    });
-
-                    for h in [h_prep, h_cc, h_rgb3] {
-                        if let Ok(mut list) = h.join() {
-                            candidates.append(&mut list);
-                        }
-                    }
-                });
-
-                if is_cancelled() {
-                    return None;
-                }
-                if let Some(early) = has_consensus_early_return(&candidates) {
-                    return select_best_candidate(&candidates, hints).or(Some(early));
-                }
-
-                // Phase 2B (fallback tier): oversized headings, white-text masks & adaptive binarization
-                std::thread::scope(|s| {
-                    let h_full1 = s.spawn(|| {
-                        if is_cancelled() {
-                            return Vec::new();
-                        }
-                        let alt_scale = if win_p1_scale == 1 { 2 } else { 1 };
-                        collect_hits(
-                            run_windows_ocr_boxes_rgb(crop, alt_scale),
-                            rel_x,
-                            rel_y,
-                            (12.0 * dpi_scale).round() as i32,
-                            18,
-                            5,
-                        )
-                    });
-                    let h_full_cc = s.spawn(|| {
-                        if is_cancelled() {
-                            return Vec::new();
-                        }
-                        let cc = extract_color_contrast_crop(crop, win_p1_scale, rel_x, rel_y);
-                        collect_hits(
-                            run_windows_ocr_boxes_gray(&cc, win_p1_scale as i32),
-                            rel_x,
-                            rel_y,
-                            (12.0 * dpi_scale).round() as i32,
-                            20,
-                            10,
-                        )
-                    });
-                    let h_wm3 = s.spawn(|| {
-                        if is_cancelled() {
-                            return Vec::new();
-                        }
-                        let wm = extract_white_text_mask(strip, win_p2_scale);
-                        collect_hits(
-                            run_windows_ocr_boxes_gray(&wm, win_p2_scale as i32),
-                            rel_x,
-                            sry,
-                            win_strip_tol,
-                            22,
-                            6,
-                        )
-                    });
-                    let h_wm2 = s.spawn(|| {
-                        if is_cancelled() {
-                            return Vec::new();
-                        }
-                        let wm = extract_white_text_mask(strip, win_p1_scale.max(1));
-                        collect_hits(
-                            run_windows_ocr_boxes_gray(&wm, win_p1_scale.max(1) as i32),
-                            rel_x,
-                            sry,
-                            win_strip_tol,
-                            20,
-                            7,
-                        )
-                    });
-                    let h_bin = s.spawn(|| {
-                        if is_cancelled() {
-                            return Vec::new();
-                        }
-                        let bin = binarize_crop_adaptive(strip, win_p1_scale.max(1));
-                        collect_hits(
-                            run_windows_ocr_boxes_gray(&bin, win_p1_scale.max(1) as i32),
-                            rel_x,
-                            sry,
-                            win_strip_tol,
-                            14,
-                            8,
-                        )
-                    });
-
-                    for h in [h_full1, h_full_cc, h_wm3, h_wm2, h_bin] {
-                        if let Ok(mut list) = h.join() {
-                            candidates.append(&mut list);
-                        }
-                    }
-                });
-            }
-        }
-
-        if is_cancelled() {
-            return None;
-        }
-
-        // If cursor is likely resting on an icon graphic (no direct hit yet), scan further below rel_y
-        let has_direct_strong = candidates.iter().any(|c| c.direct && is_strong_hit(&c.word));
-        if !has_direct_strong && (hints.is_desktop || candidates.is_empty()) {
-            let by1 = ((rel_y + (8.0 * dpi_scale).round() as i32).max(0) as u32).min(crop.height());
-            let by2 = ((rel_y + (74.0 * dpi_scale).round() as i32).max(0) as u32).min(crop.height());
-            if by2 > by1 + 14 {
-                let lower = imageops::crop_imm(crop, 0, by1, crop.width(), by2 - by1).to_image();
-                std::thread::scope(|s| {
-                    let h_lwm = s.spawn(|| {
-                        let wm = extract_white_text_mask(&lower, win_p1_scale.max(1));
-                        run_windows_ocr_boxes_gray(&wm, win_p1_scale.max(1) as i32)
-                            .into_iter()
-                            .filter_map(|b| hit_test_below_icon(&b, rel_x, 16))
-                            .collect::<Vec<_>>()
-                    });
-                    let h_lrgb = s.spawn(|| {
-                        run_windows_ocr_boxes_rgb(&lower, win_p1_scale)
-                            .into_iter()
-                            .filter_map(|b| hit_test_below_icon(&b, rel_x, 12))
-                            .collect::<Vec<_>>()
-                    });
-                    for h in [h_lwm, h_lrgb] {
-                        if let Ok(mut list) = h.join() {
-                            candidates.append(&mut list);
-                        }
-                    }
-                });
-            }
-        }
+    if let Some(early) = run_windows_hover_passes(
+        crop,
+        strip_opt.as_ref(),
+        rel_x,
+        rel_y,
+        &tuning,
+        hints,
+        &mut candidates,
+        is_cancelled,
+    ) {
+        return Some(early);
     }
 
-    // macOS Vision OCR (parallel passes + consensus voting)
     #[cfg(target_os = "macos")]
-    {
-        let mac_scale: u32 = if dpi_mult >= 2 { 1 } else { 2 };
-        let mac_scale_i = mac_scale as i32;
-        let full_tol = 8 * dpi_mult;
-        let strip_tol = 10 * dpi_mult;
-        std::thread::scope(|s| {
-            let h_full = s.spawn(|| {
-                let (rgb_png, rw, rh) = encode_rgb_png_scaled(crop, mac_scale);
-                run_macos_ocr_boxes(&rgb_png, rw, rh, mac_scale_i)
-                    .and_then(|b| hit_test_candidate(&b, rel_x, rel_y, full_tol, 18))
-                    .map(|mut c| {
-                        c.pass_id = 1;
-                        c
-                    })
-            });
-            let h_strip = s.spawn(|| {
-                let (strip, sry) = strip_opt.as_ref()?;
-                let (rgb_png2, rw2, rh2) = encode_rgb_png_scaled(strip, mac_scale);
-                run_macos_ocr_boxes(&rgb_png2, rw2, rh2, mac_scale_i)
-                    .and_then(|b| hit_test_candidate(&b, rel_x, *sry, strip_tol, 18))
-                    .map(|mut c| {
-                        c.pass_id = 2;
-                        c
-                    })
-            });
-            for h in [h_full, h_strip] {
-                if let Ok(Some(c)) = h.join() {
-                    candidates.push(c);
-                }
-            }
-        });
-
-        if let Some(early) = has_consensus_early_return(&candidates) {
-            return select_best_candidate(&candidates, hints).or(Some(early));
-        }
-
-        if let Some((ref strip, sry)) = strip_opt {
-            std::thread::scope(|s| {
-                let h_prep = s.spawn(|| {
-                    let prep = preprocess_crop_around(strip, mac_scale.max(2), rel_x, sry);
-                    let prep_png = encode_png(&prep);
-                    run_macos_ocr_boxes(&prep_png, prep.width(), prep.height(), mac_scale.max(2) as i32)
-                        .and_then(|b| hit_test_candidate(&b, rel_x, sry, strip_tol, 24))
-                        .map(|mut c| {
-                            c.pass_id = 3;
-                            c
-                        })
-                });
-                let h_cc = s.spawn(|| {
-                    let cc = extract_color_contrast_crop(strip, mac_scale.max(2), rel_x, sry);
-                    let cc_png = encode_png(&cc);
-                    run_macos_ocr_boxes(&cc_png, cc.width(), cc.height(), mac_scale.max(2) as i32)
-                        .and_then(|b| hit_test_candidate(&b, rel_x, sry, strip_tol, 22))
-                        .map(|mut c| {
-                            c.pass_id = 4;
-                            c
-                        })
-                });
-                let h_wm = s.spawn(|| {
-                    let white_mask = extract_white_text_mask(strip, mac_scale);
-                    let wm_png = encode_png(&white_mask);
-                    run_macos_ocr_boxes(&wm_png, white_mask.width(), white_mask.height(), mac_scale_i)
-                        .and_then(|b| hit_test_candidate(&b, rel_x, sry, strip_tol, 20))
-                        .map(|mut c| {
-                            c.pass_id = 5;
-                            c
-                        })
-                });
-                let h_bin = s.spawn(|| {
-                    let bin_strip = binarize_crop_adaptive(strip, mac_scale);
-                    let bin_png = encode_png(&bin_strip);
-                    run_macos_ocr_boxes(&bin_png, bin_strip.width(), bin_strip.height(), mac_scale_i)
-                        .and_then(|b| hit_test_candidate(&b, rel_x, sry, strip_tol, 14))
-                        .map(|mut c| {
-                            c.pass_id = 6;
-                            c
-                        })
-                });
-                for h in [h_prep, h_cc, h_wm, h_bin] {
-                    if let Ok(Some(c)) = h.join() {
-                        candidates.push(c);
-                    }
-                }
-            });
-        }
+    if let Some(early) = run_macos_hover_passes(
+        crop,
+        strip_opt.as_ref(),
+        rel_x,
+        rel_y,
+        &tuning,
+        hints,
+        &mut candidates,
+    ) {
+        return Some(early);
     }
 
+    if is_cancelled() {
+        return None;
+    }
     if let Some(early) = has_consensus_early_return(&candidates) {
         return select_best_candidate(&candidates, hints).or(Some(early));
     }
 
-    // Tesseract path (primary on Linux; cached-availability fallback on Windows/macOS so
-    // systems without tesseract never spawn failed processes or waste PNG encoding).
-    // Staged execution minimizes subprocess CPU spikes on Linux:
-    // - Stage 1 spawns at most 2 passes (tight --psm 7 + strip --psm 6) and returns immediately
-    //   on consensus.
-    // - Stage 2 runs only when Stage 1 lacks consensus and the hover has not been cancelled.
-    if !is_cancelled()
-        && tesseract_available()
-        && (candidates.is_empty() || cfg!(target_os = "linux"))
-    {
+    if tesseract_available() && (candidates.is_empty() || cfg!(target_os = "linux")) {
         if let Some(early) = run_tesseract_hover_passes(
             crop,
             strip_opt.as_ref(),
             rel_x,
             rel_y,
-            dpi_mult,
+            &tuning,
             hints,
             &mut candidates,
             is_cancelled,
@@ -643,30 +292,525 @@ fn ocr_word_at_crop_inner(
     select_best_candidate(&candidates, hints)
 }
 
+#[cfg(target_os = "windows")]
+fn collect_win_hits(
+    sets: Vec<Vec<OcrBox>>,
+    rx: i32,
+    ry: i32,
+    tol: i32,
+    weight: i32,
+    pass_id: u8,
+) -> Vec<HitCandidate> {
+    sets.into_iter()
+        .filter_map(|b| {
+            hit_test_candidate(&b, rx, ry, tol, weight).map(|mut c| {
+                c.pass_id = pass_id;
+                c
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn run_windows_desktop_passes(
+    crop: &RgbImage,
+    strip_opt: Option<&(RgbImage, i32)>,
+    rel_x: i32,
+    rel_y: i32,
+    tuning: &HoverOcrTuning,
+    win_p1_scale: u32,
+    win_p2_scale: u32,
+    candidates: &mut Vec<HitCandidate>,
+) {
+    std::thread::scope(|s| {
+        let h_full = s.spawn(|| {
+            collect_win_hits(
+                run_windows_ocr_boxes_rgb(crop, win_p1_scale),
+                rel_x,
+                rel_y,
+                tuning.full_hit_tol,
+                10,
+                1,
+            )
+        });
+        let h_wm3 = s.spawn(|| match strip_opt {
+            Some((strip, sry)) => {
+                let wm = extract_white_text_mask(strip, win_p2_scale);
+                collect_win_hits(
+                    run_windows_ocr_boxes_gray(&wm, win_p2_scale as i32),
+                    rel_x,
+                    *sry,
+                    tuning.strip_hit_tol,
+                    28,
+                    2,
+                )
+            }
+            None => Vec::new(),
+        });
+        let h_wm2 = s.spawn(|| match strip_opt {
+            Some((strip, sry)) => {
+                let wm = extract_white_text_mask(strip, win_p1_scale.max(1));
+                collect_win_hits(
+                    run_windows_ocr_boxes_gray(&wm, win_p1_scale.max(1) as i32),
+                    rel_x,
+                    *sry,
+                    tuning.strip_hit_tol,
+                    24,
+                    3,
+                )
+            }
+            None => Vec::new(),
+        });
+        let h_bin = s.spawn(|| match strip_opt {
+            Some((strip, sry)) => {
+                let bin = binarize_crop_adaptive(strip, win_p1_scale.max(1));
+                collect_win_hits(
+                    run_windows_ocr_boxes_gray(&bin, win_p1_scale.max(1) as i32),
+                    rel_x,
+                    *sry,
+                    tuning.strip_hit_tol,
+                    14,
+                    4,
+                )
+            }
+            None => Vec::new(),
+        });
+        let h_strip_rgb = s.spawn(|| match strip_opt {
+            Some((strip, sry)) => collect_win_hits(
+                run_windows_ocr_boxes_rgb(strip, win_p2_scale),
+                rel_x,
+                *sry,
+                tuning.strip_hit_tol,
+                26,
+                5,
+            ),
+            None => Vec::new(),
+        });
+        let h_cc = s.spawn(|| match strip_opt {
+            Some((strip, sry)) => {
+                let cc = extract_color_contrast_crop(strip, win_p2_scale, rel_x, *sry);
+                collect_win_hits(
+                    run_windows_ocr_boxes_gray(&cc, win_p2_scale as i32),
+                    rel_x,
+                    *sry,
+                    tuning.strip_hit_tol,
+                    24,
+                    6,
+                )
+            }
+            None => Vec::new(),
+        });
+
+        for h in [h_wm3, h_wm2, h_strip_rgb, h_cc, h_bin, h_full] {
+            if let Ok(mut list) = h.join() {
+                candidates.append(&mut list);
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn run_windows_normal_phase2(
+    crop: &RgbImage,
+    strip: &RgbImage,
+    rel_x: i32,
+    rel_y: i32,
+    sry: i32,
+    tuning: &HoverOcrTuning,
+    hints: &HoverOcrHints,
+    win_p1_scale: u32,
+    win_p2_scale: u32,
+    candidates: &mut Vec<HitCandidate>,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<String> {
+    // Phase 2A (high-yield tier): local-polarity prep + color contrast + high-scale RGB
+    std::thread::scope(|s| {
+        let h_prep = s.spawn(|| {
+            if is_cancelled() {
+                return Vec::new();
+            }
+            let prep = preprocess_crop_around(strip, win_p2_scale, rel_x, sry);
+            collect_win_hits(
+                run_windows_ocr_boxes_gray(&prep, win_p2_scale as i32),
+                rel_x,
+                sry,
+                tuning.strip_hit_tol,
+                26,
+                9,
+            )
+        });
+        let h_cc = s.spawn(|| {
+            if is_cancelled() {
+                return Vec::new();
+            }
+            let cc = extract_color_contrast_crop(strip, win_p2_scale, rel_x, sry);
+            collect_win_hits(
+                run_windows_ocr_boxes_gray(&cc, win_p2_scale as i32),
+                rel_x,
+                sry,
+                tuning.strip_hit_tol,
+                24,
+                3,
+            )
+        });
+        let h_rgb3 = s.spawn(|| {
+            if is_cancelled() {
+                return Vec::new();
+            }
+            collect_win_hits(
+                run_windows_ocr_boxes_rgb(strip, win_p2_scale),
+                rel_x,
+                sry,
+                tuning.strip_hit_tol,
+                22,
+                4,
+            )
+        });
+
+        for h in [h_prep, h_cc, h_rgb3] {
+            if let Ok(mut list) = h.join() {
+                candidates.append(&mut list);
+            }
+        }
+    });
+
+    if is_cancelled() {
+        return None;
+    }
+    if let Some(early) = has_consensus_early_return(candidates) {
+        return select_best_candidate(candidates, hints).or(Some(early));
+    }
+
+    // Phase 2B (fallback tier): oversized headings, white-text masks & adaptive binarization
+    std::thread::scope(|s| {
+        let h_full1 = s.spawn(|| {
+            if is_cancelled() {
+                return Vec::new();
+            }
+            let alt_scale = if win_p1_scale == 1 { 2 } else { 1 };
+            collect_win_hits(
+                run_windows_ocr_boxes_rgb(crop, alt_scale),
+                rel_x,
+                rel_y,
+                tuning.wide_hit_tol,
+                18,
+                5,
+            )
+        });
+        let h_full_cc = s.spawn(|| {
+            if is_cancelled() {
+                return Vec::new();
+            }
+            let cc = extract_color_contrast_crop(crop, win_p1_scale, rel_x, rel_y);
+            collect_win_hits(
+                run_windows_ocr_boxes_gray(&cc, win_p1_scale as i32),
+                rel_x,
+                rel_y,
+                tuning.wide_hit_tol,
+                20,
+                10,
+            )
+        });
+        let h_wm3 = s.spawn(|| {
+            if is_cancelled() {
+                return Vec::new();
+            }
+            let wm = extract_white_text_mask(strip, win_p2_scale);
+            collect_win_hits(
+                run_windows_ocr_boxes_gray(&wm, win_p2_scale as i32),
+                rel_x,
+                sry,
+                tuning.strip_hit_tol,
+                22,
+                6,
+            )
+        });
+        let h_wm2 = s.spawn(|| {
+            if is_cancelled() {
+                return Vec::new();
+            }
+            let wm = extract_white_text_mask(strip, win_p1_scale.max(1));
+            collect_win_hits(
+                run_windows_ocr_boxes_gray(&wm, win_p1_scale.max(1) as i32),
+                rel_x,
+                sry,
+                tuning.strip_hit_tol,
+                20,
+                7,
+            )
+        });
+        let h_bin = s.spawn(|| {
+            if is_cancelled() {
+                return Vec::new();
+            }
+            let bin = binarize_crop_adaptive(strip, win_p1_scale.max(1));
+            collect_win_hits(
+                run_windows_ocr_boxes_gray(&bin, win_p1_scale.max(1) as i32),
+                rel_x,
+                sry,
+                tuning.strip_hit_tol,
+                14,
+                8,
+            )
+        });
+
+        for h in [h_full1, h_full_cc, h_wm3, h_wm2, h_bin] {
+            if let Ok(mut list) = h.join() {
+                candidates.append(&mut list);
+            }
+        }
+    });
+
+    None
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn run_windows_hover_passes(
+    crop: &RgbImage,
+    strip_opt: Option<&(RgbImage, i32)>,
+    rel_x: i32,
+    rel_y: i32,
+    tuning: &HoverOcrTuning,
+    hints: &HoverOcrHints,
+    candidates: &mut Vec<HitCandidate>,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<String> {
+    let win_p1_scale: u32 = if tuning.dpi_scale >= 1.75 { 1 } else { 2 };
+    let win_p2_scale: u32 = if tuning.dpi_scale >= 1.75 { 2 } else { 3 };
+
+    if hints.is_desktop {
+        run_windows_desktop_passes(
+            crop,
+            strip_opt,
+            rel_x,
+            rel_y,
+            tuning,
+            win_p1_scale,
+            win_p2_scale,
+            candidates,
+        );
+    } else {
+        // Phase 1: full RGB + strip RGB in parallel across installed languages.
+        std::thread::scope(|s| {
+            let h_full = s.spawn(|| {
+                collect_win_hits(
+                    run_windows_ocr_boxes_rgb(crop, win_p1_scale),
+                    rel_x,
+                    rel_y,
+                    tuning.full_hit_tol,
+                    18,
+                    1,
+                )
+            });
+            let h_strip = s.spawn(|| match strip_opt {
+                Some((strip, sry)) => collect_win_hits(
+                    run_windows_ocr_boxes_rgb(strip, win_p1_scale),
+                    rel_x,
+                    *sry,
+                    tuning.strip_hit_tol,
+                    18,
+                    2,
+                ),
+                None => Vec::new(),
+            });
+            for h in [h_full, h_strip] {
+                if let Ok(mut list) = h.join() {
+                    candidates.append(&mut list);
+                }
+            }
+        });
+
+        if is_cancelled() {
+            return None;
+        }
+        if let Some(early) = has_consensus_early_return(candidates) {
+            return select_best_candidate(candidates, hints).or(Some(early));
+        }
+
+        if let Some((strip, sry)) = strip_opt {
+            if let Some(early) = run_windows_normal_phase2(
+                crop,
+                strip,
+                rel_x,
+                rel_y,
+                *sry,
+                tuning,
+                hints,
+                win_p1_scale,
+                win_p2_scale,
+                candidates,
+                is_cancelled,
+            ) {
+                return Some(early);
+            }
+        }
+    }
+
+    if is_cancelled() {
+        return None;
+    }
+
+    // If cursor is likely resting on an icon graphic (no direct hit yet), scan further below rel_y
+    let has_direct_strong = candidates.iter().any(|c| c.direct && is_strong_hit(&c.word));
+    if !has_direct_strong && (hints.is_desktop || candidates.is_empty()) {
+        let by1 = ((rel_y + tuning.below_icon_y1_off).max(0) as u32).min(crop.height());
+        let by2 = ((rel_y + tuning.below_icon_y2_off).max(0) as u32).min(crop.height());
+        if by2 > by1 + 14 {
+            let lower = imageops::crop_imm(crop, 0, by1, crop.width(), by2 - by1).to_image();
+            std::thread::scope(|s| {
+                let h_lwm = s.spawn(|| {
+                    let wm = extract_white_text_mask(&lower, win_p1_scale.max(1));
+                    run_windows_ocr_boxes_gray(&wm, win_p1_scale.max(1) as i32)
+                        .into_iter()
+                        .filter_map(|b| hit_test_below_icon(&b, rel_x, 16))
+                        .collect::<Vec<_>>()
+                });
+                let h_lrgb = s.spawn(|| {
+                    run_windows_ocr_boxes_rgb(&lower, win_p1_scale)
+                        .into_iter()
+                        .filter_map(|b| hit_test_below_icon(&b, rel_x, 12))
+                        .collect::<Vec<_>>()
+                });
+                for h in [h_lwm, h_lrgb] {
+                    if let Ok(mut list) = h.join() {
+                        candidates.append(&mut list);
+                    }
+                }
+            });
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn run_macos_hover_passes(
+    crop: &RgbImage,
+    strip_opt: Option<&(RgbImage, i32)>,
+    rel_x: i32,
+    rel_y: i32,
+    tuning: &HoverOcrTuning,
+    hints: &HoverOcrHints,
+    candidates: &mut Vec<HitCandidate>,
+) -> Option<String> {
+    let mac_scale: u32 = if tuning.dpi_mult >= 2 { 1 } else { 2 };
+    let mac_scale_i = mac_scale as i32;
+    std::thread::scope(|s| {
+        let h_full = s.spawn(|| {
+            let (rgb_png, rw, rh) = encode_rgb_png_scaled(crop, mac_scale);
+            run_macos_ocr_boxes(&rgb_png, rw, rh, mac_scale_i)
+                .and_then(|b| hit_test_candidate(&b, rel_x, rel_y, tuning.full_hit_tol, 18))
+                .map(|mut c| {
+                    c.pass_id = 1;
+                    c
+                })
+        });
+        let h_strip = s.spawn(|| {
+            let (strip, sry) = strip_opt?;
+            let (rgb_png2, rw2, rh2) = encode_rgb_png_scaled(strip, mac_scale);
+            run_macos_ocr_boxes(&rgb_png2, rw2, rh2, mac_scale_i)
+                .and_then(|b| hit_test_candidate(&b, rel_x, *sry, tuning.strip_hit_tol, 18))
+                .map(|mut c| {
+                    c.pass_id = 2;
+                    c
+                })
+        });
+        for h in [h_full, h_strip] {
+            if let Ok(Some(c)) = h.join() {
+                candidates.push(c);
+            }
+        }
+    });
+
+    if let Some(early) = has_consensus_early_return(candidates) {
+        return select_best_candidate(candidates, hints).or(Some(early));
+    }
+
+    if let Some((strip, sry)) = strip_opt {
+        std::thread::scope(|s| {
+            let h_prep = s.spawn(|| {
+                let prep = preprocess_crop_around(strip, mac_scale.max(2), rel_x, *sry);
+                let prep_png = encode_png(&prep);
+                run_macos_ocr_boxes(&prep_png, prep.width(), prep.height(), mac_scale.max(2) as i32)
+                    .and_then(|b| hit_test_candidate(&b, rel_x, *sry, tuning.strip_hit_tol, 24))
+                    .map(|mut c| {
+                        c.pass_id = 3;
+                        c
+                    })
+            });
+            let h_cc = s.spawn(|| {
+                let cc = extract_color_contrast_crop(strip, mac_scale.max(2), rel_x, *sry);
+                let cc_png = encode_png(&cc);
+                run_macos_ocr_boxes(&cc_png, cc.width(), cc.height(), mac_scale.max(2) as i32)
+                    .and_then(|b| hit_test_candidate(&b, rel_x, *sry, tuning.strip_hit_tol, 22))
+                    .map(|mut c| {
+                        c.pass_id = 4;
+                        c
+                    })
+            });
+            let h_wm = s.spawn(|| {
+                let white_mask = extract_white_text_mask(strip, mac_scale);
+                let wm_png = encode_png(&white_mask);
+                run_macos_ocr_boxes(&wm_png, white_mask.width(), white_mask.height(), mac_scale_i)
+                    .and_then(|b| hit_test_candidate(&b, rel_x, *sry, tuning.strip_hit_tol, 20))
+                    .map(|mut c| {
+                        c.pass_id = 5;
+                        c
+                    })
+            });
+            let h_bin = s.spawn(|| {
+                let bin_strip = binarize_crop_adaptive(strip, mac_scale);
+                let bin_png = encode_png(&bin_strip);
+                run_macos_ocr_boxes(&bin_png, bin_strip.width(), bin_strip.height(), mac_scale_i)
+                    .and_then(|b| hit_test_candidate(&b, rel_x, *sry, tuning.strip_hit_tol, 14))
+                    .map(|mut c| {
+                        c.pass_id = 6;
+                        c
+                    })
+            });
+            for h in [h_prep, h_cc, h_wm, h_bin] {
+                if let Ok(Some(c)) = h.join() {
+                    candidates.push(c);
+                }
+            }
+        });
+    }
+
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_tesseract_hover_passes(
     crop: &RgbImage,
     strip_opt: Option<&(RgbImage, i32)>,
     rel_x: i32,
     rel_y: i32,
-    dpi_mult: i32,
+    tuning: &HoverOcrTuning,
     hints: &HoverOcrHints,
     candidates: &mut Vec<HitCandidate>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<String> {
-    const PAD: u32 = 12;
+    let pad = tuning.tess_pad;
     let def_lang = tesseract_default_lang();
-    let def_min_conf = if def_lang == "eng" { 45.0 } else { 15.0 };
-    let tess_tol = 10 * dpi_mult;
-    let full_tol = 8 * dpi_mult;
+    let def_min_conf = if def_lang == "eng" {
+        tuning.tess_eng_min_conf
+    } else {
+        tuning.tess_cjk_min_conf
+    };
+    let tess_tol = tuning.strip_hit_tol;
+    let full_tol = tuning.full_hit_tol;
 
     // Focused narrow single-line band around the cursor so adjacent lines above/below
     // don't bleed into Tesseract `--psm 7` (single text line mode).
     let tight_opt = {
-        let tx1 = ((rel_x - 160 * dpi_mult).max(0) as u32).min(crop.width());
-        let tx2 = ((rel_x + 160 * dpi_mult).max(0) as u32).min(crop.width());
-        let ty1 = ((rel_y - 18 * dpi_mult).max(0) as u32).min(crop.height());
-        let ty2 = ((rel_y + 18 * dpi_mult).max(0) as u32).min(crop.height());
+        let tx1 = ((rel_x - tuning.tight_half_w).max(0) as u32).min(crop.width());
+        let tx2 = ((rel_x + tuning.tight_half_w).max(0) as u32).min(crop.width());
+        let ty1 = ((rel_y - tuning.tight_half_h).max(0) as u32).min(crop.height());
+        let ty2 = ((rel_y + tuning.tight_half_h).max(0) as u32).min(crop.height());
         if tx2 > tx1 + 20 && ty2 > ty1 + 10 {
             let sub = imageops::crop_imm(crop, tx1, ty1, tx2 - tx1, ty2 - ty1).to_image();
             Some((sub, rel_x - tx1 as i32, rel_y - ty1 as i32))
@@ -675,16 +819,16 @@ fn run_tesseract_hover_passes(
         }
     };
 
-    let tess_scale: u32 = if dpi_mult >= 2 { 2 } else { 3 };
+    let tess_scale: u32 = if tuning.dpi_mult >= 2 { 2 } else { 3 };
     let tess_scale_i = tess_scale as i32;
 
     // Pre-encode tight & strip PGMs once (zero PNG compression overhead).
     let tight_pgm: Option<(Vec<u8>, i32, i32)> = tight_opt.as_ref().map(|(sub, rx, ry)| {
-        let proc_img = pad_white(&preprocess_crop_around(sub, tess_scale, *rx, *ry), PAD);
+        let proc_img = pad_white(&preprocess_crop_around(sub, tess_scale, *rx, *ry), pad);
         (encode_pgm(&proc_img), *rx, *ry)
     });
     let strip_pgm: Option<(Vec<u8>, i32)> = strip_opt.map(|(strip, sry)| {
-        let proc2 = pad_white(&preprocess_crop_around(strip, tess_scale, rel_x, *sry), PAD);
+        let proc2 = pad_white(&preprocess_crop_around(strip, tess_scale, rel_x, *sry), pad);
         (encode_pgm(&proc2), *sry)
     });
 
@@ -694,7 +838,7 @@ fn run_tesseract_hover_passes(
         let h_tight = s.spawn(|| {
             let (pgm, rx, ry) = tight_pgm.as_ref()?;
             let tsv = run_tesseract_lang(pgm, def_lang, "7", true)?;
-            let boxes = parse_tsv(&tsv, tess_scale_i, PAD as i32, def_min_conf);
+            let boxes = parse_tsv(&tsv, tess_scale_i, pad as i32, def_min_conf);
             hit_test_candidate(&boxes, *rx, *ry, tess_tol, 24).map(|mut c| {
                 c.pass_id = 1;
                 c
@@ -703,7 +847,7 @@ fn run_tesseract_hover_passes(
         let h_strip = s.spawn(|| {
             let (pgm2, sry) = strip_pgm.as_ref()?;
             let tsv2 = run_tesseract_lang(pgm2, def_lang, "6", true)?;
-            let boxes2 = parse_tsv(&tsv2, tess_scale_i, PAD as i32, def_min_conf);
+            let boxes2 = parse_tsv(&tsv2, tess_scale_i, pad as i32, def_min_conf);
             hit_test_candidate(&boxes2, rel_x, *sry, tess_tol, 22).map(|mut c| {
                 c.pass_id = 2;
                 c
@@ -726,10 +870,10 @@ fn run_tesseract_hover_passes(
 
     // Stage 2: low-contrast / mixed-script fallback (capped at 3 parallel passes:
     // optional pure-`eng` tight disambiguation + color-contrast + sparse full-crop).
-    let full_scale: u32 = if dpi_mult >= 2 { 1 } else { 2 };
+    let full_scale: u32 = if tuning.dpi_mult >= 2 { 1 } else { 2 };
     let full_pgm = encode_pgm(&pad_white(
         &preprocess_crop_around(crop, full_scale, rel_x, rel_y),
-        PAD,
+        pad,
     ));
     std::thread::scope(|s| {
         let h_tight_eng = s.spawn(|| {
@@ -738,7 +882,7 @@ fn run_tesseract_hover_passes(
             }
             let (pgm, rx, ry) = tight_pgm.as_ref()?;
             let tsv = run_tesseract_lang(pgm, "eng", "7", true)?;
-            let boxes = parse_tsv(&tsv, tess_scale_i, PAD as i32, 45.0);
+            let boxes = parse_tsv(&tsv, tess_scale_i, pad as i32, tuning.tess_eng_min_conf);
             hit_test_candidate(&boxes, *rx, *ry, tess_tol, 20).map(|mut c| {
                 c.pass_id = 1;
                 c
@@ -748,11 +892,11 @@ fn run_tesseract_hover_passes(
             let (strip, sry) = strip_opt?;
             let cc = pad_white(
                 &extract_color_contrast_crop(strip, tess_scale, rel_x, *sry),
-                PAD,
+                pad,
             );
             let cc_pgm = encode_pgm(&cc);
             let tsv_cc = run_tesseract_lang(&cc_pgm, def_lang, "6", true)?;
-            let boxes_cc = parse_tsv(&tsv_cc, tess_scale_i, PAD as i32, def_min_conf);
+            let boxes_cc = parse_tsv(&tsv_cc, tess_scale_i, pad as i32, def_min_conf);
             hit_test_candidate(&boxes_cc, rel_x, *sry, tess_tol, 24).map(|mut c| {
                 c.pass_id = 3;
                 c
@@ -760,7 +904,7 @@ fn run_tesseract_hover_passes(
         });
         let h_full = s.spawn(|| {
             let tsv = run_tesseract_lang(&full_pgm, def_lang, "11", true)?;
-            let boxes = parse_tsv(&tsv, full_scale as i32, PAD as i32, def_min_conf);
+            let boxes = parse_tsv(&tsv, full_scale as i32, pad as i32, def_min_conf);
             hit_test_candidate(&boxes, rel_x, rel_y, full_tol, 20).map(|mut c| {
                 c.pass_id = 6;
                 c
@@ -787,10 +931,10 @@ fn run_tesseract_hover_passes(
         std::thread::scope(|s| {
             let h_bin = s.spawn(|| {
                 let (strip, sry) = strip_opt?;
-                let bin = pad_white(&binarize_crop_adaptive(strip, tess_scale), PAD);
+                let bin = pad_white(&binarize_crop_adaptive(strip, tess_scale), pad);
                 let bin_pgm = encode_pgm(&bin);
                 let tsv_bin = run_tesseract_lang(&bin_pgm, def_lang, "6", true)?;
-                let boxes_bin = parse_tsv(&tsv_bin, tess_scale_i, PAD as i32, def_min_conf);
+                let boxes_bin = parse_tsv(&tsv_bin, tess_scale_i, pad as i32, def_min_conf);
                 hit_test_candidate(&boxes_bin, rel_x, *sry, tess_tol, 20).map(|mut c| {
                     c.pass_id = 4;
                     c
@@ -798,10 +942,10 @@ fn run_tesseract_hover_passes(
             });
             let h_wm = s.spawn(|| {
                 let (strip, sry) = strip_opt?;
-                let wm2 = pad_white(&extract_white_text_mask(strip, tess_scale), PAD);
+                let wm2 = pad_white(&extract_white_text_mask(strip, tess_scale), pad);
                 let wm2_pgm = encode_pgm(&wm2);
                 let tsv_wm = run_tesseract_lang(&wm2_pgm, def_lang, "6", true)?;
-                let boxes_wm = parse_tsv(&tsv_wm, tess_scale_i, PAD as i32, def_min_conf);
+                let boxes_wm = parse_tsv(&tsv_wm, tess_scale_i, pad as i32, def_min_conf);
                 hit_test_candidate(&boxes_wm, rel_x, *sry, tess_tol, 18).map(|mut c| {
                     c.pass_id = 5;
                     c
