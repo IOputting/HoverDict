@@ -242,9 +242,9 @@ pub fn compute_overlay_layout(
     let (mon_x, mon_y, mon_w, mon_h, coord_scale, is_primary) =
         if let Some(m) = crate::geometry::pick_monitor_rect(monitors, rx + cw / 2, ry + ch / 2) {
             #[cfg(target_os = "macos")]
-            let cs = 1.0;
+            let cs: f64 = 1.0;
             #[cfg(not(target_os = "macos"))]
-            let cs = m.scale.max(0.5);
+            let cs: f64 = m.scale.max(0.5);
             (m.work_x, m.work_y, m.work_w, m.work_h, cs, m.is_primary)
         } else {
             (0, 0, 7680, 4320, 1.0, true)

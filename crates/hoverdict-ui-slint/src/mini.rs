@@ -550,23 +550,31 @@ impl MiniController {
                 return;
             }
             let cfg = ctx.state.config_snapshot();
+            let finished_ok = res.is_finished && !res.is_streaming && res.error.is_none();
+            let extracted = if finished_ok {
+                extract_result_text(&res)
+            } else {
+                String::new()
+            };
+            let sid_for_copy = res.service_id.clone();
+            let mut matched = false;
             if let Some(card) = g.cards.iter_mut().find(|c| c.service_id == res.service_id) {
                 card.collapsed = false;
-                let finished_ok = res.is_finished && !res.is_streaming && res.error.is_none();
-                let extracted = extract_result_text(&res);
-                if finished_ok && !extracted.is_empty() {
-                    if g.recorded_history_qid != g.current_qid {
-                        g.recorded_history_qid = g.current_qid;
-                        let summary: String = extracted.chars().take(160).collect();
-                        should_record_history =
-                            Some((g.query_text.clone(), summary, g.detected_lang.clone()));
-                    }
-                    if cfg.auto_copy_translation && g.auto_copied_qid != g.current_qid {
-                        g.auto_copied_qid = g.current_qid;
-                        should_auto_copy = Some(res.service_id.clone());
-                    }
-                }
                 card.result = Some(res);
+                matched = true;
+            }
+            if matched && finished_ok && !extracted.is_empty() {
+                let qid = g.current_qid;
+                if g.recorded_history_qid != qid {
+                    g.recorded_history_qid = qid;
+                    let summary: String = extracted.chars().take(160).collect();
+                    should_record_history =
+                        Some((g.query_text.clone(), summary, g.detected_lang.clone()));
+                }
+                if cfg.auto_copy_translation && g.auto_copied_qid != qid {
+                    g.auto_copied_qid = qid;
+                    should_auto_copy = Some(sid_for_copy);
+                }
             }
             if cfg.prioritize_ready_results {
                 g.cards.sort_by_key(|c| (ready_rank(c), c.orig_idx));
