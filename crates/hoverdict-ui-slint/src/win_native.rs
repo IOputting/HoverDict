@@ -205,7 +205,6 @@ pub fn position_popup_window(
                         flags,
                     );
                 }
-                return;
             }
         }
         #[cfg(target_os = "macos")]
