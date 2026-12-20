@@ -278,7 +278,10 @@ export component SettingsWindow inherits Window {
                     horizontal-stretch: 1;
 
                     VerticalLayout {
-                        padding: 16px;
+                        padding-left: 16px;
+                        padding-right: 22px;
+                        padding-top: 16px;
+                        padding-bottom: 16px;
                         spacing: 12px;
                         alignment: start;
 
@@ -333,10 +336,11 @@ export component SettingsWindow inherits Window {
 
                             // Left service list
                             VerticalLayout {
-                                width: 190px;
+                                width: 214px;
                                 spacing: 6px;
                                 HorizontalLayout {
                                     spacing: 4px;
+                                    alignment: start;
                                     PillBtn { label: "+ 自定义 AI"; clicked => { root.service-add-custom(); } }
                                     IconBtn { icon: @image-url("icons/ui/arrow-up.svg"); clicked => { root.service-move-up(); } }
                                     IconBtn { icon: @image-url("icons/ui/arrow-down.svg"); clicked => { root.service-move-down(); } }
@@ -344,7 +348,8 @@ export component SettingsWindow inherits Window {
                                 ScrollView {
                                     vertical-stretch: 1;
                                     VerticalLayout {
-                                        spacing: 3px;
+                                        padding-right: 14px;
+                                        spacing: 4px;
                                         for svc in root.services-list: Rectangle {
                                             height: 32px;
                                             border-radius: 6px;
@@ -410,7 +415,8 @@ export component SettingsWindow inherits Window {
 
                                     CheckRow { label: "启用此服务"; checked <=> root.sel-svc-enabled; toggled(_) => { root.service-detail-changed(); } }
                                     HorizontalLayout {
-                                        spacing: 12px;
+                                        spacing: 14px;
+                                        alignment: start;
                                         CheckRow { label: "自动翻译"; enabled: root.sel-svc-enabled; checked <=> root.sel-svc-auto-translate; toggled(_) => { root.service-detail-changed(); } }
                                         CheckRow { label: "查单词"; enabled: root.sel-svc-enabled; checked <=> root.sel-svc-query-word; toggled(_) => { root.service-detail-changed(); } }
                                         CheckRow { label: "查句子"; enabled: root.sel-svc-enabled; checked <=> root.sel-svc-query-sentence; toggled(_) => { root.service-detail-changed(); } }
@@ -480,6 +486,7 @@ export component SettingsWindow inherits Window {
 
                                     HorizontalLayout {
                                         spacing: 8px;
+                                        alignment: start;
                                         PillBtn { label: "测试连接"; primary: true; clicked => { root.service-test-clicked(); } }
                                         if !root.sel-svc-builtin: PillBtn { label: "获取图标"; clicked => { root.service-fetch-icon-clicked(); } }
                                         if !root.sel-svc-builtin: PillBtn {
@@ -507,6 +514,7 @@ export component SettingsWindow inherits Window {
 
                             HorizontalLayout {
                                 spacing: 6px;
+                                alignment: start;
                                 for mode[idx] in ["气泡+快捷键", "仅「译」气泡", "仅快捷键", "关闭划词"]: PillBtn {
                                     label: mode;
                                     active: root.selection-mode-idx == idx;
@@ -724,6 +732,7 @@ export component SettingsWindow inherits Window {
 
                             HorizontalLayout {
                                 spacing: 6px;
+                                alignment: start;
                                 PillBtn {
                                     label: "生词本 (" + root.vocab-total + ")";
                                     active: root.vocab-subtab == 0;
@@ -1014,6 +1023,7 @@ export component SettingsWindow inherits Window {
                             Text { text: "版本与更新"; font-size: Theme.fs-lg; font-weight: 700; color: Theme.text; }
                             HorizontalLayout {
                                 spacing: 8px;
+                                alignment: start;
                                 Text { text: "当前版本 v" + root.app-version; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; }
                                 PillBtn { label: "检查更新"; clicked => { root.check-update-clicked(); } }
                                 if root.has-update: PillBtn {

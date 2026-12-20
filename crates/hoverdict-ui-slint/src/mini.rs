@@ -508,9 +508,17 @@ impl MiniController {
             let ctx_c = Arc::clone(&ctx);
             let weak = win.as_weak();
             win.on_reverse_lookup(move |raw| {
-                let candidate = raw.trim().to_string();
-                if candidate.is_empty() || candidate.contains('\n') || candidate.chars().count() > 48
-                {
+                // Extract the first clean term if the user double-clicked a semicolon/comma-separated gloss
+                let first_seg = raw
+                    .split(['；', ';', '\n', '，', ','])
+                    .map(str::trim)
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("");
+                let candidate = first_seg
+                    .trim_matches(|c: char| matches!(c, '“' | '”' | '"' | '\'' | '(' | ')' | '（' | '）' | '【' | '】' | '…' | '.'))
+                    .trim()
+                    .to_string();
+                if candidate.is_empty() || candidate.chars().count() > 48 {
                     return;
                 }
                 if let Some(w) = weak.upgrade() {

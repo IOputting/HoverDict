@@ -218,9 +218,22 @@ impl SlintUiRegistry {
             let weak = win.as_weak();
             win.window().on_winit_window_event(move |ww, ev| {
                 match ev {
+                    winit::event::WindowEvent::MouseInput {
+                        state: winit::event::ElementState::Pressed,
+                        ..
+                    } => {
+                        ctx_c.state.mark_internal_click("mini");
+                    }
                     winit::event::WindowEvent::Moved(_) | winit::event::WindowEvent::Resized(_) => {
+                        let is_resize = matches!(ev, winit::event::WindowEvent::Resized(_));
+                        let was_user_resize = is_resize
+                            && ctx_c.state.mini.shown_age() > Duration::from_millis(500)
+                            && ctx_c.state.mini.geom_age() > Duration::from_millis(250);
                         ctx_c.state.mini.mark_geom_changed();
                         if let Some(w) = weak.upgrade() {
+                            if was_user_resize {
+                                w.set_manual_pane_height(true);
+                            }
                             cache_c.set_outer_rect(WindowId::Mini, read_window_outer_rect(w.window()));
                             if cache_c
                                 .snaps
@@ -307,18 +320,26 @@ impl SlintUiRegistry {
         win.global::<Theme>().set_font_family(platform_default_font().into());
         let ctrl = PopController::attach(&win, Arc::clone(&self.ctx));
         {
+            let ctx_c = Arc::clone(&self.ctx);
             let cache_c = Arc::clone(&self.cache);
             let weak = win.as_weak();
             win.window().on_winit_window_event(move |_, ev| {
-                if matches!(
-                    ev,
-                    winit::event::WindowEvent::Resized(_)
-                        | winit::event::WindowEvent::ScaleFactorChanged { .. }
-                ) {
-                    if let Some(w) = weak.upgrade() {
-                        apply_rounded_region(w.window(), 9.0, 2.0);
-                        cache_c.set_outer_rect(WindowId::Pop, read_window_outer_rect(w.window()));
+                match ev {
+                    winit::event::WindowEvent::MouseInput {
+                        state: winit::event::ElementState::Pressed,
+                        ..
+                    } => {
+                        ctx_c.state.mark_internal_click("pop");
                     }
+                    winit::event::WindowEvent::Resized(_)
+                    | winit::event::WindowEvent::ScaleFactorChanged { .. } => {
+                        if let Some(w) = weak.upgrade() {
+                            apply_rounded_region(w.window(), 9.0, 2.0);
+                            cache_c
+                                .set_outer_rect(WindowId::Pop, read_window_outer_rect(w.window()));
+                        }
+                    }
+                    _ => {}
                 }
                 EventResult::Propagate
             });
@@ -338,19 +359,28 @@ impl SlintUiRegistry {
         g.set_font_family(platform_default_font().into());
         let ctrl = HoverController::attach(&win, Arc::clone(&self.ctx));
         {
+            let ctx_c = Arc::clone(&self.ctx);
             let cache_c = Arc::clone(&self.cache);
             let weak = win.as_weak();
             win.window().on_winit_window_event(move |_, ev| {
-                if matches!(
-                    ev,
-                    winit::event::WindowEvent::Resized(_)
-                        | winit::event::WindowEvent::ScaleFactorChanged { .. }
-                ) {
-                    if let Some(w) = weak.upgrade() {
-                        apply_rounded_region(w.window(), 11.0, 2.0);
-                        cache_c
-                            .set_outer_rect(WindowId::Hover, read_window_outer_rect(w.window()));
+                match ev {
+                    winit::event::WindowEvent::MouseInput {
+                        state: winit::event::ElementState::Pressed,
+                        ..
+                    } => {
+                        ctx_c.state.mark_internal_click("hover");
                     }
+                    winit::event::WindowEvent::Resized(_)
+                    | winit::event::WindowEvent::ScaleFactorChanged { .. } => {
+                        if let Some(w) = weak.upgrade() {
+                            apply_rounded_region(w.window(), 11.0, 2.0);
+                            cache_c.set_outer_rect(
+                                WindowId::Hover,
+                                read_window_outer_rect(w.window()),
+                            );
+                        }
+                    }
+                    _ => {}
                 }
                 EventResult::Propagate
             });
@@ -368,8 +398,6 @@ impl SlintUiRegistry {
         g.set_dark(resolve_dark(&cfg));
         g.set_font_size(cfg.font_size as f32);
         g.set_font_family(platform_default_font().into());
-        #[cfg(target_os = "windows")]
-        win.set_stage_bg(slint::Color::from_rgb_u8(1, 2, 3));
         let ctrl = OverlayController::attach(&win, Arc::clone(&self.ctx));
         {
             let ctx_c = Arc::clone(&self.ctx);
@@ -403,14 +431,20 @@ impl SlintUiRegistry {
                             return EventResult::PreventDefault;
                         }
                     }
-                    winit::event::WindowEvent::Moved(_) | winit::event::WindowEvent::Resized(_) => {
+                    winit::event::WindowEvent::Moved(_)
+                    | winit::event::WindowEvent::Resized(_)
+                    | winit::event::WindowEvent::ScaleFactorChanged { .. } => {
                         if let Some(w) = weak.upgrade() {
                             cache_c.set_outer_rect(
                                 WindowId::Overlay,
                                 read_window_outer_rect(w.window()),
                             );
                         }
-                        if matches!(ev, winit::event::WindowEvent::Resized(_)) {
+                        if matches!(
+                            ev,
+                            winit::event::WindowEvent::Resized(_)
+                                | winit::event::WindowEvent::ScaleFactorChanged { .. }
+                        ) {
                             let _ = slint::invoke_from_event_loop(|| {
                                 UI_REG.with(|cell| {
                                     if let Some(reg) = cell.borrow().as_ref() {
@@ -545,8 +579,17 @@ impl SlintUiRegistry {
                     let mons = read_available_monitors(win.window());
                     self.cache.set_monitors(mons.clone());
                     if let Some((cx, cy, sw, sh)) = cursor_opt {
-                        let w = 360i32;
-                        let h = 230i32;
+                        let (w, h) = if let Some([_, _, sw_saved, sh_saved]) = saved {
+                            #[cfg(target_os = "macos")]
+                            let sf = 1.0f64;
+                            #[cfg(not(target_os = "macos"))]
+                            let sf = monitor_scale_at(self.ctx.ui.as_ref(), cx, cy).max(0.5);
+                            let lw = ((sw_saved as f64) / sf).round().clamp(280.0, 1200.0) as i32;
+                            let lh = ((sh_saved as f64) / sf).round().clamp(190.0, 900.0) as i32;
+                            (lw, lh)
+                        } else {
+                            (360i32, 230i32)
+                        };
                         let (px, py) =
                             place_avoiding_cursor(self.ctx.ui.as_ref(), cx, cy, w, h, sw, sh);
                         #[cfg(target_os = "macos")]
@@ -566,6 +609,7 @@ impl SlintUiRegistry {
                         }
                     } else if let Some(geom) = saved {
                         let (x, y, cw, ch) = resolve_saved_geometry(&mons, geom);
+                        win.set_manual_pane_height(true);
                         set_window_pos_and_size_phys(win.window(), x, y, Some(cw), Some(ch));
                     }
                     let _ = win.window().with_winit_window(|ww| {
@@ -715,10 +759,11 @@ impl SlintUiRegistry {
     fn show_overlay_now(&mut self, win_x: i32, win_y: i32, win_w: i32, win_h: i32) {
         self.ensure_overlay();
         let ov_seq = self.ctx.state.overlay.seq.load(Ordering::SeqCst);
-        if let Some((win, _)) = &self.overlay {
+        if let Some((win, ctrl)) = &self.overlay {
             let _ = win.show();
             configure_popup_window(win.window(), true);
             position_popup_window(win.window(), win_x, win_y, win_w, win_h, true);
+            ctrl.sync_region(win);
             force_activate_overlay(win.window());
             win.invoke_focus_root();
             self.cache.set_visible(WindowId::Overlay, true);

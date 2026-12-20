@@ -139,32 +139,41 @@ component ServiceCard inherits Rectangle {
                         }
                     }
                 }
-                TextInput {
+                Rectangle {
                     horizontal-stretch: 1;
-                    text: p.means;
-                    font-size: Theme.font-size;
-                    color: Theme.text;
-                    read-only: true;
-                    single-line: false;
-                    wrap: word-wrap;
+                    Text {
+                        width: 100%;
+                        text: p.means;
+                        font-size: Theme.font-size;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
+                        double-clicked => {
+                            root.internal-click();
+                            root.reverse-lookup(p.means);
+                        }
+                    }
                 }
             }
         }
 
-        // Plain translated text (shown when no parts; selectable + double-click reverse lookup)
+        // Plain translated text (shown when no parts; double-click reverse lookup)
         if !root.card.collapsed && root.card.parts.length == 0 && root.card.translated-text != "": Rectangle {
-            TextInput {
+            Text {
                 width: 100%;
                 text: root.card.translated-text;
                 font-size: Theme.font-size;
                 color: Theme.text;
-                read-only: true;
-                single-line: false;
                 wrap: word-wrap;
             }
             TouchArea {
                 width: 100%;
                 height: 100%;
+                mouse-cursor: pointer;
                 double-clicked => {
                     root.internal-click();
                     root.reverse-lookup(root.card.translated-text);

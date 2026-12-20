@@ -180,11 +180,11 @@ export component HoverWindow inherits Window {
                     spacing: 5px;
 
                     HorizontalLayout {
-                        spacing: 4px;
-                        alignment: space-between;
+                        spacing: 6px;
 
                         Rectangle {
                             horizontal-stretch: 1;
+                            min-width: 80px;
                             height: 26px;
                             border-radius: 5px;
                             border-width: root.editing-word ? 1px : 0px;
@@ -246,23 +246,23 @@ export component HoverWindow inherits Window {
                                 icon: root.starred ? @image-url("icons/ui/star-filled.svg") : @image-url("icons/ui/star.svg");
                                 starred: root.starred;
                                 btn-size: 24px;
-                                clicked => { root.star-clicked(); }
+                                clicked => { root.internal-click(); root.star-clicked(); }
                             }
                             IconBtn {
                                 icon: @image-url("icons/ui/volume.svg");
                                 btn-size: 24px;
-                                clicked => { root.speak-clicked(); }
+                                clicked => { root.internal-click(); root.speak-clicked(); }
                             }
                             IconBtn {
                                 icon: @image-url("icons/ui/expand.svg");
                                 btn-size: 24px;
-                                clicked => { root.open-in-mini-clicked(); }
+                                clicked => { root.internal-click(); root.open-in-mini-clicked(); }
                             }
                             IconBtn {
                                 icon: @image-url("icons/ui/x.svg");
                                 btn-size: 24px;
                                 danger: true;
-                                clicked => { root.close-requested(); }
+                                clicked => { root.internal-click(); root.close-requested(); }
                             }
                         }
                     }

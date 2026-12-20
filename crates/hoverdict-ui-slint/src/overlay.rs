@@ -15,8 +15,11 @@ use crate::{OverlayBlockItem, OverlayWindow};
 struct OverlayInner {
     seq: u64,
     original: String,
+    content_x: f64,
+    content_y: f64,
     content_w: f64,
     content_h: f64,
+    tools_pos: i32,
     pinned: bool,
     blocks: Vec<(OverlayBlockData, Option<String>)>, // (block, error)
 }
@@ -26,8 +29,11 @@ impl Default for OverlayInner {
         Self {
             seq: 0,
             original: String::new(),
+            content_x: 0.0,
+            content_y: 0.0,
             content_w: 320.0,
             content_h: 120.0,
+            tools_pos: 0,
             pinned: false,
             blocks: Vec::new(),
         }
@@ -132,10 +138,11 @@ impl OverlayController {
             });
         }
         {
+            let inner_c = Arc::clone(&inner);
             let weak = win.as_weak();
             win.on_peek_changed(move |_p| {
                 if let Some(w) = weak.upgrade() {
-                    w.window().request_redraw();
+                    sync_overlay_region(&w, &inner_c);
                 }
             });
         }
@@ -144,12 +151,20 @@ impl OverlayController {
     }
 
     pub fn apply_state(&self, win: &OverlayWindow, payload: OverlayStatePayload) {
+        let tools_pos = match payload.tools_pos {
+            "bottom" => 1,
+            "inside" => 2,
+            _ => 0,
+        };
         {
             let Ok(mut g) = self.inner.lock() else { return };
             g.seq = payload.seq;
             g.original = payload.original;
+            g.content_x = payload.content_x;
+            g.content_y = payload.content_y;
             g.content_w = payload.content_w.max(40.0);
             g.content_h = payload.content_h.max(24.0);
+            g.tools_pos = tools_pos;
             g.pinned = false;
             g.blocks = payload.blocks.into_iter().map(|b| (b, None)).collect();
         }
@@ -161,15 +176,10 @@ impl OverlayController {
         win.set_content_y(payload.content_y as f32);
         win.set_content_w(payload.content_w as f32);
         win.set_content_h(payload.content_h as f32);
-        let tools_pos = match payload.tools_pos {
-            "bottom" => 1,
-            "inside" => 2,
-            _ => 0,
-        };
         win.set_tools_pos(tools_pos);
         self.sync_blocks(win);
+        sync_overlay_region(win, &self.inner);
         win.invoke_focus_root();
-        win.window().request_redraw();
     }
 
     pub fn apply_block_update(&self, win: &OverlayWindow, upd: OverlayBlockUpdate) {
@@ -194,11 +204,16 @@ impl OverlayController {
 
     pub fn set_peeking(&self, win: &OverlayWindow, peeking: bool) {
         win.set_space_peeking(peeking);
-        win.window().request_redraw();
+        sync_overlay_region(win, &self.inner);
     }
 
     pub fn refit_blocks(&self, win: &OverlayWindow) {
         self.sync_blocks(win);
+        sync_overlay_region(win, &self.inner);
+    }
+
+    pub fn sync_region(&self, win: &OverlayWindow) {
+        sync_overlay_region(win, &self.inner);
     }
 
     fn sync_blocks(&self, win: &OverlayWindow) {
@@ -249,6 +264,43 @@ impl OverlayController {
             .collect();
         win.set_blocks(ModelRc::from(Rc::new(VecModel::from(items))));
     }
+}
+
+fn sync_overlay_region(win: &OverlayWindow, inner: &Arc<Mutex<OverlayInner>>) {
+    if win.get_space_peeking() {
+        crate::win_native::apply_overlay_region(win.window(), &[]);
+        return;
+    }
+    let eye_only = win.get_eye_peeking();
+    let sz = win.window().size();
+    let sf = (win.window().scale_factor() as f64).max(0.5);
+    let win_w = (sz.width as f64) / sf;
+    let win_h = (sz.height as f64) / sf;
+
+    let Ok(g) = inner.lock() else { return };
+    let mut rects: Vec<(f64, f64, f64, f64, f64)> = Vec::with_capacity(g.blocks.len() + 1);
+
+    let tb_w = 146.0;
+    let tb_h = 28.0;
+    let tb_x = (win_w.max(g.content_x + g.content_w) - tb_w - 4.0).max(4.0);
+    let tb_y = match g.tools_pos {
+        1 => (win_h.max(g.content_y + g.content_h + 32.0) - tb_h - 2.0).max(2.0),
+        2 => g.content_y + 4.0,
+        _ => 2.0,
+    };
+    rects.push((tb_x, tb_y, tb_w, tb_h, 7.0));
+
+    if !eye_only {
+        for (b, _) in &g.blocks {
+            let bx = g.content_x + b.x * g.content_w;
+            let by = g.content_y + b.y * g.content_h;
+            let bw = b.w * g.content_w;
+            let bh = b.h * g.content_h;
+            rects.push((bx, by, bw, bh, 4.0));
+        }
+    }
+
+    crate::win_native::apply_overlay_region(win.window(), &rects);
 }
 
 /// Binary-search font size in 0.5px steps (8.5..=hi) matching the original overlay.js algorithm.

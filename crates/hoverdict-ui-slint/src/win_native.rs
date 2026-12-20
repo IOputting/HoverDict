@@ -1,15 +1,12 @@
 //! Cross-platform native window hooks via Slint's `WinitWindowAccessor` + `raw-window-handle`.
 //! Designed for `renderer-software` (lowest RAM & binary size) while preserving pixel-perfect
-//! rounded corners (`SetWindowRgn`), true transparent/peekable OCR overlays (`WS_EX_LAYERED` +
-//! `LWA_COLORKEY`), direct Win32 multi-monitor enumeration, and X11/macOS support.
+//! rounded corners (`SetWindowRgn`), true transparent/peekable OCR overlays (`CombineRgn` +
+//! `SetWindowRgn`), direct Win32 multi-monitor enumeration, and X11/macOS support.
 
 use hoverdict_core::geometry::MonitorRect;
 use slint::winit_030::{winit, WinitWindowAccessor};
 
 use crate::icons::app_icon_rgba;
-
-#[cfg(target_os = "windows")]
-const OVERLAY_COLORKEY_BGR: u32 = 0x0003_0201; // matches Slint #010203 (R=1, G=2, B=3)
 
 pub fn apply_native_win_icon(win: &slint::Window) {
     let _ = win.with_winit_window(|w| {
@@ -42,10 +39,10 @@ pub fn configure_popup_window(win: &slint::Window, is_overlay: bool) {
             w.set_skip_taskbar(true);
             if let Some(raw) = win32_hwnd(w) {
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-                    GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, LWA_ALPHA, LWA_COLORKEY, SWP_FRAMECHANGED,
-                    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_BORDER, WS_CAPTION, WS_DLGFRAME,
-                    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+                    GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
+                    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                    WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                    WS_THICKFRAME,
                 };
                 #[link(name = "dwmapi")]
                 extern "system" {
@@ -63,7 +60,7 @@ pub fn configure_popup_window(win: &slint::Window, is_overlay: bool) {
 
                     let ex = GetWindowLongPtrW(raw, GWL_EXSTYLE);
                     let extra = if is_overlay {
-                        (WS_EX_TOOLWINDOW as isize) | (WS_EX_LAYERED as isize)
+                        WS_EX_TOOLWINDOW as isize
                     } else {
                         (WS_EX_NOACTIVATE as isize) | (WS_EX_TOOLWINDOW as isize)
                     };
@@ -86,15 +83,6 @@ pub fn configure_popup_window(win: &slint::Window, is_overlay: bool) {
                         std::mem::size_of::<u32>() as u32,
                     );
 
-                    if is_overlay {
-                        let _ = SetLayeredWindowAttributes(
-                            raw,
-                            OVERLAY_COLORKEY_BGR,
-                            255,
-                            LWA_COLORKEY | LWA_ALPHA,
-                        );
-                    }
-
                     let _ = SetWindowPos(
                         raw,
                         HWND_TOPMOST,
@@ -104,13 +92,6 @@ pub fn configure_popup_window(win: &slint::Window, is_overlay: bool) {
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
-                    if is_overlay {
-                        let _ = windows_sys::Win32::Graphics::Gdi::InvalidateRect(
-                            raw,
-                            std::ptr::null(),
-                            0,
-                        );
-                    }
                 }
             }
         }
@@ -153,6 +134,58 @@ pub fn apply_rounded_region(win: &slint::Window, radius_logical: f64, inset_logi
     }
     #[cfg(not(target_os = "windows"))]
     let _ = (win, radius_logical, inset_logical);
+}
+
+/// Apply a multi-rectangle rounded clip region on Windows `OverlayWindow` via `CombineRgn(RGN_OR)`.
+/// Only the actual translated block rects and floating toolbar pill are painted/opaque;
+/// every pixel outside those rects is 100% native OS transparent with zero black borders and zero GPU RAM.
+/// Passing an empty slice hides the entire overlay visually (e.g. during `Space` peek) while keeping focus.
+pub fn apply_overlay_region(win: &slint::Window, rects_logical: &[(f64, f64, f64, f64, f64)]) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = win.with_winit_window(|w| {
+            if let Some(raw) = win32_hwnd(w) {
+                use windows_sys::Win32::Graphics::Gdi::{
+                    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, InvalidateRect,
+                    SetWindowRgn, RGN_OR,
+                };
+                let sf = w.scale_factor().max(0.5);
+                unsafe {
+                    let acc = CreateRectRgn(0, 0, 0, 0);
+                    if acc.is_null() {
+                        return;
+                    }
+                    for &(lx, ly, lw, lh, lr) in rects_logical {
+                        if lw <= 0.5 || lh <= 0.5 {
+                            continue;
+                        }
+                        let x0 = (lx * sf).floor() as i32;
+                        let y0 = (ly * sf).floor() as i32;
+                        let x1 = ((lx + lw) * sf).ceil() as i32;
+                        let y1 = ((ly + lh) * sf).ceil() as i32;
+                        let diam = (lr * 2.0 * sf).round().max(0.0) as i32;
+                        let part = if diam > 0 {
+                            CreateRoundRectRgn(x0, y0, x1 + 1, y1 + 1, diam, diam)
+                        } else {
+                            CreateRectRgn(x0, y0, x1, y1)
+                        };
+                        if !part.is_null() {
+                            let _ = CombineRgn(acc, acc, part, RGN_OR);
+                            let _ = DeleteObject(part);
+                        }
+                    }
+                    // Ownership of `acc` transfers to the OS on success.
+                    if SetWindowRgn(raw, acc, 1) == 0 {
+                        let _ = DeleteObject(acc);
+                    }
+                    let _ = InvalidateRect(raw, std::ptr::null(), 0);
+                }
+            }
+        });
+        win.request_redraw();
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (win, rects_logical);
 }
 
 /// Atomically position & resize a frameless topmost popup/overlay in platform coordinates
@@ -260,6 +293,32 @@ pub fn set_window_pos_and_size_phys(
     h: Option<u32>,
 ) {
     let _ = win.with_winit_window(|ww| {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(raw) = win32_hwnd(ww) {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+                };
+                let (sw, sh, flags) = match (w, h) {
+                    (Some(sw), Some(sh)) => (
+                        sw.max(16) as i32,
+                        sh.max(16) as i32,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    ),
+                    _ => (0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE),
+                };
+                unsafe {
+                    let _ = SetWindowPos(raw, std::ptr::null_mut(), x, y, sw, sh, flags);
+                    // Second pass corrects any WM_DPICHANGED suggested_rect override on mixed-DPI monitors.
+                    let _ = SetWindowPos(raw, std::ptr::null_mut(), x, y, sw, sh, flags);
+                }
+            } else {
+                ww.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+                if let (Some(sw), Some(sh)) = (w, h) {
+                    let _ = ww.request_inner_size(winit::dpi::PhysicalSize::new(sw, sh));
+                }
+            }
+        }
         #[cfg(target_os = "macos")]
         {
             ww.set_outer_position(winit::dpi::LogicalPosition::new(x as f64, y as f64));
@@ -267,7 +326,7 @@ pub fn set_window_pos_and_size_phys(
                 let _ = ww.request_inner_size(winit::dpi::LogicalSize::new(sw as f64, sh as f64));
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             ww.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
             if let (Some(sw), Some(sh)) = (w, h) {
