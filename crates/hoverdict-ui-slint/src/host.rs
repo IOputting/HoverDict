@@ -141,27 +141,51 @@ impl SlintHost {
     }
 }
 
+fn platform_default_font() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "Microsoft YaHei UI"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "PingFang SC"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "Noto Sans CJK SC"
+    }
+}
+
 impl SlintUiRegistry {
     fn apply_theme(&self, theme: &ThemeInfo) {
+        let font = platform_default_font();
         if let Some((w, _)) = &self.mini {
             let g = w.global::<Theme>();
             g.set_dark(theme.dark);
             g.set_font_size(theme.font_size as f32);
+            g.set_font_family(font.into());
+        }
+        if let Some((w, _)) = &self.pop {
+            let g = w.global::<Theme>();
+            g.set_font_family(font.into());
         }
         if let Some((w, _)) = &self.hover {
             let g = w.global::<Theme>();
             g.set_dark(theme.dark);
             g.set_font_size(theme.font_size as f32);
+            g.set_font_family(font.into());
         }
         if let Some((w, _)) = &self.overlay {
             let g = w.global::<Theme>();
             g.set_dark(theme.dark);
             g.set_font_size(theme.font_size as f32);
+            g.set_font_family(font.into());
         }
         if let Some((w, _)) = &self.settings {
             let g = w.global::<Theme>();
             g.set_dark(theme.dark);
             g.set_font_size(theme.font_size as f32);
+            g.set_font_family(font.into());
         }
     }
 
@@ -262,6 +286,7 @@ impl SlintUiRegistry {
             return;
         }
         let Ok(win) = PopWindow::new() else { return };
+        win.global::<Theme>().set_font_family(platform_default_font().into());
         let ctrl = PopController::attach(&win, Arc::clone(&self.ctx));
         self.pop = Some((win, ctrl));
     }
@@ -275,6 +300,7 @@ impl SlintUiRegistry {
         let g = win.global::<Theme>();
         g.set_dark(resolve_dark(&cfg));
         g.set_font_size(cfg.font_size as f32);
+        g.set_font_family(platform_default_font().into());
         let ctrl = HoverController::attach(&win, Arc::clone(&self.ctx));
         self.hover = Some((win, ctrl));
     }
@@ -288,6 +314,7 @@ impl SlintUiRegistry {
         let g = win.global::<Theme>();
         g.set_dark(resolve_dark(&cfg));
         g.set_font_size(cfg.font_size as f32);
+        g.set_font_family(platform_default_font().into());
         let ctrl = OverlayController::attach(&win, Arc::clone(&self.ctx));
         {
             let ctx_c = Arc::clone(&self.ctx);
@@ -310,6 +337,7 @@ impl SlintUiRegistry {
         let g = win.global::<Theme>();
         g.set_dark(resolve_dark(&cfg));
         g.set_font_size(cfg.font_size as f32);
+        g.set_font_family(platform_default_font().into());
         let ctrl = SettingsController::attach(&win, Arc::clone(&self.ctx));
         {
             let cache_c = Arc::clone(&self.cache);

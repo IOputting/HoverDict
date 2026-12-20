@@ -1449,7 +1449,7 @@ fn sync_review_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
     win.set_review_empty(false);
     if r.done || r.queue.is_empty() {
         win.set_review_done(true);
-        win.set_review_done_title(format!("🎉 本轮 {} 个生词已全部复习完成", r.total).into());
+        win.set_review_done_title(format!("本轮 {} 个生词已全部复习完成", r.total).into());
         win.set_review_done_sub(
             format!("重来 {} 次 · 不熟词 {} 个", r.again_count, r.weak_set.len()).into(),
         );

@@ -11,6 +11,7 @@ export component SettingsWindow inherits Window {
     min-width: 600px;
     min-height: 440px;
     background: Theme.bg;
+    default-font-family: Theme.font-family;
 
     // Navigation: 0=general, 1=services, 2=capture, 3=hotkeys, 4=vocab, 5=network
     in-out property <int> active-tab: 0;
@@ -227,12 +228,12 @@ export component SettingsWindow inherits Window {
                         alignment: start;
 
                         for item[idx] in [
-                            { icon: "⚙", label: "常规" },
-                            { icon: "🌐", label: "翻译服务" },
-                            { icon: "◎", label: "取词设置" },
-                            { icon: "⌨", label: "快捷键" },
-                            { icon: "★", label: "生词与历史" },
-                            { icon: "ℹ", label: "网络与关于" },
+                            { icon: @image-url("icons/ui/settings.svg"), label: "常规" },
+                            { icon: @image-url("icons/ui/globe.svg"), label: "翻译服务" },
+                            { icon: @image-url("icons/ui/reticle.svg"), label: "取词设置" },
+                            { icon: @image-url("icons/ui/keyboard.svg"), label: "快捷键" },
+                            { icon: @image-url("icons/ui/star.svg"), label: "生词与历史" },
+                            { icon: @image-url("icons/ui/info.svg"), label: "网络与关于" },
                         ]: Rectangle {
                             height: 34px;
                             border-radius: 7px;
@@ -242,11 +243,12 @@ export component SettingsWindow inherits Window {
                                 padding-left: 10px;
                                 spacing: 8px;
                                 alignment: start;
-                                Text {
-                                    text: item.icon;
-                                    font-size: 13px;
-                                    color: root.active-tab == idx ? Theme.accent : Theme.muted;
-                                    vertical-alignment: center;
+                                Image {
+                                    width: 15px;
+                                    height: 15px;
+                                    y: (parent.height - self.height) / 2;
+                                    source: item.icon;
+                                    colorize: root.active-tab == idx ? Theme.accent : Theme.muted;
                                 }
                                 Text {
                                     text: item.label;
@@ -332,8 +334,8 @@ export component SettingsWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: 4px;
                                     PillBtn { label: "+ 自定义 AI"; clicked => { root.service-add-custom(); } }
-                                    IconBtn { label: "↑"; clicked => { root.service-move-up(); } }
-                                    IconBtn { label: "↓"; clicked => { root.service-move-down(); } }
+                                    IconBtn { icon: @image-url("icons/ui/arrow-up.svg"); clicked => { root.service-move-up(); } }
+                                    IconBtn { icon: @image-url("icons/ui/arrow-down.svg"); clicked => { root.service-move-down(); } }
                                 }
                                 ScrollView {
                                     vertical-stretch: 1;
@@ -669,7 +671,7 @@ export component SettingsWindow inherits Window {
                                         clicked => { root.hotkey-record-start(idx); }
                                     }
                                 }
-                                IconBtn { label: "✕"; danger: true; clicked => { root.hotkey-clear(idx); } }
+                                IconBtn { icon: @image-url("icons/ui/x.svg"); danger: true; clicked => { root.hotkey-clear(idx); } }
                             }
 
                             HorizontalLayout {

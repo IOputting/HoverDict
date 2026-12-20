@@ -8,6 +8,7 @@ export component HoverWindow inherits Window {
     no-frame: true;
     always-on-top: true;
     background: transparent;
+    default-font-family: Theme.font-family;
 
     // state: 0=focusing, 1=need_auth, 2=miss, 3=loading, 4=result
     in-out property <int> card-state: 0;
@@ -91,11 +92,12 @@ export component HoverWindow inherits Window {
                 if root.card-state == 0: HorizontalLayout {
                     spacing: 8px;
                     alignment: start;
-                    Text {
-                        text: "◎";
-                        font-size: 15px;
-                        color: Theme.accent;
-                        vertical-alignment: center;
+                    Image {
+                        width: 15px;
+                        height: 15px;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("icons/ui/reticle.svg");
+                        colorize: Theme.accent;
                     }
                     Text {
                         text: "正在取词…";
@@ -140,11 +142,12 @@ export component HoverWindow inherits Window {
                 if root.card-state == 2: HorizontalLayout {
                     spacing: 8px;
                     alignment: start;
-                    Text {
-                        text: "✕";
-                        font-size: 14px;
-                        color: Theme.danger;
-                        vertical-alignment: center;
+                    Image {
+                        width: 14px;
+                        height: 14px;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("icons/ui/x.svg");
+                        colorize: Theme.danger;
                     }
                     Text {
                         text: root.status-message;
@@ -228,24 +231,23 @@ export component HoverWindow inherits Window {
                         HorizontalLayout {
                             spacing: 2px;
                             IconBtn {
-                                label: root.starred ? "★" : "☆";
-                                active: root.starred;
+                                icon: root.starred ? @image-url("icons/ui/star-filled.svg") : @image-url("icons/ui/star.svg");
+                                starred: root.starred;
                                 btn-size: 24px;
                                 clicked => { root.star-clicked(); }
                             }
                             IconBtn {
-                                label: "🔊";
+                                icon: @image-url("icons/ui/volume.svg");
                                 btn-size: 24px;
-                                icon-font-size: 12px;
                                 clicked => { root.speak-clicked(); }
                             }
                             IconBtn {
-                                label: "⤢";
+                                icon: @image-url("icons/ui/expand.svg");
                                 btn-size: 24px;
                                 clicked => { root.open-in-mini-clicked(); }
                             }
                             IconBtn {
-                                label: "✕";
+                                icon: @image-url("icons/ui/x.svg");
                                 btn-size: 24px;
                                 danger: true;
                                 clicked => { root.close-requested(); }

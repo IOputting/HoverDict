@@ -191,11 +191,24 @@ pub async fn check_for_update(http: &reqwest::Client) -> Result<CheckUpdateResul
                             if rc.len() >= 7 && rc.chars().all(|c| c.is_ascii_hexdigit()) {
                                 commit_checked = true;
                                 if !rc.eq_ignore_ascii_case(lc) {
-                                    rebuild_reason = Some(format!(
-                                        "发现 v{latest_version} 的新构建（{} → {}）",
-                                        short_sha(lc),
-                                        short_sha(rc)
-                                    ));
+                                    // Only offer same-version rebuild when the remote asset is actually
+                                    // newer than this binary; never downgrade experimental/newer builds.
+                                    let local_epoch = BUILD_EPOCH.trim().parse::<u64>().unwrap_or(0);
+                                    let remote_newer = match (
+                                        local_epoch,
+                                        parse_iso8601_utc(&asset.updated_at),
+                                    ) {
+                                        (0, _) => true,
+                                        (le, Some(re)) => re > le.saturating_add(900),
+                                        (_, None) => false,
+                                    };
+                                    if remote_newer {
+                                        rebuild_reason = Some(format!(
+                                            "发现 v{latest_version} 的新构建（{} → {}）",
+                                            short_sha(lc),
+                                            short_sha(rc)
+                                        ));
+                                    }
                                 }
                             }
                         }

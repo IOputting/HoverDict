@@ -3,6 +3,7 @@
 export global Theme {
     in-out property <bool> dark: false;
     in-out property <length> font-size: 14px;
+    in-out property <string> font-family: "Microsoft YaHei UI";
 
     out property <length> fs-sm: root.font-size - 1px;
     out property <length> fs-xs: root.font-size - 2px;
@@ -102,13 +103,14 @@ export struct HistoryRowItem {
 }
 
 export component IconBtn inherits Rectangle {
-    in property <string> label: "";
+    in property <image> icon;
     in property <bool> active: false;
+    in property <bool> starred: false;
     in property <bool> danger: false;
     in property <bool> flashed: false;
     in property <bool> enabled: true;
     in property <length> btn-size: 26px;
-    in property <length> icon-font-size: 13px;
+    in property <length> icon-size: 14px;
     callback clicked();
 
     width: root.btn-size;
@@ -121,16 +123,18 @@ export component IconBtn inherits Rectangle {
         : transparent;
     animate background { duration: 120ms; }
 
-    Text {
-        text: root.flashed ? "✓" : root.label;
-        font-size: root.icon-font-size;
-        color: !root.enabled ? Theme.muted.transparentize(0.55)
+    Image {
+        width: root.icon-size;
+        height: root.icon-size;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: root.flashed ? @image-url("icons/ui/check.svg") : root.icon;
+        colorize: !root.enabled ? Theme.muted.transparentize(0.55)
             : root.flashed ? Theme.check-green
+            : root.starred ? Theme.star-color
             : root.danger && ta.has-hover ? Theme.danger
             : root.active ? Theme.accent
             : Theme.muted;
-        horizontal-alignment: center;
-        vertical-alignment: center;
     }
 
     ta := TouchArea {
@@ -205,14 +209,14 @@ export component CheckRow inherits Rectangle {
             border-width: 1.5px;
             border-color: root.checked ? Theme.accent : Theme.border;
             background: root.checked ? Theme.accent : Theme.surface;
-            Text {
+            Image {
                 visible: root.checked;
-                text: "✓";
-                color: #ffffff;
-                font-size: 11px;
-                font-weight: 700;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+                width: 11px;
+                height: 11px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                source: @image-url("icons/ui/check.svg");
+                colorize: #ffffff;
             }
         }
 

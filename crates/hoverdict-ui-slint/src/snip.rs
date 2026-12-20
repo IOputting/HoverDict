@@ -25,6 +25,8 @@ pub fn create_snip_windows(
         let Ok(win) = SnipWindow::new() else {
             continue;
         };
+        win.global::<crate::Theme>()
+            .set_font_family("Noto Sans CJK SC".into());
         let (fw, fh) = frame.dimensions();
         let buf = SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(frame.as_raw(), fw, fh);
         win.set_screenshot(Image::from_rgb8(buf));

@@ -9,6 +9,7 @@ export component MiniWindow inherits Window {
     min-height: 190px;
     always-on-top: true;
     background: Theme.bg;
+    default-font-family: Theme.font-family;
 
     in-out property <string> query-text: "";
     in-out property <string> lang-badge: "中英自动";
@@ -159,23 +160,22 @@ export component MiniWindow inherits Window {
                     alignment: end;
 
                     if root.has-history: IconBtn {
-                        label: "←";
+                        icon: @image-url("icons/ui/arrow-left.svg");
                         enabled: root.can-go-back;
                         clicked => { root.nav-back(); }
                     }
                     if root.has-history: IconBtn {
-                        label: "→";
+                        icon: @image-url("icons/ui/arrow-right.svg");
                         enabled: root.can-go-forward;
                         clicked => { root.nav-forward(); }
                     }
                     IconBtn {
-                        label: "📌";
-                        icon-font-size: 12px;
+                        icon: @image-url("icons/ui/pin.svg");
                         active: root.pinned;
                         clicked => { root.toggle-pin(); }
                     }
                     IconBtn {
-                        label: "⚙";
+                        icon: @image-url("icons/ui/settings.svg");
                         clicked => { root.open-settings(); }
                     }
                 }
@@ -233,7 +233,7 @@ export component MiniWindow inherits Window {
                                     selected(_) => { root.from-lang-changed(self.current-index); }
                                 }
                                 IconBtn {
-                                    label: "⇄";
+                                    icon: @image-url("icons/ui/swap.svg");
                                     clicked => { root.swap-langs(); }
                                 }
                                 ComboBox {
@@ -251,27 +251,25 @@ export component MiniWindow inherits Window {
                             HorizontalLayout {
                                 spacing: 2px;
                                 IconBtn {
-                                    label: root.starred ? "★" : "☆";
-                                    active: root.starred;
+                                    icon: root.starred ? @image-url("icons/ui/star-filled.svg") : @image-url("icons/ui/star.svg");
+                                    starred: root.starred;
                                     clicked => { root.toggle-star(); }
                                 }
                                 IconBtn {
-                                    label: "🔊";
-                                    icon-font-size: 12px;
+                                    icon: @image-url("icons/ui/volume.svg");
                                     clicked => { root.speak-source(); }
                                 }
                                 IconBtn {
-                                    label: "📋";
-                                    icon-font-size: 12px;
+                                    icon: @image-url("icons/ui/copy.svg");
                                     flashed: root.copy-source-flashed;
                                     clicked => { root.copy-source(); }
                                 }
                                 IconBtn {
-                                    label: "⛶";
+                                    icon: @image-url("icons/ui/ocr.svg");
                                     clicked => { root.trigger-ocr(); }
                                 }
                                 IconBtn {
-                                    label: "✕";
+                                    icon: @image-url("icons/ui/x.svg");
                                     clicked => { root.clear-all(); }
                                 }
                             }
@@ -411,22 +409,22 @@ export component MiniWindow inherits Window {
                                     if !card.collapsed: HorizontalLayout {
                                         spacing: 2px;
                                         IconBtn {
-                                            label: "🔊";
+                                            icon: @image-url("icons/ui/volume.svg");
                                             btn-size: 22px;
-                                            icon-font-size: 11px;
+                                            icon-size: 13px;
                                             clicked => { root.card-speak(card.service-id); }
                                         }
                                         IconBtn {
-                                            label: "📋";
+                                            icon: @image-url("icons/ui/copy.svg");
                                             btn-size: 22px;
-                                            icon-font-size: 11px;
+                                            icon-size: 13px;
                                             flashed: card.copy-flashed;
                                             clicked => { root.card-copy(card.service-id); }
                                         }
                                         IconBtn {
-                                            label: "↻";
+                                            icon: @image-url("icons/ui/retry.svg");
                                             btn-size: 22px;
-                                            icon-font-size: 12px;
+                                            icon-size: 13px;
                                             clicked => { root.card-retry(card.service-id); }
                                         }
                                     }
@@ -620,7 +618,7 @@ export component MiniWindow inherits Window {
                                 current-index <=> root.from-lang-idx;
                                 selected(_) => { root.from-lang-changed(self.current-index); }
                             }
-                            IconBtn { label: "⇄"; clicked => { root.swap-langs(); } }
+                            IconBtn { icon: @image-url("icons/ui/swap.svg"); clicked => { root.swap-langs(); } }
                             ComboBox {
                                 horizontal-stretch: 1;
                                 model: root.lang-labels;
@@ -633,11 +631,11 @@ export component MiniWindow inherits Window {
                             alignment: space-between;
                             HorizontalLayout {
                                 spacing: 2px;
-                                IconBtn { label: root.starred ? "★" : "☆"; active: root.starred; clicked => { root.toggle-star(); } }
-                                IconBtn { label: "🔊"; icon-font-size: 12px; clicked => { root.speak-source(); } }
-                                IconBtn { label: "📋"; icon-font-size: 12px; flashed: root.copy-source-flashed; clicked => { root.copy-source(); } }
-                                IconBtn { label: "⛶"; clicked => { root.trigger-ocr(); } }
-                                IconBtn { label: "✕"; clicked => { root.clear-all(); } }
+                                IconBtn { icon: root.starred ? @image-url("icons/ui/star-filled.svg") : @image-url("icons/ui/star.svg"); starred: root.starred; clicked => { root.toggle-star(); } }
+                                IconBtn { icon: @image-url("icons/ui/volume.svg"); clicked => { root.speak-source(); } }
+                                IconBtn { icon: @image-url("icons/ui/copy.svg"); flashed: root.copy-source-flashed; clicked => { root.copy-source(); } }
+                                IconBtn { icon: @image-url("icons/ui/ocr.svg"); clicked => { root.trigger-ocr(); } }
+                                IconBtn { icon: @image-url("icons/ui/x.svg"); clicked => { root.clear-all(); } }
                             }
                             PillBtn { label: "翻译"; primary: true; clicked => { root.translate-triggered(); } }
                         }
@@ -668,9 +666,9 @@ export component MiniWindow inherits Window {
                                     }
                                     if !card.collapsed: HorizontalLayout {
                                         spacing: 2px;
-                                        IconBtn { label: "🔊"; btn-size: 22px; icon-font-size: 11px; clicked => { root.card-speak(card.service-id); } }
-                                        IconBtn { label: "📋"; btn-size: 22px; icon-font-size: 11px; flashed: card.copy-flashed; clicked => { root.card-copy(card.service-id); } }
-                                        IconBtn { label: "↻"; btn-size: 22px; icon-font-size: 12px; clicked => { root.card-retry(card.service-id); } }
+                                        IconBtn { icon: @image-url("icons/ui/volume.svg"); btn-size: 22px; icon-size: 13px; clicked => { root.card-speak(card.service-id); } }
+                                        IconBtn { icon: @image-url("icons/ui/copy.svg"); btn-size: 22px; icon-size: 13px; flashed: card.copy-flashed; clicked => { root.card-copy(card.service-id); } }
+                                        IconBtn { icon: @image-url("icons/ui/retry.svg"); btn-size: 22px; icon-size: 13px; clicked => { root.card-retry(card.service-id); } }
                                     }
                                 }
                                 if card.collapsed: Rectangle {

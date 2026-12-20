@@ -7,6 +7,7 @@ export component OverlayWindow inherits Window {
     no-frame: true;
     always-on-top: true;
     background: transparent;
+    default-font-family: Theme.font-family;
 
     in-out property <bool> overlay-dark: false;
     in-out property <bool> peeking: false;
@@ -140,12 +141,13 @@ export component OverlayWindow inherits Window {
                     y: 2px;
                     border-radius: 5px;
                     background: eye-ta.has-hover ? Theme.surface-alt : transparent;
-                    Text {
-                        text: "👁";
-                        font-size: 12px;
-                        color: Theme.muted;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    Image {
+                        width: 14px;
+                        height: 14px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("icons/ui/eye.svg");
+                        colorize: Theme.muted;
                     }
                     eye-ta := TouchArea {
                         mouse-cursor: pointer;
@@ -163,26 +165,24 @@ export component OverlayWindow inherits Window {
                 }
 
                 IconBtn {
-                    label: "📋";
+                    icon: @image-url("icons/ui/copy.svg");
                     btn-size: 24px;
-                    icon-font-size: 12px;
                     flashed: root.copy-flashed;
                     clicked => { root.copy-all-clicked(); }
                 }
                 IconBtn {
-                    label: "⤢";
+                    icon: @image-url("icons/ui/expand.svg");
                     btn-size: 24px;
                     clicked => { root.open-in-mini-clicked(); }
                 }
                 IconBtn {
-                    label: "📌";
+                    icon: @image-url("icons/ui/pin.svg");
                     btn-size: 24px;
-                    icon-font-size: 12px;
                     active: root.pinned;
                     clicked => { root.toggle-pin-clicked(); }
                 }
                 IconBtn {
-                    label: "✕";
+                    icon: @image-url("icons/ui/x.svg");
                     btn-size: 24px;
                     danger: true;
                     clicked => { root.close-clicked(); }

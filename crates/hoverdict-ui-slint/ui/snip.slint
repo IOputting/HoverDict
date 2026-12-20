@@ -1,3 +1,5 @@
+import { Theme } from "theme.slint";
+
 // Linux PipeWire multi-monitor interactive snip region selector.
 
 export component SnipWindow inherits Window {
@@ -5,6 +7,7 @@ export component SnipWindow inherits Window {
     no-frame: true;
     always-on-top: true;
     background: #000000;
+    default-font-family: Theme.font-family;
 
     in-out property <image> screenshot;
     in-out property <int> monitor-idx: 0;
