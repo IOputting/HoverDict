@@ -1,4 +1,4 @@
-import { invoke, listen, SVG, extractResultText, flashCopySuccess, html, raw, setHtml } from "./shared.js";
+import { invoke, listen, SVG, extractResultText, html, raw, setHtml } from "./shared.js";
 
 export function mountHover() {
   document.documentElement.classList.add("transparent-mode");
@@ -186,6 +186,10 @@ export function mountHover() {
       const correctedBadge = p.corrected_from
         ? html`<span class="badge" title="已自动将 ${p.corrected_from} 纠错为 ${p.word}" style="font-size:var(--fs-xxs);padding:0 5px;">已纠错</span>`
         : "";
+      const metaRow =
+        correctedBadge || r.service_name
+          ? html`<div class="hover-meta">${correctedBadge}${r.service_name ? html`<span class="muted" style="font-size:var(--fs-xxs);">${r.service_name}</span>` : ""}</div>`
+          : "";
       setHtml(
         root,
         html`
@@ -193,16 +197,14 @@ export function mountHover() {
             <div class="hover-card">
               <div class="hover-head">
                 <span class="hover-word editable" id="hv-word" title="点击可手动修改单词并回车重查">${p.word}</span>
-                ${correctedBadge}
-                ${r.service_name ? html`<span class="muted" style="font-size:var(--fs-xxs);">${r.service_name}</span>` : ""}
                 <div class="result-tools">
                   <button class="icon-btn" id="hv-star" title="收藏到生词本">${raw(SVG.star)}</button>
                   <button class="icon-btn" id="hv-spk" title="朗读 / 停止">${raw(SVG.volume)}</button>
-                  <button class="icon-btn" id="hv-cp" title="复制">${raw(SVG.copy)}</button>
                   <button class="icon-btn" id="hv-open" title="在翻译窗口打开">${raw(SVG.expand)}</button>
                   <button class="icon-btn" id="hv-x" title="关闭">${raw(SVG.clear)}</button>
                 </div>
               </div>
+              ${metaRow}
               ${phHtml ? html`<div class="muted">${phHtml}</div>` : ""}
               <div class="hover-body">${bodyHtml}</div>
             </div>
@@ -263,11 +265,6 @@ export function mountHover() {
 
       document.getElementById("hv-spk").onclick = () =>
         invoke("speak_text", { text: p.word, lang: r.detected_lang || "en", audioUrl });
-      const cpBtn = document.getElementById("hv-cp");
-      cpBtn.onclick = () => {
-        invoke("copy_text", { text: extractResultText(r, p.word) });
-        flashCopySuccess(cpBtn);
-      };
       document.getElementById("hv-open").onclick = () => {
         invoke("hide_window", { label: "hover" });
         invoke("open_window", { label: "mini", query: p.word });
