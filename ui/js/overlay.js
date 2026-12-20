@@ -160,11 +160,17 @@ export function mountOverlay() {
       flashCopySuccess(copyBtn);
     };
 
-    document.getElementById("ov-open").onclick = (ev) => {
+    document.getElementById("ov-open").onclick = async (ev) => {
       ev.stopPropagation();
       const q = lastOriginal || getAllTranslatedText();
+      if (q) {
+        try {
+          await invoke("open_window", { label: "mini", query: q });
+        } catch {
+          // still close overlay below
+        }
+      }
       closeOverlay();
-      if (q) invoke("open_window", { label: "mini", query: q });
     };
 
     const pinBtn = document.getElementById("ov-pin");

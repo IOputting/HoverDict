@@ -68,6 +68,9 @@ pub fn show_popup_at(app: &AppHandle, label: &str, px: i32, py: i32) {
 }
 
 pub fn show_managed_window(app: &AppHandle, label: &str) {
+    if label == "mini" {
+        app.state::<AppState>().mark_internal_click("mini");
+    }
     let app_c = app.clone();
     let lbl = label.to_string();
     let follow_cursor = lbl == "mini" && app.state::<AppState>().config_snapshot().mini_follow_cursor;
