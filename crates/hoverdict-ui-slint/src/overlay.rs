@@ -136,6 +136,7 @@ impl OverlayController {
             win.on_peek_changed(move |p| {
                 if let Some(w) = weak.upgrade() {
                     w.set_peeking(p);
+                    crate::win_native::set_overlay_peek_alpha(w.window(), p);
                 }
             });
         }
@@ -191,6 +192,7 @@ impl OverlayController {
 
     pub fn set_peeking(&self, win: &OverlayWindow, peeking: bool) {
         win.set_peeking(peeking);
+        crate::win_native::set_overlay_peek_alpha(win.window(), peeking);
     }
 
     fn sync_blocks(&self, win: &OverlayWindow) {

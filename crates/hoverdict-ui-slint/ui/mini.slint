@@ -32,6 +32,7 @@ export component MiniWindow inherits Window {
     in-out property <bool> manual-pane-height: false;
 
     property <bool> wide-mode: root.width >= 720px;
+    property <bool> input-focused: false;
 
     callback internal-click();
     callback translate-triggered();
@@ -58,7 +59,11 @@ export component MiniWindow inherits Window {
     callback reverse-lookup(string);
     callback desired-height-changed(length);
 
-    FocusScope {
+    public function focus-root() {
+        root-focus.focus();
+    }
+
+    root-focus := FocusScope {
         width: 100%;
         height: 100%;
 
@@ -67,11 +72,11 @@ export component MiniWindow inherits Window {
                 root.hide-requested();
                 return accept;
             }
-            if (ev.modifiers.alt && ev.text == Key.LeftArrow) {
+            if (ev.text == Key.LeftArrow && (ev.modifiers.alt || !root.input-focused)) {
                 root.nav-back();
                 return accept;
             }
-            if (ev.modifiers.alt && ev.text == Key.RightArrow) {
+            if (ev.text == Key.RightArrow && (ev.modifiers.alt || !root.input-focused)) {
                 root.nav-forward();
                 return accept;
             }
@@ -197,11 +202,12 @@ export component MiniWindow inherits Window {
                         padding: 8px;
                         spacing: 6px;
 
-                        TextEdit {
+                        src-edit-v := TextEdit {
                             vertical-stretch: 1;
                             text <=> root.query-text;
                             font-size: Theme.font-size;
                             wrap: word-wrap;
+                            changed has-focus => { root.input-focused = self.has-focus; }
                             edited(t) => { root.query-edited(t); }
                             key-pressed(ev) => {
                                 if (ev.text == Key.Return && !ev.modifiers.shift) {
@@ -210,6 +216,14 @@ export component MiniWindow inherits Window {
                                 }
                                 if (ev.text == Key.Escape) {
                                     root.hide-requested();
+                                    return accept;
+                                }
+                                if (ev.modifiers.alt && ev.text == Key.LeftArrow) {
+                                    root.nav-back();
+                                    return accept;
+                                }
+                                if (ev.modifiers.alt && ev.text == Key.RightArrow) {
+                                    root.nav-forward();
                                     return accept;
                                 }
                                 return reject;
@@ -595,15 +609,28 @@ export component MiniWindow inherits Window {
                     VerticalLayout {
                         padding: 8px;
                         spacing: 6px;
-                        TextEdit {
+                        src-edit-w := TextEdit {
                             vertical-stretch: 1;
                             text <=> root.query-text;
                             font-size: Theme.font-size;
                             wrap: word-wrap;
+                            changed has-focus => { root.input-focused = self.has-focus; }
                             edited(t) => { root.query-edited(t); }
                             key-pressed(ev) => {
                                 if (ev.text == Key.Return && !ev.modifiers.shift) {
                                     root.translate-triggered();
+                                    return accept;
+                                }
+                                if (ev.text == Key.Escape) {
+                                    root.hide-requested();
+                                    return accept;
+                                }
+                                if (ev.modifiers.alt && ev.text == Key.LeftArrow) {
+                                    root.nav-back();
+                                    return accept;
+                                }
+                                if (ev.modifiers.alt && ev.text == Key.RightArrow) {
+                                    root.nav-forward();
                                     return accept;
                                 }
                                 return reject;

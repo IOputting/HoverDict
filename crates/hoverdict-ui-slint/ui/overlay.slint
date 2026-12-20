@@ -6,7 +6,8 @@ export component OverlayWindow inherits Window {
     preferred-height: 120px;
     no-frame: true;
     always-on-top: true;
-    background: transparent;
+    in-out property <color> stage-bg: transparent;
+    background: root.stage-bg;
     default-font-family: Theme.font-family;
 
     in-out property <bool> overlay-dark: false;

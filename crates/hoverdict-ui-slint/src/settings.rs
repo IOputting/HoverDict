@@ -42,6 +42,7 @@ struct SettingsInner {
 
 pub struct SettingsController {
     inner: Arc<Mutex<SettingsInner>>,
+    save_gen: Arc<AtomicU64>,
 }
 
 impl SettingsController {
@@ -1034,7 +1035,33 @@ impl SettingsController {
             });
         }
 
-        Self { inner }
+        Self { inner, save_gen }
+    }
+
+    pub fn on_single_modifier_captured(
+        &self,
+        win: &SettingsWindow,
+        ctx: &Arc<AppContext>,
+        mod_name: &str,
+    ) {
+        if win.get_recording_hk_idx() != 1 {
+            return;
+        }
+        if let Ok(mut g) = self.inner.lock() {
+            g.cfg
+                .hotkeys
+                .insert("translate_selection".into(), mod_name.to_string());
+        }
+        controller::set_hotkey_recording(false);
+        win.set_recording_hk_idx(-1);
+        sync_hotkeys_ui(win, &self.inner);
+        schedule_save(
+            win.as_weak(),
+            Arc::clone(ctx),
+            Arc::clone(&self.inner),
+            Arc::clone(&self.save_gen),
+            100,
+        );
     }
 
     pub fn refresh_vocab_and_history(&self, win: &SettingsWindow) {
@@ -1065,14 +1092,26 @@ fn format_captured_hotkey(
     shift: bool,
     meta: bool,
 ) -> Option<String> {
-    let key_name = match text {
-        " " => "Space".to_string(),
-        "\t" => "Tab".to_string(),
-        "\n" | "\r" => "Enter".to_string(),
+    let (key_name, is_fn_key) = match text {
+        " " => ("Space".to_string(), false),
+        "\t" => ("Tab".to_string(), false),
+        "\n" | "\r" => ("Enter".to_string(), false),
+        "\u{f704}" => ("F1".to_string(), true),
+        "\u{f705}" => ("F2".to_string(), true),
+        "\u{f706}" => ("F3".to_string(), true),
+        "\u{f707}" => ("F4".to_string(), true),
+        "\u{f708}" => ("F5".to_string(), true),
+        "\u{f709}" => ("F6".to_string(), true),
+        "\u{f70a}" => ("F7".to_string(), true),
+        "\u{f70b}" => ("F8".to_string(), true),
+        "\u{f70c}" => ("F9".to_string(), true),
+        "\u{f70d}" => ("F10".to_string(), true),
+        "\u{f70e}" => ("F11".to_string(), true),
+        "\u{f70f}" => ("F12".to_string(), true),
         s if s.len() == 1 => {
             let ch = s.chars().next()?;
             if ch.is_ascii_alphanumeric() {
-                ch.to_ascii_uppercase().to_string()
+                (ch.to_ascii_uppercase().to_string(), false)
             } else {
                 return None;
             }
@@ -1092,7 +1131,7 @@ fn format_captured_hotkey(
     if meta {
         parts.push("Super");
     }
-    if parts.is_empty() && idx != 1 {
+    if parts.is_empty() && !is_fn_key && idx != 1 {
         return None;
     }
     parts.push(&key_name);

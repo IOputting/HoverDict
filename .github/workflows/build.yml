@@ -66,8 +66,6 @@ jobs:
             libxkbcommon-dev \
             libx11-dev \
             libwayland-dev \
-            libgl1-mesa-dev \
-            libegl1-mesa-dev \
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev
 

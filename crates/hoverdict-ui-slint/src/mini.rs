@@ -528,6 +528,7 @@ impl MiniController {
     pub fn set_query(&self, win: &MiniWindow, ctx: &Arc<AppContext>, text: String) {
         win.set_query_text(text.clone().into());
         win.set_manual_pane_height(false);
+        win.invoke_focus_root();
         do_translate(win, ctx, &self.inner, text, false, true);
     }
 

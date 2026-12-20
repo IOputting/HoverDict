@@ -1,8 +1,11 @@
-//! Service icon loader: compile-time embedded built-in PNGs + runtime `data:` URL decoding.
+//! Service icon & app window icon loader.
+//! Embeds all built-in PNGs (including `app-icon.png` used by Free Dictionary & MyMemory)
+//! and decodes `data:` URLs (PNG/JPEG/ICO/WebP) with fallback to `CustomOpenAI.png`.
 
 use base64::Engine;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
+static ICON_APP: &[u8] = include_bytes!("../ui/icons/app-icon.png");
 static ICON_YOUDAO: &[u8] = include_bytes!("../ui/icons/Youdao.png");
 static ICON_GOOGLE: &[u8] = include_bytes!("../ui/icons/google_web.png");
 static ICON_BING: &[u8] = include_bytes!("../ui/icons/Bing.png");
@@ -20,6 +23,12 @@ fn decode_image_bytes(bytes: &[u8]) -> Option<Image> {
     Some(Image::from_rgba8(buf))
 }
 
+pub fn app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let rgba = image::load_from_memory(ICON_APP).ok()?.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some((rgba.into_raw(), w, h))
+}
+
 pub fn load_service_icon(icon_ref: &str) -> Image {
     if let Some(b64) = icon_ref
         .strip_prefix("data:")
@@ -33,7 +42,9 @@ pub fn load_service_icon(icon_ref: &str) -> Image {
         }
     }
 
-    let raw = if icon_ref.contains("Youdao") {
+    let raw = if icon_ref.contains("app-icon") {
+        ICON_APP
+    } else if icon_ref.contains("Youdao") {
         ICON_YOUDAO
     } else if icon_ref.contains("google_web") {
         ICON_GOOGLE

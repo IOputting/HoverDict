@@ -13,15 +13,18 @@ mod win_native;
 
 pub use host::SlintHost;
 
-/// Configure Slint's winit backend for lowest memory & transparent borderless popups.
+/// Configure Slint's winit software backend for lowest memory & smallest binary.
 pub fn init_slint_backend() -> Result<(), slint::PlatformError> {
-    slint::BackendSelector::new()
-        .with_winit_window_attributes_hook(|attrs| {
-            // Enable per-pixel alpha transparency for frameless popup/hover/overlay windows
-            // (decorated mini & settings windows keep their opaque Theme.bg background).
-            attrs.with_transparent(true)
-        })
-        .select()
+    #[cfg(target_os = "windows")]
+    {
+        slint::BackendSelector::new().select()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        slint::BackendSelector::new()
+            .with_winit_window_attributes_hook(|attrs| attrs.with_transparent(true))
+            .select()
+    }
 }
 
 /// Run the Slint event loop until `UiHost::quit()` is invoked (stays alive in tray when all windows are hidden).

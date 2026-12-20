@@ -14,12 +14,11 @@ slint = { version = "1", default-features = false, features = [
     "compat-1-2",
     "std",
     "backend-winit",
-    "renderer-femtovg",
     "renderer-software",
     "unstable-winit-030",
 ] }
 raw-window-handle = "0.6"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico", "webp"] }
 base64 = "0.22"
 tokio = { version = "1", features = ["time", "sync"] }
 uuid = { version = "1", features = ["v4"] }

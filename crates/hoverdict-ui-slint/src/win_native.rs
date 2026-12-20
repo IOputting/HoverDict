@@ -1,46 +1,34 @@
 //! Cross-platform native window hooks via Slint's `WinitWindowAccessor` + `raw-window-handle`.
-//! Preserves Windows Win32/DWM, Linux X11/XWayland, and macOS floating window behavior
-//! without any Tauri or GTK3 dependency.
+//! Designed for `renderer-software` (lowest RAM & binary size) while preserving pixel-perfect
+//! rounded corners (`SetWindowRgn`), true transparent/peekable OCR overlays (`WS_EX_LAYERED` +
+//! `LWA_COLORKEY`), direct Win32 multi-monitor enumeration, and X11/macOS support.
 
 use hoverdict_core::geometry::MonitorRect;
 use slint::winit_030::{winit, WinitWindowAccessor};
 
+use crate::icons::app_icon_rgba;
+
+#[cfg(target_os = "windows")]
+const OVERLAY_COLORKEY_BGR: u32 = 0x0003_0201; // matches Slint #010203 (R=1, G=2, B=3)
+
 pub fn apply_native_win_icon(win: &slint::Window) {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = win.with_winit_window(|w| {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            if let Ok(wh) = w.window_handle() {
-                if let RawWindowHandle::Win32(h) = wh.as_raw() {
-                    let raw = h.hwnd.get() as windows_sys::Win32::Foundation::HWND;
-                    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-                    use windows_sys::Win32::UI::WindowsAndMessaging::{
-                        GetSystemMetrics, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL,
-                        IMAGE_ICON, LR_SHARED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
-                        WM_SETICON,
-                    };
-                    unsafe {
-                        let hinst = GetModuleHandleW(std::ptr::null());
-                        let res_id = 32512usize as *const u16;
-                        let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
-                        let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
-                        let bg_w = GetSystemMetrics(SM_CXICON).max(32);
-                        let bg_h = GetSystemMetrics(SM_CYICON).max(32);
-                        let h_small = LoadImageW(hinst, res_id, IMAGE_ICON, sm_w, sm_h, LR_SHARED);
-                        let h_big = LoadImageW(hinst, res_id, IMAGE_ICON, bg_w, bg_h, LR_SHARED);
-                        if !h_small.is_null() {
-                            SendMessageW(raw, WM_SETICON, ICON_SMALL as usize, h_small as isize);
-                        }
-                        if !h_big.is_null() {
-                            SendMessageW(raw, WM_SETICON, ICON_BIG as usize, h_big as isize);
-                        }
-                    }
-                }
+    let _ = win.with_winit_window(|w| {
+        if let Some((rgba, iw, ih)) = app_icon_rgba() {
+            if let Ok(icon) = winit::window::Icon::from_rgba(rgba, iw, ih) {
+                w.set_window_icon(Some(icon));
             }
-        });
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn win32_hwnd(w: &winit::window::Window) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let wh = w.window_handle().ok()?;
+    match wh.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as windows_sys::Win32::Foundation::HWND),
+        _ => None,
     }
-    #[cfg(not(target_os = "windows"))]
-    let _ = win;
 }
 
 pub fn configure_popup_window(win: &slint::Window, is_overlay: bool) {
@@ -50,56 +38,72 @@ pub fn configure_popup_window(win: &slint::Window, is_overlay: bool) {
 
         #[cfg(target_os = "windows")]
         {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             use winit::platform::windows::WindowExtWindows;
             w.set_skip_taskbar(true);
-            if let Ok(wh) = w.window_handle() {
-                if let RawWindowHandle::Win32(h) = wh.as_raw() {
-                    let raw = h.hwnd.get() as windows_sys::Win32::Foundation::HWND;
-                    use windows_sys::Win32::UI::WindowsAndMessaging::{
-                        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, GWL_STYLE, WS_BORDER,
-                        WS_CAPTION, WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+            if let Some(raw) = win32_hwnd(w) {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+                    GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, LWA_ALPHA, LWA_COLORKEY, SWP_FRAMECHANGED,
+                    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_BORDER, WS_CAPTION, WS_DLGFRAME,
+                    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+                };
+                #[link(name = "dwmapi")]
+                extern "system" {
+                    fn DwmSetWindowAttribute(
+                        hwnd: windows_sys::Win32::Foundation::HWND,
+                        dw_attribute: u32,
+                        pv_attribute: *const std::ffi::c_void,
+                        cb_attribute: u32,
+                    ) -> i32;
+                }
+                unsafe {
+                    let style = GetWindowLongPtrW(raw, GWL_STYLE);
+                    let strip = (WS_BORDER | WS_THICKFRAME | WS_DLGFRAME | WS_CAPTION) as isize;
+                    SetWindowLongPtrW(raw, GWL_STYLE, style & !strip);
+
+                    let ex = GetWindowLongPtrW(raw, GWL_EXSTYLE);
+                    let extra = if is_overlay {
+                        (WS_EX_TOOLWINDOW as isize) | (WS_EX_LAYERED as isize)
+                    } else {
+                        (WS_EX_NOACTIVATE as isize) | (WS_EX_TOOLWINDOW as isize)
                     };
-                    #[link(name = "dwmapi")]
-                    extern "system" {
-                        fn DwmSetWindowAttribute(
-                            hwnd: windows_sys::Win32::Foundation::HWND,
-                            dw_attribute: u32,
-                            pv_attribute: *const std::ffi::c_void,
-                            cb_attribute: u32,
-                        ) -> i32;
-                    }
-                    unsafe {
-                        let style = GetWindowLongPtrW(raw, GWL_STYLE);
-                        let strip =
-                            (WS_BORDER | WS_THICKFRAME | WS_DLGFRAME | WS_CAPTION) as isize;
-                        SetWindowLongPtrW(raw, GWL_STYLE, style & !strip);
+                    SetWindowLongPtrW(raw, GWL_EXSTYLE, ex | extra);
 
-                        let ex = GetWindowLongPtrW(raw, GWL_EXSTYLE);
-                        let extra = if is_overlay {
-                            WS_EX_TOOLWINDOW as isize
-                        } else {
-                            (WS_EX_NOACTIVATE as isize) | (WS_EX_TOOLWINDOW as isize)
-                        };
-                        SetWindowLongPtrW(raw, GWL_EXSTYLE, ex | extra);
+                    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+                    const DWMWCP_DONOTROUND: u32 = 1;
+                    const DWMWA_BORDER_COLOR: u32 = 34;
+                    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+                    let _ = DwmSetWindowAttribute(
+                        raw,
+                        DWMWA_WINDOW_CORNER_PREFERENCE,
+                        &DWMWCP_DONOTROUND as *const u32 as *const _,
+                        std::mem::size_of::<u32>() as u32,
+                    );
+                    let _ = DwmSetWindowAttribute(
+                        raw,
+                        DWMWA_BORDER_COLOR,
+                        &DWMWA_COLOR_NONE as *const u32 as *const _,
+                        std::mem::size_of::<u32>() as u32,
+                    );
 
-                        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-                        const DWMWCP_DONOTROUND: u32 = 1;
-                        const DWMWA_BORDER_COLOR: u32 = 34;
-                        const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
-                        let _ = DwmSetWindowAttribute(
+                    if is_overlay {
+                        let _ = SetLayeredWindowAttributes(
                             raw,
-                            DWMWA_WINDOW_CORNER_PREFERENCE,
-                            &DWMWCP_DONOTROUND as *const u32 as *const _,
-                            std::mem::size_of::<u32>() as u32,
-                        );
-                        let _ = DwmSetWindowAttribute(
-                            raw,
-                            DWMWA_BORDER_COLOR,
-                            &DWMWA_COLOR_NONE as *const u32 as *const _,
-                            std::mem::size_of::<u32>() as u32,
+                            OVERLAY_COLORKEY_BGR,
+                            255,
+                            LWA_COLORKEY | LWA_ALPHA,
                         );
                     }
+
+                    let _ = SetWindowPos(
+                        raw,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
                 }
             }
         }
@@ -116,39 +120,144 @@ pub fn configure_popup_window(win: &slint::Window, is_overlay: bool) {
     });
 }
 
+/// Apply a rounded-rectangle clip region on Windows so `renderer-software` popup cards (`pop`, `hover`)
+/// have crisp transparent rounded corners with zero GPU/OpenGL overhead.
+pub fn apply_rounded_region(win: &slint::Window, radius_logical: f64, inset_logical: f64) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = win.with_winit_window(|w| {
+            if let Some(raw) = win32_hwnd(w) {
+                use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+                let sf = w.scale_factor().max(0.5);
+                let sz = w.outer_size();
+                let inset = (inset_logical * sf).round() as i32;
+                let diam = (radius_logical * 2.0 * sf).round() as i32;
+                let right = (sz.width as i32 - inset).max(inset + 4);
+                let bottom = (sz.height as i32 - inset).max(inset + 4);
+                unsafe {
+                    let rgn = CreateRoundRectRgn(inset, inset, right + 1, bottom + 1, diam, diam);
+                    if !rgn.is_null() {
+                        // Ownership of `rgn` transfers to OS when SetWindowRgn succeeds.
+                        let _ = SetWindowRgn(raw, rgn, 1);
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (win, radius_logical, inset_logical);
+}
+
+/// Toggle instant whole-window transparency on Windows `OverlayWindow` during Space/Eye peek.
+pub fn set_overlay_peek_alpha(win: &slint::Window, peeking: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = win.with_winit_window(|w| {
+            if let Some(raw) = win32_hwnd(w) {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    SetLayeredWindowAttributes, LWA_ALPHA, LWA_COLORKEY,
+                };
+                unsafe {
+                    let alpha = if peeking { 0u8 } else { 255u8 };
+                    let _ = SetLayeredWindowAttributes(
+                        raw,
+                        OVERLAY_COLORKEY_BGR,
+                        alpha,
+                        LWA_COLORKEY | LWA_ALPHA,
+                    );
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (win, peeking);
+}
+
+/// Atomically position & resize a frameless topmost popup/overlay in platform coordinates
+/// (physical pixels on Windows/Linux, logical points on macOS).
+pub fn position_popup_window(
+    win: &slint::Window,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    activate: bool,
+) {
+    let _ = win.with_winit_window(|ww| {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(raw) = win32_hwnd(ww) {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    SetWindowPos, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+                };
+                let mut flags = SWP_FRAMECHANGED | SWP_SHOWWINDOW;
+                if !activate {
+                    flags |= SWP_NOACTIVATE;
+                }
+                unsafe {
+                    let _ = SetWindowPos(
+                        raw,
+                        HWND_TOPMOST,
+                        x,
+                        y,
+                        w.max(16),
+                        h.max(16),
+                        flags,
+                    );
+                }
+                return;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = activate;
+            ww.set_outer_position(winit::dpi::LogicalPosition::new(x as f64, y as f64));
+            let _ = ww.request_inner_size(winit::dpi::LogicalSize::new(
+                w.max(16) as f64,
+                h.max(16) as f64,
+            ));
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = activate;
+            ww.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+            let _ = ww.request_inner_size(winit::dpi::PhysicalSize::new(
+                w.max(16) as u32,
+                h.max(16) as u32,
+            ));
+        }
+    });
+}
+
 pub fn force_activate_overlay(win: &slint::Window) {
     let _ = win.with_winit_window(|w| {
         #[cfg(target_os = "windows")]
         {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            if let Ok(wh) = w.window_handle() {
-                if let RawWindowHandle::Win32(h) = wh.as_raw() {
-                    let raw = h.hwnd.get() as windows_sys::Win32::Foundation::HWND;
-                    use windows_sys::Win32::System::Threading::{
-                        AttachThreadInput, GetCurrentThreadId,
+            if let Some(raw) = win32_hwnd(w) {
+                use windows_sys::Win32::System::Threading::{
+                    AttachThreadInput, GetCurrentThreadId,
+                };
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
+                    SetForegroundWindow,
+                };
+                unsafe {
+                    let fg = GetForegroundWindow();
+                    let fg_tid = if fg.is_null() {
+                        0
+                    } else {
+                        GetWindowThreadProcessId(fg, std::ptr::null_mut())
                     };
-                    use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-                    use windows_sys::Win32::UI::WindowsAndMessaging::{
-                        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
-                        SetForegroundWindow,
-                    };
-                    unsafe {
-                        let fg = GetForegroundWindow();
-                        let fg_tid = if fg.is_null() {
-                            0
-                        } else {
-                            GetWindowThreadProcessId(fg, std::ptr::null_mut())
-                        };
-                        let cur_tid = GetCurrentThreadId();
-                        let attached = fg_tid != 0
-                            && fg_tid != cur_tid
-                            && AttachThreadInput(fg_tid, cur_tid, 1) != 0;
-                        let _ = BringWindowToTop(raw);
-                        let _ = SetForegroundWindow(raw);
-                        let _ = SetFocus(raw);
-                        if attached {
-                            let _ = AttachThreadInput(fg_tid, cur_tid, 0);
-                        }
+                    let cur_tid = GetCurrentThreadId();
+                    let attached = fg_tid != 0
+                        && fg_tid != cur_tid
+                        && AttachThreadInput(fg_tid, cur_tid, 1) != 0;
+                    let _ = BringWindowToTop(raw);
+                    let _ = SetForegroundWindow(raw);
+                    let _ = SetFocus(raw);
+                    if attached {
+                        let _ = AttachThreadInput(fg_tid, cur_tid, 0);
                     }
                 }
             }
@@ -228,7 +337,115 @@ pub fn read_window_inner_geom(win: &slint::Window) -> Option<[i32; 4]> {
     out
 }
 
+/// Direct OS monitor enumeration on Windows (works even when no Slint/winit window is visible yet,
+/// with full per-monitor DPI, work area, and negative secondary monitor coordinates).
+#[cfg(target_os = "windows")]
+pub fn enumerate_monitors_os() -> Vec<MonitorRect> {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+
+    type GetDpiForMonitorFn =
+        unsafe extern "system" fn(HMONITOR, i32, *mut u32, *mut u32) -> i32;
+
+    static GET_DPI_FN: OnceLock<Option<GetDpiForMonitorFn>> = OnceLock::new();
+    let get_dpi = *GET_DPI_FN.get_or_init(|| unsafe {
+        let lib = LoadLibraryA(c"shcore.dll".as_ptr() as *const u8);
+        if lib.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(lib, c"GetDpiForMonitor".as_ptr() as *const u8)?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            GetDpiForMonitorFn,
+        >(proc))
+    });
+
+    struct EnumCtx {
+        list: Vec<MonitorRect>,
+        get_dpi: Option<GetDpiForMonitorFn>,
+    }
+
+    unsafe extern "system" fn callback(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let ctx = &mut *(data as *mut EnumCtx);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            rcMonitor: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            rcWork: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            dwFlags: 0,
+        };
+        if GetMonitorInfoW(hmon, &mut info) != 0 {
+            let mut dpi_x: u32 = 96;
+            let mut dpi_y: u32 = 96;
+            if let Some(f) = ctx.get_dpi {
+                let _ = f(hmon, 0 /* MDT_EFFECTIVE_DPI */, &mut dpi_x, &mut dpi_y);
+            }
+            let scale = (dpi_x.max(48) as f64 / 96.0).max(0.5);
+            let rm = info.rcMonitor;
+            let rw = info.rcWork;
+            ctx.list.push(MonitorRect {
+                x: rm.left,
+                y: rm.top,
+                w: (rm.right - rm.left).max(1),
+                h: (rm.bottom - rm.top).max(1),
+                work_x: rw.left,
+                work_y: rw.top,
+                work_w: (rw.right - rw.left).max(1),
+                work_h: (rw.bottom - rw.top).max(1),
+                scale,
+                is_primary: (info.dwFlags & 1 /* MONITORINFOF_PRIMARY */) != 0,
+            });
+        }
+        1
+    }
+
+    let mut ctx = EnumCtx {
+        list: Vec::new(),
+        get_dpi,
+    };
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(callback),
+            &mut ctx as *mut EnumCtx as LPARAM,
+        );
+    }
+    ctx.list
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn enumerate_monitors_os() -> Vec<MonitorRect> {
+    Vec::new()
+}
+
 pub fn read_available_monitors(win: &slint::Window) -> Vec<MonitorRect> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = win;
+        let os_mons = enumerate_monitors_os();
+        if !os_mons.is_empty() {
+            return os_mons;
+        }
+    }
     let mut result = Vec::new();
     let _ = win.with_winit_window(|ww| {
         let primary_pos = ww.primary_monitor().map(|m| m.position());
@@ -237,7 +454,6 @@ pub fn read_available_monitors(win: &slint::Window) -> Vec<MonitorRect> {
             let s = m.size();
             let sf = m.scale_factor().max(0.5);
             let is_primary = primary_pos.map(|pp| pp == p).unwrap_or(false);
-            let (wx, wy, ww_i, wh_i) = query_work_area(p.x, p.y, s.width as i32, s.height as i32);
             #[cfg(target_os = "macos")]
             {
                 result.push(MonitorRect {
@@ -245,10 +461,10 @@ pub fn read_available_monitors(win: &slint::Window) -> Vec<MonitorRect> {
                     y: (p.y as f64 / sf).round() as i32,
                     w: (s.width as f64 / sf).round() as i32,
                     h: (s.height as f64 / sf).round() as i32,
-                    work_x: (wx as f64 / sf).round() as i32,
-                    work_y: (wy as f64 / sf).round() as i32,
-                    work_w: (ww_i as f64 / sf).round() as i32,
-                    work_h: (wh_i as f64 / sf).round() as i32,
+                    work_x: (p.x as f64 / sf).round() as i32,
+                    work_y: (p.y as f64 / sf).round() as i32,
+                    work_w: (s.width as f64 / sf).round() as i32,
+                    work_h: (s.height as f64 / sf).round() as i32,
                     scale: sf,
                     is_primary,
                 });
@@ -260,10 +476,10 @@ pub fn read_available_monitors(win: &slint::Window) -> Vec<MonitorRect> {
                     y: p.y,
                     w: s.width as i32,
                     h: s.height as i32,
-                    work_x: wx,
-                    work_y: wy,
-                    work_w: ww_i,
-                    work_h: wh_i,
+                    work_x: p.x,
+                    work_y: p.y,
+                    work_w: s.width as i32,
+                    work_h: s.height as i32,
                     scale: sf,
                     is_primary,
                 });
@@ -271,49 +487,6 @@ pub fn read_available_monitors(win: &slint::Window) -> Vec<MonitorRect> {
         }
     });
     result
-}
-
-#[cfg(target_os = "windows")]
-fn query_work_area(mx: i32, my: i32, mw: i32, mh: i32) -> (i32, i32, i32, i32) {
-    use windows_sys::Win32::Foundation::{POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    };
-    unsafe {
-        let pt = POINT {
-            x: mx + mw / 2,
-            y: my + mh / 2,
-        };
-        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        if !hmon.is_null() {
-            let mut info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                rcMonitor: RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                },
-                rcWork: RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                },
-                dwFlags: 0,
-            };
-            if GetMonitorInfoW(hmon, &mut info) != 0 {
-                let r = info.rcWork;
-                return (r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1));
-            }
-        }
-    }
-    (mx, my, mw, mh)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn query_work_area(mx: i32, my: i32, mw: i32, mh: i32) -> (i32, i32, i32, i32) {
-    (mx, my, mw, mh)
 }
 
 #[cfg(target_os = "linux")]

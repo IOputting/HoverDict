@@ -25,9 +25,10 @@ use crate::overlay::OverlayController;
 use crate::pop::PopController;
 use crate::settings::SettingsController;
 use crate::win_native::{
-    apply_native_win_icon, configure_popup_window, force_activate_overlay,
-    read_available_monitors, read_window_inner_geom, read_window_outer_rect,
-    set_window_logical_size, set_window_pos_and_size_phys,
+    apply_native_win_icon, apply_rounded_region, configure_popup_window, enumerate_monitors_os,
+    force_activate_overlay, position_popup_window, read_available_monitors, read_window_inner_geom,
+    read_window_outer_rect, set_overlay_peek_alpha, set_window_logical_size,
+    set_window_pos_and_size_phys,
 };
 use crate::{HoverWindow, MiniWindow, OverlayWindow, PopWindow, SettingsWindow, Theme};
 
@@ -315,6 +316,8 @@ impl SlintUiRegistry {
         g.set_dark(resolve_dark(&cfg));
         g.set_font_size(cfg.font_size as f32);
         g.set_font_family(platform_default_font().into());
+        #[cfg(target_os = "windows")]
+        win.set_stage_bg(slint::Color::from_rgb_u8(1, 2, 3));
         let ctrl = OverlayController::attach(&win, Arc::clone(&self.ctx));
         {
             let ctx_c = Arc::clone(&self.ctx);
@@ -356,12 +359,66 @@ impl SlintUiRegistry {
         }
         {
             let cache_c = Arc::clone(&self.cache);
+            let pending_mod = std::cell::Cell::new(None::<&'static str>);
+            let weak = win.as_weak();
             win.window().on_winit_window_event(move |_, ev| {
-                if let winit::event::WindowEvent::Focused(focused) = ev {
-                    cache_c.set_focused(WindowId::Settings, *focused);
-                    if !*focused {
-                        hoverdict_core::controller::set_hotkey_recording(false);
+                match ev {
+                    winit::event::WindowEvent::Focused(focused) => {
+                        cache_c.set_focused(WindowId::Settings, *focused);
+                        if !*focused {
+                            pending_mod.set(None);
+                            hoverdict_core::controller::set_hotkey_recording(false);
+                        }
                     }
+                    winit::event::WindowEvent::KeyboardInput { event, .. } => {
+                        if event.state == winit::event::ElementState::Pressed {
+                            pending_mod.set(None);
+                        }
+                    }
+                    winit::event::WindowEvent::ModifiersChanged(mods) => {
+                        let recording_sel = weak
+                            .upgrade()
+                            .map(|w| w.get_recording_hk_idx() == 1)
+                            .unwrap_or(false);
+                        if !recording_sel {
+                            pending_mod.set(None);
+                        } else {
+                            let st = mods.state();
+                            let count = u8::from(st.control_key())
+                                + u8::from(st.alt_key())
+                                + u8::from(st.shift_key())
+                                + u8::from(st.super_key());
+                            if count == 1 {
+                                let name = if st.control_key() {
+                                    "Ctrl"
+                                } else if st.alt_key() {
+                                    "Alt"
+                                } else if st.shift_key() {
+                                    "Shift"
+                                } else {
+                                    "Super"
+                                };
+                                pending_mod.set(Some(name));
+                            } else if count == 0 {
+                                if let Some(name) = pending_mod.take() {
+                                    let _ = slint::invoke_from_event_loop(move || {
+                                        UI_REG.with(|cell| {
+                                            if let Some(reg) = cell.borrow().as_ref() {
+                                                if let Some((w, ctrl)) = &reg.settings {
+                                                    ctrl.on_single_modifier_captured(
+                                                        w, &reg.ctx, name,
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    });
+                                }
+                            } else {
+                                pending_mod.set(None);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 EventResult::Propagate
             });
@@ -519,8 +576,15 @@ impl SlintUiRegistry {
                 if let Some((win, _)) = &self.pop {
                     let _ = win.show();
                     configure_popup_window(win.window(), false);
-                    set_window_logical_size(win.window(), 36.0, 36.0);
-                    set_window_pos_and_size_phys(win.window(), px, py, None, None);
+                    #[cfg(target_os = "macos")]
+                    let (pw, ph) = (36, 36);
+                    #[cfg(not(target_os = "macos"))]
+                    let (pw, ph) = {
+                        let sf = monitor_scale_at(self.ctx.ui.as_ref(), px, py);
+                        ((36.0 * sf).round() as i32, (36.0 * sf).round() as i32)
+                    };
+                    position_popup_window(win.window(), px, py, pw, ph, false);
+                    apply_rounded_region(win.window(), 9.0, 2.0);
                     self.cache.set_visible(WindowId::Pop, true);
                     self.cache
                         .set_outer_rect(WindowId::Pop, read_window_outer_rect(win.window()));
@@ -531,8 +595,15 @@ impl SlintUiRegistry {
                 if let Some((win, _)) = &self.hover {
                     let _ = win.show();
                     configure_popup_window(win.window(), false);
-                    set_window_logical_size(win.window(), 320.0, 180.0);
-                    set_window_pos_and_size_phys(win.window(), px, py, None, None);
+                    #[cfg(target_os = "macos")]
+                    let (pw, ph) = (320, 180);
+                    #[cfg(not(target_os = "macos"))]
+                    let (pw, ph) = {
+                        let sf = monitor_scale_at(self.ctx.ui.as_ref(), px, py);
+                        ((320.0 * sf).round() as i32, (180.0 * sf).round() as i32)
+                    };
+                    position_popup_window(win.window(), px, py, pw, ph, false);
+                    apply_rounded_region(win.window(), 11.0, 2.0);
                     self.cache.set_visible(WindowId::Hover, true);
                     self.cache
                         .set_outer_rect(WindowId::Hover, read_window_outer_rect(win.window()));
@@ -547,13 +618,8 @@ impl SlintUiRegistry {
         if let Some((win, _)) = &self.overlay {
             let _ = win.show();
             configure_popup_window(win.window(), true);
-            set_window_pos_and_size_phys(
-                win.window(),
-                win_x,
-                win_y,
-                Some(win_w as u32),
-                Some(win_h as u32),
-            );
+            set_overlay_peek_alpha(win.window(), false);
+            position_popup_window(win.window(), win_x, win_y, win_w, win_h, true);
             force_activate_overlay(win.window());
             self.cache.set_visible(WindowId::Overlay, true);
             self.cache.set_focused(WindowId::Overlay, true);
@@ -790,6 +856,19 @@ impl UiHost for SlintHost {
                 if let Some(reg) = cell.borrow_mut().as_mut() {
                     if let Some((win, _)) = &reg.hover {
                         set_window_logical_size(win.window(), 320.0, clamped as f64);
+                        if let Some((wx, wy, ww, _, sf)) = read_window_outer_rect(win.window()) {
+                            let mons = reg.ctx.ui.available_monitors();
+                            if let Some(m) = hoverdict_core::geometry::pick_monitor_rect(&mons, wx + ww / 2, wy) {
+                                let cs = hoverdict_core::geometry::platform_coord_scale(m.scale);
+                                let target_h = (clamped as f64 * cs).round() as i32;
+                                let margin = (8.0 * cs).round() as i32;
+                                let max_y = (m.work_y + m.work_h - target_h - margin).max(m.work_y + margin);
+                                if wy > max_y {
+                                    position_popup_window(win.window(), wx, max_y, ww.max((320.0 * sf).round() as i32), target_h, false);
+                                }
+                            }
+                        }
+                        apply_rounded_region(win.window(), 11.0, 2.0);
                         reg.cache
                             .set_outer_rect(WindowId::Hover, read_window_outer_rect(win.window()));
                     }
@@ -828,6 +907,10 @@ impl UiHost for SlintHost {
     }
 
     fn available_monitors(&self) -> Vec<MonitorRect> {
+        let os_mons = enumerate_monitors_os();
+        if !os_mons.is_empty() {
+            return os_mons;
+        }
         self.cache
             .monitors
             .lock()
