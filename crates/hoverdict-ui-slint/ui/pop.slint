@@ -1,0 +1,59 @@
+import { Theme } from "theme.slint";
+
+export component PopWindow inherits Window {
+    title: "";
+    width: 36px;
+    height: 36px;
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+
+    callback pop-clicked();
+    callback pointer-entered();
+    callback pointer-left();
+    callback internal-click();
+
+    Rectangle {
+        x: 2px;
+        y: 2px;
+        width: 32px;
+        height: 32px;
+        border-radius: 9px;
+        border-width: 1px;
+        border-color: #ffffff44;
+        background: ta.pressed
+            ? @linear-gradient(145deg, #2563eb 0%, #1d4ed8 100%)
+            : ta.has-hover
+                ? @linear-gradient(145deg, #6099ff 0%, #3b82f6 50%, #2563eb 100%)
+                : @linear-gradient(145deg, #4f8cff 0%, #2563eb 55%, #1d4ed8 100%);
+        animate background { duration: 140ms; }
+
+        Text {
+            text: "译";
+            color: #ffffff;
+            font-size: 16px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    root.internal-click();
+                }
+            }
+            changed has-hover => {
+                if (self.has-hover) {
+                    root.pointer-entered();
+                } else {
+                    root.pointer-left();
+                }
+            }
+            clicked => {
+                root.pop-clicked();
+            }
+        }
+    }
+}

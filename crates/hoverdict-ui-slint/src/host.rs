@@ -1,0 +1,824 @@
+//! `SlintHost`: implements `hoverdict_core::ui_host::UiHost` on top of Slint's main event loop.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use hoverdict_core::geometry::{
+    monitor_scale_at, persist_window_geom, place_avoiding_cursor, resolve_saved_geometry,
+    MonitorRect,
+};
+use hoverdict_core::platform::cursor::probe_exact_cursor;
+use hoverdict_core::state::ThemeInfo;
+use hoverdict_core::ui_host::{
+    compute_overlay_layout, resolve_dark, AppContext, OverlayLayout, UiEvent, UiHost, WindowId,
+};
+use slint::winit_030::{winit, EventResult, WinitWindowAccessor};
+use slint::{CloseRequestResponse, ComponentHandle};
+
+use crate::hover::HoverController;
+use crate::mini::MiniController;
+use crate::overlay::OverlayController;
+use crate::pop::PopController;
+use crate::settings::SettingsController;
+use crate::win_native::{
+    apply_native_win_icon, configure_popup_window, force_activate_overlay,
+    read_available_monitors, read_window_inner_geom, read_window_outer_rect,
+    set_window_logical_size, set_window_pos_and_size_phys,
+};
+use crate::{HoverWindow, MiniWindow, OverlayWindow, PopWindow, SettingsWindow, Theme};
+
+#[cfg(target_os = "linux")]
+use crate::SnipWindow;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WindowSnap {
+    visible: bool,
+    focused: bool,
+    outer_rect: Option<(i32, i32, i32, i32, f64)>,
+}
+
+pub struct WindowCache {
+    snaps: Mutex<HashMap<WindowId, WindowSnap>>,
+    monitors: Mutex<Vec<MonitorRect>>,
+}
+
+impl WindowCache {
+    fn new() -> Self {
+        Self {
+            snaps: Mutex::new(HashMap::new()),
+            monitors: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_visible(&self, id: WindowId, visible: bool) {
+        if let Ok(mut m) = self.snaps.lock() {
+            let e = m.entry(id).or_default();
+            e.visible = visible;
+            if !visible {
+                e.focused = false;
+            }
+        }
+    }
+
+    fn set_focused(&self, id: WindowId, focused: bool) {
+        if let Ok(mut m) = self.snaps.lock() {
+            m.entry(id).or_default().focused = focused;
+        }
+    }
+
+    fn set_outer_rect(&self, id: WindowId, rect: Option<(i32, i32, i32, i32, f64)>) {
+        if let Ok(mut m) = self.snaps.lock() {
+            m.entry(id).or_default().outer_rect = rect;
+        }
+    }
+
+    fn set_monitors(&self, mons: Vec<MonitorRect>) {
+        if !mons.is_empty() {
+            if let Ok(mut g) = self.monitors.lock() {
+                *g = mons;
+            }
+        }
+    }
+}
+
+struct SlintUiRegistry {
+    ctx: Arc<AppContext>,
+    cache: Arc<WindowCache>,
+    mini: Option<(MiniWindow, MiniController)>,
+    pop: Option<(PopWindow, PopController)>,
+    hover: Option<(HoverWindow, HoverController)>,
+    overlay: Option<(OverlayWindow, OverlayController)>,
+    settings: Option<(SettingsWindow, SettingsController)>,
+    #[cfg(target_os = "linux")]
+    snips: Vec<SnipWindow>,
+}
+
+thread_local! {
+    static UI_REG: RefCell<Option<SlintUiRegistry>> = const { RefCell::new(None) };
+}
+
+pub struct SlintHost {
+    cache: Arc<WindowCache>,
+    ctx_slot: OnceLock<Arc<AppContext>>,
+}
+
+impl SlintHost {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cache: Arc::new(WindowCache::new()),
+            ctx_slot: OnceLock::new(),
+        })
+    }
+
+    pub fn bind_context(&self, ctx: Arc<AppContext>) {
+        let _ = self.ctx_slot.set(Arc::clone(&ctx));
+        let cache = Arc::clone(&self.cache);
+        UI_REG.with(|cell| {
+            let mut reg = SlintUiRegistry {
+                ctx,
+                cache,
+                mini: None,
+                pop: None,
+                hover: None,
+                overlay: None,
+                settings: None,
+                #[cfg(target_os = "linux")]
+                snips: Vec::new(),
+            };
+            reg.ensure_mini();
+            let cfg = reg.ctx.state.config_snapshot();
+            reg.apply_theme(&ThemeInfo {
+                dark: resolve_dark(&cfg),
+                font_size: cfg.font_size,
+                theme_mode: cfg.theme.clone(),
+            });
+            *cell.borrow_mut() = Some(reg);
+        });
+    }
+}
+
+impl SlintUiRegistry {
+    fn apply_theme(&self, theme: &ThemeInfo) {
+        if let Some((w, _)) = &self.mini {
+            let g = w.global::<Theme>();
+            g.set_dark(theme.dark);
+            g.set_font_size(theme.font_size as f32);
+        }
+        if let Some((w, _)) = &self.hover {
+            let g = w.global::<Theme>();
+            g.set_dark(theme.dark);
+            g.set_font_size(theme.font_size as f32);
+        }
+        if let Some((w, _)) = &self.overlay {
+            let g = w.global::<Theme>();
+            g.set_dark(theme.dark);
+            g.set_font_size(theme.font_size as f32);
+        }
+        if let Some((w, _)) = &self.settings {
+            let g = w.global::<Theme>();
+            g.set_dark(theme.dark);
+            g.set_font_size(theme.font_size as f32);
+        }
+    }
+
+    fn ensure_mini(&mut self) {
+        if self.mini.is_some() {
+            return;
+        }
+        let Ok(win) = MiniWindow::new() else { return };
+        let ctrl = MiniController::attach(&win, Arc::clone(&self.ctx));
+
+        {
+            let ctx_c = Arc::clone(&self.ctx);
+            let cache_c = Arc::clone(&self.cache);
+            let weak = win.as_weak();
+            win.window().on_close_requested(move || {
+                if let Some(w) = weak.upgrade() {
+                    if let Some(geom) = read_window_inner_geom(w.window()) {
+                        persist_window_geom(Arc::clone(&ctx_c.state), "mini", geom, true);
+                    }
+                    ctx_c.maybe_stop_tts();
+                    let _ = w.hide();
+                    cache_c.set_visible(WindowId::Mini, false);
+                }
+                CloseRequestResponse::KeepWindowShown
+            });
+        }
+        {
+            let ctx_c = Arc::clone(&self.ctx);
+            let cache_c = Arc::clone(&self.cache);
+            let weak = win.as_weak();
+            win.window().on_winit_window_event(move |ww, ev| {
+                match ev {
+                    winit::event::WindowEvent::Moved(_) | winit::event::WindowEvent::Resized(_) => {
+                        ctx_c.state.mini.mark_geom_changed();
+                        if let Some(w) = weak.upgrade() {
+                            cache_c.set_outer_rect(WindowId::Mini, read_window_outer_rect(w.window()));
+                            if cache_c
+                                .snaps
+                                .lock()
+                                .ok()
+                                .and_then(|m| m.get(&WindowId::Mini).map(|s| s.visible))
+                                .unwrap_or(false)
+                            {
+                                if let Some(geom) = read_window_inner_geom(w.window()) {
+                                    persist_window_geom(
+                                        Arc::clone(&ctx_c.state),
+                                        "mini",
+                                        geom,
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    winit::event::WindowEvent::Focused(focused) => {
+                        cache_c.set_focused(WindowId::Mini, *focused);
+                        if !*focused {
+                            let pinned = ctx_c.state.mini.pinned.load(Ordering::SeqCst);
+                            let shown_age = ctx_c.state.mini.shown_age();
+                            let geom_age = ctx_c.state.mini.geom_age();
+                            let auto_hide = ctx_c.state.config_snapshot().mini_auto_hide;
+                            if auto_hide
+                                && !pinned
+                                && shown_age > Duration::from_millis(650)
+                                && geom_age > Duration::from_millis(650)
+                            {
+                                if let Some(w) = weak.upgrade() {
+                                    if let Some(geom) = read_window_inner_geom(w.window()) {
+                                        persist_window_geom(
+                                            Arc::clone(&ctx_c.state),
+                                            "mini",
+                                            geom,
+                                            true,
+                                        );
+                                    }
+                                    ctx_c.maybe_stop_tts();
+                                    let _ = w.hide();
+                                    cache_c.set_visible(WindowId::Mini, false);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let _ = ww;
+                EventResult::Propagate
+            });
+        }
+
+        // Seed monitor cache once winit window exists
+        let mons = read_available_monitors(win.window());
+        self.cache.set_monitors(mons);
+        self.mini = Some((win, ctrl));
+    }
+
+    fn ensure_pop(&mut self) {
+        if self.pop.is_some() {
+            return;
+        }
+        let Ok(win) = PopWindow::new() else { return };
+        let ctrl = PopController::attach(&win, Arc::clone(&self.ctx));
+        self.pop = Some((win, ctrl));
+    }
+
+    fn ensure_hover(&mut self) {
+        if self.hover.is_some() {
+            return;
+        }
+        let Ok(win) = HoverWindow::new() else { return };
+        let cfg = self.ctx.state.config_snapshot();
+        let g = win.global::<Theme>();
+        g.set_dark(resolve_dark(&cfg));
+        g.set_font_size(cfg.font_size as f32);
+        let ctrl = HoverController::attach(&win, Arc::clone(&self.ctx));
+        self.hover = Some((win, ctrl));
+    }
+
+    fn ensure_overlay(&mut self) {
+        if self.overlay.is_some() {
+            return;
+        }
+        let Ok(win) = OverlayWindow::new() else { return };
+        let cfg = self.ctx.state.config_snapshot();
+        let g = win.global::<Theme>();
+        g.set_dark(resolve_dark(&cfg));
+        g.set_font_size(cfg.font_size as f32);
+        let ctrl = OverlayController::attach(&win, Arc::clone(&self.ctx));
+        {
+            let ctx_c = Arc::clone(&self.ctx);
+            let cache_c = Arc::clone(&self.cache);
+            win.window().on_close_requested(move || {
+                ctx_c.state.overlay.reset();
+                cache_c.set_visible(WindowId::Overlay, false);
+                CloseRequestResponse::HideWindow
+            });
+        }
+        self.overlay = Some((win, ctrl));
+    }
+
+    fn ensure_settings(&mut self) {
+        if self.settings.is_some() {
+            return;
+        }
+        let Ok(win) = SettingsWindow::new() else { return };
+        let cfg = self.ctx.state.config_snapshot();
+        let g = win.global::<Theme>();
+        g.set_dark(resolve_dark(&cfg));
+        g.set_font_size(cfg.font_size as f32);
+        let ctrl = SettingsController::attach(&win, Arc::clone(&self.ctx));
+        {
+            let cache_c = Arc::clone(&self.cache);
+            win.window().on_close_requested(move || {
+                hoverdict_core::controller::set_hotkey_recording(false);
+                cache_c.set_visible(WindowId::Settings, false);
+                let _ = slint::invoke_from_event_loop(|| {
+                    UI_REG.with(|cell| {
+                        if let Some(reg) = cell.borrow_mut().as_mut() {
+                            reg.settings = None;
+                        }
+                    });
+                });
+                CloseRequestResponse::HideWindow
+            });
+        }
+        {
+            let cache_c = Arc::clone(&self.cache);
+            win.window().on_winit_window_event(move |_, ev| {
+                if let winit::event::WindowEvent::Focused(focused) = ev {
+                    cache_c.set_focused(WindowId::Settings, *focused);
+                    if !*focused {
+                        hoverdict_core::controller::set_hotkey_recording(false);
+                    }
+                }
+                EventResult::Propagate
+            });
+        }
+        self.settings = Some((win, ctrl));
+    }
+
+    fn show_managed(&mut self, id: WindowId, cursor_opt: Option<(i32, i32, i32, i32)>) {
+        match id {
+            WindowId::Mini => {
+                self.ensure_mini();
+                let saved = {
+                    self.ctx.state.mini.mark_shown();
+                    self.ctx.state.mini.mark_geom_changed();
+                    self.ctx
+                        .state
+                        .config_snapshot()
+                        .window_geometry
+                        .get("mini")
+                        .copied()
+                };
+                if let Some((win, _)) = &self.mini {
+                    let _ = win.show();
+                    apply_native_win_icon(win.window());
+                    let mons = read_available_monitors(win.window());
+                    self.cache.set_monitors(mons.clone());
+                    if let Some((cx, cy, sw, sh)) = cursor_opt {
+                        let w = 360i32;
+                        let h = 230i32;
+                        let (px, py) =
+                            place_avoiding_cursor(self.ctx.ui.as_ref(), cx, cy, w, h, sw, sh);
+                        #[cfg(target_os = "macos")]
+                        set_window_pos_and_size_phys(
+                            win.window(),
+                            px,
+                            py,
+                            Some(w as u32),
+                            Some(h as u32),
+                        );
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let sf = monitor_scale_at(self.ctx.ui.as_ref(), px, py);
+                            let pw = (w as f64 * sf).round() as u32;
+                            let ph = (h as f64 * sf).round() as u32;
+                            set_window_pos_and_size_phys(win.window(), px, py, Some(pw), Some(ph));
+                        }
+                    } else if let Some(geom) = saved {
+                        let (x, y, cw, ch) = resolve_saved_geometry(&mons, geom);
+                        set_window_pos_and_size_phys(win.window(), x, y, Some(cw), Some(ch));
+                    }
+                    let _ = win.window().with_winit_window(|ww| {
+                        ww.focus_window();
+                    });
+                    self.cache.set_visible(WindowId::Mini, true);
+                    self.cache.set_focused(WindowId::Mini, true);
+                    self.cache
+                        .set_outer_rect(WindowId::Mini, read_window_outer_rect(win.window()));
+                }
+            }
+            WindowId::Settings => {
+                self.ensure_settings();
+                if let Some((win, _)) = &self.settings {
+                    let _ = win.show();
+                    apply_native_win_icon(win.window());
+                    let _ = win.window().with_winit_window(|ww| {
+                        ww.focus_window();
+                    });
+                    self.cache.set_visible(WindowId::Settings, true);
+                    self.cache.set_focused(WindowId::Settings, true);
+                    self.cache
+                        .set_outer_rect(WindowId::Settings, read_window_outer_rect(win.window()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn hide_mini_now(&mut self) {
+        if let Some((win, _)) = &self.mini {
+            if let Some(geom) = read_window_inner_geom(win.window()) {
+                persist_window_geom(Arc::clone(&self.ctx.state), "mini", geom, true);
+            }
+            self.ctx.maybe_stop_tts();
+            let _ = win.hide();
+        }
+        self.cache.set_visible(WindowId::Mini, false);
+    }
+
+    fn hide_window_now(&mut self, id: WindowId) {
+        match id {
+            WindowId::Mini => self.hide_mini_now(),
+            WindowId::Pop => {
+                if let Some((win, _)) = &self.pop {
+                    let _ = win.hide();
+                }
+                self.cache.set_visible(WindowId::Pop, false);
+            }
+            WindowId::Hover => {
+                if let Some((win, _)) = &self.hover {
+                    let _ = win.hide();
+                }
+                self.cache.set_visible(WindowId::Hover, false);
+            }
+            WindowId::Overlay => {
+                self.destroy_window_now(WindowId::Overlay);
+            }
+            WindowId::Settings => {
+                self.destroy_window_now(WindowId::Settings);
+            }
+            WindowId::Snip(_) => {
+                #[cfg(target_os = "linux")]
+                self.snips.clear();
+            }
+        }
+    }
+
+    fn destroy_window_now(&mut self, id: WindowId) {
+        match id {
+            WindowId::Pop => {
+                if let Some((win, _)) = self.pop.take() {
+                    let _ = win.hide();
+                }
+                self.cache.set_visible(WindowId::Pop, false);
+            }
+            WindowId::Hover => {
+                if let Some((win, _)) = self.hover.take() {
+                    let _ = win.hide();
+                }
+                self.cache.set_visible(WindowId::Hover, false);
+            }
+            WindowId::Overlay => {
+                if let Some((win, _)) = self.overlay.take() {
+                    let _ = win.hide();
+                }
+                self.cache.set_visible(WindowId::Overlay, false);
+            }
+            WindowId::Settings => {
+                if let Some((win, _)) = self.settings.take() {
+                    let _ = win.hide();
+                }
+                self.cache.set_visible(WindowId::Settings, false);
+            }
+            WindowId::Snip(_) => {
+                #[cfg(target_os = "linux")]
+                self.snips.clear();
+            }
+            WindowId::Mini => self.hide_mini_now(),
+        }
+    }
+
+    fn show_popup_at_now(&mut self, id: WindowId, px: i32, py: i32) {
+        match id {
+            WindowId::Pop => {
+                self.ensure_pop();
+                if let Some((win, _)) = &self.pop {
+                    let _ = win.show();
+                    configure_popup_window(win.window(), false);
+                    set_window_logical_size(win.window(), 36.0, 36.0);
+                    set_window_pos_and_size_phys(win.window(), px, py, None, None);
+                    self.cache.set_visible(WindowId::Pop, true);
+                    self.cache
+                        .set_outer_rect(WindowId::Pop, read_window_outer_rect(win.window()));
+                }
+            }
+            WindowId::Hover => {
+                self.ensure_hover();
+                if let Some((win, _)) = &self.hover {
+                    let _ = win.show();
+                    configure_popup_window(win.window(), false);
+                    set_window_logical_size(win.window(), 320.0, 180.0);
+                    set_window_pos_and_size_phys(win.window(), px, py, None, None);
+                    self.cache.set_visible(WindowId::Hover, true);
+                    self.cache
+                        .set_outer_rect(WindowId::Hover, read_window_outer_rect(win.window()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn show_overlay_now(&mut self, win_x: i32, win_y: i32, win_w: i32, win_h: i32) {
+        self.ensure_overlay();
+        if let Some((win, _)) = &self.overlay {
+            let _ = win.show();
+            configure_popup_window(win.window(), true);
+            set_window_pos_and_size_phys(
+                win.window(),
+                win_x,
+                win_y,
+                Some(win_w as u32),
+                Some(win_h as u32),
+            );
+            force_activate_overlay(win.window());
+            self.cache.set_visible(WindowId::Overlay, true);
+            self.cache.set_focused(WindowId::Overlay, true);
+            self.cache
+                .set_outer_rect(WindowId::Overlay, read_window_outer_rect(win.window()));
+        }
+    }
+
+    fn handle_event(&mut self, event: UiEvent) {
+        match event {
+            UiEvent::ThemeChanged(info) => self.apply_theme(&info),
+            UiEvent::TranslateResult(res) => {
+                if let Some((win, ctrl)) = &self.mini {
+                    ctrl.on_translate_result(win, &self.ctx, res);
+                }
+            }
+            UiEvent::SetMiniQuery(text) => {
+                self.ensure_mini();
+                if let Some((win, ctrl)) = &self.mini {
+                    ctrl.set_query(win, &self.ctx, text);
+                }
+            }
+            UiEvent::PopShow => {
+                if let Some((_, ctrl)) = &self.pop {
+                    ctrl.on_pop_show(&self.ctx);
+                }
+            }
+            UiEvent::HoverState(payload) => {
+                self.ensure_hover();
+                if let Some((win, ctrl)) = &self.hover {
+                    ctrl.apply_state(win, &self.ctx, payload);
+                }
+            }
+            UiEvent::HoverRelease => {
+                if let Some((_, ctrl)) = &self.hover {
+                    ctrl.on_hover_release(&self.ctx);
+                }
+            }
+            UiEvent::OverlayState(payload) => {
+                self.ensure_overlay();
+                if let Some((win, ctrl)) = &self.overlay {
+                    ctrl.apply_state(win, payload);
+                }
+            }
+            UiEvent::OverlayBlockUpdate(upd) => {
+                if let Some((win, ctrl)) = &self.overlay {
+                    ctrl.apply_block_update(win, upd);
+                }
+            }
+            UiEvent::OverlayPeek(peeking) => {
+                if let Some((win, ctrl)) = &self.overlay {
+                    ctrl.set_peeking(win, peeking);
+                }
+            }
+            UiEvent::VocabUpdated => {
+                if let Some((win, ctrl)) = &self.mini {
+                    ctrl.refresh_star(win);
+                }
+                if let Some((win, ctrl)) = &self.settings {
+                    ctrl.refresh_vocab_and_history(win);
+                }
+            }
+            UiEvent::HistoryUpdated => {
+                if let Some((win, ctrl)) = &self.settings {
+                    ctrl.refresh_vocab_and_history(win);
+                }
+            }
+            UiEvent::UpdatedNotice(ver) => {
+                self.ensure_settings();
+                if let Some((win, ctrl)) = &self.settings {
+                    ctrl.show_updated_notice(win, ver);
+                }
+            }
+        }
+    }
+}
+
+impl UiHost for SlintHost {
+    fn show_managed_window(&self, id: WindowId) {
+        let cursor_opt = if id == WindowId::Mini {
+            if let Some(ctx) = self.ctx_slot.get() {
+                ctx.state.mark_internal_click("mini");
+                if ctx.state.config_snapshot().mini_follow_cursor {
+                    probe_exact_cursor()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            UI_REG.with(|cell| {
+                if let Some(reg) = cell.borrow_mut().as_mut() {
+                    reg.show_managed(id, cursor_opt);
+                }
+            });
+        });
+    }
+
+    fn hide_window(&self, id: WindowId) {
+        self.cache.set_visible(id, false);
+        let _ = slint::invoke_from_event_loop(move || {
+            UI_REG.with(|cell| {
+                if let Some(reg) = cell.borrow_mut().as_mut() {
+                    reg.hide_window_now(id);
+                }
+            });
+        });
+    }
+
+    fn hide_mini(&self) {
+        self.cache.set_visible(WindowId::Mini, false);
+        let _ = slint::invoke_from_event_loop(|| {
+            UI_REG.with(|cell| {
+                if let Some(reg) = cell.borrow_mut().as_mut() {
+                    reg.hide_mini_now();
+                }
+            });
+        });
+    }
+
+    fn toggle_mini(&self) {
+        let visible = self.is_window_visible(WindowId::Mini);
+        if visible {
+            if let Some(ctx) = self.ctx_slot.get() {
+                if ctx.state.mini.shown_age() < Duration::from_millis(450) {
+                    return;
+                }
+            }
+            self.hide_mini();
+        } else {
+            self.show_managed_window(WindowId::Mini);
+        }
+    }
+
+    fn destroy_window(&self, id: WindowId) {
+        self.cache.set_visible(id, false);
+        let _ = slint::invoke_from_event_loop(move || {
+            UI_REG.with(|cell| {
+                if let Some(reg) = cell.borrow_mut().as_mut() {
+                    reg.destroy_window_now(id);
+                }
+            });
+        });
+    }
+
+    fn is_window_visible(&self, id: WindowId) -> bool {
+        self.cache
+            .snaps
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&id).map(|s| s.visible))
+            .unwrap_or(false)
+    }
+
+    fn is_window_focused(&self, id: WindowId) -> bool {
+        self.cache
+            .snaps
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&id).map(|s| s.focused))
+            .unwrap_or(false)
+    }
+
+    fn window_outer_rect(&self, id: WindowId) -> Option<(i32, i32, i32, i32, f64)> {
+        self.cache
+            .snaps
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&id).and_then(|s| s.outer_rect))
+    }
+
+    fn show_popup_at(&self, id: WindowId, px: i32, py: i32) {
+        if let Some(ctx) = self.ctx_slot.get() {
+            ctx.state.mark_internal_click(id.as_label());
+        }
+        self.cache.set_visible(id, true);
+        let _ = slint::invoke_from_event_loop(move || {
+            UI_REG.with(|cell| {
+                if let Some(reg) = cell.borrow_mut().as_mut() {
+                    reg.show_popup_at_now(id, px, py);
+                }
+            });
+        });
+    }
+
+    fn show_overlay_rect(&self, rx: i32, ry: i32, rw: i32, rh: i32) -> OverlayLayout {
+        if let Some(ctx) = self.ctx_slot.get() {
+            ctx.state.mark_internal_click("overlay");
+        }
+        let mons = self.available_monitors();
+        let (win_x, win_y, win_w, win_h, layout) = compute_overlay_layout(&mons, rx, ry, rw, rh);
+        self.cache.set_visible(WindowId::Overlay, true);
+        let _ = slint::invoke_from_event_loop(move || {
+            UI_REG.with(|cell| {
+                if let Some(reg) = cell.borrow_mut().as_mut() {
+                    reg.show_overlay_now(win_x, win_y, win_w, win_h);
+                }
+            });
+        });
+        layout
+    }
+
+    fn resize_mini_height(&self, logical_h: u32) {
+        let clamped = logical_h.clamp(190, 660);
+        let _ = slint::invoke_from_event_loop(move || {
+            UI_REG.with(|cell| {
+                if let Some(reg) = cell.borrow_mut().as_mut() {
+                    if let Some((win, _)) = &reg.mini {
+                        let _ = win.window().with_winit_window(|ww| {
+                            let cur = ww.inner_size();
+                            let sf = ww.scale_factor().max(0.5);
+                            let target_h = (clamped as f64 * sf).round() as u32;
+                            if (cur.height as i32 - target_h as i32).abs() > 12 {
+                                reg.ctx.state.mini.mark_geom_changed();
+                                let _ = ww.request_inner_size(winit::dpi::PhysicalSize::new(
+                                    cur.width, target_h,
+                                ));
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+
+    fn resize_hover_height(&self, logical_h: u32) {
+        let clamped = logical_h.clamp(56, 320);
+        let _ = slint::invoke_from_event_loop(move || {
+            UI_REG.with(|cell| {
+                if let Some(reg) = cell.borrow_mut().as_mut() {
+                    if let Some((win, _)) = &reg.hover {
+                        set_window_logical_size(win.window(), 320.0, clamped as f64);
+                        reg.cache
+                            .set_outer_rect(WindowId::Hover, read_window_outer_rect(win.window()));
+                    }
+                }
+            });
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_snip_windows(
+        &self,
+        frames: Vec<image::RgbImage>,
+        geoms: Vec<hoverdict_core::state::SnipGeom>,
+    ) -> usize {
+        let count = frames.len().min(geoms.len());
+        let _ = slint::invoke_from_event_loop(move || {
+            UI_REG.with(|cell| {
+                if let Some(reg) = cell.borrow_mut().as_mut() {
+                    reg.snips.clear();
+                    reg.snips = crate::snip::create_snip_windows(&reg.ctx, frames, geoms);
+                }
+            });
+        });
+        count
+    }
+
+    #[cfg(target_os = "linux")]
+    fn destroy_snip_windows(&self) {
+        let _ = slint::invoke_from_event_loop(|| {
+            UI_REG.with(|cell| {
+                if let Some(reg) = cell.borrow_mut().as_mut() {
+                    reg.snips.clear();
+                }
+            });
+        });
+    }
+
+    fn available_monitors(&self) -> Vec<MonitorRect> {
+        self.cache
+            .monitors
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn emit(&self, event: UiEvent) {
+        let _ = slint::invoke_from_event_loop(move || {
+            UI_REG.with(|cell| {
+                if let Some(reg) = cell.borrow_mut().as_mut() {
+                    reg.handle_event(event);
+                }
+            });
+        });
+    }
+
+    fn quit(&self) {
+        let _ = slint::invoke_from_event_loop(|| {
+            let _ = slint::quit_event_loop();
+        });
+    }
+}

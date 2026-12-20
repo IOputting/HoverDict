@@ -50,61 +50,45 @@ jobs:
           targets: ${{ matrix.target }}
           components: clippy
 
-      - name: Validate tauri.conf.json
-        shell: bash
-        run: jq empty src-tauri/tauri.conf.json
-
-      - name: Verify UI safe HTML policy
-        shell: bash
-        run: |
-          if grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML' ui/js --exclude='shared.js'; then
-            echo "ERROR: Direct innerHTML/outerHTML/insertAdjacentHTML usage is forbidden outside ui/js/shared.js::setHtml" >&2
-            exit 1
-          fi
-
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get remove -y 'libunwind-*-dev' || true
           sudo apt-get install -y \
-            libunwind-dev \
-            libgtk-3-dev \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
+            pkg-config \
+            libfontconfig1-dev \
+            libxkbcommon-dev \
+            libx11-dev \
+            libwayland-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev
 
       - name: Run clippy lints (Linux / Windows / macOS)
-        working-directory: src-tauri
-        run: cargo clippy --target ${{ matrix.target }} --all-targets -- -D warnings
+        run: cargo clippy --workspace --target ${{ matrix.target }} --all-targets -- -D warnings
 
       - name: Run unit tests (Linux / Windows / macOS)
         if: matrix.name != 'macos-x86_64'
-        working-directory: src-tauri
-        run: cargo test
+        run: cargo test --workspace
 
       - name: Build release binary
-        working-directory: src-tauri
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release -p hoverdict --target ${{ matrix.target }}
 
       - name: Package Unix archive
         if: runner.os != 'Windows'
         shell: bash
         run: |
           mkdir -p dist/HoverDict
-          cp "src-tauri/target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/HoverDict/
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/HoverDict/
           cp README.md dist/HoverDict/
           cp scripts/uninstall.sh dist/HoverDict/
           chmod +x dist/HoverDict/uninstall.sh
           if [ "${{ runner.os }}" = "Linux" ]; then
-            cp src-tauri/icons/icon.png dist/HoverDict/hoverdict.png
+            cp crates/hoverdict-app/icons/icon.png dist/HoverDict/hoverdict.png
           fi
           tar -czf "dist/${{ matrix.archive }}" -C dist HoverDict
 
@@ -113,7 +97,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist\HoverDict | Out-Null
-          Copy-Item "src-tauri\target\${{ matrix.target }}\release\${{ matrix.bin }}" dist\HoverDict\
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" dist\HoverDict\
           Copy-Item README.md dist\HoverDict\
           Copy-Item scripts\uninstall.ps1 dist\HoverDict\
           Compress-Archive -Path dist\HoverDict\* -DestinationPath "dist\${{ matrix.archive }}" -Force

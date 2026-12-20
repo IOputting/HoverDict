@@ -1,0 +1,637 @@
+//! Application controller — GUI-agnostic business operations formerly exposed as Tauri commands.
+
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::core::cache::PENDING_SELECTION_TTL;
+use crate::core::config::{AppConfig, ServiceConfig};
+use crate::core::lang::{detect_language, lang_label, resolve_target_language};
+use crate::core::text::{
+    is_single_word_query, remove_pdf_line_breaks, split_code_identifier, truncate_chars,
+};
+use crate::core::updater::{CheckUpdateResult, UpdateStatus};
+use crate::core::vocab::{HistoryEntry, VocabEntry};
+use crate::flows::run_ocr_flow;
+use crate::platform::clipboard::write_clipboard;
+use crate::platform::hotkeys::{
+    check_hotkey_conflicts, notify_listener_config_changed, set_hotkey_recording as set_hk_rec,
+    sync_gnome_hotkeys,
+};
+use crate::platform::tts::speak_toggle;
+use crate::platform::{desktop_env, send_notification, sync_autostart};
+use crate::services::{
+    builtin_service_catalog, resolve_service_icon, FetchedIcon, ServiceEngine, ServiceMeta,
+    TranslationResult,
+};
+use crate::state::{
+    LogInfo, OverlaySnapshot, QueryMeta, SaveConfigResponse, SecretStatus, ServiceCardInit,
+    ThemeInfo, MAX_SELECTION_CHARS,
+};
+use crate::ui_host::{resolve_dark, AppContext, HoverStatePayload, UiEvent, WindowId};
+
+pub fn get_theme(ctx: &AppContext) -> ThemeInfo {
+    let cfg = ctx.state.config_snapshot();
+    ThemeInfo {
+        dark: resolve_dark(&cfg),
+        font_size: cfg.font_size,
+        theme_mode: cfg.theme.clone(),
+    }
+}
+
+pub fn get_config(ctx: &AppContext) -> AppConfig {
+    (*ctx.state.config_snapshot()).clone()
+}
+
+pub fn get_secret_status() -> SecretStatus {
+    SecretStatus {
+        backend: crate::core::secrets::storage_backend_name().to_string(),
+        undecryptable_services: crate::core::secrets::undecryptable_service_ids(),
+    }
+}
+
+pub async fn clear_service_api_key(
+    ctx: &AppContext,
+    service_id: String,
+) -> Result<SecretStatus, String> {
+    crate::core::secrets::clear_undecryptable(&service_id);
+    let cfg_to_persist = ctx.state.update_config(|cfg| {
+        if let Some(svc) = cfg.services.get_mut(&service_id) {
+            svc.api_key.clear();
+        }
+    });
+    tokio::task::spawn_blocking(move || {
+        cfg_to_persist
+            .save()
+            .map_err(|e| format!("保存配置文件失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("保存配置线程异常: {e}"))??;
+    Ok(get_secret_status())
+}
+
+pub fn get_service_catalog() -> Vec<ServiceMeta> {
+    builtin_service_catalog()
+}
+
+pub fn resolve_service_icons(ctx: &AppContext) -> HashMap<String, String> {
+    let cfg = ctx.state.config_snapshot();
+    cfg.services
+        .iter()
+        .map(|(sid, scfg)| (sid.clone(), resolve_service_icon(sid, scfg)))
+        .collect()
+}
+
+pub async fn save_config(
+    ctx: &Arc<AppContext>,
+    mut new_cfg: AppConfig,
+) -> Result<SaveConfigResponse, String> {
+    new_cfg.normalize();
+    if new_cfg.proxy_mode == "custom" {
+        let raw = new_cfg.proxy_url.trim();
+        if raw.is_empty() {
+            return Err("自定义代理地址不能为空".into());
+        }
+        let norm = if raw.contains("://") {
+            raw.to_string()
+        } else {
+            format!("http://{raw}")
+        };
+        if reqwest::Proxy::all(&norm).is_err() {
+            return Err(
+                "自定义代理地址格式无效，请检查协议与端口（如 http://127.0.0.1:7890）".into(),
+            );
+        }
+    }
+    let effective_hk = new_cfg.effective_hotkeys();
+    let conflicts = check_hotkey_conflicts(&effective_hk);
+    if !conflicts.is_empty() {
+        return Ok(SaveConfigResponse {
+            ok: false,
+            conflicts,
+        });
+    }
+
+    let live_tok = ctx.state.capturer.restore_token();
+    let (prev_cfg, cfg_to_persist) = ctx.state.replace_config(|cfg| {
+        if !live_tok.is_empty() {
+            new_cfg.screencast_restore_token = live_tok;
+        } else if new_cfg.screencast_restore_token.is_empty() {
+            new_cfg.screencast_restore_token = cfg.screencast_restore_token.clone();
+        }
+        new_cfg.window_geometry = cfg.window_geometry.clone();
+        new_cfg
+    });
+    let proxy_changed = prev_cfg.proxy_mode != cfg_to_persist.proxy_mode
+        || prev_cfg.proxy_url != cfg_to_persist.proxy_url;
+    let theme_info = ThemeInfo {
+        dark: resolve_dark(&cfg_to_persist),
+        font_size: cfg_to_persist.font_size,
+        theme_mode: cfg_to_persist.theme.clone(),
+    };
+
+    ctx.state.sync_listener_config(&cfg_to_persist);
+    notify_listener_config_changed();
+    crate::core::log::set_enabled(cfg_to_persist.enable_debug_log);
+
+    let exe_path = ctx.state.exe_path.clone();
+    if proxy_changed {
+        let eng = ctx.state.engine.clone();
+        let pm = cfg_to_persist.proxy_mode.clone();
+        let pu = cfg_to_persist.proxy_url.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            eng.update_proxy(&pm, &pu);
+            eng.clear_cache();
+        })
+        .await;
+    }
+
+    let keep_hover = cfg_to_persist.enable_hover_lookup;
+    let keep_pop = cfg_to_persist.selection_popup_enabled();
+    let save_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        cfg_to_persist
+            .save()
+            .map_err(|e| format!("保存配置文件失败: {e}"))?;
+        if desktop_env() == "gnome" {
+            let _ = sync_gnome_hotkeys(&cfg_to_persist.effective_hotkeys(), &exe_path);
+        }
+        sync_autostart(
+            cfg_to_persist.auto_start,
+            &exe_path,
+            cfg_to_persist.start_hidden,
+        );
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("保存配置线程异常: {e}"))?;
+    save_res?;
+
+    if !keep_hover {
+        ctx.destroy_window(WindowId::Hover);
+    }
+    if !keep_pop {
+        ctx.destroy_window(WindowId::Pop);
+    }
+
+    ctx.ui.emit(UiEvent::ThemeChanged(theme_info));
+    Ok(SaveConfigResponse {
+        ok: true,
+        conflicts: Vec::new(),
+    })
+}
+
+pub async fn test_service(
+    ctx: &AppContext,
+    service_id: String,
+    scfg: ServiceConfig,
+) -> TranslationResult {
+    let mut cfg = (*ctx.state.config_snapshot()).clone();
+    cfg.services.insert(service_id.clone(), scfg);
+    ctx.state
+        .engine
+        .translate_one(0, &service_id, &cfg, "hello", "en", "zh-CN", true, |_| {})
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_service_translation(
+    ctx: Arc<AppContext>,
+    engine: Arc<ServiceEngine>,
+    cfg: Arc<AppConfig>,
+    query_id: u64,
+    sid: String,
+    txt: String,
+    from_lang: String,
+    to_lang: String,
+    bypass_cache: bool,
+) -> tokio::task::JoinHandle<()> {
+    crate::runtime::spawn(async move {
+        let res = engine
+            .translate_one(
+                query_id,
+                &sid,
+                &cfg,
+                &txt,
+                &from_lang,
+                &to_lang,
+                bypass_cache,
+                |partial| {
+                    ctx.ui.emit(UiEvent::TranslateResult(partial.clone()));
+                },
+            )
+            .await;
+        ctx.ui.emit(UiEvent::TranslateResult(res));
+    })
+}
+
+pub fn start_translate(
+    ctx: &Arc<AppContext>,
+    text: String,
+    from_lang: String,
+    to_lang: String,
+    bypass_cache: bool,
+) -> Result<QueryMeta, String> {
+    let mut cleaned = truncate_chars(text.trim(), MAX_SELECTION_CHARS);
+    if cleaned.is_empty() {
+        return Err("empty".into());
+    }
+    let cfg = ctx.state.config_snapshot();
+    if cfg.auto_remove_line_breaks && cleaned.contains('\n') {
+        cleaned = remove_pdf_line_breaks(&cleaned);
+    }
+    if cfg.auto_split_code_identifier {
+        if let Some(split) = split_code_identifier(&cleaned) {
+            cleaned = split;
+        }
+    }
+
+    ctx.state.mini.abort_query_tasks();
+
+    let query_id = ctx.state.mini.query_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let detected = if from_lang == "auto" || from_lang.is_empty() {
+        detect_language(&cleaned).to_string()
+    } else {
+        from_lang.clone()
+    };
+    let resolved_to = resolve_target_language(&detected, &to_lang);
+
+    let all_enabled: Vec<String> = cfg
+        .service_order
+        .iter()
+        .filter(|id| cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false))
+        .cloned()
+        .collect();
+
+    let is_word = is_single_word_query(&cleaned);
+    let mut filtered_ids: Vec<String> = all_enabled
+        .iter()
+        .filter(|id| {
+            let Some(scfg) = cfg.services.get(*id) else {
+                return false;
+            };
+            if is_word {
+                scfg.query_word
+            } else {
+                scfg.query_sentence
+            }
+        })
+        .cloned()
+        .collect();
+    if filtered_ids.is_empty() {
+        filtered_ids = all_enabled;
+    }
+
+    let services_init: Vec<ServiceCardInit> = filtered_ids
+        .iter()
+        .map(|id| {
+            let scfg = cfg.services.get(id).cloned().unwrap_or_default();
+            ServiceCardInit {
+                service_id: id.clone(),
+                service_name: if scfg.name.is_empty() {
+                    id.clone()
+                } else {
+                    scfg.name.clone()
+                },
+                icon: resolve_service_icon(id, &scfg),
+                auto_translate: scfg.auto_translate,
+            }
+        })
+        .collect();
+
+    let mut spawned = Vec::new();
+    for init in &services_init {
+        if !init.auto_translate {
+            continue;
+        }
+        spawned.push(spawn_service_translation(
+            Arc::clone(ctx),
+            ctx.state.engine.clone(),
+            cfg.clone(),
+            query_id,
+            init.service_id.clone(),
+            cleaned.clone(),
+            from_lang.clone(),
+            resolved_to.clone(),
+            bypass_cache,
+        ));
+    }
+    ctx.state.mini.extend_query_tasks(spawned);
+
+    Ok(QueryMeta {
+        query_id,
+        query_text: cleaned,
+        detected_label: lang_label(&detected).into(),
+        detected_lang: detected,
+        target_label: lang_label(&resolved_to).into(),
+        target_lang: resolved_to,
+        services: services_init,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn translate_single_service(
+    ctx: &Arc<AppContext>,
+    query_id: u64,
+    service_id: String,
+    text: String,
+    from_lang: String,
+    to_lang: String,
+    bypass_cache: bool,
+) -> Result<(), String> {
+    let cleaned = truncate_chars(text.trim(), MAX_SELECTION_CHARS);
+    if cleaned.is_empty() {
+        return Err("empty".into());
+    }
+    let cfg = ctx.state.config_snapshot();
+    let detected = if from_lang == "auto" || from_lang.is_empty() {
+        detect_language(&cleaned).to_string()
+    } else {
+        from_lang.clone()
+    };
+    let resolved_to = resolve_target_language(&detected, &to_lang);
+    let handle = spawn_service_translation(
+        Arc::clone(ctx),
+        ctx.state.engine.clone(),
+        cfg,
+        query_id,
+        service_id,
+        cleaned,
+        from_lang,
+        resolved_to,
+        bypass_cache,
+    );
+    ctx.state.mini.push_query_task(handle);
+    Ok(())
+}
+
+pub fn copy_text(text: String) {
+    crate::runtime::spawn_blocking(move || {
+        write_clipboard(&text);
+    });
+}
+
+pub fn speak_text(ctx: &AppContext, text: String, lang: String, audio_url: Option<String>) {
+    speak_toggle(ctx.state.engine.http_client(), text, lang, audio_url);
+}
+
+pub fn trigger_ocr(ctx: &Arc<AppContext>) {
+    run_ocr_flow(Arc::clone(ctx), false);
+}
+
+pub fn open_window(ctx: &AppContext, id: WindowId, query: Option<String>) {
+    if let Some(q) = query {
+        ctx.query_in_mini(&q);
+    } else {
+        ctx.ui.show_managed_window(id);
+    }
+}
+
+pub fn hide_window(ctx: &AppContext, id: WindowId) {
+    match id {
+        WindowId::Overlay | WindowId::Settings => ctx.destroy_window(id),
+        WindowId::Mini => ctx.ui.hide_mini(),
+        WindowId::Hover => {
+            ctx.state.hover.card_hovered.store(false, Ordering::SeqCst);
+            ctx.maybe_stop_tts();
+            ctx.ui.hide_window(WindowId::Hover);
+        }
+        _ => ctx.ui.hide_window(id),
+    }
+}
+
+pub fn set_mini_pinned(ctx: &AppContext, pinned: bool) {
+    ctx.state.mini.pinned.store(pinned, Ordering::SeqCst);
+}
+
+pub fn set_overlay_pinned(ctx: &AppContext, pinned: bool) {
+    ctx.state.overlay.pinned.store(pinned, Ordering::SeqCst);
+}
+
+pub fn set_hover_card_hovered(ctx: &AppContext, hovered: bool) {
+    ctx.state.hover.card_hovered.store(hovered, Ordering::SeqCst);
+}
+
+pub fn set_hotkey_recording(recording: bool) {
+    set_hk_rec(recording);
+}
+
+pub async fn list_running_apps() -> Vec<String> {
+    tokio::task::spawn_blocking(crate::platform::list_running_apps)
+        .await
+        .unwrap_or_default()
+}
+
+pub fn finish_snip(ctx: &AppContext, index: usize, rect: Option<[f64; 4]>) {
+    if let Some(tx) = ctx.state.snip.take_tx() {
+        let _ = tx.send(rect.map(|r| (index, r)));
+    }
+    #[cfg(target_os = "linux")]
+    ctx.ui.destroy_snip_windows();
+}
+
+pub fn can_reauth_screencast() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::platform::is_wayland()
+            && !matches!(desktop_env().as_str(), "sway" | "hyprland")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+pub fn mark_internal_click(ctx: &AppContext, label: &str) {
+    ctx.state.mark_internal_click(label);
+}
+
+pub async fn pop_button_clicked(ctx: &Arc<AppContext>) {
+    ctx.state.mark_internal_clicks(&["pop", "mini"]);
+    let pending = ctx
+        .state
+        .selection
+        .take_pending_for_trigger(PENDING_SELECTION_TTL);
+    ctx.ui.hide_window(WindowId::Pop);
+
+    if let Some((txt, sel_rect)) = pending {
+        let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
+        if ctx.state.config_snapshot().selection_overlay_replace {
+            crate::flows::show_selection_overlay(ctx, query, sel_rect).await;
+        } else {
+            ctx.query_in_mini(&query);
+        }
+    }
+}
+
+pub async fn fetch_service_icon(
+    ctx: &AppContext,
+    endpoint: String,
+    name: String,
+) -> Option<FetchedIcon> {
+    let http = ctx.state.engine.http_client();
+    crate::services::fetch_service_icon(&http, &endpoint, &name).await
+}
+
+pub async fn get_log_info() -> LogInfo {
+    tokio::task::spawn_blocking(|| {
+        let path = crate::core::log::log_path();
+        let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        LogInfo {
+            path: path.to_string_lossy().to_string(),
+            size_bytes,
+        }
+    })
+    .await
+    .unwrap_or_else(|_| LogInfo {
+        path: String::new(),
+        size_bytes: 0,
+    })
+}
+
+pub async fn clear_log() -> Result<(), String> {
+    tokio::task::spawn_blocking(crate::core::log::clear_log)
+        .await
+        .map_err(|e| format!("清空日志失败: {e}"))?
+}
+
+pub fn get_app_version() -> String {
+    crate::core::updater::CURRENT_VERSION.to_string()
+}
+
+pub fn take_just_updated(ctx: &AppContext) -> Option<String> {
+    ctx.state.take_just_updated_version()
+}
+
+pub async fn check_update(ctx: &AppContext) -> Result<CheckUpdateResult, String> {
+    let http = ctx.state.engine.http_client();
+    crate::core::updater::check_for_update(&http).await
+}
+
+pub async fn apply_update(ctx: &Arc<AppContext>) -> Result<UpdateStatus, String> {
+    let http = ctx.state.engine.http_client();
+    let res = crate::core::updater::download_and_apply_update(&http, true).await?;
+    if res.status == "updating" {
+        let ctx_c = Arc::clone(ctx);
+        crate::runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            ctx_c.shutdown_and_quit();
+        });
+    }
+    Ok(res)
+}
+
+pub async fn authorize_screencast(ctx: &AppContext) -> Result<bool, String> {
+    ctx.ui.hide_window(WindowId::Hover);
+    ctx.state.capturer.clear_restore_token();
+    let cleared_cfg = if !ctx.state.config_snapshot().screencast_restore_token.is_empty() {
+        Some(ctx.state.update_config(|c| c.screencast_restore_token.clear()))
+    } else {
+        None
+    };
+    if let Some(c) = cleared_cfg {
+        let _ = tokio::task::spawn_blocking(move || c.save()).await;
+    }
+    match ctx.state.capturer.start_portal_session().await {
+        Ok(token) => {
+            if !token.is_empty() {
+                let saved_cfg = ctx
+                    .state
+                    .update_config(|c| c.screencast_restore_token = token);
+                let _ = tokio::task::spawn_blocking(move || saved_cfg.save()).await;
+            }
+            ctx.state.capturer.release_if_restorable().await;
+            send_notification("HoverDict", "静默截屏授权成功，悬浮取词已就绪");
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub fn hover_lookup_word(ctx: &Arc<AppContext>, word: String) {
+    crate::flows::handle_hover_manual_lookup(Arc::clone(ctx), word);
+}
+
+pub async fn get_vocab() -> Vec<VocabEntry> {
+    tokio::task::spawn_blocking(crate::core::vocab::list_vocab)
+        .await
+        .unwrap_or_default()
+}
+
+pub async fn is_vocab_saved(word: String) -> bool {
+    tokio::task::spawn_blocking(move || crate::core::vocab::is_saved(&word))
+        .await
+        .unwrap_or(false)
+}
+
+pub async fn toggle_vocab(
+    ctx: &AppContext,
+    word: String,
+    phonetic: String,
+    meaning: String,
+    lang: String,
+    tags: Option<Vec<String>>,
+) -> bool {
+    let saved = tokio::task::spawn_blocking(move || {
+        crate::core::vocab::toggle_vocab(
+            &word,
+            &phonetic,
+            &meaning,
+            &lang,
+            tags.unwrap_or_default(),
+        )
+    })
+    .await
+    .unwrap_or(false);
+    ctx.ui.emit(UiEvent::VocabUpdated);
+    saved
+}
+
+pub async fn delete_vocab(ctx: &AppContext, word: String) -> Vec<VocabEntry> {
+    let list = tokio::task::spawn_blocking(move || crate::core::vocab::delete_vocab(&word))
+        .await
+        .unwrap_or_default();
+    ctx.ui.emit(UiEvent::VocabUpdated);
+    list
+}
+
+pub async fn bump_vocab_review(ctx: &AppContext, word: String) -> Vec<VocabEntry> {
+    let list = tokio::task::spawn_blocking(move || crate::core::vocab::bump_review(&word))
+        .await
+        .unwrap_or_default();
+    ctx.ui.emit(UiEvent::VocabUpdated);
+    list
+}
+
+pub async fn export_vocab(format: String) -> String {
+    tokio::task::spawn_blocking(move || crate::core::vocab::export_vocab(&format))
+        .await
+        .unwrap_or_default()
+}
+
+pub async fn get_query_history() -> Vec<HistoryEntry> {
+    tokio::task::spawn_blocking(crate::core::vocab::list_history)
+        .await
+        .unwrap_or_default()
+}
+
+pub async fn record_query_history(ctx: &AppContext, text: String, summary: String, lang: String) {
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::core::vocab::record_history(&text, &summary, &lang);
+    })
+    .await;
+    ctx.ui.emit(UiEvent::HistoryUpdated);
+}
+
+pub async fn clear_query_history(ctx: &AppContext) {
+    let _ = tokio::task::spawn_blocking(crate::core::vocab::clear_history).await;
+    ctx.ui.emit(UiEvent::HistoryUpdated);
+}
+
+pub fn get_hover_snapshot(ctx: &AppContext) -> Option<HoverStatePayload> {
+    ctx.state.hover.latest_state_snapshot()
+}
+
+pub fn get_overlay_snapshot(ctx: &AppContext) -> OverlaySnapshot {
+    ctx.state.overlay.snapshot()
+}

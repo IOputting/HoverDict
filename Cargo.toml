@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hoverdict-core",
+    "crates/hoverdict-ui-slint",
+    "crates/hoverdict-app",
+]
+
+[workspace.package]
+version = "0.1.53"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+strip = true

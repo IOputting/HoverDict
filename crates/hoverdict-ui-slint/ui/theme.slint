@@ -1,0 +1,244 @@
+// Shared theme tokens, data models, and reusable UI primitives for HoverDict.
+
+export global Theme {
+    in-out property <bool> dark: false;
+    in-out property <length> font-size: 14px;
+
+    out property <length> fs-sm: root.font-size - 1px;
+    out property <length> fs-xs: root.font-size - 2px;
+    out property <length> fs-xxs: max(11px, root.font-size - 3px);
+    out property <length> fs-lg: root.font-size + 1px;
+
+    out property <color> bg: dark ? #12151c : #f5f7fa;
+    out property <color> surface: dark ? #1a1e28 : #ffffff;
+    out property <color> surface-alt: dark ? #232937 : #eef2f7;
+    out property <color> border: dark ? #283042 : #e2e8f0;
+    out property <color> text: dark ? #f1f5f9 : #0f172a;
+    out property <color> muted: dark ? #8b98ae : #475569;
+    out property <color> accent: dark ? #3b82f6 : #2563eb;
+    out property <color> accent-hover: dark ? #2563eb : #1d4ed8;
+    out property <color> badge-bg: dark ? #1e2d47 : #e8f0fe;
+    out property <color> danger: dark ? #f87171 : #dc2626;
+    out property <color> success: dark ? #4ade80 : #15803d;
+    out property <color> star-color: #f59e0b;
+    out property <color> check-green: #22c55e;
+}
+
+export struct PhoneticItem {
+    accent: string,
+    text: string,
+    audio-url: string,
+}
+
+export struct PartItem {
+    pos: string,
+    means: string,
+}
+
+export struct ExchangeItem {
+    name: string,
+    value: string,
+}
+
+export struct ExampleItem {
+    source: string,
+    target: string,
+}
+
+export struct ServiceCardItem {
+    service-id: string,
+    service-name: string,
+    icon: image,
+    meta: string,
+    translated-text: string,
+    error-text: string,
+    has-error: bool,
+    collapsed: bool,
+    hidden: bool,
+    copy-flashed: bool,
+    phonetics: [PhoneticItem],
+    parts: [PartItem],
+    exchanges: [ExchangeItem],
+    examples: [ExampleItem],
+}
+
+export struct OverlayBlockItem {
+    idx: int,
+    x-pct: float,
+    y-pct: float,
+    w-pct: float,
+    h-pct: float,
+    bg: color,
+    fg: color,
+    text: string,
+    original: string,
+    loading: bool,
+    has-error: bool,
+    font-size: length,
+    center-v: bool,
+}
+
+export struct SettingsServiceItem {
+    id: string,
+    name: string,
+    icon: image,
+    status: int, // 0=off, 1=manual, 2=on
+    selected: bool,
+    builtin: bool,
+}
+
+export struct VocabRowItem {
+    word: string,
+    phonetic: string,
+    meaning: string,
+    lang: string,
+    review-count: int,
+}
+
+export struct HistoryRowItem {
+    text: string,
+    preview: string,
+    summary: string,
+}
+
+export component IconBtn inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> active: false;
+    in property <bool> danger: false;
+    in property <bool> flashed: false;
+    in property <bool> enabled: true;
+    in property <length> btn-size: 26px;
+    in property <length> icon-font-size: 13px;
+    callback clicked();
+
+    width: root.btn-size;
+    height: root.btn-size;
+    border-radius: 6px;
+    background: !root.enabled ? transparent
+        : root.flashed ? #22c55e22
+        : root.active ? Theme.badge-bg
+        : ta.has-hover ? Theme.surface-alt
+        : transparent;
+    animate background { duration: 120ms; }
+
+    Text {
+        text: root.flashed ? "✓" : root.label;
+        font-size: root.icon-font-size;
+        color: !root.enabled ? Theme.muted.transparentize(0.55)
+            : root.flashed ? Theme.check-green
+            : root.danger && ta.has-hover ? Theme.danger
+            : root.active ? Theme.accent
+            : Theme.muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component PillBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 28px;
+    border-radius: 7px;
+    border-width: root.primary ? 0px : 1px;
+    border-color: root.danger ? Theme.danger : root.active ? Theme.accent : Theme.border;
+    background: !root.enabled ? Theme.surface-alt
+        : root.primary ? (ta.has-hover ? Theme.accent-hover : Theme.accent)
+        : root.danger ? (ta.has-hover ? Theme.danger.transparentize(0.85) : transparent)
+        : root.active ? Theme.badge-bg
+        : ta.has-hover ? Theme.surface-alt : Theme.surface;
+    animate background { duration: 120ms; }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-size: Theme.fs-xs;
+            font-weight: root.primary || root.active ? 600 : 400;
+            color: !root.enabled ? Theme.muted
+                : root.primary ? #ffffff
+                : root.danger ? Theme.danger
+                : root.active ? Theme.accent
+                : Theme.text;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component CheckRow inherits Rectangle {
+    in property <string> label;
+    in property <string> subtitle: "";
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    height: root.subtitle == "" ? 30px : 44px;
+    opacity: root.enabled ? 1.0 : 0.48;
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+
+        Rectangle {
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            border-width: 1.5px;
+            border-color: root.checked ? Theme.accent : Theme.border;
+            background: root.checked ? Theme.accent : Theme.surface;
+            Text {
+                visible: root.checked;
+                text: "✓";
+                color: #ffffff;
+                font-size: 11px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 1px;
+            Text {
+                text: root.label;
+                font-size: Theme.fs-sm;
+                color: Theme.text;
+            }
+            if root.subtitle != "": Text {
+                text: root.subtitle;
+                font-size: Theme.fs-xxs;
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}

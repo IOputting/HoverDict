@@ -1,0 +1,177 @@
+// Linux PipeWire multi-monitor interactive snip region selector.
+
+export component SnipWindow inherits Window {
+    title: "HoverDict Snip";
+    no-frame: true;
+    always-on-top: true;
+    background: #000000;
+
+    in-out property <image> screenshot;
+    in-out property <int> monitor-idx: 0;
+    in-out property <bool> dragging: false;
+    in-out property <length> sel-x: 0px;
+    in-out property <length> sel-y: 0px;
+    in-out property <length> sel-w: 0px;
+    in-out property <length> sel-h: 0px;
+    in-out property <string> size-label: "";
+
+    callback selection-finished(int, float, float, float, float);
+    callback cancelled(int);
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(ev) => {
+            if (ev.text == Key.Escape) {
+                root.cancelled(root.monitor-idx);
+                return accept;
+            }
+            return reject;
+        }
+
+        Image {
+            width: 100%;
+            height: 100%;
+            source: root.screenshot;
+            image-fit: fill;
+        }
+
+        // Full dim when not dragging
+        if !root.dragging: Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #00000052;
+        }
+
+        // 4 surrounding dim masks when dragging so the selection stays crisp and undimmed
+        if root.dragging: Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: max(0px, root.sel-y);
+            background: #00000052;
+        }
+        if root.dragging: Rectangle {
+            x: 0px;
+            y: root.sel-y + root.sel-h;
+            width: parent.width;
+            height: max(0px, parent.height - (root.sel-y + root.sel-h));
+            background: #00000052;
+        }
+        if root.dragging: Rectangle {
+            x: 0px;
+            y: root.sel-y;
+            width: max(0px, root.sel-x);
+            height: root.sel-h;
+            background: #00000052;
+        }
+        if root.dragging: Rectangle {
+            x: root.sel-x + root.sel-w;
+            y: root.sel-y;
+            width: max(0px, parent.width - (root.sel-x + root.sel-w));
+            height: root.sel-h;
+            background: #00000052;
+        }
+
+        // Blue selection outline
+        if root.dragging && root.sel-w > 2px && root.sel-h > 2px: Rectangle {
+            x: root.sel-x;
+            y: root.sel-y;
+            width: root.sel-w;
+            height: root.sel-h;
+            border-width: 2px;
+            border-color: #3b82f6;
+            background: transparent;
+        }
+
+        // Size label badge
+        if root.dragging && root.size-label != "": Rectangle {
+            x: clamp(root.sel-x, 8px, parent.width - self.width - 8px);
+            y: root.sel-y >= 28px ? root.sel-y - 26px : root.sel-y + 6px;
+            height: 22px;
+            border-radius: 5px;
+            background: #0f172ad9;
+            HorizontalLayout {
+                padding-left: 7px;
+                padding-right: 7px;
+                Text {
+                    text: root.size-label;
+                    color: #ffffff;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Top-center hint pill
+        if !root.dragging: Rectangle {
+            y: 20px;
+            x: (parent.width - self.width) / 2;
+            height: 32px;
+            border-radius: 99px;
+            background: #0f172ac8;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                Text {
+                    text: "拖拽框选区域，松开即识别 · 右键 / Esc 取消";
+                    color: #ffffff;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        ta := TouchArea {
+            width: 100%;
+            height: 100%;
+            mouse-cursor: crosshair;
+            property <length> start-x: 0px;
+            property <length> start-y: 0px;
+
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    if (ev.button == PointerEventButton.right) {
+                        root.cancelled(root.monitor-idx);
+                    } else if (ev.button == PointerEventButton.left) {
+                        self.start-x = self.mouse-x;
+                        self.start-y = self.mouse-y;
+                        root.sel-x = self.mouse-x;
+                        root.sel-y = self.mouse-y;
+                        root.sel-w = 0px;
+                        root.sel-h = 0px;
+                        root.dragging = true;
+                    }
+                } else if (ev.kind == PointerEventKind.up && root.dragging) {
+                    root.dragging = false;
+                    if (root.sel-w >= 8px && root.sel-h >= 8px && root.width > 0px && root.height > 0px) {
+                        root.selection-finished(
+                            root.monitor-idx,
+                            root.sel-x / root.width,
+                            root.sel-y / root.height,
+                            (root.sel-x + root.sel-w) / root.width,
+                            (root.sel-y + root.sel-h) / root.height
+                        );
+                    } else {
+                        root.cancelled(root.monitor-idx);
+                    }
+                }
+            }
+
+            moved => {
+                if (root.dragging) {
+                    let x0 = min(self.start-x, self.mouse-x);
+                    let y0 = min(self.start-y, self.mouse-y);
+                    let x1 = max(self.start-x, self.mouse-x);
+                    let y1 = max(self.start-y, self.mouse-y);
+                    root.sel-x = x0;
+                    root.sel-y = y0;
+                    root.sel-w = x1 - x0;
+                    root.sel-h = y1 - y0;
+                    root.size-label = Math.round(root.sel-w / 1px) + " × " + Math.round(root.sel-h / 1px);
+                }
+            }
+        }
+    }
+}
