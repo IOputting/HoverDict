@@ -212,8 +212,40 @@ export function mountHover() {
         `
       );
 
+      const getCaretOffsetInElement = (el, clientX, clientY) => {
+        const len = (el?.textContent || "").length;
+        if (!el || (clientX === 0 && clientY === 0)) return len;
+        let node = null;
+        let offset = 0;
+        if (typeof document.caretRangeFromPoint === "function") {
+          const range = document.caretRangeFromPoint(clientX, clientY);
+          if (range) {
+            node = range.startContainer;
+            offset = range.startOffset;
+          }
+        } else if (typeof document.caretPositionFromPoint === "function") {
+          const pos = document.caretPositionFromPoint(clientX, clientY);
+          if (pos) {
+            node = pos.offsetNode;
+            offset = pos.offset;
+          }
+        }
+        if (!node || !el.contains(node)) return len;
+        let total = 0;
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        let cur;
+        while ((cur = walker.nextNode())) {
+          if (cur === node) {
+            return Math.max(0, Math.min(len, total + offset));
+          }
+          total += (cur.textContent || "").length;
+        }
+        return len;
+      };
+
       const wordEl = document.getElementById("hv-word");
-      wordEl.onclick = () => {
+      wordEl.onclick = (clickEv) => {
+        const caretPos = getCaretOffsetInElement(wordEl, clickEv.clientX, clickEv.clientY);
         clearTimeout(hideTimer);
         setHovered(true);
         const inp = document.createElement("input");
@@ -222,7 +254,12 @@ export function mountHover() {
         inp.setAttribute("aria-label", "编辑查询单词");
         wordEl.replaceWith(inp);
         inp.focus();
-        inp.select();
+        const clampedPos = Math.max(0, Math.min(inp.value.length, caretPos));
+        try {
+          inp.setSelectionRange(clampedPos, clampedPos);
+        } catch {
+          // ignore if selection range is unavailable
+        }
         const cancelEdit = () => {
           inp.replaceWith(wordEl);
         };
@@ -265,9 +302,13 @@ export function mountHover() {
 
       document.getElementById("hv-spk").onclick = () =>
         invoke("speak_text", { text: p.word, lang: r.detected_lang || "en", audioUrl });
-      document.getElementById("hv-open").onclick = () => {
-        invoke("hide_window", { label: "hover" });
-        invoke("open_window", { label: "mini", query: p.word });
+      document.getElementById("hv-open").onclick = async () => {
+        try {
+          await invoke("open_window", { label: "mini", query: p.word });
+        } catch {
+          // still hide hover popup below
+        }
+        invoke("hide_window", { label: "hover" }).catch(() => {});
       };
       document.getElementById("hv-x").onclick = () => invoke("hide_window", { label: "hover" });
       fitHoverHeight();
