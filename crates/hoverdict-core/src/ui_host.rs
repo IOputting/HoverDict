@@ -8,7 +8,9 @@ use crate::geometry::MonitorRect;
 use crate::platform::detect_system_dark_mode;
 use crate::platform::tts::stop_speaking;
 use crate::services::TranslationResult;
-use crate::state::{AppState, SnipGeom, ThemeInfo};
+#[cfg(target_os = "linux")]
+use crate::state::SnipGeom;
+use crate::state::{AppState, ThemeInfo};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WindowId {
@@ -58,7 +60,7 @@ pub enum HoverStatePayload {
     Result {
         word: String,
         corrected_from: Option<String>,
-        result: TranslationResult,
+        result: Box<TranslationResult>,
     },
 }
 

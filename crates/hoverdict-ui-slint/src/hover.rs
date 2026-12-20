@@ -230,6 +230,7 @@ impl HoverController {
                 corrected_from,
                 result,
             } => {
+                let result = *result;
                 let phonetics_line = result
                     .phonetics
                     .iter()

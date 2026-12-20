@@ -557,7 +557,7 @@ async fn lookup_and_emit_hover(
     ctx.emit_hover_state(HoverStatePayload::Result {
         word,
         corrected_from,
-        result: res,
+        result: Box::new(res),
     });
     if cfg.hover_hide_on_move {
         if let (Some(orig), Some(pop)) = (origin_pos, popup_pos) {
