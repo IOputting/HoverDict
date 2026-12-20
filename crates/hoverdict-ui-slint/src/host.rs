@@ -6,9 +6,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+#[cfg(not(target_os = "macos"))]
+use hoverdict_core::geometry::monitor_scale_at;
 use hoverdict_core::geometry::{
-    monitor_scale_at, persist_window_geom, place_avoiding_cursor, resolve_saved_geometry,
-    MonitorRect,
+    persist_window_geom, place_avoiding_cursor, resolve_saved_geometry, MonitorRect,
 };
 use hoverdict_core::platform::cursor::probe_exact_cursor;
 use hoverdict_core::state::ThemeInfo;

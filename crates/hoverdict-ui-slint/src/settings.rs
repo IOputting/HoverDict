@@ -16,6 +16,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use crate::icons::load_service_icon;
 use crate::{HistoryRowItem, SettingsServiceItem, SettingsWindow, VocabRowItem};
 
+#[derive(Default)]
 struct ReviewState {
     queue: Vec<VocabEntry>,
     weak_set: HashSet<String>,
@@ -24,20 +25,6 @@ struct ReviewState {
     again_count: usize,
     revealed: bool,
     done: bool,
-}
-
-impl Default for ReviewState {
-    fn default() -> Self {
-        Self {
-            queue: Vec::new(),
-            weak_set: HashSet::new(),
-            total: 0,
-            mastered: 0,
-            again_count: 0,
-            revealed: false,
-            done: false,
-        }
-    }
 }
 
 struct SettingsInner {
@@ -55,7 +42,6 @@ struct SettingsInner {
 
 pub struct SettingsController {
     inner: Arc<Mutex<SettingsInner>>,
-    save_gen: Arc<AtomicU64>,
 }
 
 impl SettingsController {
@@ -1048,7 +1034,7 @@ impl SettingsController {
             });
         }
 
-        Self { inner, save_gen }
+        Self { inner }
     }
 
     pub fn refresh_vocab_and_history(&self, win: &SettingsWindow) {
@@ -1273,7 +1259,7 @@ fn sync_services_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
     win.set_sel_svc_id(sid.clone().into());
     win.set_sel_svc_name(svc.name.clone().into());
     win.set_sel_svc_icon(load_service_icon(icon_ref));
-    win.set_sel_svc_desc(meta.map(|m| m.description.clone()).unwrap_or_default().into());
+    win.set_sel_svc_desc(meta.map(|m| m.description).unwrap_or_default().into());
     win.set_sel_svc_builtin(svc.builtin);
     win.set_sel_svc_is_ai(is_ai);
     win.set_sel_svc_is_deepl(is_deepl);

@@ -354,23 +354,23 @@ fn configure_popup_x11(w: &winit::window::Window, is_overlay: bool) {
         type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 
         let open: XOpenDisplayFn = match libc::dlsym(lib, c"XOpenDisplay".as_ptr()) {
-            p if !p.is_null() => std::mem::transmute(p),
+            p if !p.is_null() => std::mem::transmute::<*mut c_void, XOpenDisplayFn>(p),
             _ => return,
         };
         let close: XCloseDisplayFn = match libc::dlsym(lib, c"XCloseDisplay".as_ptr()) {
-            p if !p.is_null() => std::mem::transmute(p),
+            p if !p.is_null() => std::mem::transmute::<*mut c_void, XCloseDisplayFn>(p),
             _ => return,
         };
         let intern: XInternAtomFn = match libc::dlsym(lib, c"XInternAtom".as_ptr()) {
-            p if !p.is_null() => std::mem::transmute(p),
+            p if !p.is_null() => std::mem::transmute::<*mut c_void, XInternAtomFn>(p),
             _ => return,
         };
         let change: XChangePropertyFn = match libc::dlsym(lib, c"XChangeProperty".as_ptr()) {
-            p if !p.is_null() => std::mem::transmute(p),
+            p if !p.is_null() => std::mem::transmute::<*mut c_void, XChangePropertyFn>(p),
             _ => return,
         };
         let flush: XFlushFn = match libc::dlsym(lib, c"XFlush".as_ptr()) {
-            p if !p.is_null() => std::mem::transmute(p),
+            p if !p.is_null() => std::mem::transmute::<*mut c_void, XFlushFn>(p),
             _ => return,
         };
 
@@ -463,13 +463,13 @@ fn force_activate_x11(w: &winit::window::Window) {
         ) else {
             return;
         };
-        let open: XOpenDisplayFn = std::mem::transmute(p_open);
-        let close: XCloseDisplayFn = std::mem::transmute(p_close);
-        let def_root: XDefaultRootFn = std::mem::transmute(p_root);
-        let intern: XInternAtomFn = std::mem::transmute(p_intern);
-        let send: XSendEventFn = std::mem::transmute(p_send);
-        let set_focus: XSetInputFocusFn = std::mem::transmute(p_focus);
-        let flush: XFlushFn = std::mem::transmute(p_flush);
+        let open = std::mem::transmute::<*mut c_void, XOpenDisplayFn>(p_open);
+        let close = std::mem::transmute::<*mut c_void, XCloseDisplayFn>(p_close);
+        let def_root = std::mem::transmute::<*mut c_void, XDefaultRootFn>(p_root);
+        let intern = std::mem::transmute::<*mut c_void, XInternAtomFn>(p_intern);
+        let send = std::mem::transmute::<*mut c_void, XSendEventFn>(p_send);
+        let set_focus = std::mem::transmute::<*mut c_void, XSetInputFocusFn>(p_focus);
+        let flush = std::mem::transmute::<*mut c_void, XFlushFn>(p_flush);
 
         let dpy = open(std::ptr::null());
         if dpy.is_null() {

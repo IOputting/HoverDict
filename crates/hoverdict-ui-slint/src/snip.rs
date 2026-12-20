@@ -21,7 +21,7 @@ pub fn create_snip_windows(
     let finished = Arc::new(AtomicBool::new(false));
     let mut windows = Vec::with_capacity(frames.len());
 
-    for (idx, (frame, geom)) in frames.into_iter().zip(geoms.into_iter()).enumerate() {
+    for (idx, (frame, geom)) in frames.into_iter().zip(geoms).enumerate() {
         let Ok(win) = SnipWindow::new() else {
             continue;
         };
