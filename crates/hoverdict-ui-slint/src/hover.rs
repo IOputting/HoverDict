@@ -153,6 +153,16 @@ impl HoverController {
                 ctx_c.ui.resize_hover_height(logical_h);
             });
         }
+        {
+            let weak = win.as_weak();
+            let tg = Arc::clone(&timer_gen);
+            win.on_activate_for_edit(move || {
+                tg.fetch_add(1, Ordering::SeqCst);
+                if let Some(w) = weak.upgrade() {
+                    crate::win_native::force_activate_overlay(w.window());
+                }
+            });
+        }
 
         Self {
             timer_gen,
@@ -324,6 +334,22 @@ impl HoverController {
                 });
             }
         }
+    }
+
+    pub fn refresh_star(&self, win: &HoverWindow) {
+        let word = self.meta.lock().map(|g| g.word.clone()).unwrap_or_default();
+        if word.is_empty() {
+            return;
+        }
+        let weak = win.as_weak();
+        hoverdict_core::runtime::spawn(async move {
+            let saved = controller::is_vocab_saved(word).await;
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = weak.upgrade() {
+                    w.set_starred(saved);
+                }
+            });
+        });
     }
 
     pub fn on_hover_release(&self, ctx: &Arc<AppContext>) {

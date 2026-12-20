@@ -171,7 +171,11 @@ export component SettingsWindow inherits Window {
     callback copy-log-path();
     callback clear-log-clicked();
 
-    FocusScope {
+    public function focus-root() {
+        settings-focus.focus();
+    }
+
+    settings-focus := FocusScope {
         width: 100%;
         height: 100%;
 
@@ -513,10 +517,41 @@ export component SettingsWindow inherits Window {
                                 }
                             }
 
-                            HorizontalLayout {
+                            if root.selection-mode-idx == 0 || root.selection-mode-idx == 1: HorizontalLayout {
                                 spacing: 10px;
                                 Text { text: "气泡自动隐藏 (ms)"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 150px; }
                                 LineEdit { width: 100px; text <=> root.pop-auto-hide-str; edited(_) => { root.capture-changed(); } }
+                            }
+
+                            if root.selection-mode-idx == 0 || root.selection-mode-idx == 2: HorizontalLayout {
+                                spacing: 10px;
+                                Text { text: "划词翻译快捷键"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 150px; }
+                                Rectangle {
+                                    width: 180px;
+                                    height: 30px;
+                                    border-radius: 6px;
+                                    border-width: 1.5px;
+                                    border-color: root.recording-hk-idx == 1 ? Theme.accent : Theme.border;
+                                    background: root.recording-hk-idx == 1 ? Theme.badge-bg : Theme.surface;
+                                    Text {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        height: 100%;
+                                        text: root.recording-hk-idx == 1 ? "请按下快捷键…"
+                                            : (root.hk-translate-selection == "" ? "未设置" : root.hk-translate-selection);
+                                        font-size: Theme.fs-xs;
+                                        color: root.recording-hk-idx == 1 ? Theme.accent : Theme.text;
+                                        vertical-alignment: center;
+                                    }
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            settings-focus.focus();
+                                            root.hotkey-record-start(1);
+                                        }
+                                    }
+                                }
+                                IconBtn { icon: @image-url("icons/ui/x.svg"); danger: true; clicked => { root.hotkey-clear(1); } }
                             }
 
                             CheckRow { label: "启用鼠标悬浮 OCR 取词"; checked <=> root.enable-hover-lookup; toggled(_) => { root.capture-changed(); } }
@@ -668,7 +703,10 @@ export component SettingsWindow inherits Window {
                                     }
                                     TouchArea {
                                         mouse-cursor: pointer;
-                                        clicked => { root.hotkey-record-start(idx); }
+                                        clicked => {
+                                            settings-focus.focus();
+                                            root.hotkey-record-start(idx);
+                                        }
                                     }
                                 }
                                 IconBtn { icon: @image-url("icons/ui/x.svg"); danger: true; clicked => { root.hotkey-clear(idx); } }
@@ -694,7 +732,11 @@ export component SettingsWindow inherits Window {
                                 PillBtn {
                                     label: "刷词复习";
                                     active: root.vocab-subtab == 1;
-                                    clicked => { root.vocab-subtab = 1; root.vocab-subtab-changed(1); }
+                                    clicked => {
+                                        root.vocab-subtab = 1;
+                                        root.vocab-subtab-changed(1);
+                                        settings-focus.focus();
+                                    }
                                 }
                                 PillBtn {
                                     label: "历史记录 (" + root.history-total + ")";
@@ -779,10 +821,27 @@ export component SettingsWindow inherits Window {
                                     }
                                 }
 
-                                if root.review-empty: Text {
-                                    text: "暂无可复习生词，请先收藏单词或切换复习范围。";
-                                    font-size: Theme.fs-sm;
-                                    color: Theme.muted;
+                                if root.review-empty: VerticalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: root.review-scope == 1 && root.vocab-total > 0
+                                            ? "所有生词均已复习 3 次以上！"
+                                            : "暂无可复习生词，请先收藏单词或切换复习范围。";
+                                        font-size: Theme.fs-sm;
+                                        color: Theme.muted;
+                                    }
+                                    if root.review-scope == 1 && root.vocab-total > 0: HorizontalLayout {
+                                        alignment: start;
+                                        PillBtn {
+                                            label: "复习全部生词";
+                                            primary: true;
+                                            clicked => {
+                                                root.review-scope = 0;
+                                                root.review-option-changed();
+                                                settings-focus.focus();
+                                            }
+                                        }
+                                    }
                                 }
 
                                 if root.review-done: Rectangle {
@@ -841,6 +900,17 @@ export component SettingsWindow inherits Window {
                                         border-radius: 12px;
                                         border-width: 1px;
                                         border-color: Theme.border;
+                                        TouchArea {
+                                            width: 100%;
+                                            height: 100%;
+                                            mouse-cursor: !root.review-revealed ? pointer : default;
+                                            clicked => {
+                                                settings-focus.focus();
+                                                if (!root.review-revealed) {
+                                                    root.review-reveal();
+                                                }
+                                            }
+                                        }
                                         VerticalLayout {
                                             padding: 20px;
                                             spacing: 10px;
@@ -861,7 +931,7 @@ export component SettingsWindow inherits Window {
                                             }
                                             if !root.review-revealed: HorizontalLayout {
                                                 alignment: center;
-                                                PillBtn { label: "显示答案 (Space)"; primary: true; clicked => { root.review-reveal(); } }
+                                                PillBtn { label: "显示答案 (Space)"; primary: true; clicked => { settings-focus.focus(); root.review-reveal(); } }
                                             }
                                             if root.review-revealed: VerticalLayout {
                                                 spacing: 12px;
@@ -875,8 +945,8 @@ export component SettingsWindow inherits Window {
                                                 HorizontalLayout {
                                                     spacing: 10px;
                                                     alignment: center;
-                                                    PillBtn { label: "不熟，稍后重来 (1/←)"; danger: true; clicked => { root.review-again(); } }
-                                                    PillBtn { label: "记住了 +1 (2/→/Enter)"; primary: true; clicked => { root.review-know(); } }
+                                                    PillBtn { label: "不熟，稍后重来 (1/←)"; danger: true; clicked => { settings-focus.focus(); root.review-again(); } }
+                                                    PillBtn { label: "记住了 +1 (2/→/Enter)"; primary: true; clicked => { settings-focus.focus(); root.review-know(); } }
                                                 }
                                             }
                                         }

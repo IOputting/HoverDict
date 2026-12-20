@@ -11,7 +11,8 @@ export component OverlayWindow inherits Window {
     default-font-family: Theme.font-family;
 
     in-out property <bool> overlay-dark: false;
-    in-out property <bool> peeking: false;
+    in-out property <bool> space-peeking: false;
+    in-out property <bool> eye-peeking: false;
     in-out property <bool> pinned: false;
     in-out property <bool> copy-flashed: false;
     in-out property <length> content-x: 0px;
@@ -22,6 +23,7 @@ export component OverlayWindow inherits Window {
     in-out property <int> tools-pos: 0;
     in-out property <[OverlayBlockItem]> blocks: [];
 
+    property <bool> any-peeking: root.space-peeking || root.eye-peeking;
     property <bool> tools-visible: false;
 
     callback internal-click();
@@ -31,7 +33,11 @@ export component OverlayWindow inherits Window {
     callback close-clicked();
     callback peek-changed(bool);
 
-    FocusScope {
+    public function focus-root() {
+        ov-focus.focus();
+    }
+
+    ov-focus := FocusScope {
         width: 100%;
         height: 100%;
 
@@ -41,7 +47,7 @@ export component OverlayWindow inherits Window {
                 return accept;
             }
             if (ev.text == " " && !ev.repeat) {
-                root.peeking = true;
+                root.space-peeking = true;
                 root.peek-changed(true);
                 return accept;
             }
@@ -50,7 +56,7 @@ export component OverlayWindow inherits Window {
 
         key-released(ev) => {
             if (ev.text == " ") {
-                root.peeking = false;
+                root.space-peeking = false;
                 root.peek-changed(false);
                 return accept;
             }
@@ -69,7 +75,6 @@ export component OverlayWindow inherits Window {
                 }
             }
             moved => {
-                // Reveal toolbar when pointer is near the toolbar region (within ~36px)
                 let near-x = self.mouse-x >= toolbar.x - 36px && self.mouse-x <= toolbar.x + toolbar.width + 36px;
                 let near-y = self.mouse-y >= toolbar.y - 36px && self.mouse-y <= toolbar.y + toolbar.height + 36px;
                 root.tools-visible = near-x && near-y;
@@ -82,8 +87,7 @@ export component OverlayWindow inherits Window {
             y: root.content-y;
             width: root.content-w;
             height: root.content-h;
-            opacity: root.peeking ? 0.0 : 1.0;
-            animate opacity { duration: 100ms; }
+            visible: !root.any-peeking;
 
             for blk in root.blocks: Rectangle {
                 x: blk.x-pct * parent.width;
@@ -94,22 +98,37 @@ export component OverlayWindow inherits Window {
                 border-radius: 4px;
                 clip: true;
 
-                Text {
+                if blk.loading: Text {
                     x: 4px;
                     y: 1px;
                     width: parent.width - 8px;
                     height: parent.height - 2px;
-                    text: blk.loading ? "…" : blk.text;
+                    text: "…";
+                    color: blk.fg;
+                    opacity: 0.55;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+
+                if !blk.loading: TextInput {
+                    x: 4px;
+                    y: 1px;
+                    width: parent.width - 8px;
+                    height: parent.height - 2px;
+                    text: blk.text;
                     color: blk.has-error ? Theme.danger : blk.fg;
-                    opacity: blk.loading ? 0.55 : 1.0;
-                    font-size: blk.loading ? 12px : blk.font-size;
+                    font-size: blk.font-size;
+                    read-only: true;
+                    single-line: false;
                     wrap: word-wrap;
                     vertical-alignment: blk.center-v ? center : top;
                 }
             }
         }
 
-        // Floating toolbar
+        // Floating toolbar: stays subtly visible when not Space-peeking so Windows LWA_COLORKEY
+        // never makes it click-through; during Eye-button peek the toolbar stays opaque so
+        // pointer-up is always received.
         toolbar := Rectangle {
             width: 146px;
             height: 28px;
@@ -121,8 +140,9 @@ export component OverlayWindow inherits Window {
             border-width: 1px;
             border-color: root.overlay-dark ? #334155 : #cbd5e1;
             background: root.overlay-dark ? #0f172aeb : #fffffff5;
-            opacity: root.peeking ? 0.0 : (root.tools-visible || tb-ta.has-hover ? 1.0 : 0.0);
-            animate opacity { duration: 140ms; }
+            visible: !root.space-peeking;
+            opacity: root.tools-visible || tb-ta.has-hover || root.eye-peeking ? 1.0 : 0.78;
+            animate opacity { duration: 120ms; }
 
             tb-ta := TouchArea {
                 width: 100%;
@@ -141,24 +161,25 @@ export component OverlayWindow inherits Window {
                     height: 24px;
                     y: 2px;
                     border-radius: 5px;
-                    background: eye-ta.has-hover ? Theme.surface-alt : transparent;
+                    background: root.eye-peeking ? Theme.badge-bg
+                        : eye-ta.has-hover ? Theme.surface-alt : transparent;
                     Image {
                         width: 14px;
                         height: 14px;
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
                         source: @image-url("icons/ui/eye.svg");
-                        colorize: Theme.muted;
+                        colorize: root.eye-peeking ? Theme.accent : Theme.muted;
                     }
                     eye-ta := TouchArea {
                         mouse-cursor: pointer;
                         pointer-event(ev) => {
                             if (ev.kind == PointerEventKind.down) {
                                 root.internal-click();
-                                root.peeking = true;
+                                root.eye-peeking = true;
                                 root.peek-changed(true);
                             } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
-                                root.peeking = false;
+                                root.eye-peeking = false;
                                 root.peek-changed(false);
                             }
                         }

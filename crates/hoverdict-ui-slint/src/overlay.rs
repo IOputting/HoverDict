@@ -133,10 +133,9 @@ impl OverlayController {
         }
         {
             let weak = win.as_weak();
-            win.on_peek_changed(move |p| {
+            win.on_peek_changed(move |_p| {
                 if let Some(w) = weak.upgrade() {
-                    w.set_peeking(p);
-                    crate::win_native::set_overlay_peek_alpha(w.window(), p);
+                    w.window().request_redraw();
                 }
             });
         }
@@ -155,7 +154,8 @@ impl OverlayController {
             g.blocks = payload.blocks.into_iter().map(|b| (b, None)).collect();
         }
         win.set_overlay_dark(payload.dark);
-        win.set_peeking(false);
+        win.set_space_peeking(false);
+        win.set_eye_peeking(false);
         win.set_pinned(false);
         win.set_content_x(payload.content_x as f32);
         win.set_content_y(payload.content_y as f32);
@@ -168,6 +168,8 @@ impl OverlayController {
         };
         win.set_tools_pos(tools_pos);
         self.sync_blocks(win);
+        win.invoke_focus_root();
+        win.window().request_redraw();
     }
 
     pub fn apply_block_update(&self, win: &OverlayWindow, upd: OverlayBlockUpdate) {
@@ -191,8 +193,12 @@ impl OverlayController {
     }
 
     pub fn set_peeking(&self, win: &OverlayWindow, peeking: bool) {
-        win.set_peeking(peeking);
-        crate::win_native::set_overlay_peek_alpha(win.window(), peeking);
+        win.set_space_peeking(peeking);
+        win.window().request_redraw();
+    }
+
+    pub fn refit_blocks(&self, win: &OverlayWindow) {
+        self.sync_blocks(win);
     }
 
     fn sync_blocks(&self, win: &OverlayWindow) {
@@ -210,13 +216,27 @@ impl OverlayController {
                     b.text.clone()
                 };
                 let (font_px, center_v) = fit_block_font(&display_text, w_px, h_px, b.lines);
+                let raw_bg = parse_css_color(
+                    &b.bg,
+                    if b.dark {
+                        Color::from_rgb_u8(26, 30, 40)
+                    } else {
+                        Color::from_rgb_u8(255, 255, 255)
+                    },
+                );
+                // Never collide with Windows LWA_COLORKEY (#010203)
+                let bg = if raw_bg.red() == 1 && raw_bg.green() == 2 && raw_bg.blue() == 3 {
+                    Color::from_rgb_u8(2, 2, 3)
+                } else {
+                    raw_bg
+                };
                 OverlayBlockItem {
                     idx: b.idx as i32,
                     x_pct: b.x as f32,
                     y_pct: b.y as f32,
                     w_pct: b.w as f32,
                     h_pct: b.h as f32,
-                    bg: parse_css_color(&b.bg, if b.dark { Color::from_rgb_u8(26, 30, 40) } else { Color::from_rgb_u8(255, 255, 255) }),
+                    bg,
                     fg: parse_css_color(&b.fg, if b.dark { Color::from_rgb_u8(241, 245, 249) } else { Color::from_rgb_u8(15, 23, 42) }),
                     text: display_text.into(),
                     original: b.original.clone().into(),

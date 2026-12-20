@@ -575,6 +575,7 @@ impl SettingsController {
                 controller::set_hotkey_recording(true);
                 if let Some(w) = weak.upgrade() {
                     w.set_recording_hk_idx(idx);
+                    w.invoke_focus_root();
                 }
             });
         }

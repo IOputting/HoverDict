@@ -37,6 +37,7 @@ export component HoverWindow inherits Window {
     callback open-in-mini-clicked();
     callback lookup-word-submitted(string);
     callback height-changed(length);
+    callback activate-for-edit();
 
     changed desired-height => {
         root.height-changed(root.desired-height);
@@ -182,11 +183,17 @@ export component HoverWindow inherits Window {
                         spacing: 4px;
                         alignment: space-between;
 
-                        if !root.editing-word: Rectangle {
+                        Rectangle {
                             horizontal-stretch: 1;
-                            min-height: 24px;
-                            Text {
+                            height: 26px;
+                            border-radius: 5px;
+                            border-width: root.editing-word ? 1px : 0px;
+                            border-color: Theme.accent;
+                            background: root.editing-word ? Theme.surface-alt : transparent;
+
+                            if !root.editing-word: Text {
                                 width: 100%;
+                                height: 100%;
                                 text: root.word;
                                 font-size: Theme.fs-lg;
                                 font-weight: 700;
@@ -194,24 +201,22 @@ export component HoverWindow inherits Window {
                                 overflow: elide;
                                 vertical-alignment: center;
                             }
-                            TouchArea {
+                            if !root.editing-word: TouchArea {
+                                width: 100%;
+                                height: 100%;
                                 mouse-cursor: text;
                                 clicked => {
                                     root.internal-click();
                                     root.edit-word = root.word;
                                     root.editing-word = true;
+                                    root.activate-for-edit();
+                                    edit-input.focus();
                                 }
                             }
-                        }
 
-                        if root.editing-word: Rectangle {
-                            horizontal-stretch: 1;
-                            height: 26px;
-                            border-radius: 5px;
-                            border-width: 1px;
-                            border-color: Theme.accent;
-                            background: Theme.surface-alt;
                             edit-input := TextInput {
+                                visible: root.editing-word;
+                                enabled: root.editing-word;
                                 x: 6px;
                                 width: parent.width - 12px;
                                 height: 100%;
@@ -224,6 +229,13 @@ export component HoverWindow inherits Window {
                                     if (root.edit-word != root.word && root.edit-word != "") {
                                         root.lookup-word-submitted(root.edit-word);
                                     }
+                                }
+                                key-pressed(ev) => {
+                                    if (ev.text == Key.Escape) {
+                                        root.editing-word = false;
+                                        return accept;
+                                    }
+                                    return reject;
                                 }
                             }
                         }

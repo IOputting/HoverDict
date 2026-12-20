@@ -104,6 +104,13 @@ pub fn configure_popup_window(win: &slint::Window, is_overlay: bool) {
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
+                    if is_overlay {
+                        let _ = windows_sys::Win32::Graphics::Gdi::InvalidateRect(
+                            raw,
+                            std::ptr::null(),
+                            0,
+                        );
+                    }
                 }
             }
         }
@@ -148,33 +155,11 @@ pub fn apply_rounded_region(win: &slint::Window, radius_logical: f64, inset_logi
     let _ = (win, radius_logical, inset_logical);
 }
 
-/// Toggle instant whole-window transparency on Windows `OverlayWindow` during Space/Eye peek.
-pub fn set_overlay_peek_alpha(win: &slint::Window, peeking: bool) {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = win.with_winit_window(|w| {
-            if let Some(raw) = win32_hwnd(w) {
-                use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    SetLayeredWindowAttributes, LWA_ALPHA, LWA_COLORKEY,
-                };
-                unsafe {
-                    let alpha = if peeking { 0u8 } else { 255u8 };
-                    let _ = SetLayeredWindowAttributes(
-                        raw,
-                        OVERLAY_COLORKEY_BGR,
-                        alpha,
-                        LWA_COLORKEY | LWA_ALPHA,
-                    );
-                }
-            }
-        });
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = (win, peeking);
-}
-
 /// Atomically position & resize a frameless topmost popup/overlay in platform coordinates
 /// (physical pixels on Windows/Linux, logical points on macOS).
+/// On Windows mixed-DPI multi-monitor setups, moving a window across monitors synchronously
+/// triggers `WM_DPICHANGED` (where winit applies Windows's `suggested_rect`). A second
+/// `SetWindowPos` immediately after guarantees the exact target rect on the destination monitor.
 pub fn position_popup_window(
     win: &slint::Window,
     x: i32,
@@ -183,10 +168,13 @@ pub fn position_popup_window(
     h: i32,
     activate: bool,
 ) {
+    let tw = w.max(16);
+    let th = h.max(16);
     let _ = win.with_winit_window(|ww| {
         #[cfg(target_os = "windows")]
         {
             if let Some(raw) = win32_hwnd(ww) {
+                use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
                     SetWindowPos, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
                 };
@@ -195,35 +183,30 @@ pub fn position_popup_window(
                     flags |= SWP_NOACTIVATE;
                 }
                 unsafe {
-                    let _ = SetWindowPos(
-                        raw,
-                        HWND_TOPMOST,
-                        x,
-                        y,
-                        w.max(16),
-                        h.max(16),
-                        flags,
-                    );
+                    let _ = SetWindowPos(raw, HWND_TOPMOST, x, y, tw, th, flags);
+                    // Second pass corrects any WM_DPICHANGED suggested_rect override on mixed-DPI monitors.
+                    let _ = SetWindowPos(raw, HWND_TOPMOST, x, y, tw, th, flags);
+                    let _ = InvalidateRect(raw, std::ptr::null(), 0);
                 }
             }
+            win.set_size(slint::PhysicalSize::new(tw as u32, th as u32));
+            win.request_redraw();
         }
         #[cfg(target_os = "macos")]
         {
             let _ = activate;
             ww.set_outer_position(winit::dpi::LogicalPosition::new(x as f64, y as f64));
-            let _ = ww.request_inner_size(winit::dpi::LogicalSize::new(
-                w.max(16) as f64,
-                h.max(16) as f64,
-            ));
+            let _ = ww.request_inner_size(winit::dpi::LogicalSize::new(tw as f64, th as f64));
+            win.set_size(slint::LogicalSize::new(tw as f32, th as f32));
+            win.request_redraw();
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             let _ = activate;
             ww.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
-            let _ = ww.request_inner_size(winit::dpi::PhysicalSize::new(
-                w.max(16) as u32,
-                h.max(16) as u32,
-            ));
+            let _ = ww.request_inner_size(winit::dpi::PhysicalSize::new(tw as u32, th as u32));
+            win.set_size(slint::PhysicalSize::new(tw as u32, th as u32));
+            win.request_redraw();
         }
     });
 }

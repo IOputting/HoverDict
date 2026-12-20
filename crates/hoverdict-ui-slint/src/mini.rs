@@ -522,6 +522,14 @@ impl MiniController {
             });
         }
 
+        {
+            let ctx_c = Arc::clone(&ctx);
+            win.on_desired_height_changed(move |h| {
+                let logical_h = (h.round() as u32).clamp(190, 660);
+                ctx_c.ui.resize_mini_height(logical_h);
+            });
+        }
+
         Self { inner }
     }
 
