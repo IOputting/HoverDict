@@ -155,29 +155,74 @@ pub fn configure_popup_window(win: &slint::Window, is_overlay: bool) {
     });
 }
 
-/// Apply a rounded-rectangle clip region on Windows so `renderer-software` popup cards (`pop`, `hover`)
-/// have crisp transparent rounded corners with zero GPU/OpenGL overhead.
-pub fn apply_rounded_region(win: &slint::Window, radius_logical: f64, inset_logical: f64) {
+/// Hint Windows to release freed heap / softbuffer / GDI pages from the process working set
+/// when heavy windows are hidden or destroyed. Zero impact on active rendering performance.
+pub fn trim_process_working_set() {
     #[cfg(target_os = "windows")]
     {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn SetProcessWorkingSetSize(h_process: isize, min_size: usize, max_size: usize) -> i32;
+        }
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+}
+
+/// Apply a rounded-rectangle clip region on Windows using explicit physical dimensions `(pw, ph)`
+/// so `SetWindowRgn` never reads a stale/0x0 `outer_size()` while `WM_SIZE` is coalescing.
+pub fn apply_rounded_region_phys(
+    win: &slint::Window,
+    pw: i32,
+    ph: i32,
+    radius_logical: f64,
+    inset_logical: f64,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        if pw <= 4 || ph <= 4 {
+            return;
+        }
         let _ = win.with_winit_window(|w| {
             if let Some(raw) = win32_hwnd(w) {
-                use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+                use windows_sys::Win32::Graphics::Gdi::{
+                    CreateRoundRectRgn, DeleteObject, SetWindowRgn,
+                };
                 let sf = w.scale_factor().max(0.5);
-                let sz = w.outer_size();
                 let inset = (inset_logical * sf).round() as i32;
                 let diam = (radius_logical * 2.0 * sf).round() as i32;
-                let right = (sz.width as i32 - inset).max(inset + 4);
-                let bottom = (sz.height as i32 - inset).max(inset + 4);
+                let right = (pw - inset).max(inset + 4);
+                let bottom = (ph - inset).max(inset + 4);
                 unsafe {
                     let rgn = CreateRoundRectRgn(inset, inset, right + 1, bottom + 1, diam, diam);
                     if !rgn.is_null() {
-                        // Ownership of `rgn` transfers to OS when SetWindowRgn succeeds.
-                        let _ = SetWindowRgn(raw, rgn, 1);
+                        // Ownership of `rgn` transfers to OS only when SetWindowRgn succeeds (non-zero).
+                        if SetWindowRgn(raw, rgn, 1) == 0 {
+                            let _ = DeleteObject(rgn);
+                        }
                     }
                 }
             }
         });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (win, pw, ph, radius_logical, inset_logical);
+}
+
+/// Apply a rounded-rectangle clip region on Windows using current outer window size.
+pub fn apply_rounded_region(win: &slint::Window, radius_logical: f64, inset_logical: f64) {
+    #[cfg(target_os = "windows")]
+    {
+        let mut sz_pair = None;
+        let _ = win.with_winit_window(|w| {
+            let sz = w.outer_size();
+            sz_pair = Some((sz.width as i32, sz.height as i32));
+        });
+        if let Some((pw, ph)) = sz_pair {
+            apply_rounded_region_phys(win, pw, ph, radius_logical, inset_logical);
+        }
     }
     #[cfg(not(target_os = "windows"))]
     let _ = (win, radius_logical, inset_logical);
@@ -247,6 +292,7 @@ pub fn position_popup_window(
     w: i32,
     h: i32,
     activate: bool,
+    show: bool,
 ) {
     let tw = w.max(16);
     let th = h.max(16);
@@ -254,18 +300,34 @@ pub fn position_popup_window(
         #[cfg(target_os = "windows")]
         {
             if let Some(raw) = win32_hwnd(ww) {
+                use windows_sys::Win32::Foundation::RECT;
                 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    SetWindowPos, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+                    GetWindowRect, SetWindowPos, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+                    SWP_SHOWWINDOW,
                 };
-                let mut flags = SWP_FRAMECHANGED | SWP_SHOWWINDOW;
+                let mut flags = SWP_FRAMECHANGED;
+                if show {
+                    flags |= SWP_SHOWWINDOW;
+                }
                 if !activate {
                     flags |= SWP_NOACTIVATE;
                 }
                 unsafe {
                     let _ = SetWindowPos(raw, HWND_TOPMOST, x, y, tw, th, flags);
-                    // Second pass corrects any WM_DPICHANGED suggested_rect override on mixed-DPI monitors.
-                    let _ = SetWindowPos(raw, HWND_TOPMOST, x, y, tw, th, flags);
+                    // Only run a second pass if WM_DPICHANGED actually overrode the target rect.
+                    let mut rc: RECT = std::mem::zeroed();
+                    if GetWindowRect(raw, &mut rc) != 0 {
+                        let cur_w = rc.right - rc.left;
+                        let cur_h = rc.bottom - rc.top;
+                        if (rc.left - x).abs() > 1
+                            || (rc.top - y).abs() > 1
+                            || (cur_w - tw).abs() > 1
+                            || (cur_h - th).abs() > 1
+                        {
+                            let _ = SetWindowPos(raw, HWND_TOPMOST, x, y, tw, th, flags);
+                        }
+                    }
                     let _ = InvalidateRect(raw, std::ptr::null(), 0);
                 }
             }
@@ -274,7 +336,7 @@ pub fn position_popup_window(
         }
         #[cfg(target_os = "macos")]
         {
-            let _ = activate;
+            let _ = (activate, show);
             ww.set_outer_position(winit::dpi::LogicalPosition::new(x as f64, y as f64));
             let _ = ww.request_inner_size(winit::dpi::LogicalSize::new(tw as f64, th as f64));
             win.set_size(slint::LogicalSize::new(tw as f32, th as f32));
@@ -282,7 +344,7 @@ pub fn position_popup_window(
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
-            let _ = activate;
+            let _ = (activate, show);
             ww.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
             let _ = ww.request_inner_size(winit::dpi::PhysicalSize::new(tw as u32, th as u32));
             win.set_size(slint::PhysicalSize::new(tw as u32, th as u32));
@@ -343,21 +405,49 @@ pub fn set_window_pos_and_size_phys(
         #[cfg(target_os = "windows")]
         {
             if let Some(raw) = win32_hwnd(ww) {
+                use windows_sys::Win32::Foundation::RECT;
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+                    GetClientRect, GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE,
+                    SWP_NOZORDER,
                 };
                 let (sw, sh, flags) = match (w, h) {
-                    (Some(sw), Some(sh)) => (
-                        sw.max(16) as i32,
-                        sh.max(16) as i32,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    ),
+                    (Some(cw), Some(ch)) => {
+                        // Convert saved inner/client dimensions to outer frame dimensions for SetWindowPos.
+                        let (mut frame_w, mut frame_h) = (0i32, 0i32);
+                        unsafe {
+                            let mut wrc: RECT = std::mem::zeroed();
+                            let mut crc: RECT = std::mem::zeroed();
+                            if GetWindowRect(raw, &mut wrc) != 0
+                                && GetClientRect(raw, &mut crc) != 0
+                            {
+                                frame_w = ((wrc.right - wrc.left) - (crc.right - crc.left)).max(0);
+                                frame_h = ((wrc.bottom - wrc.top) - (crc.bottom - crc.top)).max(0);
+                            }
+                        }
+                        (
+                            cw.max(16) as i32 + frame_w,
+                            ch.max(16) as i32 + frame_h,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                    }
                     _ => (0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE),
                 };
                 unsafe {
                     let _ = SetWindowPos(raw, std::ptr::null_mut(), x, y, sw, sh, flags);
-                    // Second pass corrects any WM_DPICHANGED suggested_rect override on mixed-DPI monitors.
-                    let _ = SetWindowPos(raw, std::ptr::null_mut(), x, y, sw, sh, flags);
+                    if (flags & SWP_NOSIZE) == 0 {
+                        let mut rc: RECT = std::mem::zeroed();
+                        if GetWindowRect(raw, &mut rc) != 0 {
+                            let cur_w = rc.right - rc.left;
+                            let cur_h = rc.bottom - rc.top;
+                            if (rc.left - x).abs() > 1
+                                || (rc.top - y).abs() > 1
+                                || (cur_w - sw).abs() > 1
+                                || (cur_h - sh).abs() > 1
+                            {
+                                let _ = SetWindowPos(raw, std::ptr::null_mut(), x, y, sw, sh, flags);
+                            }
+                        }
+                    }
                 }
             } else {
                 ww.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));

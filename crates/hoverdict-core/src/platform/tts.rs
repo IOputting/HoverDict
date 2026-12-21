@@ -34,8 +34,26 @@ fn replace_active_child(child: Child, key: String) {
     }
 }
 
+/// Fire-and-forget stop (never blocks the caller, safe to call on UI thread).
+fn stop_current_async() {
+    PLAY_GEN.fetch_add(1, Ordering::SeqCst);
+    #[cfg(target_os = "windows")]
+    win_mci::stop_async();
+
+    let active_opt = {
+        let mut guard = player_slot().lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    if let Some(mut active) = active_opt {
+        std::thread::spawn(move || {
+            let _ = active.child.kill();
+            let _ = active.child.wait();
+        });
+    }
+}
+
 /// Returns true if we stopped an active playback matching `same_key` (toggle-off).
-/// Never blocks the caller waiting for child process termination.
+/// Intended to run on a blocking worker thread, never the UI thread.
 fn stop_current(same_key: Option<&str>) -> bool {
     PLAY_GEN.fetch_add(1, Ordering::SeqCst);
     #[cfg(target_os = "windows")]
@@ -85,6 +103,7 @@ mod win_mci {
             same_key: Option<String>,
             reply: mpsc::SyncSender<bool>,
         },
+        StopAsync,
     }
 
     fn send_mci(cmd: &str) -> (u32, String) {
@@ -119,6 +138,11 @@ mod win_mci {
                                 current_key.clear();
                                 let _ = reply.send(matched);
                             }
+                            MciReq::StopAsync => {
+                                let _ = send_mci("stop hoverdict_tts");
+                                let _ = send_mci("close hoverdict_tts");
+                                current_key.clear();
+                            }
                             MciReq::Play { path, key, reply } => {
                                 let _ = send_mci("stop hoverdict_tts");
                                 let _ = send_mci("close hoverdict_tts");
@@ -145,6 +169,10 @@ mod win_mci {
                 });
             tx
         })
+    }
+
+    pub fn stop_async() {
+        let _ = worker().send(MciReq::StopAsync);
     }
 
     pub fn stop_if_playing(same_key: Option<&str>) -> bool {
@@ -294,7 +322,7 @@ fn spawn_offline_tts(clean: &str, key: String) {
 }
 
 pub fn stop_speaking() {
-    let _ = stop_current(None);
+    stop_current_async();
 }
 
 pub fn speak_start(http: reqwest::Client, text: String, lang: String, audio_url: Option<String>) {
@@ -343,14 +371,30 @@ fn speak_impl(
         .clone()
         .unwrap_or_else(|| format!("{lang}:{clean}"));
 
-    if stop_current(if toggle { Some(&key) } else { None }) && toggle {
-        return;
+    if !toggle {
+        stop_current_async();
     }
-    let gen = PLAY_GEN.load(Ordering::SeqCst);
+    let gen = if toggle {
+        PLAY_GEN.load(Ordering::SeqCst).wrapping_add(1)
+    } else {
+        PLAY_GEN.load(Ordering::SeqCst)
+    };
 
     crate::runtime::spawn(async move {
-        let tts_dir = cache_dir().join("tts");
-        let _ = std::fs::create_dir_all(&tts_dir);
+        if toggle {
+            let k_cmp = key.clone();
+            let toggled_off = tokio::task::spawn_blocking(move || stop_current(Some(&k_cmp)))
+                .await
+                .unwrap_or(false);
+            if toggled_off {
+                return;
+            }
+        }
+        let active_gen = if toggle {
+            PLAY_GEN.load(Ordering::SeqCst)
+        } else {
+            gen
+        };
 
         let url = match audio_url.filter(|u| !u.is_empty()) {
             Some(u) => u,
@@ -379,9 +423,22 @@ fn speak_impl(
             h ^= *b as u64;
             h = h.wrapping_mul(1099598103934665603u64 | 1);
         }
-        let target = tts_dir.join(format!("{h:016x}.mp3"));
 
-        if !target.exists() {
+        let (tts_dir, target, exists) = tokio::task::spawn_blocking(move || {
+            let dir = cache_dir().join("tts");
+            let _ = std::fs::create_dir_all(&dir);
+            let t = dir.join(format!("{h:016x}.mp3"));
+            let ex = t.exists();
+            (dir, t, ex)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let dir = cache_dir().join("tts");
+            let t = dir.join(format!("{h:016x}.mp3"));
+            (dir, t, false)
+        });
+
+        if !exists {
             if let Ok(resp) = http
                 .get(&url)
                 .timeout(std::time::Duration::from_secs(20))
@@ -391,26 +448,33 @@ fn speak_impl(
                 if resp.status().is_success() {
                     if let Ok(bytes) = resp.bytes().await {
                         if !bytes.is_empty() {
-                            let part = tts_dir.join(format!(
-                                "{h:016x}.{}.part",
-                                uuid::Uuid::new_v4().simple()
-                            ));
-                            if std::fs::write(&part, &bytes).is_ok()
-                                && std::fs::rename(&part, &target).is_err()
-                            {
-                                let _ = std::fs::remove_file(&part);
-                            }
+                            let target_c = target.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let part = tts_dir.join(format!(
+                                    "{h:016x}.{}.part",
+                                    uuid::Uuid::new_v4().simple()
+                                ));
+                                if std::fs::write(&part, &bytes).is_ok()
+                                    && std::fs::rename(&part, &target_c).is_err()
+                                {
+                                    let _ = std::fs::remove_file(&part);
+                                }
+                            })
+                            .await;
                         }
                     }
                 }
             }
         }
-        if PLAY_GEN.load(Ordering::SeqCst) != gen {
+        if PLAY_GEN.load(Ordering::SeqCst) != active_gen {
             return;
         }
-        if target.exists() && spawn_audio_player(&target, key.clone()) {
-            return;
-        }
-        spawn_offline_tts(&clean, key);
+        let _ = tokio::task::spawn_blocking(move || {
+            if target.exists() && spawn_audio_player(&target, key.clone()) {
+                return;
+            }
+            spawn_offline_tts(&clean, key);
+        })
+        .await;
     });
 }

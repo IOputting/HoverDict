@@ -992,6 +992,7 @@ fn do_translate(
                     })
                     .collect();
                 let buffered = g.pending.remove(&meta.query_id).unwrap_or_default();
+                g.pending.retain(|&qid, _| qid >= meta.query_id);
                 let (h, b, f) = nav_flags(&g);
                 (h, b, f, buffered)
             };

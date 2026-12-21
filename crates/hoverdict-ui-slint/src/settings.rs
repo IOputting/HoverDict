@@ -214,43 +214,6 @@ impl SettingsController {
             let ctx_c = Arc::clone(&ctx);
             let sg = Arc::clone(&save_gen);
             let weak = win.as_weak();
-            win.on_service_reorder(move |from, to| {
-                let moved = inner_c
-                    .lock()
-                    .map(|mut g| {
-                        let len = g.cfg.service_order.len();
-                        let (Ok(fi), Ok(ti)) = (usize::try_from(from), usize::try_from(to)) else {
-                            return false;
-                        };
-                        if fi >= len || ti >= len || fi == ti {
-                            return false;
-                        }
-                        let sid = g.cfg.service_order.remove(fi);
-                        g.cfg.service_order.insert(ti, sid.clone());
-                        g.selected_svc = sid;
-                        true
-                    })
-                    .unwrap_or(false);
-                if moved {
-                    if let Some(w) = weak.upgrade() {
-                        sync_services_ui(&w, &inner_c);
-                        sync_hover_service_list(&w, &inner_c);
-                    }
-                    schedule_save(
-                        weak.clone(),
-                        Arc::clone(&ctx_c),
-                        Arc::clone(&inner_c),
-                        Arc::clone(&sg),
-                        100,
-                    );
-                }
-            });
-        }
-        {
-            let inner_c = Arc::clone(&inner);
-            let ctx_c = Arc::clone(&ctx);
-            let sg = Arc::clone(&save_gen);
-            let weak = win.as_weak();
             win.on_service_move_down(move || {
                 let moved = inner_c.lock().map(|mut g| {
                     let sel = g.selected_svc.clone();

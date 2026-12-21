@@ -30,14 +30,19 @@ const UIA_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Returns true if the current OS mouse cursor is the standard I-beam text cursor.
 pub fn is_text_cursor() -> bool {
+    static IBEAM_HANDLE: OnceLock<isize> = OnceLock::new();
+    let ibeam = *IBEAM_HANDLE
+        .get_or_init(|| unsafe { LoadCursorW(std::ptr::null_mut(), IDC_IBEAM) as isize });
+    if ibeam == 0 {
+        return false;
+    }
     unsafe {
         let mut ci: CURSORINFO = std::mem::zeroed();
         ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
         if GetCursorInfo(&mut ci) == 0 || (ci.flags & CURSOR_SHOWING) == 0 {
             return false;
         }
-        let ibeam = LoadCursorW(std::ptr::null_mut(), IDC_IBEAM);
-        !ibeam.is_null() && ci.hCursor == ibeam
+        ci.hCursor as isize == ibeam
     }
 }
 

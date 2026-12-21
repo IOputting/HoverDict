@@ -205,9 +205,11 @@ fn resolve_icon_for_ui(icon_ref: &str) -> String {
                     .to_ascii_lowercase();
                 let mime = mime_from_ext(&ext);
                 let data_url = format!("data:{mime};base64,{}", encode_base64(&bytes));
-                LOCAL_ICON_CACHE
-                    .lock_safe()
-                    .insert(fname.to_string(), data_url.clone());
+                let mut cache = LOCAL_ICON_CACHE.lock_safe();
+                if cache.len() >= 64 {
+                    cache.clear();
+                }
+                cache.insert(fname.to_string(), data_url.clone());
                 return data_url;
             }
         }

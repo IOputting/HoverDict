@@ -181,7 +181,9 @@ fn spawn_background_prewarm(ctx: Arc<AppContext>) {
                 });
             }
         }
-        let _ = tokio::task::spawn_blocking(hoverdict_core::platform::ocr::prewarm_ocr).await;
+        if cfg_snap.enable_hover_lookup {
+            let _ = tokio::task::spawn_blocking(hoverdict_core::platform::ocr::prewarm_ocr).await;
+        }
     });
 }
 
@@ -192,10 +194,7 @@ fn spawn_periodic_janitor(ctx: Arc<AppContext>) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            let keep_hover_cache = ctx.state.config_snapshot().keep_hover_cache;
-            if !keep_hover_cache {
-                ctx.state.engine.purge_expired_cache();
-            }
+            ctx.state.engine.purge_expired_cache();
             hoverdict_core::services::bing::purge_expired_creds().await;
             ctx.state.capturer.purge_stale_frame();
             ctx.state.purge_expired_internal_clicks(INTERNAL_CLICK_TTL);
@@ -203,6 +202,25 @@ fn spawn_periodic_janitor(ctx: Arc<AppContext>) {
             let _ = tokio::task::spawn_blocking(move || {
                 purge_tts_disk_cache();
                 purge_temp_files();
+                #[cfg(target_os = "windows")]
+                {
+                    #[link(name = "kernel32")]
+                    extern "system" {
+                        fn GetCurrentProcess() -> isize;
+                        fn SetProcessWorkingSetSize(
+                            h_process: isize,
+                            min_size: usize,
+                            max_size: usize,
+                        ) -> i32;
+                    }
+                    unsafe {
+                        let _ = SetProcessWorkingSetSize(
+                            GetCurrentProcess(),
+                            usize::MAX,
+                            usize::MAX,
+                        );
+                    }
+                }
             })
             .await;
         }

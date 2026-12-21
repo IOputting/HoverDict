@@ -218,6 +218,7 @@ where
     };
 
     let mut saw_done = false;
+    let mut last_emit = std::time::Instant::now() - std::time::Duration::from_millis(100);
     'outer: while let Some(chunk) = stream.next().await {
         let bytes = match chunk {
             Ok(b) => b,
@@ -233,6 +234,7 @@ where
             let take = (4096 - raw_sample.len()).min(bytes.len());
             raw_sample.extend_from_slice(&bytes[..take]);
         }
+        let mut got_delta = false;
         for ev in parser.feed(&bytes) {
             match ev {
                 SseEvent::Done => {
@@ -245,9 +247,13 @@ where
                 }
                 SseEvent::Delta(delta) => {
                     acc.push_str(&delta);
-                    emit_delta(&acc);
+                    got_delta = true;
                 }
             }
+        }
+        if got_delta && last_emit.elapsed() >= std::time::Duration::from_millis(50) {
+            emit_delta(&acc);
+            last_emit = std::time::Instant::now();
         }
     }
 
