@@ -296,16 +296,11 @@ fn recognize_en_only_rgba(rgba: &image::RgbaImage) -> Option<OcrResult> {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let engines = get_engines();
-    let en_eng = engines
-        .english
-        .as_ref()
-        .or_else(|| {
-            if engines.primary_is_english {
-                engines.primary.as_ref()
-            } else {
-                None
-            }
-        })?;
+    let en_eng = engines.english.as_ref().or(if engines.primary_is_english {
+        engines.primary.as_ref()
+    } else {
+        None
+    })?;
 
     let (w, h) = rgba.dimensions();
     if w == 0 || h == 0 {
