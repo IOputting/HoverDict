@@ -178,7 +178,7 @@ export component HoverWindow inherits Window {
                         Rectangle {
                             horizontal-stretch: 1;
                             min-width: 80px;
-                            height: 26px;
+                            min-height: max(26px, Theme.font-size + 14px);
                             border-radius: 5px;
                             border-width: word-input.has-focus ? 1px : 0px;
                             border-color: Theme.accent;
@@ -300,7 +300,7 @@ export component HoverWindow inherits Window {
                                 if p.pos != "": Rectangle {
                                     border-radius: 4px;
                                     background: Theme.badge-bg;
-                                    height: 18px;
+                                    min-height: max(18px, Theme.font-size + 4px);
                                     HorizontalLayout {
                                         padding-left: 5px;
                                         padding-right: 5px;

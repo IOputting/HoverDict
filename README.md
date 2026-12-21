@@ -1,7 +1,7 @@
 <div align="center">
   <img src="crates/hoverdict-ui-slint/ui/icons/app-icon.png" width="84" height="84" alt="HoverDict" />
   <h1>HoverDict</h1>
-  <p>基于 <b>Rust + Slint 原生 GUI</b> 的超轻量桌面翻译与生词复习工具（实验性分支 <code>Great_alchemy</code>）<br/>支持悬浮 OCR 取词 · 划词/截图原地覆盖翻译 · 多引擎对照 · 生词本与刷词复习</p>
+  <p>基于 <b>Rust + Slint 原生 GUI</b> 的轻量桌面翻译与生词复习工具（实验性分支 <code>Great_alchemy</code>）<br/>支持悬浮 OCR 取词 · 划词/截图原地覆盖翻译 · 多引擎对照 · 生词本与刷词复习</p>
   <p>
     <a href="https://github.com/IOputting/HoverDict/releases"><img src="https://img.shields.io/github/v/release/IOputting/HoverDict?color=2563eb&label=Release" alt="Release" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0" /></a>
@@ -23,7 +23,30 @@
 - **本地离线悬浮 OCR 取词**：鼠标停在单词上（可配 `Ctrl` / `Alt` / `Shift` 或免修饰键）即可本地取词并弹出卡片；支持中英混排拆分、桌面图标识别、点击词头就地修改重查，以及可选多源拼写纠错。
 - **多引擎对照 & 自定义 AI**：内置 Bing / 有道词典、Google / Bing 翻译、Free Dictionary、MyMemory、DeepL / DeepLX，并支持接入任意 OpenAI 兼容模型（DeepSeek、OpenAI、Gemini、Ollama 等）流式输出。
 - **生词本、查词历史与刷词复习**：悬停卡片与主窗一键 `★` 收藏生词，跨窗口实时同步；内置卡片刷词模式（揭晓自动朗读、正反向记忆、短间隔巩固不熟词），支持一键导出 **Anki (`.tsv`) / CSV / Markdown**。
-- **超轻量、零 WebView 依赖、无账号、无遥测**：采用纯 Rust + Slint 软件渲染原生界面（无需 WebView2 / GTK / WebKit2GTK），Windows 单文件仅 **~15 MB**、待机私有内存约 **5–6 MB**；所有配置、生词本与查词历史仅存本地；API Key 在 Windows 端使用 Win32 DPAPI 加密落盘，在 Linux / macOS 端优先存入系统钥匙串（Secret Service / Keychain，无可用钥匙串时自动回退为 `0600` 权限未加密存储并在设置页标明）。Windows 端采用事件驱动低级钩子监听，待机接近 0% CPU。
+- **轻量原生界面、无账号、无遥测**：采用纯 Rust + Slint 原生界面，Windows 11 单文件约 **14.9 MB**，待机内存约 **4–6 MB**、活跃使用约 **26 MB**、待机接近 0% CPU；所有配置、生词本与查词历史仅存本地；API Key 在 Windows 端使用 Win32 DPAPI 加密落盘，在 Linux / macOS 端优先存入系统钥匙串（Secret Service / Keychain，无可用钥匙串时自动回退为 `0600` 权限未加密存储并在设置页标明）。
+
+---
+
+## 体积与资源占用（Windows 11 实测）
+
+<sub>以下为 Windows 11 下的本地实测截图，具体占用会随系统环境、启用服务数量与使用场景有所波动。</sub>
+
+<table>
+  <tr>
+    <td width="34%" align="center">
+      <b>单文件体积（14.9 MB）</b><br/><br/>
+      <img src="docs/perf-binary-size.png" alt="Windows 单文件体积 14.9 MB" width="100%" />
+    </td>
+    <td width="33%" align="center">
+      <b>后台待机（4.7 MB · 0% CPU）</b><br/><br/>
+      <img src="docs/perf-idle-ram.png" alt="后台待机内存 4.7 MB" width="100%" />
+    </td>
+    <td width="33%" align="center">
+      <b>打开窗口活跃查词（26.3 MB）</b><br/><br/>
+      <img src="docs/perf-active-ram.png" alt="活跃查词内存 26.3 MB" width="100%" />
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -176,7 +199,7 @@
 
 ### Windows（已在 Windows 11 试运行）
 
-Windows 10 / 11 开箱即用，自带原生 OCR，**无需 WebView2 运行时**。
+Windows 10 / 11 开箱即用，自带原生 OCR，单文件直接运行。
 
 ```powershell
 # 安装最新版
@@ -234,7 +257,7 @@ curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/un
 
 需先安装 Rust 工具链：
 
-- **Linux** 仅需基础字体、输入法、D-Bus 与 GStreamer 开发库（**不再依赖 GTK / WebKit2GTK / AppIndicator**，Ubuntu / Debian 示例）：
+- **Linux** 需安装基础字体、输入法、D-Bus 与 GStreamer 开发库（Ubuntu / Debian 示例）：
   ```bash
   sudo apt install libunwind-dev libdbus-1-dev pkg-config libfontconfig1-dev \
     libxkbcommon-dev libx11-dev libwayland-dev libgstreamer1.0-dev \

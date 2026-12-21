@@ -187,11 +187,12 @@ fn platform_default_font() -> &'static str {
 impl SlintUiRegistry {
     fn apply_theme(&self, theme: &ThemeInfo) {
         let font = platform_default_font();
-        if let Some((w, _)) = &self.mini {
+        if let Some((w, ctrl)) = &self.mini {
             let g = w.global::<Theme>();
             g.set_dark(theme.dark);
             g.set_font_size(theme.font_size as f32);
             g.set_font_family(font.into());
+            ctrl.on_resized(w, &self.ctx);
         }
         if let Some((w, _)) = &self.pop {
             let g = w.global::<Theme>();
@@ -247,6 +248,7 @@ impl SlintUiRegistry {
             // Track logical size across mixed-DPI monitor drags so moving between
             // e.g. 150% and 100% monitors preserves exact visual size and restores cleanly.
             let dpi_state = std::cell::Cell::new((440.0f64, 380.0f64, 0.0f64));
+            let last_layout_lw = std::cell::Cell::new(0.0f64);
             let dpi_guard_until = std::cell::Cell::new(None::<std::time::Instant>);
             win.window().on_winit_window_event(move |ww, ev| {
                 match ev {
@@ -294,7 +296,6 @@ impl SlintUiRegistry {
                                     let cur_sf = (ww.scale_factor() as f64).max(0.5);
                                     let (_, _, last_sf) = dpi_state.get();
                                     if last_sf <= 0.1 || (cur_sf - last_sf).abs() < 0.01 {
-                                        let prev_lw = dpi_state.get().0;
                                         let next_lw =
                                             (new_sz.width as f64 / cur_sf).clamp(280.0, 1920.0);
                                         dpi_state.set((
@@ -302,7 +303,9 @@ impl SlintUiRegistry {
                                             (new_sz.height as f64 / cur_sf).clamp(190.0, 1200.0),
                                             cur_sf,
                                         ));
-                                        if (next_lw - prev_lw).abs() > 28.0 {
+                                        let prev_layout_lw = last_layout_lw.get();
+                                        if (next_lw - prev_layout_lw).abs() >= 10.0 {
+                                            last_layout_lw.set(next_lw);
                                             let _ = slint::invoke_from_event_loop(|| {
                                                 UI_REG.with(|cell| {
                                                     if let Some(reg) = cell.borrow().as_ref() {
@@ -665,6 +668,11 @@ impl SlintUiRegistry {
                         if !*focused {
                             pending_mod.set(None);
                             hoverdict_core::controller::set_hotkey_recording(false);
+                            if let Some(w) = weak.upgrade() {
+                                if w.get_recording_hk_idx() >= 0 {
+                                    w.set_recording_hk_idx(-1);
+                                }
+                            }
                         }
                     }
                     winit::event::WindowEvent::KeyboardInput { event, .. } => {

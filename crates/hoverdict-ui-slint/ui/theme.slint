@@ -115,6 +115,10 @@ export struct HistoryRowItem {
     summary: string,
 }
 
+export struct BlacklistRow {
+    items: [string],
+}
+
 export component IconBtn inherits Rectangle {
     in property <image> icon;
     in property <bool> active: false;
@@ -165,7 +169,7 @@ export component PillBtn inherits Rectangle {
     in property <bool> enabled: true;
     callback clicked();
 
-    height: 30px;
+    min-height: max(30px, Theme.font-size + 16px);
     border-radius: 7px;
     border-width: root.primary ? 0px : 1px;
     border-color: root.danger ? Theme.danger.transparentize(0.35)
@@ -181,6 +185,8 @@ export component PillBtn inherits Rectangle {
     HorizontalLayout {
         padding-left: 12px;
         padding-right: 12px;
+        padding-top: 4px;
+        padding-bottom: 4px;
         alignment: center;
         Text {
             text: root.label;
@@ -209,11 +215,13 @@ export component CheckRow inherits Rectangle {
     in property <bool> enabled: true;
     callback toggled(bool);
 
-    height: root.subtitle == "" ? 30px : 44px;
+    min-height: root.subtitle == "" ? max(30px, Theme.font-size + 14px) : max(44px, Theme.font-size * 2 + 18px);
     opacity: root.enabled ? 1.0 : 0.48;
 
     HorizontalLayout {
         spacing: 8px;
+        padding-top: 3px;
+        padding-bottom: 3px;
         alignment: start;
 
         Rectangle {
@@ -236,12 +244,14 @@ export component CheckRow inherits Rectangle {
         }
 
         VerticalLayout {
+            horizontal-stretch: 1;
             alignment: center;
-            spacing: 1px;
+            spacing: 2px;
             Text {
                 text: root.label;
                 font-size: Theme.fs-sm;
                 color: Theme.text;
+                wrap: word-wrap;
             }
             if root.subtitle != "": Text {
                 text: root.subtitle;

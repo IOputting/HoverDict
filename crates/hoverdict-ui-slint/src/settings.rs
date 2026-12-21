@@ -14,7 +14,7 @@ use hoverdict_core::ui_host::{AppContext, WindowId};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::icons::load_service_icon;
-use crate::{HistoryRowItem, SettingsServiceItem, SettingsWindow, VocabRowItem};
+use crate::{BlacklistRow, HistoryRowItem, SettingsServiceItem, SettingsWindow, VocabRowItem};
 
 #[derive(Default)]
 struct ReviewState {
@@ -118,7 +118,9 @@ impl SettingsController {
                 controller::set_hotkey_recording(false);
                 if let Some(w) = weak.upgrade() {
                     w.set_recording_hk_idx(-1);
-                    if tab == 4 {
+                    if tab == 2 {
+                        refresh_running_apps_async(&w, Arc::clone(&inner_c));
+                    } else if tab == 4 {
                         refresh_vocab_history_async(&w, Arc::clone(&inner_c));
                     }
                 }
@@ -133,7 +135,7 @@ impl SettingsController {
             let weak = win.as_weak();
             win.on_general_changed(move || {
                 let Some(w) = weak.upgrade() else { return };
-                if let Ok(mut g) = inner_c.lock() {
+                let live_theme = inner_c.lock().ok().map(|mut g| {
                     g.cfg.theme = match w.get_theme_idx() {
                         1 => "dark".into(),
                         2 => "light".into(),
@@ -150,6 +152,17 @@ impl SettingsController {
                     g.cfg.auto_copy_translation = w.get_auto_copy_translation();
                     g.cfg.hide_failed_services = w.get_hide_failed_services();
                     g.cfg.prioritize_ready_results = w.get_prioritize_ready_results();
+                    hoverdict_core::state::ThemeInfo {
+                        dark: hoverdict_core::ui_host::resolve_dark(&g.cfg),
+                        font_size: g.cfg.font_size,
+                        theme_mode: g.cfg.theme.clone(),
+                    }
+                });
+                if let Some(theme) = live_theme {
+                    let g_theme = w.global::<crate::Theme>();
+                    g_theme.set_dark(theme.dark);
+                    g_theme.set_font_size(theme.font_size as f32);
+                    ctx_c.host.emit(hoverdict_core::ui_host::UiEvent::ThemeChanged(theme));
                 }
                 schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 200);
             });
@@ -201,6 +214,43 @@ impl SettingsController {
             let ctx_c = Arc::clone(&ctx);
             let sg = Arc::clone(&save_gen);
             let weak = win.as_weak();
+            win.on_service_reorder(move |from, to| {
+                let moved = inner_c
+                    .lock()
+                    .map(|mut g| {
+                        let len = g.cfg.service_order.len();
+                        let (Ok(fi), Ok(ti)) = (usize::try_from(from), usize::try_from(to)) else {
+                            return false;
+                        };
+                        if fi >= len || ti >= len || fi == ti {
+                            return false;
+                        }
+                        let sid = g.cfg.service_order.remove(fi);
+                        g.cfg.service_order.insert(ti, sid.clone());
+                        g.selected_svc = sid;
+                        true
+                    })
+                    .unwrap_or(false);
+                if moved {
+                    if let Some(w) = weak.upgrade() {
+                        sync_services_ui(&w, &inner_c);
+                        sync_hover_service_list(&w, &inner_c);
+                    }
+                    schedule_save(
+                        weak.clone(),
+                        Arc::clone(&ctx_c),
+                        Arc::clone(&inner_c),
+                        Arc::clone(&sg),
+                        100,
+                    );
+                }
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
             win.on_service_move_down(move || {
                 let moved = inner_c.lock().map(|mut g| {
                     let sel = g.selected_svc.clone();
@@ -218,6 +268,43 @@ impl SettingsController {
                         sync_hover_service_list(&w, &inner_c);
                     }
                     schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 100);
+                }
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
+            win.on_service_reorder(move |from, to| {
+                let moved = inner_c
+                    .lock()
+                    .map(|mut g| {
+                        let len = g.cfg.service_order.len();
+                        let (Ok(fi), Ok(ti)) = (usize::try_from(from), usize::try_from(to)) else {
+                            return false;
+                        };
+                        if fi >= len || ti >= len || fi == ti {
+                            return false;
+                        }
+                        let sid = g.cfg.service_order.remove(fi);
+                        g.cfg.service_order.insert(ti, sid.clone());
+                        g.selected_svc = sid;
+                        true
+                    })
+                    .unwrap_or(false);
+                if moved {
+                    if let Some(w) = weak.upgrade() {
+                        sync_services_ui(&w, &inner_c);
+                        sync_hover_service_list(&w, &inner_c);
+                    }
+                    schedule_save(
+                        weak.clone(),
+                        Arc::clone(&ctx_c),
+                        Arc::clone(&inner_c),
+                        Arc::clone(&sg),
+                        100,
+                    );
                 }
             });
         }
@@ -299,14 +386,43 @@ impl SettingsController {
             let weak = win.as_weak();
             win.on_service_test_clicked(move || {
                 let Some(w) = weak.upgrade() else { return };
+                if w.get_svc_testing() {
+                    return;
+                }
                 let pair = inner_c.lock().ok().and_then(|g| {
                     let sid = g.selected_svc.clone();
                     let scfg = g.cfg.services.get(&sid)?.clone();
                     Some((sid, scfg))
                 });
                 let Some((sid, scfg)) = pair else { return };
+                w.set_svc_testing(true);
                 w.set_svc_test_status("正在测试连接…".into());
                 w.set_svc_test_kind(0);
+                if !scfg.builtin && scfg.icon_url.is_empty() && !scfg.endpoint.trim().is_empty() {
+                    let ctx_ic = Arc::clone(&ctx_c);
+                    let inner_ic = Arc::clone(&inner_c);
+                    let weak_ic = weak.clone();
+                    let sid_ic = sid.clone();
+                    let ep_ic = scfg.endpoint.clone();
+                    let name_ic = scfg.name.clone();
+                    hoverdict_core::runtime::spawn(async move {
+                        if let Some(fetched) =
+                            controller::fetch_service_icon(&ctx_ic, ep_ic, name_ic).await
+                        {
+                            if let Ok(mut g) = inner_ic.lock() {
+                                if let Some(svc) = g.cfg.services.get_mut(&sid_ic) {
+                                    svc.icon_url = fetched.stored;
+                                }
+                                g.icons.insert(sid_ic, fetched.display);
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(w) = weak_ic.upgrade() {
+                                    sync_services_ui(&w, &inner_ic);
+                                }
+                            });
+                        }
+                    });
+                }
                 let ctx_run = Arc::clone(&ctx_c);
                 let weak_c = weak.clone();
                 hoverdict_core::runtime::spawn(async move {
@@ -320,6 +436,7 @@ impl SettingsController {
                     };
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_c.upgrade() {
+                            w.set_svc_testing(false);
                             w.set_svc_test_status(msg.into());
                             w.set_svc_test_kind(kind);
                         }
@@ -339,6 +456,10 @@ impl SettingsController {
                     Some((sid, scfg.endpoint.clone(), scfg.name.clone()))
                 });
                 let Some((sid, ep, name)) = pair else { return };
+                if let Some(w) = weak.upgrade() {
+                    w.set_svc_test_status("正在获取网站图标…".into());
+                    w.set_svc_test_kind(0);
+                }
                 let ctx_run = Arc::clone(&ctx_c);
                 let inner_run = Arc::clone(&inner_c);
                 let weak_c = weak.clone();
@@ -356,9 +477,18 @@ impl SettingsController {
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(w) = weak_ui.upgrade() {
                                 sync_services_ui(&w, &inner_ui);
+                                w.set_svc_test_status("✓ 已获取并缓存图标".into());
+                                w.set_svc_test_kind(1);
                             }
                         });
                         schedule_save(weak_c, ctx_run, inner_run, sg_c, 100);
+                    } else {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = weak_c.upgrade() {
+                                w.set_svc_test_status("未获取到该站点的图标，已保留默认图标".into());
+                                w.set_svc_test_kind(2);
+                            }
+                        });
                     }
                 });
             });
@@ -488,16 +618,26 @@ impl SettingsController {
             let ctx_c = Arc::clone(&ctx);
             let weak = win.as_weak();
             win.on_reauth_screencast_clicked(move || {
+                if let Some(w) = weak.upgrade() {
+                    if w.get_reauth_busy() {
+                        return;
+                    }
+                    w.set_reauth_busy(true);
+                    w.set_reauth_status("请在系统弹窗中同时勾选所有显示器并点击共享…".into());
+                    w.set_reauth_status_kind(0);
+                }
                 let ctx_run = Arc::clone(&ctx_c);
                 let weak_c = weak.clone();
                 hoverdict_core::runtime::spawn(async move {
-                    let msg = match controller::authorize_screencast(&ctx_run).await {
-                        Ok(_) => "✓ 多屏静默截屏授权成功".to_string(),
-                        Err(e) => format!("✕ {e}"),
+                    let (msg, kind) = match controller::authorize_screencast(&ctx_run).await {
+                        Ok(_) => ("✓ 多屏静默截屏授权成功".to_string(), 1),
+                        Err(e) => (format!("✕ {e}"), 2),
                     };
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_c.upgrade() {
+                            w.set_reauth_busy(false);
                             w.set_reauth_status(msg.into());
+                            w.set_reauth_status_kind(kind);
                         }
                     });
                 });
@@ -507,27 +647,9 @@ impl SettingsController {
             let inner_c = Arc::clone(&inner);
             let weak = win.as_weak();
             win.on_refresh_running_apps(move || {
-                let inner_r = Arc::clone(&inner_c);
-                let weak_c = weak.clone();
-                hoverdict_core::runtime::spawn(async move {
-                    let apps = controller::list_running_apps().await;
-                    let bl: HashSet<String> = inner_r
-                        .lock()
-                        .map(|g| g.cfg.app_blacklist.iter().cloned().collect())
-                        .unwrap_or_default();
-                    let mut list = vec![SharedString::from("选择运行中的应用…")];
-                    for a in apps {
-                        if !bl.contains(&a.to_lowercase()) {
-                            list.push(SharedString::from(a));
-                        }
-                    }
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(w) = weak_c.upgrade() {
-                            w.set_running_apps(ModelRc::from(Rc::new(VecModel::from(list))));
-                            w.set_running_app_idx(0);
-                        }
-                    });
-                });
+                if let Some(w) = weak.upgrade() {
+                    refresh_running_apps_async(&w, Arc::clone(&inner_c));
+                }
             });
         }
         {
@@ -668,7 +790,15 @@ impl SettingsController {
             win.on_vocab_subtab_changed(move |sub| {
                 if let Some(w) = weak.upgrade() {
                     if sub == 1 {
-                        rebuild_review_queue(&w, &inner_c, false);
+                        let needs_init = inner_c
+                            .lock()
+                            .map(|g| g.review.total == 0)
+                            .unwrap_or(true);
+                        if needs_init {
+                            rebuild_review_queue(&w, &inner_c, false);
+                        } else {
+                            sync_review_ui(&w, &inner_c);
+                        }
                     }
                 }
             });
@@ -713,6 +843,7 @@ impl SettingsController {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_c.upgrade() {
                             sync_vocab_and_history_ui(&w, &inner_r);
+                            w.set_history_status("✓ 已清空查词历史".into());
                         }
                     });
                 });
@@ -734,6 +865,7 @@ impl SettingsController {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_c.upgrade() {
                             sync_vocab_and_history_ui(&w, &inner_r);
+                            w.set_history_status("✓ 已清空查词历史".into());
                         }
                     });
                 });
@@ -797,6 +929,7 @@ impl SettingsController {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_c.upgrade() {
                             sync_vocab_and_history_ui(&w, &inner_r);
+                            w.set_history_status("✓ 已清空查词历史".into());
                         }
                     });
                 });
@@ -815,6 +948,20 @@ impl SettingsController {
                     g.cfg.review_auto_speak = w.get_review_auto_speak();
                 }
                 rebuild_review_queue(&w, &inner_c, false);
+                schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 200);
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
+            win.on_review_display_changed(move || {
+                let Some(w) = weak.upgrade() else { return };
+                if let Ok(mut g) = inner_c.lock() {
+                    g.cfg.review_auto_speak = w.get_review_auto_speak();
+                }
+                sync_review_ui(&w, &inner_c);
                 schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 200);
             });
         }
@@ -970,6 +1117,10 @@ impl SettingsController {
             let weak = win.as_weak();
             win.on_check_update_clicked(move || {
                 if let Some(w) = weak.upgrade() {
+                    if w.get_checking_update() || w.get_applying_update() {
+                        return;
+                    }
+                    w.set_checking_update(true);
                     w.set_update_status("正在检查更新…".into());
                     w.set_update_status_kind(0);
                 }
@@ -979,6 +1130,7 @@ impl SettingsController {
                     let res = controller::check_update(&ctx_run).await;
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_c.upgrade() {
+                            w.set_checking_update(false);
                             match res {
                                 Ok(r) => {
                                     w.set_has_update(r.has_update);
@@ -1001,6 +1153,10 @@ impl SettingsController {
             let weak = win.as_weak();
             win.on_apply_update_clicked(move || {
                 if let Some(w) = weak.upgrade() {
+                    if w.get_applying_update() || w.get_checking_update() {
+                        return;
+                    }
+                    w.set_applying_update(true);
                     w.set_update_status("正在下载并校验更新…".into());
                     w.set_update_status_kind(0);
                 }
@@ -1010,6 +1166,7 @@ impl SettingsController {
                     let res = controller::apply_update(&ctx_run).await;
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_c.upgrade() {
+                            w.set_applying_update(false);
                             match res {
                                 Ok(r) => {
                                     w.set_update_status(r.message.into());
@@ -1032,6 +1189,7 @@ impl SettingsController {
                     let p = w.get_log_path().to_string();
                     if !p.is_empty() {
                         controller::copy_text(p);
+                        w.set_log_status("✓ 已复制日志文件路径".into());
                     }
                 }
             });
@@ -1047,6 +1205,7 @@ impl SettingsController {
                         if let Some(w) = weak_c.upgrade() {
                             w.set_log_path(info.path.into());
                             w.set_log_size_label(format!("{:.1} KB", info.size_bytes as f64 / 1024.0).into());
+                            w.set_log_status("✓ 已清空诊断日志".into());
                         }
                     });
                 });
@@ -1358,15 +1517,45 @@ fn sync_hover_service_list(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner
     win.set_hover_service_idx(cur_idx);
 }
 
+fn refresh_running_apps_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsInner>>) {
+    let weak_c = win.as_weak();
+    hoverdict_core::runtime::spawn(async move {
+        let apps = controller::list_running_apps().await;
+        let bl: HashSet<String> = inner
+            .lock()
+            .map(|g| g.cfg.app_blacklist.iter().cloned().collect())
+            .unwrap_or_default();
+        let mut list = vec![SharedString::from("选择运行中的应用…")];
+        for a in apps {
+            if !bl.contains(&a.to_lowercase()) {
+                list.push(SharedString::from(a));
+            }
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = weak_c.upgrade() {
+                w.set_running_apps(ModelRc::from(Rc::new(VecModel::from(list))));
+                w.set_running_app_idx(0);
+            }
+        });
+    });
+}
+
 fn sync_blacklist_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
     let Ok(g) = inner.lock() else { return };
-    let chips: Vec<SharedString> = g
+    let rows: Vec<BlacklistRow> = g
         .cfg
         .app_blacklist
-        .iter()
-        .map(|s| SharedString::from(s.as_str()))
+        .chunks(3)
+        .map(|chunk| BlacklistRow {
+            items: ModelRc::from(Rc::new(VecModel::from(
+                chunk
+                    .iter()
+                    .map(|s| SharedString::from(s.as_str()))
+                    .collect::<Vec<_>>(),
+            ))),
+        })
         .collect();
-    win.set_app_blacklist(ModelRc::from(Rc::new(VecModel::from(chips))));
+    win.set_app_blacklist_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
 }
 
 fn sync_hotkeys_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
@@ -1383,12 +1572,30 @@ fn refresh_vocab_history_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsIn
     hoverdict_core::runtime::spawn(async move {
         let (vocab, history) = tokio::join!(controller::get_vocab(), controller::get_query_history());
         if let Ok(mut g) = inner.lock() {
+            let vocab_map: HashMap<String, VocabEntry> = vocab
+                .iter()
+                .map(|v| (v.word.clone(), v.clone()))
+                .collect();
+            if g.review.total > 0 {
+                g.review.queue.retain_mut(|card| {
+                    if let Some(fresh) = vocab_map.get(&card.word) {
+                        *card = fresh.clone();
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if g.review.queue.is_empty() && g.review.mastered > 0 {
+                    g.review.done = true;
+                }
+            }
             g.vocab = vocab;
             g.history = history;
         }
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = weak.upgrade() {
                 sync_vocab_and_history_ui(&w, &inner);
+                sync_review_ui(&w, &inner);
             }
         });
     });
@@ -1515,6 +1722,7 @@ fn sync_review_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
     }
     win.set_review_done(false);
     win.set_review_revealed(r.revealed);
+    win.set_review_remaining(r.queue.len() as i32);
     win.set_review_progress((r.mastered as f32) / (r.total.max(1) as f32));
     if let Some(card) = r.queue.first() {
         win.set_review_stats(

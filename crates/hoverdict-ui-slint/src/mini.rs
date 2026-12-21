@@ -122,7 +122,7 @@ impl MiniController {
                 let (has_h, can_b, can_f) = if let Ok(mut g) = inner_c.lock() {
                     if g.history.is_empty() && !hist.is_empty() {
                         g.history = hist;
-                        g.history_idx = Some(g.history.len() - 1);
+                        g.history_idx = Some(g.history.len());
                     }
                     nav_flags(&g)
                 } else {
@@ -328,7 +328,13 @@ impl MiniController {
                                 r.phonetics
                                     .iter()
                                     .take(2)
-                                    .map(|p| p.text.clone())
+                                    .map(|p| {
+                                        if p.accent.is_empty() {
+                                            p.text.clone()
+                                        } else {
+                                            format!("{} {}", p.accent, p.text)
+                                        }
+                                    })
                                     .collect::<Vec<_>>()
                                     .join("  ")
                             })
@@ -412,7 +418,28 @@ impl MiniController {
                     w.set_no_services(false);
                     w.set_starred(false);
                     w.set_selected_token("".into());
+                    w.set_manual_pane_height(false);
+                    w.set_input_pane_height(112.0);
                     w.set_cards(ModelRc::from(Rc::new(VecModel::<ServiceCardItem>::default())));
+                }
+            });
+        }
+        {
+            let weak = win.as_weak();
+            win.on_type_to_focus(move |ch| {
+                let s = ch.as_str();
+                if s.is_empty()
+                    || !s
+                        .chars()
+                        .all(|c| !c.is_control() && !(0xE000..=0xF8FF).contains(&(c as u32)))
+                {
+                    return;
+                }
+                if let Some(w) = weak.upgrade() {
+                    let mut cur = w.get_query_text().to_string();
+                    cur.push_str(s);
+                    w.set_query_text(cur.into());
+                    w.invoke_focus_input();
                 }
             });
         }
@@ -633,13 +660,15 @@ fn token_units(s: &str) -> f64 {
     s.chars()
         .map(|c| {
             if c == ' ' {
-                0.30
+                0.32
+            } else if matches!(c, 'W' | 'M' | 'w' | 'm' | '•' | '—') {
+                0.86
             } else if c.is_ascii_uppercase() {
-                0.68
+                0.72
             } else if c.is_ascii() {
-                0.56
+                0.58
             } else {
-                1.04
+                1.06
             }
         })
         .sum::<f64>()
@@ -884,7 +913,8 @@ fn tokenize_text_to_rows(text: &str, prefix: &str, max_units: f64) -> ModelRc<To
 fn nav_flags(g: &MiniInner) -> (bool, bool, bool) {
     let len = g.history.len();
     let idx = g.history_idx.unwrap_or(0);
-    (len > 1, len > 1 && idx > 0, len > 1 && idx + 1 < len)
+    let has_h = len > 1 || (len == 1 && idx >= 1);
+    (has_h, len > 0 && idx > 0, len > 1 && idx + 1 < len)
 }
 
 fn ready_rank(c: &CardEntry) -> u8 {
@@ -1088,14 +1118,14 @@ fn sync_cards_to_ui(win: &MiniWindow, ctx: &Arc<AppContext>, inner: &Arc<Mutex<M
         (sz.width as f64 / sf).max(320.0)
     };
     let card_w = if win_logical_w >= 720.0 {
-        (win_logical_w * 0.54 - 56.0).max(200.0)
+        (win_logical_w * 0.54 - 78.0).max(180.0)
     } else {
-        (win_logical_w - 56.0).max(200.0)
+        (win_logical_w - 78.0).max(180.0)
     };
     let font_px = (ctx.state.config_snapshot().font_size as f64).clamp(12.0, 20.0);
-    let max_units = (card_w / font_px).clamp(14.0, 48.0);
-    let part_units = (max_units - 4.0).max(12.0);
-    let ex_units = (card_w / (font_px - 2.0).max(10.0)).clamp(16.0, 56.0);
+    let max_units = (card_w / font_px).clamp(11.0, 48.0);
+    let part_units = (max_units - 4.2).max(9.0);
+    let ex_units = (card_w / (font_px - 2.0).max(10.0)).clamp(13.0, 56.0);
 
     let items: Vec<ServiceCardItem> = {
         let Ok(g) = inner.lock() else { return };
