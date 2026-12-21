@@ -43,9 +43,24 @@ fn segment_windows_native(text: &str, char_len: usize) -> Option<Vec<(usize, usi
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
-            WordsSegmenter::CreateWithLanguage(&HSTRING::from("zh-Hans"))
-                .ok()
-                .map(SyncSegmenter)
+            let seg = WordsSegmenter::CreateWithLanguage(&HSTRING::from("zh-Hans")).ok()?;
+            // Verify the system actually has the zh-Hans word-breaker dictionary installed;
+            // English-only Windows installs succeed CreateWithLanguage but silently degrade
+            // to char-by-char splitting.
+            let probe = seg.GetTokens(&HSTRING::from("机器学习")).ok()?;
+            let has_dict = (0..probe.Size().unwrap_or(0)).any(|i| {
+                probe
+                    .GetAt(i)
+                    .ok()
+                    .and_then(|t| t.SourceTextSegment().ok())
+                    .map(|s| s.Length >= 2)
+                    .unwrap_or(false)
+            });
+            if has_dict {
+                Some(SyncSegmenter(seg))
+            } else {
+                None
+            }
         })
         .as_ref()?;
 
