@@ -30,7 +30,7 @@ pub(super) fn sample_subrect_border_color(
 ) -> (String, String, bool) {
     let (iw, ih) = rgb.dimensions();
     if iw == 0 || ih == 0 {
-        return ("#ffffff".into(), "#0f172a".into(), false);
+        return ("#ffffff".into(), "#211f1c".into(), false);
     }
     let x0 = (bx - 3).clamp(0, iw as i32 - 1) as u32;
     let y0 = (by - 3).clamp(0, ih as i32 - 1) as u32;
@@ -44,7 +44,7 @@ pub(super) fn sample_rgb_border_color(
     rgb: &image::RgbImage,
     filter_selection_blue: bool,
 ) -> (String, String, bool) {
-    let fallback = ("#ffffff".to_string(), "#0f172a".to_string(), false);
+    let fallback = ("#ffffff".to_string(), "#211f1c".to_string(), false);
     let (w, h) = rgb.dimensions();
     if w == 0 || h == 0 {
         return fallback;
@@ -103,16 +103,16 @@ pub(super) fn sample_rgb_border_color(
     let b = (sb / cnt as u64) as u8;
     // Choose foreground with higher WCAG 2.1 contrast ratio against sampled background
     let bg_lum = srgb_relative_luminance(r, g, b);
-    let light_fg_lum = srgb_relative_luminance(0xf1, 0xf5, 0xf9);
-    let dark_fg_lum = srgb_relative_luminance(0x0f, 0x17, 0x2a);
+    let light_fg_lum = srgb_relative_luminance(0xfa, 0xf6, 0xee);
+    let dark_fg_lum = srgb_relative_luminance(0x21, 0x1f, 0x1c);
     let contrast_light = (light_fg_lum.max(bg_lum) + 0.05) / (light_fg_lum.min(bg_lum) + 0.05);
     let contrast_dark = (dark_fg_lum.max(bg_lum) + 0.05) / (dark_fg_lum.min(bg_lum) + 0.05);
     let is_dark = contrast_light >= contrast_dark;
     let bg = format!("#{r:02x}{g:02x}{b:02x}");
     let fg = if is_dark {
-        "#f1f5f9".to_string()
+        "#faf6ee".to_string()
     } else {
-        "#0f172a".to_string()
+        "#211f1c".to_string()
     };
     (bg, fg, is_dark)
 }

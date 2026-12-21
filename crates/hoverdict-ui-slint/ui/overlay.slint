@@ -6,11 +6,9 @@ export component OverlayWindow inherits Window {
     preferred-height: 120px;
     no-frame: true;
     always-on-top: true;
-    in-out property <color> stage-bg: transparent;
-    background: root.stage-bg;
+    background: transparent;
     default-font-family: Theme.font-family;
 
-    in-out property <bool> overlay-dark: false;
     in-out property <bool> space-peeking: false;
     in-out property <bool> eye-peeking: false;
     in-out property <bool> pinned: false;
@@ -128,9 +126,8 @@ export component OverlayWindow inherits Window {
             }
         }
 
-        // Floating toolbar: stays subtly visible when not Space-peeking so Windows LWA_COLORKEY
-        // never makes it click-through; during Eye-button peek the toolbar stays opaque so
-        // pointer-up is always received.
+        // Floating toolbar: stays subtly visible when not Space-peeking; during Eye-button peek
+        // the toolbar stays opaque so pointer-up is always received.
         toolbar := Rectangle {
             width: 146px;
             height: 28px;

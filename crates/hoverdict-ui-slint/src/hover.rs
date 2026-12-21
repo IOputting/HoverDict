@@ -396,7 +396,9 @@ fn request_hover_fit(win: &HoverWindow, ctx: &Arc<AppContext>) {
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(w) = weak.upgrade() {
             let h = (w.get_desired_height().round() as u32).clamp(44, 380);
-            ctx_c.ui.resize_hover_height(h);
+            if h != h_now {
+                ctx_c.ui.resize_hover_height(h);
+            }
         }
     });
 }

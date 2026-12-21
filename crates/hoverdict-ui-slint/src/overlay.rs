@@ -171,7 +171,6 @@ impl OverlayController {
             g.pinned = false;
             g.blocks = payload.blocks.into_iter().map(|b| (b, None)).collect();
         }
-        win.set_overlay_dark(payload.dark);
         win.global::<crate::Theme>().set_dark(payload.dark);
         win.set_space_peeking(false);
         win.set_eye_peeking(false);

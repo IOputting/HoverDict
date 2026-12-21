@@ -12,6 +12,7 @@ mod snip;
 mod win_native;
 
 pub use host::SlintHost;
+pub use win_native::trim_process_working_set;
 
 /// Configure Slint's winit software backend for lowest memory & smallest binary.
 pub fn init_slint_backend() -> Result<(), slint::PlatformError> {

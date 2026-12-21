@@ -114,6 +114,7 @@ export component SettingsWindow inherits Window {
     // --- Tab 1: Services ---
     in-out property <[SettingsServiceItem]> services-list: [];
     in-out property <string> sel-svc-id: "";
+    in-out property <int> sel-svc-idx: 0;
     in-out property <string> sel-svc-name: "";
     in-out property <image> sel-svc-icon;
     in-out property <string> sel-svc-desc: "";
@@ -622,8 +623,18 @@ export component SettingsWindow inherits Window {
                                     spacing: 6px;
                                     alignment: start;
                                     PillBtn { label: "+ 自定义 AI"; clicked => { root.service-add-custom(); } }
-                                    IconBtn { icon: @image-url("icons/ui/arrow-up.svg"); btn-size: 30px; clicked => { root.service-move-up(); } }
-                                    IconBtn { icon: @image-url("icons/ui/arrow-down.svg"); btn-size: 30px; clicked => { root.service-move-down(); } }
+                                    IconBtn {
+                                        icon: @image-url("icons/ui/arrow-up.svg");
+                                        btn-size: 30px;
+                                        enabled: root.sel-svc-idx > 0;
+                                        clicked => { root.service-move-up(); }
+                                    }
+                                    IconBtn {
+                                        icon: @image-url("icons/ui/arrow-down.svg");
+                                        btn-size: 30px;
+                                        enabled: root.sel-svc-idx >= 0 && root.sel-svc-idx + 1 < root.services-list.length;
+                                        clicked => { root.service-move-down(); }
+                                    }
                                 }
                             }
 
@@ -1166,8 +1177,17 @@ export component SettingsWindow inherits Window {
                                                 HorizontalLayout {
                                                     spacing: 8px;
                                                     Rectangle {
-                                                        Text { text: row.word; font-size: Theme.fs-sm; font-weight: 700; color: Theme.accent; vertical-alignment: center; }
-                                                        TouchArea { mouse-cursor: pointer; clicked => { root.vocab-open-word(row.word); } }
+                                                        border-radius: 5px;
+                                                        background: word-ta.has-hover ? Theme.badge-bg : transparent;
+                                                        animate background { duration: 100ms; }
+                                                        HorizontalLayout {
+                                                            padding-left: 4px;
+                                                            padding-right: 4px;
+                                                            padding-top: 2px;
+                                                            padding-bottom: 2px;
+                                                            Text { text: row.word; font-size: Theme.fs-sm; font-weight: 700; color: Theme.accent; vertical-alignment: center; }
+                                                        }
+                                                        word-ta := TouchArea { mouse-cursor: pointer; clicked => { root.vocab-open-word(row.word); } }
                                                     }
                                                     if row.phonetic != "": Text { text: row.phonetic; font-size: Theme.fs-xxs; color: Theme.muted; vertical-alignment: center; }
                                                     Text { text: "复习 " + row.review-count; font-size: Theme.fs-xxs; color: Theme.muted; vertical-alignment: center; }
@@ -1398,7 +1418,8 @@ export component SettingsWindow inherits Window {
                                         color: Theme.muted;
                                     }
                                     for h in root.history-rows: Rectangle {
-                                        background: Theme.surface-alt.transparentize(0.45);
+                                        background: h-ta.has-hover ? Theme.surface-alt : Theme.surface-alt.transparentize(0.45);
+                                        animate background { duration: 100ms; }
                                         border-radius: 10px;
                                         border-width: 1px;
                                         border-color: Theme.border;
@@ -1408,7 +1429,7 @@ export component SettingsWindow inherits Window {
                                             Text { text: h.preview; font-size: Theme.fs-sm; font-weight: 600; color: Theme.accent; overflow: elide; }
                                             Text { text: h.summary; font-size: Theme.fs-xs; color: Theme.muted; overflow: elide; }
                                         }
-                                        TouchArea {
+                                        h-ta := TouchArea {
                                             mouse-cursor: pointer;
                                             clicked => { root.vocab-open-word(h.text); }
                                         }

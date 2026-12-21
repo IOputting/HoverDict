@@ -157,15 +157,25 @@ impl MiniController {
         }
         {
             let weak = win.as_weak();
+            let edit_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
             win.on_query_edited(move |t| {
                 let word = t.trim().to_string();
+                let gen = edit_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let edit_gen_c = Arc::clone(&edit_gen);
                 let weak_c = weak.clone();
                 hoverdict_core::runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    if edit_gen_c.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                        return;
+                    }
                     let saved = if word.is_empty() {
                         false
                     } else {
                         controller::is_vocab_saved(word).await
                     };
+                    if edit_gen_c.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                        return;
+                    }
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_c.upgrade() {
                             w.set_starred(saved);
@@ -1112,7 +1122,8 @@ fn copy_card(
 }
 
 fn sync_cards_to_ui(win: &MiniWindow, ctx: &Arc<AppContext>, inner: &Arc<Mutex<MiniInner>>) {
-    let hide_failed = ctx.state.config_snapshot().hide_failed_services;
+    let cfg = ctx.state.config_snapshot();
+    let hide_failed = cfg.hide_failed_services;
     let win_logical_w = {
         let sz = win.window().size();
         let sf = (win.window().scale_factor() as f64).max(0.5);
@@ -1123,7 +1134,7 @@ fn sync_cards_to_ui(win: &MiniWindow, ctx: &Arc<AppContext>, inner: &Arc<Mutex<M
     } else {
         (win_logical_w - 78.0).max(180.0)
     };
-    let font_px = (ctx.state.config_snapshot().font_size as f64).clamp(12.0, 20.0);
+    let font_px = (cfg.font_size as f64).clamp(12.0, 20.0);
     let max_units = (card_w / font_px).clamp(11.0, 48.0);
     let part_units = (max_units - 4.2).max(9.0);
     let ex_units = (card_w / (font_px - 2.0).max(10.0)).clamp(13.0, 56.0);

@@ -1,6 +1,5 @@
 //! Application-wide shared state and concurrency invariants.
 
-use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
@@ -456,14 +455,13 @@ impl AppState {
     }
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct ThemeInfo {
     pub dark: bool,
     pub font_size: u32,
-    pub theme_mode: String,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct QueryMeta {
     pub query_id: u64,
     pub query_text: String,
@@ -474,7 +472,7 @@ pub struct QueryMeta {
     pub services: Vec<ServiceCardInit>,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct ServiceCardInit {
     pub service_id: String,
     pub service_name: String,
@@ -482,19 +480,19 @@ pub struct ServiceCardInit {
     pub auto_translate: bool,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct SaveConfigResponse {
     pub ok: bool,
     pub conflicts: Vec<String>,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct LogInfo {
     pub path: String,
     pub size_bytes: u64,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct SecretStatus {
     pub backend: String,
     pub undecryptable_services: Vec<String>,

@@ -202,25 +202,7 @@ fn spawn_periodic_janitor(ctx: Arc<AppContext>) {
             let _ = tokio::task::spawn_blocking(move || {
                 purge_tts_disk_cache();
                 purge_temp_files();
-                #[cfg(target_os = "windows")]
-                {
-                    #[link(name = "kernel32")]
-                    extern "system" {
-                        fn GetCurrentProcess() -> isize;
-                        fn SetProcessWorkingSetSize(
-                            h_process: isize,
-                            min_size: usize,
-                            max_size: usize,
-                        ) -> i32;
-                    }
-                    unsafe {
-                        let _ = SetProcessWorkingSetSize(
-                            GetCurrentProcess(),
-                            usize::MAX,
-                            usize::MAX,
-                        );
-                    }
-                }
+                hoverdict_ui_slint::trim_process_working_set();
             })
             .await;
         }

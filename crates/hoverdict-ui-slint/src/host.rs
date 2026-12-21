@@ -159,7 +159,6 @@ impl SlintHost {
             reg.apply_theme(&ThemeInfo {
                 dark: resolve_dark(&cfg),
                 font_size: cfg.font_size,
-                theme_mode: cfg.theme.clone(),
             });
             *cell.borrow_mut() = Some(reg);
         });
@@ -382,7 +381,6 @@ impl SlintUiRegistry {
                             ctx_c.ui.emit(UiEvent::ThemeChanged(ThemeInfo {
                                 dark: resolve_dark(&cfg),
                                 font_size: cfg.font_size,
-                                theme_mode: cfg.theme.clone(),
                             }));
                         }
                     }

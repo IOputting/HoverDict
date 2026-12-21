@@ -31,15 +31,6 @@ use crate::state::{
 };
 use crate::ui_host::{resolve_dark, AppContext, UiEvent, WindowId};
 
-pub fn get_theme(ctx: &AppContext) -> ThemeInfo {
-    let cfg = ctx.state.config_snapshot();
-    ThemeInfo {
-        dark: resolve_dark(&cfg),
-        font_size: cfg.font_size,
-        theme_mode: cfg.theme.clone(),
-    }
-}
-
 pub fn get_config(ctx: &AppContext) -> AppConfig {
     (*ctx.state.config_snapshot()).clone()
 }
@@ -128,7 +119,6 @@ pub async fn save_config(
     let theme_info = ThemeInfo {
         dark: resolve_dark(&cfg_to_persist),
         font_size: cfg_to_persist.font_size,
-        theme_mode: cfg_to_persist.theme.clone(),
     };
 
     ctx.state.sync_listener_config(&cfg_to_persist);

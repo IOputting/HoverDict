@@ -155,7 +155,6 @@ impl SettingsController {
                     hoverdict_core::state::ThemeInfo {
                         dark: hoverdict_core::ui_host::resolve_dark(&g.cfg),
                         font_size: g.cfg.font_size,
-                        theme_mode: g.cfg.theme.clone(),
                     }
                 });
                 if let Some(theme) = live_theme {
@@ -256,7 +255,7 @@ impl SettingsController {
                     .unwrap_or(false);
                 if moved {
                     if let Some(w) = weak.upgrade() {
-                        sync_services_ui(&w, &inner_c);
+                        sync_services_list_only(&w, &inner_c);
                     }
                 }
             });
@@ -1397,6 +1396,7 @@ fn sync_all_config_to_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>
 
 fn sync_services_list_only(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
     let Ok(g) = inner.lock() else { return };
+    let mut sel_idx: i32 = -1;
     let items: Vec<SettingsServiceItem> = g
         .cfg
         .service_order
@@ -1411,20 +1411,32 @@ fn sync_services_list_only(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner
                 1
             };
             let icon_ref = g.icons.get(sid).map(String::as_str).unwrap_or("");
-            Some(SettingsServiceItem {
-                id: sid.clone().into(),
-                name: if svc.name.is_empty() {
-                    sid.clone().into()
-                } else {
-                    svc.name.clone().into()
+            let is_sel = g.selected_svc == *sid;
+            Some((
+                is_sel,
+                SettingsServiceItem {
+                    id: sid.clone().into(),
+                    name: if svc.name.is_empty() {
+                        sid.clone().into()
+                    } else {
+                        svc.name.clone().into()
+                    },
+                    icon: load_service_icon(icon_ref),
+                    status,
+                    selected: is_sel,
+                    builtin: svc.builtin,
                 },
-                icon: load_service_icon(icon_ref),
-                status,
-                selected: g.selected_svc == *sid,
-                builtin: svc.builtin,
-            })
+            ))
+        })
+        .enumerate()
+        .map(|(i, (is_sel, item))| {
+            if is_sel {
+                sel_idx = i as i32;
+            }
+            item
         })
         .collect();
+    win.set_sel_svc_idx(sel_idx);
     win.set_services_list(ModelRc::from(Rc::new(VecModel::from(items))));
 }
 

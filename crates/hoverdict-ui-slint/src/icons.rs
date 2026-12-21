@@ -40,15 +40,20 @@ fn decode_image_bytes(bytes: &[u8]) -> Option<Image> {
 }
 
 pub fn app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
-    let img = image::load_from_memory(ICON_APP).ok()?;
-    let resized = if img.width() > 64 || img.height() > 64 {
-        img.resize(64, 64, FilterType::Triangle)
-    } else {
-        img
-    };
-    let rgba = resized.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    Some((rgba.into_raw(), w, h))
+    static CACHED: std::sync::OnceLock<Option<(Vec<u8>, u32, u32)>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let img = image::load_from_memory(ICON_APP).ok()?;
+            let resized = if img.width() > 64 || img.height() > 64 {
+                img.resize(64, 64, FilterType::Triangle)
+            } else {
+                img
+            };
+            let rgba = resized.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            Some((rgba.into_raw(), w, h))
+        })
+        .clone()
 }
 
 pub fn load_service_icon(icon_ref: &str) -> Image {
