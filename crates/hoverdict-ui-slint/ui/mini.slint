@@ -10,26 +10,24 @@ component TokenFlow inherits VerticalLayout {
     callback lookup-token(string);
     callback internal-click();
 
-    spacing: 3px;
+    spacing: 2px;
 
     for row in root.rows: HorizontalLayout {
-        spacing: 2px;
+        spacing: 0px;
         alignment: start;
 
         for tok in row.tokens: chip := Rectangle {
             property <bool> selectable: tok.query != "";
             property <bool> is-selected: self.selectable && root.selected-token == tok.query;
-            border-radius: 5px;
-            border-width: self.is-selected ? 1px : 0px;
-            border-color: Theme.accent;
+            border-radius: 4px;
             background: self.is-selected ? Theme.badge-bg
                 : (self.selectable && tok-ta.has-hover) ? Theme.surface-alt
                 : transparent;
-            animate background { duration: 90ms; }
+            animate background { duration: 80ms; }
 
             HorizontalLayout {
-                padding-left: chip.selectable ? 3px : 0px;
-                padding-right: chip.selectable ? 3px : 0px;
+                padding-left: 0px;
+                padding-right: 0px;
                 padding-top: 1px;
                 padding-bottom: 1px;
                 Text {

@@ -133,7 +133,10 @@ impl HoverController {
             win.on_activate_for_edit(move || {
                 tg.fetch_add(1, Ordering::SeqCst);
                 if let Some(w) = weak.upgrade() {
+                    crate::win_native::configure_popup_window(w.window(), false);
                     crate::win_native::force_activate_overlay(w.window());
+                    crate::win_native::apply_rounded_region(w.window(), 11.0, 2.0);
+                    w.window().request_redraw();
                 }
             });
         }

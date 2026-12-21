@@ -632,16 +632,17 @@ impl MiniController {
 fn token_units(s: &str) -> f64 {
     s.chars()
         .map(|c| {
-            if c.is_ascii_uppercase() {
+            if c == ' ' {
+                0.30
+            } else if c.is_ascii_uppercase() {
                 0.68
             } else if c.is_ascii() {
                 0.56
             } else {
-                1.05
+                1.04
             }
         })
         .sum::<f64>()
-        + 0.65
 }
 
 fn is_cjk(c: char) -> bool {
@@ -777,6 +778,14 @@ fn tokenize_sentence_pairs(text: &str) -> Vec<(String, String)> {
             out.push(("\n".into(), String::new()));
         } else if ch.is_whitespace() {
             flush(&mut buf, &mut mode, &mut out);
+            // Preserve a single natural space between words (never between CJK tokens)
+            if !out
+                .last()
+                .map(|(d, _)| d == " " || d == "\n")
+                .unwrap_or(true)
+            {
+                out.push((" ".into(), String::new()));
+            }
         } else if is_cjk(ch) {
             if mode != 2 {
                 flush(&mut buf, &mut mode, &mut out);
@@ -795,6 +804,9 @@ fn tokenize_sentence_pairs(text: &str) -> Vec<(String, String)> {
         }
     }
     flush(&mut buf, &mut mode, &mut out);
+    while out.last().map(|(d, _)| d == " ").unwrap_or(false) {
+        out.pop();
+    }
     out
 }
 
@@ -813,12 +825,18 @@ fn pack_pairs_into_rows(pairs: Vec<(String, String)>, max_units: f64) -> ModelRc
             }
             continue;
         }
+        if disp == " " && cur.is_empty() {
+            continue;
+        }
         let u = token_units(&disp);
         if !cur.is_empty() && cur_u + u > max_units {
             rows.push(TokenRow {
                 tokens: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
             });
             cur_u = 0.0;
+            if disp == " " {
+                continue;
+            }
         }
         cur.push(LookupToken {
             display: disp.into(),
@@ -857,7 +875,7 @@ fn tokenize_glosses_to_rows(means: &[String], max_units: f64) -> ModelRc<TokenRo
 fn tokenize_text_to_rows(text: &str, prefix: &str, max_units: f64) -> ModelRc<TokenRow> {
     let mut pairs = Vec::new();
     if !prefix.is_empty() {
-        pairs.push((prefix.to_string(), String::new()));
+        pairs.push((format!("{prefix} "), String::new()));
     }
     pairs.extend(tokenize_sentence_pairs(text));
     pack_pairs_into_rows(pairs, max_units)

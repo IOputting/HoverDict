@@ -83,7 +83,7 @@ pub fn configure_popup_window(win: &slint::Window, is_overlay: bool) {
                     GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
                     HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
                     WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-                    WS_THICKFRAME,
+                    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
                 };
                 #[link(name = "dwmapi")]
                 extern "system" {
@@ -96,8 +96,14 @@ pub fn configure_popup_window(win: &slint::Window, is_overlay: bool) {
                 }
                 unsafe {
                     let style = GetWindowLongPtrW(raw, GWL_STYLE);
-                    let strip = (WS_BORDER | WS_THICKFRAME | WS_DLGFRAME | WS_CAPTION) as isize;
-                    SetWindowLongPtrW(raw, GWL_STYLE, style & !strip);
+                    let strip = (WS_BORDER
+                        | WS_THICKFRAME
+                        | WS_DLGFRAME
+                        | WS_CAPTION
+                        | WS_SYSMENU
+                        | WS_MINIMIZEBOX
+                        | WS_MAXIMIZEBOX) as isize;
+                    SetWindowLongPtrW(raw, GWL_STYLE, (style & !strip) | (WS_POPUP as isize));
 
                     let ex = GetWindowLongPtrW(raw, GWL_EXSTYLE);
                     let extra = if is_overlay {

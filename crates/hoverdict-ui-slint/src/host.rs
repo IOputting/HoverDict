@@ -156,6 +156,19 @@ impl SlintHost {
     }
 }
 
+fn apply_dpi_inner_size<W: ComponentHandle>(weak_w: &slint::Weak<W>, tw: u32, th: u32) {
+    if let Some(w) = weak_w.upgrade() {
+        let _ = w.window().with_winit_window(|ww2| {
+            let cur = ww2.inner_size();
+            if (cur.width as i32 - tw as i32).abs() > 3 || (cur.height as i32 - th as i32).abs() > 3
+            {
+                let _ = ww2.request_inner_size(winit::dpi::PhysicalSize::new(tw, th));
+            }
+        });
+        w.window().set_size(slint::PhysicalSize::new(tw, th));
+    }
+}
+
 fn platform_default_font() -> &'static str {
     #[cfg(target_os = "windows")]
     {
@@ -234,6 +247,7 @@ impl SlintUiRegistry {
             // Track logical size across mixed-DPI monitor drags so moving between
             // e.g. 150% and 100% monitors preserves exact visual size and restores cleanly.
             let dpi_state = std::cell::Cell::new((440.0f64, 380.0f64, 0.0f64));
+            let dpi_guard_until = std::cell::Cell::new(None::<std::time::Instant>);
             win.window().on_winit_window_event(move |ww, ev| {
                 match ev {
                     winit::event::WindowEvent::MouseInput {
@@ -252,24 +266,18 @@ impl SlintUiRegistry {
                             lh = (sz.height as f64 / prev_sf).clamp(190.0, 1200.0);
                         }
                         dpi_state.set((lw, lh, new_sf));
+                        dpi_guard_until
+                            .set(Some(std::time::Instant::now() + Duration::from_millis(450)));
                         ctx_c.state.mini.mark_geom_changed();
                         let tw = (lw * new_sf).round().clamp(280.0 * new_sf, 3840.0) as u32;
                         let th = (lh * new_sf).round().clamp(190.0 * new_sf, 2160.0) as u32;
+                        apply_dpi_inner_size(&weak, tw, th);
                         let weak_dpi = weak.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = weak_dpi.upgrade() {
-                                let _ = w.window().with_winit_window(|ww2| {
-                                    let cur = ww2.inner_size();
-                                    if (cur.width as i32 - tw as i32).abs() > 4
-                                        || (cur.height as i32 - th as i32).abs() > 4
-                                    {
-                                        let _ = ww2.request_inner_size(
-                                            winit::dpi::PhysicalSize::new(tw, th),
-                                        );
-                                    }
-                                });
-                                w.window().set_size(slint::PhysicalSize::new(tw, th));
-                            }
+                        hoverdict_core::runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            let _ = slint::invoke_from_event_loop(move || {
+                                apply_dpi_inner_size(&weak_dpi, tw, th);
+                            });
                         });
                     }
                     winit::event::WindowEvent::Moved(_)
@@ -277,8 +285,12 @@ impl SlintUiRegistry {
                         let is_min = ww.is_minimized();
                         cache_c.set_minimized(WindowId::Mini, is_min);
                         if !is_min {
+                            let in_dpi_guard = dpi_guard_until
+                                .get()
+                                .map(|t| std::time::Instant::now() < t)
+                                .unwrap_or(false);
                             if let winit::event::WindowEvent::Resized(new_sz) = ev {
-                                if new_sz.width > 0 && new_sz.height > 0 {
+                                if !in_dpi_guard && new_sz.width > 0 && new_sz.height > 0 {
                                     let cur_sf = (ww.scale_factor() as f64).max(0.5);
                                     let (_, _, last_sf) = dpi_state.get();
                                     if last_sf <= 0.1 || (cur_sf - last_sf).abs() < 0.01 {
@@ -600,6 +612,7 @@ impl SlintUiRegistry {
             let cache_c = Arc::clone(&self.cache);
             let pending_mod = std::cell::Cell::new(None::<&'static str>);
             let dpi_state = std::cell::Cell::new((780.0f64, 560.0f64, 0.0f64));
+            let dpi_guard_until = std::cell::Cell::new(None::<std::time::Instant>);
             let weak = win.as_weak();
             win.window().on_winit_window_event(move |ww, ev| {
                 match ev {
@@ -613,27 +626,29 @@ impl SlintUiRegistry {
                             lh = (sz.height as f64 / prev_sf).clamp(460.0, 1200.0);
                         }
                         dpi_state.set((lw, lh, new_sf));
+                        dpi_guard_until
+                            .set(Some(std::time::Instant::now() + Duration::from_millis(450)));
                         let tw = (lw * new_sf).round().clamp(640.0 * new_sf, 3840.0) as u32;
                         let th = (lh * new_sf).round().clamp(460.0 * new_sf, 2160.0) as u32;
+                        apply_dpi_inner_size(&weak, tw, th);
                         let weak_dpi = weak.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = weak_dpi.upgrade() {
-                                let _ = w.window().with_winit_window(|ww2| {
-                                    let cur = ww2.inner_size();
-                                    if (cur.width as i32 - tw as i32).abs() > 4
-                                        || (cur.height as i32 - th as i32).abs() > 4
-                                    {
-                                        let _ = ww2.request_inner_size(
-                                            winit::dpi::PhysicalSize::new(tw, th),
-                                        );
-                                    }
-                                });
-                                w.window().set_size(slint::PhysicalSize::new(tw, th));
-                            }
+                        hoverdict_core::runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            let _ = slint::invoke_from_event_loop(move || {
+                                apply_dpi_inner_size(&weak_dpi, tw, th);
+                            });
                         });
                     }
                     winit::event::WindowEvent::Resized(new_sz) => {
-                        if !ww.is_minimized() && new_sz.width > 0 && new_sz.height > 0 {
+                        let in_dpi_guard = dpi_guard_until
+                            .get()
+                            .map(|t| std::time::Instant::now() < t)
+                            .unwrap_or(false);
+                        if !in_dpi_guard
+                            && !ww.is_minimized()
+                            && new_sz.width > 0
+                            && new_sz.height > 0
+                        {
                             let cur_sf = (ww.scale_factor() as f64).max(0.5);
                             let (_, _, last_sf) = dpi_state.get();
                             if last_sf <= 0.1 || (cur_sf - last_sf).abs() < 0.01 {
