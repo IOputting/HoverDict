@@ -139,6 +139,7 @@ export component SettingsWindow inherits Window {
     property <int> dragging-svc-idx: -1;
     property <length> drag-offset-y: 0px;
     property <length> svc-row-h: max(34px, Theme.font-size + 20px);
+    property <length> svc-content-h: root.services-list.length * (root.svc-row-h + 4px) + 20px;
 
     // --- Tab 2: Capture ---
     in-out property <int> selection-mode-idx: 0; // 0=both, 1=popup, 2=hotkey, 3=none
@@ -459,7 +460,7 @@ export component SettingsWindow inherits Window {
                         // ===== TAB 1: SERVICES =====
                         if root.active-tab == 1: HorizontalLayout {
                             spacing: 12px;
-                            min-height: max(472px, right-sv.visible-height - 16px);
+                            height: max(472px, right-sv.visible-height - 16px);
 
                             // Left service list card + bottom controls (drag-and-drop reorderable, matching Tauri)
                             VerticalLayout {
@@ -478,16 +479,19 @@ export component SettingsWindow inherits Window {
                                         width: 100%;
                                         height: 100%;
                                         content-width: self.visible-width;
+                                        content-height: max(self.visible-height, root.svc-content-h);
 
                                         Rectangle {
+                                            x: 0px;
+                                            y: 0px;
                                             width: svc-sv.visible-width;
-                                            height: max(svc-sv.visible-height, root.services-list.length * (root.svc-row-h + 4px) + 20px);
+                                            height: max(svc-sv.visible-height, root.svc-content-h);
 
                                             for svc[idx] in root.services-list: Rectangle {
                                                 property <bool> is-dragging: root.dragging-svc-idx == idx && svc-drag-ta.drag-moved;
                                                 x: 8px;
                                                 y: 10px + idx * (root.svc-row-h + 4px) + (self.is-dragging ? root.drag-offset-y : 0px);
-                                                width: parent.width - 16px;
+                                                width: parent.width - 18px;
                                                 height: root.svc-row-h;
                                                 border-radius: 8px;
                                                 border-width: self.is-dragging ? 1.5px : 0px;
