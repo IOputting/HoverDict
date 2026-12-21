@@ -627,6 +627,7 @@ impl SlintUiRegistry {
                     UI_REG.with(|cell| {
                         if let Some(reg) = cell.borrow_mut().as_mut() {
                             reg.settings = None;
+                            trim_process_working_set();
                         }
                     });
                 });
@@ -638,6 +639,7 @@ impl SlintUiRegistry {
             let pending_mod = std::cell::Cell::new(None::<&'static str>);
             let dpi_state = std::cell::Cell::new((780.0f64, 560.0f64, 0.0f64));
             let dpi_guard_until = std::cell::Cell::new(None::<std::time::Instant>);
+            let dpi_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let weak = win.as_weak();
             win.window().on_winit_window_event(move |ww, ev| {
                 match ev {
