@@ -12,14 +12,26 @@ pub struct TrayGuard {
     _tray: tray_icon::TrayIcon,
 }
 
+fn decode_tray_rgba_32() -> Result<(Vec<u8>, u32, u32), Box<dyn std::error::Error>> {
+    use image::imageops::FilterType;
+    let img = image::load_from_memory(TRAY_ICON_PNG)?;
+    let resized = if img.width() > 32 || img.height() > 32 {
+        img.resize(32, 32, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Ok((rgba.into_raw(), w, h))
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn setup_tray(ctx: Arc<AppContext>) -> Result<TrayGuard, Box<dyn std::error::Error>> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-    let rgba = image::load_from_memory(TRAY_ICON_PNG)?.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let icon = Icon::from_rgba(rgba.into_raw(), w, h)?;
+    let (rgba, w, h) = decode_tray_rgba_32()?;
+    let icon = Icon::from_rgba(rgba, w, h)?;
 
     let m_mini = MenuItem::with_id("show_mini", "显示翻译窗口", true, None);
     let m_sel = MenuItem::with_id("translate_selection", "翻译选中文字", true, None);
@@ -165,11 +177,10 @@ pub fn setup_tray(
 ) -> Result<TrayGuard, Box<dyn std::error::Error>> {
     use ksni::TrayMethods;
 
-    let rgba = image::load_from_memory(TRAY_ICON_PNG)?.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    // StatusNotifierItem expects network byte order ARGB32
+    let (rgba, w, h) = decode_tray_rgba_32()?;
+    // StatusNotifierItem expects network byte order ARGB32 (32x32 = 4 KB instead of 1 MB)
     let mut argb = Vec::with_capacity((w * h * 4) as usize);
-    for px in rgba.pixels() {
+    for px in rgba.chunks_exact(4) {
         argb.push(px[3]);
         argb.push(px[0]);
         argb.push(px[1]);

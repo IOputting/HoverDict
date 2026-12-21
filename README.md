@@ -1,7 +1,7 @@
 <div align="center">
-  <img src="ui/app-icon.png" width="84" height="84" alt="HoverDict" />
+  <img src="crates/hoverdict-ui-slint/ui/icons/app-icon.png" width="84" height="84" alt="HoverDict" />
   <h1>HoverDict</h1>
-  <p>基于 <b>Rust + Tauri v2</b> 的轻量桌面翻译与生词复习工具<br/>支持悬浮 OCR 取词 · 划词/截图原地覆盖翻译 · 多引擎对照 · 生词本与刷词复习</p>
+  <p>基于 <b>Rust + Slint 原生 GUI</b> 的超轻量桌面翻译与生词复习工具（实验性分支 <code>Great_alchemy</code>）<br/>支持悬浮 OCR 取词 · 划词/截图原地覆盖翻译 · 多引擎对照 · 生词本与刷词复习</p>
   <p>
     <a href="https://github.com/IOputting/HoverDict/releases"><img src="https://img.shields.io/github/v/release/IOputting/HoverDict?color=2563eb&label=Release" alt="Release" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0" /></a>
@@ -23,7 +23,7 @@
 - **本地离线悬浮 OCR 取词**：鼠标停在单词上（可配 `Ctrl` / `Alt` / `Shift` 或免修饰键）即可本地取词并弹出卡片；支持中英混排拆分、桌面图标识别、点击词头就地修改重查，以及可选多源拼写纠错。
 - **多引擎对照 & 自定义 AI**：内置 Bing / 有道词典、Google / Bing 翻译、Free Dictionary、MyMemory、DeepL / DeepLX，并支持接入任意 OpenAI 兼容模型（DeepSeek、OpenAI、Gemini、Ollama 等）流式输出。
 - **生词本、查词历史与刷词复习**：悬停卡片与主窗一键 `★` 收藏生词，跨窗口实时同步；内置卡片刷词模式（揭晓自动朗读、正反向记忆、短间隔巩固不熟词），支持一键导出 **Anki (`.tsv`) / CSV / Markdown**。
-- **轻量、无账号、无遥测**：所有配置、生词本与查词历史仅存本地；API Key 在 Windows 端使用 Win32 DPAPI 加密落盘，在 Linux / macOS 端优先存入系统钥匙串（Secret Service / Keychain，无可用钥匙串时自动回退为 `0600` 权限未加密存储并在设置页标明）。Windows 端采用事件驱动低级钩子监听，待机接近 0% CPU。
+- **超轻量、零 WebView 依赖、无账号、无遥测**：采用纯 Rust + Slint 软件渲染原生界面（无需 WebView2 / GTK / WebKit2GTK），Windows 单文件仅 **~15 MB**、待机私有内存约 **5–6 MB**；所有配置、生词本与查词历史仅存本地；API Key 在 Windows 端使用 Win32 DPAPI 加密落盘，在 Linux / macOS 端优先存入系统钥匙串（Secret Service / Keychain，无可用钥匙串时自动回退为 `0600` 权限未加密存储并在设置页标明）。Windows 端采用事件驱动低级钩子监听，待机接近 0% CPU。
 
 ---
 
@@ -145,7 +145,7 @@
   - 试验性「多源拼写纠错」（默认关闭）：手动开启后，英文悬停查无释义时会并发向有道 / Datamuse / Bing 建议接口查询拼写建议。
   - 自定义 AI 服务图标获取：添加自定义接口或点击「获取图标」时，会先尝试目标站点 `favicon`，失败后回退至 DuckDuckGo / Google Favicon 服务（会携带目标接口域名）。
   - 检查更新：向 GitHub Releases 查询最新版本并下载发布包与签名文件。
-- **Linux Wayland 说明**：在检测到 `DISPLAY`（XWayland）的 Wayland 桌面环境下，窗口层默认设置 `GDK_BACKEND=x11` 通过 XWayland 运行以保证跨屏绝对坐标与弹窗置顶稳定；静默截屏仍通过原生 Wayland PipeWire Portal 完成。
+- **Linux Wayland 说明**：在检测到 `DISPLAY`（XWayland）的 Wayland 桌面环境下，窗口层默认设置 `WINIT_UNIX_BACKEND=x11` 通过 XWayland 运行以保证跨屏绝对坐标与弹窗置顶稳定；静默截屏仍通过原生 Wayland PipeWire Portal 完成，系统托盘采用纯 Rust `ksni`（D-Bus StatusNotifierItem）。
 - **API Key 落盘保护**：Windows 使用 DPAPI 加密（账户迁移等导致无法解密时会保留原密文、界面提示并支持一键清除）；Linux 使用 Secret Service（GNOME Keyring / KWallet）、macOS 使用 Keychain，并在检测到系统钥匙串不可用时回退至 `0600` 明文且在设置页提示。
 
 ---
@@ -176,7 +176,7 @@
 
 ### Windows（已在 Windows 11 试运行）
 
-Windows 10 / 11 通常已自带原生 OCR 与 WebView2。
+Windows 10 / 11 开箱即用，自带原生 OCR，**无需 WebView2 运行时**。
 
 ```powershell
 # 安装最新版
@@ -227,20 +227,26 @@ curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/un
 
 ## 从源码构建
 
+项目采用三 Crate Cargo 工作区架构：
+- `crates/hoverdict-core`：纯 Rust 核心翻译引擎、平台钩子、OCR、生词本与业务流（零 GUI 依赖）
+- `crates/hoverdict-ui-slint`：Slint 原生界面与跨平台窗口宿主（`winit` + `renderer-software`）
+- `crates/hoverdict-app`：可执行程序入口、系统托盘（Windows/macOS `tray-icon`，Linux `ksni`）与本地 IPC
+
 需先安装 Rust 工具链：
 
-- **Linux** 需安装 GTK / WebKit / GStreamer 开发库（Ubuntu / Debian 示例）：
+- **Linux** 仅需基础字体、输入法、D-Bus 与 GStreamer 开发库（**不再依赖 GTK / WebKit2GTK / AppIndicator**，Ubuntu / Debian 示例）：
   ```bash
-  sudo apt install libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-    librsvg2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+  sudo apt install libunwind-dev libdbus-1-dev pkg-config libfontconfig1-dev \
+    libxkbcommon-dev libx11-dev libwayland-dev libgstreamer1.0-dev \
+    libgstreamer-plugins-base1.0-dev
   ```
-- 编译与单元测试：
+- 编译、静态检查与单元测试：
   ```bash
-  cd src-tauri
-  cargo test
-  cargo build --release
+  cargo clippy --workspace --all-targets -- -D warnings
+  cargo test --workspace
+  cargo build --release -p hoverdict
   ```
-  > 单元测试覆盖三平台共享的输入状态机（修饰键防误触、漏键清理、划词后轻按修饰键竞态）、IPC 并发回环、划词读取策略与 OCR 文本/选词逻辑；操作系统级钩子超时等底层交互仍需实机验证。
+  > 单元测试覆盖三平台共享的输入状态机（修饰键防误触、漏键清理、划词后轻按修饰键竞态）、IPC 并发回环、划词读取策略、中英文反查分词与 OCR 文本/选词逻辑；操作系统级钩子超时等底层交互仍需实机验证。
 
 ---
 

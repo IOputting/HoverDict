@@ -8,7 +8,7 @@ use hoverdict_core::controller;
 use hoverdict_core::ui_host::{
     AppContext, OverlayBlockData, OverlayBlockUpdate, OverlayStatePayload, WindowId,
 };
-use slint::{Color, ComponentHandle, ModelRc, VecModel};
+use slint::{Color, ComponentHandle, Model, ModelRc, VecModel};
 
 use crate::{OverlayBlockItem, OverlayWindow};
 
@@ -42,11 +42,14 @@ impl Default for OverlayInner {
 
 pub struct OverlayController {
     inner: Arc<Mutex<OverlayInner>>,
+    model: Rc<VecModel<OverlayBlockItem>>,
 }
 
 impl OverlayController {
     pub fn attach(win: &OverlayWindow, ctx: Arc<AppContext>) -> Self {
         let inner = Arc::new(Mutex::new(OverlayInner::default()));
+        let model = Rc::new(VecModel::<OverlayBlockItem>::default());
+        win.set_blocks(ModelRc::from(model.clone()));
 
         {
             let ctx_c = Arc::clone(&ctx);
@@ -147,7 +150,7 @@ impl OverlayController {
             });
         }
 
-        Self { inner }
+        Self { inner, model }
     }
 
     pub fn apply_state(&self, win: &OverlayWindow, payload: OverlayStatePayload) {
@@ -182,23 +185,29 @@ impl OverlayController {
         win.invoke_focus_root();
     }
 
-    pub fn apply_block_update(&self, win: &OverlayWindow, upd: OverlayBlockUpdate) {
-        let updated = {
+    pub fn apply_block_update(&self, _win: &OverlayWindow, upd: OverlayBlockUpdate) {
+        let updated_row: Option<(usize, OverlayBlockItem)> = {
             let Ok(mut g) = self.inner.lock() else { return };
             if g.seq != upd.seq {
                 return;
             }
-            if let Some((blk, err_slot)) = g.blocks.iter_mut().find(|(b, _)| b.idx == upd.idx) {
-                blk.loading = false;
-                blk.text = upd.text;
-                *err_slot = upd.error;
-                true
-            } else {
-                false
-            }
+            let content_w = g.content_w;
+            let content_h = g.content_h;
+            g.blocks
+                .iter_mut()
+                .enumerate()
+                .find(|(_, (b, _))| b.idx == upd.idx)
+                .map(|(row_idx, (blk, err_slot))| {
+                    blk.loading = false;
+                    blk.text = upd.text;
+                    *err_slot = upd.error;
+                    (row_idx, build_block_item(blk, err_slot.as_deref(), content_w, content_h))
+                })
         };
-        if updated {
-            self.sync_blocks(win);
+        if let Some((row_idx, item)) = updated_row {
+            if row_idx < self.model.row_count() {
+                self.model.set_row_data(row_idx, item);
+            }
         }
     }
 
@@ -216,53 +225,61 @@ impl OverlayController {
         sync_overlay_region(win, &self.inner);
     }
 
-    fn sync_blocks(&self, win: &OverlayWindow) {
+    fn sync_blocks(&self, _win: &OverlayWindow) {
         let Ok(g) = self.inner.lock() else { return };
         let items: Vec<OverlayBlockItem> = g
             .blocks
             .iter()
-            .map(|(b, err)| {
-                let w_px = (b.w * g.content_w).max(20.0);
-                let h_px = (b.h * g.content_h).max(14.0);
-                let has_error = err.is_some() && b.text.trim().is_empty();
-                let display_text = if has_error {
-                    err.clone().unwrap_or_default()
-                } else {
-                    b.text.clone()
-                };
-                let (font_px, center_v) = fit_block_font(&display_text, w_px, h_px, b.lines);
-                let raw_bg = parse_css_color(
-                    &b.bg,
-                    if b.dark {
-                        Color::from_rgb_u8(26, 30, 40)
-                    } else {
-                        Color::from_rgb_u8(255, 255, 255)
-                    },
-                );
-                // Never collide with Windows LWA_COLORKEY (#010203)
-                let bg = if raw_bg.red() == 1 && raw_bg.green() == 2 && raw_bg.blue() == 3 {
-                    Color::from_rgb_u8(2, 2, 3)
-                } else {
-                    raw_bg
-                };
-                OverlayBlockItem {
-                    idx: b.idx as i32,
-                    x_pct: b.x as f32,
-                    y_pct: b.y as f32,
-                    w_pct: b.w as f32,
-                    h_pct: b.h as f32,
-                    bg,
-                    fg: parse_css_color(&b.fg, if b.dark { Color::from_rgb_u8(241, 245, 249) } else { Color::from_rgb_u8(15, 23, 42) }),
-                    text: display_text.into(),
-                    original: b.original.clone().into(),
-                    loading: b.loading,
-                    has_error,
-                    font_size: font_px,
-                    center_v,
-                }
-            })
+            .map(|(b, err)| build_block_item(b, err.as_deref(), g.content_w, g.content_h))
             .collect();
-        win.set_blocks(ModelRc::from(Rc::new(VecModel::from(items))));
+        self.model.set_vec(items);
+    }
+}
+
+fn build_block_item(
+    b: &OverlayBlockData,
+    err: Option<&str>,
+    content_w: f64,
+    content_h: f64,
+) -> OverlayBlockItem {
+    let w_px = (b.w * content_w).max(20.0);
+    let h_px = (b.h * content_h).max(14.0);
+    let has_error = err.is_some() && b.text.trim().is_empty();
+    let display_text = if has_error {
+        err.unwrap_or_default().to_string()
+    } else {
+        b.text.clone()
+    };
+    let (font_px, center_v) = fit_block_font(&display_text, w_px, h_px, b.lines);
+    let raw_bg = parse_css_color(
+        &b.bg,
+        if b.dark {
+            Color::from_rgb_u8(26, 30, 40)
+        } else {
+            Color::from_rgb_u8(255, 255, 255)
+        },
+    );
+    OverlayBlockItem {
+        idx: b.idx as i32,
+        x_pct: b.x as f32,
+        y_pct: b.y as f32,
+        w_pct: b.w as f32,
+        h_pct: b.h as f32,
+        bg: raw_bg,
+        fg: parse_css_color(
+            &b.fg,
+            if b.dark {
+                Color::from_rgb_u8(241, 245, 249)
+            } else {
+                Color::from_rgb_u8(15, 23, 42)
+            },
+        ),
+        text: display_text.into(),
+        original: b.original.clone().into(),
+        loading: b.loading,
+        has_error,
+        font_size: font_px,
+        center_v,
     }
 }
 

@@ -1192,7 +1192,17 @@ fn sync_cards_to_ui(win: &MiniWindow, ctx: &Arc<AppContext>, inner: &Arc<Mutex<M
                         })
                         .collect();
                     let t_rows = if r.parts.is_empty() && !r.translated_text.trim().is_empty() {
-                        tokenize_text_to_rows(&r.translated_text, "", max_units)
+                        if r.is_streaming {
+                            // Lightweight line split during AI streaming; full bilingual tokenization runs on finish
+                            let stream_pairs: Vec<(String, String)> = r
+                                .translated_text
+                                .lines()
+                                .flat_map(|l| [(l.to_string(), String::new()), ("\n".into(), String::new())])
+                                .collect();
+                            pack_pairs_into_rows(stream_pairs, max_units)
+                        } else {
+                            tokenize_text_to_rows(&r.translated_text, "", max_units)
+                        }
                     } else {
                         ModelRc::default()
                     };

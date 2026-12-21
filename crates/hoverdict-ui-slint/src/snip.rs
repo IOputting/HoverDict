@@ -76,6 +76,9 @@ pub fn create_snip_windows(
                 ww.focus_window();
             }
         });
+        if geom.has_cursor {
+            win.invoke_focus_root();
+        }
 
         windows.push(win);
     }

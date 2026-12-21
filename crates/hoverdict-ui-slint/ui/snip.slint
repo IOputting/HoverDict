@@ -21,7 +21,11 @@ export component SnipWindow inherits Window {
     callback selection-finished(int, float, float, float, float);
     callback cancelled(int);
 
-    FocusScope {
+    public function focus-root() {
+        snip-focus.focus();
+    }
+
+    snip-focus := FocusScope {
         width: 100%;
         height: 100%;
 
