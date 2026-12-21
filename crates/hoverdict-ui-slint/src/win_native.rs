@@ -25,8 +25,8 @@ pub fn apply_native_win_icon(win: &slint::Window) {
                     let bg_w = GetSystemMetrics(SM_CXICON).max(32);
                     let bg_h = GetSystemMetrics(SM_CYICON).max(32);
                     // `winres` embeds the default app icon at resource ID 1 (Tauri used 32512).
-                    let mut h_small = std::ptr::null_mut();
-                    let mut h_big = std::ptr::null_mut();
+                    let mut h_small: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+                    let mut h_big: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
                     for id in [1usize, 32512usize] {
                         let res_id = id as *const u16;
                         if h_small.is_null() {
