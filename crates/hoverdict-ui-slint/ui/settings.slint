@@ -136,7 +136,7 @@ export component SettingsWindow inherits Window {
     in-out property <bool> svc-testing: false;
     in-out property <bool> svc-delete-confirm: false;
     property <int> dragging-svc-idx: -1;
-    property <int> drag-target-idx: -1;
+    property <length> drag-offset-y: 0px;
     property <length> svc-row-h: max(34px, Theme.font-size + 20px);
 
     // --- Tab 2: Capture ---
@@ -221,7 +221,8 @@ export component SettingsWindow inherits Window {
     callback service-selected(string);
     callback service-move-up();
     callback service-move-down();
-    callback service-reorder(int, int);
+    callback service-reorder-live(int, int);
+    callback service-reorder-commit();
     callback service-add-custom();
     callback service-detail-changed();
     callback service-test-clicked();
@@ -318,7 +319,7 @@ export component SettingsWindow inherits Window {
         VerticalLayout {
             padding-left: 12px;
             padding-right: 12px;
-            padding-top: 12px;
+            padding-top: 6px;
             padding-bottom: 6px;
             spacing: 6px;
 
@@ -476,40 +477,25 @@ export component SettingsWindow inherits Window {
                                         width: 100%;
                                         height: 100%;
                                         content-width: self.visible-width;
-                                        VerticalLayout {
+
+                                        Rectangle {
                                             width: svc-sv.visible-width;
-                                            padding-left: 6px;
-                                            padding-right: 12px;
-                                            padding-top: 6px;
-                                            padding-bottom: 6px;
-                                            spacing: 2px;
+                                            height: max(svc-sv.visible-height, root.services-list.length * (root.svc-row-h + 2px) + 12px);
 
                                             for svc[idx] in root.services-list: Rectangle {
+                                                x: 6px;
+                                                y: 6px + idx * (root.svc-row-h + 2px) + (root.dragging-svc-idx == idx ? root.drag-offset-y : 0px);
+                                                width: parent.width - 18px;
                                                 height: root.svc-row-h;
                                                 border-radius: 8px;
                                                 border-width: root.dragging-svc-idx == idx ? 1.5px : 0px;
-                                                border-color: Theme.accent;
+                                                border-color: Theme.primary;
                                                 background: root.dragging-svc-idx == idx ? Theme.badge-bg
                                                     : svc.selected ? Theme.badge-bg
-                                                    : sta.has-hover ? Theme.surface-alt : transparent;
-
-                                                // Drop target indicator line (top when dragging upward, bottom when dragging downward)
-                                                if root.dragging-svc-idx >= 0 && root.drag-target-idx == idx && root.dragging-svc-idx > idx: Rectangle {
-                                                    x: 4px;
-                                                    y: 0px;
-                                                    width: parent.width - 8px;
-                                                    height: 2px;
-                                                    border-radius: 1px;
-                                                    background: Theme.accent;
-                                                }
-                                                if root.dragging-svc-idx >= 0 && root.drag-target-idx == idx && root.dragging-svc-idx < idx: Rectangle {
-                                                    x: 4px;
-                                                    y: parent.height - 2px;
-                                                    width: parent.width - 8px;
-                                                    height: 2px;
-                                                    border-radius: 1px;
-                                                    background: Theme.accent;
-                                                }
+                                                    : (svc-drag-ta.has-hover && root.dragging-svc-idx < 0 && svc-drag-ta.hover-idx == idx) ? Theme.surface-alt
+                                                    : transparent;
+                                                z: root.dragging-svc-idx == idx ? 10 : 1;
+                                                animate y { duration: root.dragging-svc-idx == idx ? 0ms : 140ms; easing: ease-out; }
 
                                                 HorizontalLayout {
                                                     padding-left: 6px;
@@ -518,7 +504,7 @@ export component SettingsWindow inherits Window {
                                                     Text {
                                                         text: "⋮⋮";
                                                         font-size: Theme.fs-xxs;
-                                                        color: root.dragging-svc-idx == idx || sta.has-hover ? Theme.accent : Theme.muted.transparentize(0.45);
+                                                        color: root.dragging-svc-idx == idx || (svc-drag-ta.has-hover && svc-drag-ta.hover-idx == idx) ? Theme.accent : Theme.muted.transparentize(0.45);
                                                         vertical-alignment: center;
                                                     }
                                                     Image {
@@ -531,8 +517,8 @@ export component SettingsWindow inherits Window {
                                                         horizontal-stretch: 1;
                                                         text: svc.name;
                                                         font-size: Theme.fs-xs;
-                                                        font-weight: svc.selected ? 600 : 400;
-                                                        color: svc.selected ? Theme.accent : Theme.text;
+                                                        font-weight: svc.selected || root.dragging-svc-idx == idx ? 600 : 400;
+                                                        color: svc.selected || root.dragging-svc-idx == idx ? Theme.accent : Theme.text;
                                                         overflow: elide;
                                                         vertical-alignment: center;
                                                     }
@@ -547,39 +533,69 @@ export component SettingsWindow inherits Window {
                                                             : svc.status == 1 ? transparent : Theme.border;
                                                     }
                                                 }
-                                                sta := TouchArea {
-                                                    property <bool> drag-moved: false;
-                                                    mouse-cursor: root.dragging-svc-idx == idx ? grabbing : grab;
-                                                    pointer-event(ev) => {
-                                                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                            }
+
+                                            svc-drag-ta := TouchArea {
+                                                width: 100%;
+                                                height: 100%;
+                                                z: 20;
+                                                property <bool> drag-moved: false;
+                                                property <length> drag-anchor-y: 0px;
+                                                property <int> hover-idx: self.has-hover
+                                                    ? Math.floor((self.mouse-y - 6px) / (root.svc-row-h + 2px))
+                                                    : -1;
+                                                mouse-cursor: root.dragging-svc-idx >= 0 ? grabbing
+                                                    : (self.hover-idx >= 0 && self.hover-idx < root.services-list.length ? grab : default);
+                                                pointer-event(ev) => {
+                                                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                                        let hit = Math.floor((self.mouse-y - 6px) / (root.svc-row-h + 2px));
+                                                        if (hit >= 0 && hit < root.services-list.length) {
                                                             self.drag-moved = false;
-                                                            root.dragging-svc-idx = idx;
-                                                            root.drag-target-idx = idx;
-                                                        } else if (ev.kind == PointerEventKind.up) {
-                                                            let from = root.dragging-svc-idx;
-                                                            let to = root.drag-target-idx;
-                                                            root.dragging-svc-idx = -1;
-                                                            root.drag-target-idx = -1;
-                                                            if (self.drag-moved && from >= 0 && to >= 0 && from != to) {
-                                                                root.service-reorder(from, to);
-                                                            } else {
-                                                                root.service-selected(svc.id);
-                                                            }
-                                                            self.drag-moved = false;
-                                                        } else if (ev.kind == PointerEventKind.cancel) {
-                                                            root.dragging-svc-idx = -1;
-                                                            root.drag-target-idx = -1;
-                                                            self.drag-moved = false;
+                                                            self.drag-anchor-y = self.mouse-y;
+                                                            root.dragging-svc-idx = hit;
+                                                            root.drag-offset-y = 0px;
                                                         }
+                                                    } else if (ev.kind == PointerEventKind.up) {
+                                                        let idx = root.dragging-svc-idx;
+                                                        let moved = self.drag-moved;
+                                                        root.dragging-svc-idx = -1;
+                                                        root.drag-offset-y = 0px;
+                                                        self.drag-moved = false;
+                                                        if (moved) {
+                                                            root.service-reorder-commit();
+                                                        } else if (idx >= 0 && idx < root.services-list.length) {
+                                                            root.service-selected(root.services-list[idx].id);
+                                                        }
+                                                    } else if (ev.kind == PointerEventKind.cancel) {
+                                                        root.dragging-svc-idx = -1;
+                                                        root.drag-offset-y = 0px;
+                                                        self.drag-moved = false;
                                                     }
-                                                    moved => {
-                                                        if (self.pressed && root.dragging-svc-idx == idx) {
-                                                            let dy = self.mouse-y - self.pressed-y;
-                                                            if (abs(dy) > 4px) {
-                                                                self.drag-moved = true;
-                                                                let step = Math.round(dy / (root.svc-row-h + 2px));
-                                                                root.drag-target-idx = clamp(idx + step, 0, max(0, root.services-list.length - 1));
+                                                }
+                                                moved => {
+                                                    if (self.pressed && root.dragging-svc-idx >= 0) {
+                                                        let step-h = root.svc-row-h + 2px;
+                                                        let dy = self.mouse-y - self.drag-anchor-y;
+                                                        if (abs(dy) > 4px) {
+                                                            self.drag-moved = true;
+                                                        }
+                                                        if (self.drag-moved) {
+                                                            let target = clamp(
+                                                                Math.floor((self.mouse-y - 6px) / step-h),
+                                                                0,
+                                                                max(0, root.services-list.length - 1)
+                                                            );
+                                                            if (target != root.dragging-svc-idx) {
+                                                                let old-idx = root.dragging-svc-idx;
+                                                                root.dragging-svc-idx = target;
+                                                                self.drag-anchor-y += (target - old-idx) * step-h;
+                                                                root.service-reorder-live(old-idx, target);
                                                             }
+                                                            root.drag-offset-y = clamp(
+                                                                self.mouse-y - self.drag-anchor-y,
+                                                                -step-h * 0.65,
+                                                                step-h * 0.65
+                                                            );
                                                         }
                                                     }
                                                 }

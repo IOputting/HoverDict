@@ -566,10 +566,13 @@ export component MiniWindow inherits Window {
             y: 0px;
             width: 100%;
             height: 100%;
-            padding: 10px;
+            padding-left: 10px;
+            padding-right: 10px;
+            padding-top: 4px;
+            padding-bottom: 10px;
             spacing: 8px;
 
-            // Topbar
+            // Topbar (native titlebar already renders the Ghost icon + title seamlessly above)
             HorizontalLayout {
                 min-height: max(28px, Theme.font-size + 14px);
                 spacing: 6px;
@@ -579,23 +582,13 @@ export component MiniWindow inherits Window {
                     spacing: 6px;
                     alignment: start;
 
-                    Image {
-                        source: @image-url("icons/app-icon.png");
-                        width: 22px;
-                        height: 22px;
-                        y: (parent.height - self.height) / 2;
-                    }
-                    if root.width >= 380px && root.selected-token == "": Text {
-                        text: "HoverDict";
-                        font-size: Theme.fs-sm;
-                        font-weight: 700;
-                        color: Theme.text;
-                        vertical-alignment: center;
-                    }
                     Rectangle {
                         min-height: max(24px, Theme.font-size + 10px);
                         border-radius: 7px;
+                        border-width: 1px;
+                        border-color: Theme.border;
                         background: lang-ta.has-hover ? Theme.surface-alt : Theme.badge-bg;
+                        animate background { duration: 110ms; }
                         HorizontalLayout {
                             padding-left: 10px;
                             padding-right: 10px;

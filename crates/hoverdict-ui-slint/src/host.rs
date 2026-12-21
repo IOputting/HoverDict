@@ -25,10 +25,11 @@ use crate::overlay::OverlayController;
 use crate::pop::PopController;
 use crate::settings::SettingsController;
 use crate::win_native::{
-    apply_native_win_icon, apply_rounded_region, apply_rounded_region_phys, configure_popup_window,
-    enumerate_monitors_os, force_activate_overlay, position_popup_window, read_available_monitors,
-    read_window_inner_geom, read_window_outer_rect, set_window_logical_size,
-    set_window_pos_and_size_phys, trim_process_working_set,
+    apply_native_win_icon, apply_rounded_region, apply_rounded_region_phys,
+    apply_window_titlebar_theme, configure_popup_window, enumerate_monitors_os,
+    force_activate_overlay, position_popup_window, read_available_monitors, read_window_inner_geom,
+    read_window_outer_rect, set_window_logical_size, set_window_pos_and_size_phys,
+    trim_process_working_set,
 };
 use crate::{HoverWindow, MiniWindow, OverlayWindow, PopWindow, SettingsWindow, Theme};
 
@@ -201,6 +202,7 @@ impl SlintUiRegistry {
             g.set_dark(theme.dark);
             g.set_font_size(theme.font_size as f32);
             g.set_font_family(font.into());
+            apply_window_titlebar_theme(w.window(), theme.dark);
             ctrl.on_resized(w, &self.ctx);
         }
         if let Some((w, _)) = &self.pop {
@@ -224,6 +226,7 @@ impl SlintUiRegistry {
             g.set_dark(theme.dark);
             g.set_font_size(theme.font_size as f32);
             g.set_font_family(font.into());
+            apply_window_titlebar_theme(w.window(), theme.dark);
         }
     }
 
@@ -777,8 +780,10 @@ impl SlintUiRegistry {
                         .copied()
                 };
                 if let Some((win, _)) = &self.mini {
+                    let dark = resolve_dark(&self.ctx.state.config_snapshot());
                     let _ = win.show();
                     apply_native_win_icon(win.window());
+                    apply_window_titlebar_theme(win.window(), dark);
                     let mons = read_available_monitors(win.window());
                     self.cache.set_monitors(mons.clone());
                     if let Some((cx, cy, sw, sh)) = cursor_opt {
@@ -831,8 +836,10 @@ impl SlintUiRegistry {
             WindowId::Settings => {
                 self.ensure_settings();
                 if let Some((win, _)) = &self.settings {
+                    let dark = resolve_dark(&self.ctx.state.config_snapshot());
                     let _ = win.show();
                     apply_native_win_icon(win.window());
+                    apply_window_titlebar_theme(win.window(), dark);
                     let _ = win.window().with_winit_window(|ww| {
                         ww.set_minimized(false);
                         ww.focus_window();

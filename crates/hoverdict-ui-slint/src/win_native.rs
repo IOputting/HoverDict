@@ -45,9 +45,19 @@ pub fn apply_native_win_icon(win: &slint::Window) {
                     if !h_big.is_null() {
                         SendMessageW(raw, WM_SETICON, ICON_BIG as usize, h_big as isize);
                     }
-                    if !h_small.is_null() || !h_big.is_null() {
-                        return;
-                    }
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                        SWP_NOZORDER,
+                    };
+                    let _ = SetWindowPos(
+                        raw,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
                 }
             }
         }
@@ -57,6 +67,58 @@ pub fn apply_native_win_icon(win: &slint::Window) {
             }
         }
     });
+}
+
+/// Match the native Windows 11 titlebar caption & text color to HoverDict's warm Ghost dark/light
+/// theme (`Theme.bg` / `Theme.text`) so the titlebar and client area look seamlessly unified.
+pub fn apply_window_titlebar_theme(win: &slint::Window, dark: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = win.with_winit_window(|w| {
+            if let Some(raw) = win32_hwnd(w) {
+                #[link(name = "dwmapi")]
+                extern "system" {
+                    fn DwmSetWindowAttribute(
+                        hwnd: windows_sys::Win32::Foundation::HWND,
+                        dw_attribute: u32,
+                        pv_attribute: *const std::ffi::c_void,
+                        cb_attribute: u32,
+                    ) -> i32;
+                }
+                const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+                const DWMWA_CAPTION_COLOR: u32 = 35;
+                const DWMWA_TEXT_COLOR: u32 = 36;
+                // COLORREF is 0x00BBGGRR:
+                // Dark:  bg=#1c1c1e -> 0x001e1c1c, text=#faf6ee -> 0x00eef6fa
+                // Light: bg=#f7f6f4 -> 0x00f4f6f7, text=#211f1c -> 0x001c1f21
+                let use_dark: u32 = if dark { 1 } else { 0 };
+                let caption_color: u32 = if dark { 0x001e_1c1c } else { 0x00f4_f6f7 };
+                let text_color: u32 = if dark { 0x00ee_f6fa } else { 0x001c_1f21 };
+                unsafe {
+                    let _ = DwmSetWindowAttribute(
+                        raw,
+                        DWMWA_USE_IMMERSIVE_DARK_MODE,
+                        &use_dark as *const u32 as *const _,
+                        std::mem::size_of::<u32>() as u32,
+                    );
+                    let _ = DwmSetWindowAttribute(
+                        raw,
+                        DWMWA_CAPTION_COLOR,
+                        &caption_color as *const u32 as *const _,
+                        std::mem::size_of::<u32>() as u32,
+                    );
+                    let _ = DwmSetWindowAttribute(
+                        raw,
+                        DWMWA_TEXT_COLOR,
+                        &text_color as *const u32 as *const _,
+                        std::mem::size_of::<u32>() as u32,
+                    );
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (win, dark);
 }
 
 #[cfg(target_os = "windows")]
