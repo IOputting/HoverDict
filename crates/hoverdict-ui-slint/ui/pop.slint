@@ -1,0 +1,61 @@
+import { Theme } from "theme.slint";
+
+export component PopWindow inherits Window {
+    title: "";
+    width: 36px;
+    height: 36px;
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    default-font-family: Theme.font-family;
+
+    callback pop-clicked();
+    callback pointer-entered();
+    callback pointer-left();
+    callback internal-click();
+
+    Rectangle {
+        x: 2px;
+        y: 2px;
+        width: 32px;
+        height: 32px;
+        border-radius: 9px;
+        border-width: 1px;
+        border-color: ta.has-hover ? #ffffff66 : #ffffff48;
+        background: ta.pressed
+            ? @linear-gradient(145deg, #2563eb 0%, #1d4ed8 100%)
+            : ta.has-hover
+                ? @linear-gradient(145deg, #60a5fa 0%, #2563eb 55%, #1e40af 100%)
+                : @linear-gradient(145deg, #4f8cff 0%, #2563eb 58%, #1d4ed8 100%);
+        animate background { duration: 120ms; }
+
+        Image {
+            width: ta.pressed ? 16px : (ta.has-hover ? 18px : 17px);
+            height: ta.pressed ? 16px : (ta.has-hover ? 18px : 17px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            source: @image-url("icons/ui/pop-translate.svg");
+            colorize: #ffffff;
+            animate width, height { duration: 100ms; }
+        }
+
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    root.internal-click();
+                }
+            }
+            changed has-hover => {
+                if (self.has-hover) {
+                    root.pointer-entered();
+                } else {
+                    root.pointer-left();
+                }
+            }
+            clicked => {
+                root.pop-clicked();
+            }
+        }
+    }
+}

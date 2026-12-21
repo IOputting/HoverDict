@@ -1,0 +1,394 @@
+//! Controller for the in-place OCR/selection translation overlay (`OverlayWindow`).
+
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use hoverdict_core::controller;
+use hoverdict_core::ui_host::{
+    AppContext, OverlayBlockData, OverlayBlockUpdate, OverlayStatePayload, WindowId,
+};
+use slint::{Color, ComponentHandle, Model, ModelRc, VecModel};
+
+use crate::{OverlayBlockItem, OverlayWindow};
+
+struct OverlayInner {
+    seq: u64,
+    original: String,
+    content_x: f64,
+    content_y: f64,
+    content_w: f64,
+    content_h: f64,
+    tools_pos: i32,
+    pinned: bool,
+    blocks: Vec<(OverlayBlockData, Option<String>)>, // (block, error)
+}
+
+impl Default for OverlayInner {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            original: String::new(),
+            content_x: 0.0,
+            content_y: 0.0,
+            content_w: 320.0,
+            content_h: 120.0,
+            tools_pos: 0,
+            pinned: false,
+            blocks: Vec::new(),
+        }
+    }
+}
+
+pub struct OverlayController {
+    inner: Arc<Mutex<OverlayInner>>,
+    model: Rc<VecModel<OverlayBlockItem>>,
+}
+
+impl OverlayController {
+    pub fn attach(win: &OverlayWindow, ctx: Arc<AppContext>) -> Self {
+        let inner = Arc::new(Mutex::new(OverlayInner::default()));
+        let model = Rc::new(VecModel::<OverlayBlockItem>::default());
+        win.set_blocks(ModelRc::from(model.clone()));
+
+        {
+            let ctx_c = Arc::clone(&ctx);
+            win.on_internal_click(move || {
+                controller::mark_internal_click(&ctx_c, "overlay");
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let weak = win.as_weak();
+            win.on_copy_all_clicked(move || {
+                let all = inner_c
+                    .lock()
+                    .map(|g| {
+                        g.blocks
+                            .iter()
+                            .map(|(b, _)| b.text.trim())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                if !all.is_empty() {
+                    controller::copy_text(all);
+                    if let Some(w) = weak.upgrade() {
+                        w.set_copy_flashed(true);
+                        let weak_c = weak.clone();
+                        hoverdict_core::runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(900)).await;
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(w) = weak_c.upgrade() {
+                                    w.set_copy_flashed(false);
+                                }
+                            });
+                        });
+                    }
+                }
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            win.on_open_in_mini_clicked(move || {
+                let query = inner_c
+                    .lock()
+                    .map(|g| {
+                        if !g.original.trim().is_empty() {
+                            g.original.clone()
+                        } else {
+                            g.blocks
+                                .iter()
+                                .map(|(b, _)| b.text.trim())
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        }
+                    })
+                    .unwrap_or_default();
+                controller::set_overlay_pinned(&ctx_c, false);
+                if !query.is_empty() {
+                    controller::open_window(&ctx_c, WindowId::Mini, Some(query));
+                }
+                controller::hide_window(&ctx_c, WindowId::Overlay);
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let weak = win.as_weak();
+            win.on_toggle_pin_clicked(move || {
+                let pinned = inner_c
+                    .lock()
+                    .map(|mut g| {
+                        g.pinned = !g.pinned;
+                        g.pinned
+                    })
+                    .unwrap_or(false);
+                controller::set_overlay_pinned(&ctx_c, pinned);
+                if let Some(w) = weak.upgrade() {
+                    w.set_pinned(pinned);
+                }
+            });
+        }
+        {
+            let ctx_c = Arc::clone(&ctx);
+            win.on_close_clicked(move || {
+                controller::set_overlay_pinned(&ctx_c, false);
+                controller::hide_window(&ctx_c, WindowId::Overlay);
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let weak = win.as_weak();
+            win.on_peek_changed(move |_p| {
+                if let Some(w) = weak.upgrade() {
+                    sync_overlay_region(&w, &inner_c);
+                }
+            });
+        }
+
+        Self { inner, model }
+    }
+
+    pub fn apply_state(&self, win: &OverlayWindow, payload: OverlayStatePayload) {
+        let tools_pos = match payload.tools_pos {
+            "bottom" => 1,
+            "inside" => 2,
+            _ => 0,
+        };
+        {
+            let Ok(mut g) = self.inner.lock() else { return };
+            g.seq = payload.seq;
+            g.original = payload.original;
+            g.content_x = payload.content_x;
+            g.content_y = payload.content_y;
+            g.content_w = payload.content_w.max(40.0);
+            g.content_h = payload.content_h.max(24.0);
+            g.tools_pos = tools_pos;
+            g.pinned = false;
+            g.blocks = payload.blocks.into_iter().map(|b| (b, None)).collect();
+        }
+        win.set_overlay_dark(payload.dark);
+        win.set_space_peeking(false);
+        win.set_eye_peeking(false);
+        win.set_pinned(false);
+        win.set_content_x(payload.content_x as f32);
+        win.set_content_y(payload.content_y as f32);
+        win.set_content_w(payload.content_w as f32);
+        win.set_content_h(payload.content_h as f32);
+        win.set_tools_pos(tools_pos);
+        self.sync_blocks(win);
+        sync_overlay_region(win, &self.inner);
+        win.invoke_focus_root();
+    }
+
+    pub fn apply_block_update(&self, _win: &OverlayWindow, upd: OverlayBlockUpdate) {
+        let updated_row: Option<(usize, OverlayBlockItem)> = {
+            let Ok(mut g) = self.inner.lock() else { return };
+            if g.seq != upd.seq {
+                return;
+            }
+            let content_w = g.content_w;
+            let content_h = g.content_h;
+            g.blocks
+                .iter_mut()
+                .enumerate()
+                .find(|(_, (b, _))| b.idx == upd.idx)
+                .map(|(row_idx, (blk, err_slot))| {
+                    blk.loading = false;
+                    blk.text = upd.text;
+                    *err_slot = upd.error;
+                    (row_idx, build_block_item(blk, err_slot.as_deref(), content_w, content_h))
+                })
+        };
+        if let Some((row_idx, item)) = updated_row {
+            if row_idx < self.model.row_count() {
+                self.model.set_row_data(row_idx, item);
+            }
+        }
+    }
+
+    pub fn set_peeking(&self, win: &OverlayWindow, peeking: bool) {
+        win.set_space_peeking(peeking);
+        sync_overlay_region(win, &self.inner);
+    }
+
+    pub fn refit_blocks(&self, win: &OverlayWindow) {
+        self.sync_blocks(win);
+        sync_overlay_region(win, &self.inner);
+    }
+
+    pub fn sync_region(&self, win: &OverlayWindow) {
+        sync_overlay_region(win, &self.inner);
+    }
+
+    fn sync_blocks(&self, _win: &OverlayWindow) {
+        let Ok(g) = self.inner.lock() else { return };
+        let items: Vec<OverlayBlockItem> = g
+            .blocks
+            .iter()
+            .map(|(b, err)| build_block_item(b, err.as_deref(), g.content_w, g.content_h))
+            .collect();
+        self.model.set_vec(items);
+    }
+}
+
+fn build_block_item(
+    b: &OverlayBlockData,
+    err: Option<&str>,
+    content_w: f64,
+    content_h: f64,
+) -> OverlayBlockItem {
+    let w_px = (b.w * content_w).max(20.0);
+    let h_px = (b.h * content_h).max(14.0);
+    let has_error = err.is_some() && b.text.trim().is_empty();
+    let display_text = if has_error {
+        err.unwrap_or_default().to_string()
+    } else {
+        b.text.clone()
+    };
+    let (font_px, center_v) = fit_block_font(&display_text, w_px, h_px, b.lines);
+    let raw_bg = parse_css_color(
+        &b.bg,
+        if b.dark {
+            Color::from_rgb_u8(26, 30, 40)
+        } else {
+            Color::from_rgb_u8(255, 255, 255)
+        },
+    );
+    OverlayBlockItem {
+        idx: b.idx as i32,
+        x_pct: b.x as f32,
+        y_pct: b.y as f32,
+        w_pct: b.w as f32,
+        h_pct: b.h as f32,
+        bg: raw_bg,
+        fg: parse_css_color(
+            &b.fg,
+            if b.dark {
+                Color::from_rgb_u8(241, 245, 249)
+            } else {
+                Color::from_rgb_u8(15, 23, 42)
+            },
+        ),
+        text: display_text.into(),
+        original: b.original.clone().into(),
+        loading: b.loading,
+        has_error,
+        font_size: font_px,
+        center_v,
+    }
+}
+
+fn sync_overlay_region(win: &OverlayWindow, inner: &Arc<Mutex<OverlayInner>>) {
+    if win.get_space_peeking() {
+        crate::win_native::apply_overlay_region(win.window(), &[]);
+        return;
+    }
+    let eye_only = win.get_eye_peeking();
+    let sz = win.window().size();
+    let sf = (win.window().scale_factor() as f64).max(0.5);
+    let win_w = (sz.width as f64) / sf;
+    let win_h = (sz.height as f64) / sf;
+
+    let Ok(g) = inner.lock() else { return };
+    let mut rects: Vec<(f64, f64, f64, f64, f64)> = Vec::with_capacity(g.blocks.len() + 1);
+
+    let tb_w = 146.0;
+    let tb_h = 28.0;
+    let tb_x = (win_w.max(g.content_x + g.content_w) - tb_w - 4.0).max(4.0);
+    let tb_y = match g.tools_pos {
+        1 => (win_h.max(g.content_y + g.content_h + 32.0) - tb_h - 2.0).max(2.0),
+        2 => g.content_y + 4.0,
+        _ => 2.0,
+    };
+    rects.push((tb_x, tb_y, tb_w, tb_h, 7.0));
+
+    if !eye_only {
+        for (b, _) in &g.blocks {
+            let bx = g.content_x + b.x * g.content_w;
+            let by = g.content_y + b.y * g.content_h;
+            let bw = b.w * g.content_w;
+            let bh = b.h * g.content_h;
+            rects.push((bx, by, bw, bh, 4.0));
+        }
+    }
+
+    crate::win_native::apply_overlay_region(win.window(), &rects);
+}
+
+/// Binary-search font size in 0.5px steps (8.5..=hi) matching the original overlay.js algorithm.
+fn fit_block_font(text: &str, w_px: f64, h_px: f64, lines_hint: usize) -> (f32, bool) {
+    let lines = lines_hint.max(1) as f64;
+    let line_h = h_px / lines;
+    let hi = ((line_h * 0.72 * 2.0).round() / 2.0).clamp(11.0, 36.0);
+    let center_v = lines_hint <= 1 && h_px < 54.0;
+    if text.trim().is_empty() {
+        return (hi as f32, center_v);
+    }
+
+    let avail_w = (w_px - 8.0).max(16.0);
+    let avail_h = (h_px - 2.0).max(12.0);
+
+    let fits = |fs: f64| -> bool {
+        let mut total_lines = 0usize;
+        for para in text.split('\n') {
+            let units: f64 = para
+                .chars()
+                .map(|c| if c.is_ascii() { 0.56 } else { 1.02 })
+                .sum();
+            let line_w = units * fs;
+            let wrapped = (line_w / avail_w).ceil().max(1.0) as usize;
+            total_lines += wrapped;
+        }
+        (total_lines as f64) * fs * 1.32 <= avail_h
+    };
+
+    if fits(hi) {
+        return (hi as f32, center_v);
+    }
+    let mut lo = 8.5;
+    let mut best = lo;
+    let mut upper = hi;
+    for _ in 0..9 {
+        let mid = ((lo + upper) * 0.5 * 2.0).floor() / 2.0;
+        if mid <= lo {
+            break;
+        }
+        if fits(mid) {
+            best = mid;
+            lo = mid;
+        } else {
+            upper = mid;
+        }
+    }
+    (best as f32, center_v)
+}
+
+fn parse_css_color(raw: &str, fallback: Color) -> Color {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 6 {
+            if let (Ok(r), Ok(g), Ok(b)) = (
+                u8::from_str_radix(&hex[0..2], 16),
+                u8::from_str_radix(&hex[2..4], 16),
+                u8::from_str_radix(&hex[4..6], 16),
+            ) {
+                return Color::from_rgb_u8(r, g, b);
+            }
+        }
+    }
+    if let Some(inner) = s.strip_prefix("rgb(").and_then(|x| x.strip_suffix(')')) {
+        let parts: Vec<u8> = inner
+            .split(',')
+            .filter_map(|p| p.trim().parse::<u8>().ok())
+            .collect();
+        if parts.len() == 3 {
+            return Color::from_rgb_u8(parts[0], parts[1], parts[2]);
+        }
+    }
+    fallback
+}

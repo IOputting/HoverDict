@@ -1,0 +1,898 @@
+import { ComboBox, ScrollView, TextEdit } from "std-widgets.slint";
+import { Theme, TokenRow, ServiceCardItem, IconBtn, PillBtn } from "theme.slint";
+
+component TokenFlow inherits VerticalLayout {
+    in property <[TokenRow]> rows;
+    in-out property <string> selected-token;
+    in property <length> font-size: Theme.font-size;
+    in property <color> text-color: Theme.text;
+
+    callback lookup-token(string);
+    callback internal-click();
+
+    spacing: 2px;
+
+    for row in root.rows: HorizontalLayout {
+        spacing: 0px;
+        alignment: start;
+
+        for tok in row.tokens: chip := Rectangle {
+            property <bool> selectable: tok.query != "";
+            property <bool> is-selected: self.selectable && root.selected-token == tok.query;
+            border-radius: 4px;
+            background: self.is-selected ? Theme.badge-bg
+                : (self.selectable && tok-ta.has-hover) ? Theme.surface-alt
+                : transparent;
+            animate background { duration: 80ms; }
+
+            HorizontalLayout {
+                padding-left: 0px;
+                padding-right: 0px;
+                padding-top: 1px;
+                padding-bottom: 1px;
+                Text {
+                    text: tok.display;
+                    font-size: root.font-size;
+                    font-weight: chip.is-selected ? 600 : 400;
+                    color: chip.is-selected ? Theme.accent : root.text-color;
+                    vertical-alignment: center;
+                }
+            }
+
+            tok-ta := TouchArea {
+                enabled: chip.selectable;
+                mouse-cursor: chip.selectable ? pointer : default;
+                clicked => {
+                    root.internal-click();
+                    if (root.selected-token == tok.query) {
+                        root.selected-token = "";
+                        root.lookup-token(tok.query);
+                    } else {
+                        root.selected-token = tok.query;
+                    }
+                }
+            }
+        }
+    }
+}
+
+component ServiceCard inherits Rectangle {
+    in property <ServiceCardItem> card;
+    in property <string> query-text;
+    in-out property <string> selected-token;
+
+    callback card-expand(string);
+    callback card-retry(string);
+    callback card-copy(string);
+    callback card-speak(string);
+    callback phonetic-speak(string, string);
+    callback reverse-lookup(string);
+    callback internal-click();
+
+    visible: !root.card.hidden;
+    height: root.card.hidden ? 0px : self.preferred-height;
+    background: Theme.surface;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.border;
+    clip: true;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        // Card header
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: space-between;
+            HorizontalLayout {
+                spacing: 6px;
+                Image {
+                    source: root.card.icon;
+                    width: 16px;
+                    height: 16px;
+                    y: (parent.height - self.height) / 2;
+                }
+                Text {
+                    text: root.card.service-name;
+                    font-size: Theme.fs-xs;
+                    font-weight: 600;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.card.meta;
+                    font-size: Theme.fs-xxs;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                }
+            }
+
+            if !root.card.collapsed: HorizontalLayout {
+                spacing: 2px;
+                IconBtn {
+                    icon: @image-url("icons/ui/volume.svg");
+                    btn-size: 22px;
+                    icon-size: 13px;
+                    clicked => { root.internal-click(); root.card-speak(root.card.service-id); }
+                }
+                IconBtn {
+                    icon: @image-url("icons/ui/copy.svg");
+                    btn-size: 22px;
+                    icon-size: 13px;
+                    flashed: root.card.copy-flashed;
+                    clicked => { root.internal-click(); root.card-copy(root.card.service-id); }
+                }
+                IconBtn {
+                    icon: @image-url("icons/ui/retry.svg");
+                    btn-size: 22px;
+                    icon-size: 13px;
+                    clicked => { root.internal-click(); root.card-retry(root.card.service-id); }
+                }
+            }
+        }
+
+        // Collapsed manual trigger
+        if root.card.collapsed: Rectangle {
+            min-height: max(28px, Theme.font-size + 14px);
+            border-radius: 6px;
+            background: exp-ta.has-hover ? Theme.surface-alt : transparent;
+            Text {
+                text: "点击展开翻译 ›";
+                font-size: Theme.fs-xs;
+                color: Theme.accent;
+                vertical-alignment: center;
+            }
+            exp-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.internal-click(); root.card-expand(root.card.service-id); }
+            }
+        }
+
+        // Phonetics pills
+        if !root.card.collapsed && root.card.phonetics.length > 0: HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            for ph in root.card.phonetics: Rectangle {
+                min-height: max(22px, Theme.font-size + 8px);
+                border-radius: 99px;
+                background: ph-ta.has-hover ? Theme.accent.transparentize(0.8) : Theme.badge-bg;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    Text {
+                        text: ph.accent != "" ? (ph.accent + " " + ph.text) : ph.text;
+                        font-size: Theme.fs-xxs;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                    }
+                }
+                ph-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.internal-click(); root.phonetic-speak(root.query-text, ph.audio-url); }
+                }
+            }
+        }
+
+        // Parts
+        if !root.card.collapsed && root.card.parts.length > 0: VerticalLayout {
+            spacing: 4px;
+            for p in root.card.parts: HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                if p.pos != "": Rectangle {
+                    border-radius: 4px;
+                    background: Theme.badge-bg;
+                    min-height: max(18px, Theme.font-size + 4px);
+                    HorizontalLayout {
+                        padding-left: 5px;
+                        padding-right: 5px;
+                        Text {
+                            text: p.pos;
+                            font-size: Theme.fs-xxs;
+                            font-weight: 600;
+                            color: Theme.accent;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+                TokenFlow {
+                    horizontal-stretch: 1;
+                    rows: p.token-rows;
+                    selected-token <=> root.selected-token;
+                    font-size: Theme.font-size;
+                    text-color: Theme.text;
+                    internal-click => { root.internal-click(); }
+                    lookup-token(q) => { root.reverse-lookup(q); }
+                }
+            }
+        }
+
+        // Plain translated text (shown when no parts; click to select word, click again to lookup)
+        if !root.card.collapsed && root.card.parts.length == 0 && root.card.text-rows.length > 0: TokenFlow {
+            rows: root.card.text-rows;
+            selected-token <=> root.selected-token;
+            font-size: Theme.font-size;
+            text-color: Theme.text;
+            internal-click => { root.internal-click(); }
+            lookup-token(q) => { root.reverse-lookup(q); }
+        }
+
+        // Error text
+        if !root.card.collapsed && root.card.has-error: Text {
+            text: root.card.error-text;
+            font-size: Theme.fs-xs;
+            color: Theme.danger;
+            wrap: word-wrap;
+        }
+
+        // Exchanges (clickable for reverse lookup)
+        if !root.card.collapsed && root.card.exchanges.length > 0: HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            for ex in root.card.exchanges: Rectangle {
+                border-radius: 4px;
+                background: ex-ta.has-hover ? Theme.badge-bg : Theme.surface-alt;
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    padding-top: 2px;
+                    padding-bottom: 2px;
+                    spacing: 3px;
+                    Text {
+                        text: ex.name + ":";
+                        font-size: Theme.fs-xxs;
+                        font-weight: 700;
+                        color: Theme.muted;
+                    }
+                    Text {
+                        text: ex.value;
+                        font-size: Theme.fs-xxs;
+                        color: Theme.accent;
+                    }
+                }
+                ex-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.internal-click();
+                        root.reverse-lookup(ex.value);
+                    }
+                }
+            }
+        }
+
+        // Examples (click to select word, click again to reverse lookup)
+        if !root.card.collapsed && root.card.examples.length > 0: VerticalLayout {
+            spacing: 5px;
+            for exm in root.card.examples: VerticalLayout {
+                spacing: 2px;
+                TokenFlow {
+                    rows: exm.source-rows;
+                    selected-token <=> root.selected-token;
+                    font-size: Theme.fs-xs;
+                    text-color: Theme.text;
+                    internal-click => { root.internal-click(); }
+                    lookup-token(q) => { root.reverse-lookup(q); }
+                }
+                if exm.target-rows.length > 0: TokenFlow {
+                    rows: exm.target-rows;
+                    selected-token <=> root.selected-token;
+                    font-size: Theme.fs-xs;
+                    text-color: Theme.muted;
+                    internal-click => { root.internal-click(); }
+                    lookup-token(q) => { root.reverse-lookup(q); }
+                }
+            }
+        }
+    }
+}
+
+component QueryInputBox inherits Rectangle {
+    in-out property <string> query-text;
+    in-out property <bool> drawer-open;
+    in property <[string]> lang-labels;
+    in-out property <int> from-lang-idx;
+    in-out property <int> to-lang-idx;
+    in property <bool> starred;
+    in property <bool> copy-source-flashed;
+    in property <int> focus-seq: 0;
+    out property <bool> input-focused: src-edit.has-focus;
+
+    callback query-edited(string);
+    callback translate-triggered();
+    callback hide-requested();
+    callback nav-back();
+    callback nav-forward();
+    callback copy-card-by-index(int);
+    callback from-lang-changed(int);
+    callback to-lang-changed(int);
+    callback swap-langs();
+    callback toggle-star();
+    callback speak-source();
+    callback copy-source();
+    callback trigger-ocr();
+    callback clear-all();
+
+    changed focus-seq => {
+        src-edit.focus();
+    }
+
+    background: Theme.surface;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    VerticalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 6px;
+
+        src-edit := TextEdit {
+            vertical-stretch: 1;
+            text <=> root.query-text;
+            font-size: Theme.font-size;
+            wrap: word-wrap;
+            edited(t) => { root.query-edited(t); }
+            key-pressed(ev) => {
+                if (ev.text == Key.Return && !ev.modifiers.shift) {
+                    root.translate-triggered();
+                    return accept;
+                }
+                if (ev.text == Key.Escape) {
+                    root.hide-requested();
+                    return accept;
+                }
+                if (ev.modifiers.alt && ev.text == Key.LeftArrow) {
+                    root.nav-back();
+                    return accept;
+                }
+                if (ev.modifiers.alt && ev.text == Key.RightArrow) {
+                    root.nav-forward();
+                    return accept;
+                }
+                if (ev.modifiers.control || ev.modifiers.meta) {
+                    if (ev.text == "1") { root.copy-card-by-index(0); return accept; }
+                    if (ev.text == "2") { root.copy-card-by-index(1); return accept; }
+                    if (ev.text == "3") { root.copy-card-by-index(2); return accept; }
+                    if (ev.text == "4") { root.copy-card-by-index(3); return accept; }
+                    if (ev.text == "5") { root.copy-card-by-index(4); return accept; }
+                    if (ev.text == "6") { root.copy-card-by-index(5); return accept; }
+                    if (ev.text == "7") { root.copy-card-by-index(6); return accept; }
+                    if (ev.text == "8") { root.copy-card-by-index(7); return accept; }
+                    if (ev.text == "9") { root.copy-card-by-index(8); return accept; }
+                }
+                return reject;
+            }
+        }
+
+        if root.drawer-open: Rectangle {
+            height: 34px;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: Theme.surface-alt;
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                spacing: 6px;
+                ComboBox {
+                    horizontal-stretch: 1;
+                    model: root.lang-labels;
+                    current-index <=> root.from-lang-idx;
+                    selected(_) => { root.from-lang-changed(self.current-index); }
+                }
+                IconBtn {
+                    icon: @image-url("icons/ui/swap.svg");
+                    clicked => { root.swap-langs(); }
+                }
+                ComboBox {
+                    horizontal-stretch: 1;
+                    model: root.lang-labels;
+                    current-index <=> root.to-lang-idx;
+                    selected(_) => { root.to-lang-changed(self.current-index); }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.border.transparentize(0.35);
+        }
+
+        HorizontalLayout {
+            height: 30px;
+            alignment: space-between;
+            HorizontalLayout {
+                spacing: 2px;
+                IconBtn {
+                    icon: root.starred ? @image-url("icons/ui/star-filled.svg") : @image-url("icons/ui/star.svg");
+                    starred: root.starred;
+                    clicked => { root.toggle-star(); }
+                }
+                IconBtn {
+                    icon: @image-url("icons/ui/volume.svg");
+                    clicked => { root.speak-source(); }
+                }
+                IconBtn {
+                    icon: @image-url("icons/ui/copy.svg");
+                    flashed: root.copy-source-flashed;
+                    clicked => { root.copy-source(); }
+                }
+                IconBtn {
+                    icon: @image-url("icons/ui/ocr.svg");
+                    clicked => { root.trigger-ocr(); }
+                }
+                IconBtn {
+                    icon: @image-url("icons/ui/x.svg");
+                    clicked => { root.clear-all(); }
+                }
+            }
+            PillBtn {
+                label: "翻译";
+                primary: true;
+                clicked => { root.translate-triggered(); }
+            }
+        }
+    }
+}
+
+export component MiniWindow inherits Window {
+    title: "HoverDict";
+    preferred-width: 440px;
+    preferred-height: 380px;
+    min-width: 280px;
+    min-height: 190px;
+    always-on-top: true;
+    background: Theme.bg;
+    default-font-family: Theme.font-family;
+
+    in-out property <string> query-text: "";
+    in-out property <string> lang-badge: "中英自动";
+    in-out property <bool> drawer-open: false;
+    in-out property <[string]> lang-labels: [
+        "自动检测", "简体中文", "英语", "日语", "韩语", "法语", "德语", "西班牙语", "俄语", "繁体中文"
+    ];
+    in-out property <int> from-lang-idx: 0;
+    in-out property <int> to-lang-idx: 0;
+    in-out property <bool> pinned: false;
+    in-out property <bool> starred: false;
+    in-out property <bool> copy-source-flashed: false;
+    in-out property <bool> has-history: false;
+    in-out property <bool> can-go-back: false;
+    in-out property <bool> can-go-forward: false;
+    in-out property <bool> no-services: false;
+    in-out property <string> global-error: "";
+    in-out property <[ServiceCardItem]> cards: [];
+    in-out property <length> input-pane-height: 112px;
+    in-out property <bool> manual-pane-height: false;
+    in-out property <string> selected-token: "";
+
+    property <bool> wide-mode: root.width >= 720px;
+    property <int> input-focus-seq: 0;
+
+    callback internal-click();
+    callback translate-triggered();
+    callback query-edited(string);
+    callback from-lang-changed(int);
+    callback to-lang-changed(int);
+    callback swap-langs();
+    callback nav-back();
+    callback nav-forward();
+    callback toggle-pin();
+    callback open-settings();
+    callback toggle-star();
+    callback speak-source();
+    callback copy-source();
+    callback trigger-ocr();
+    callback clear-all();
+    callback hide-requested();
+    callback card-expand(string);
+    callback card-retry(string);
+    callback card-copy(string);
+    callback card-speak(string);
+    callback phonetic-speak(string, string);
+    callback copy-card-by-index(int);
+    callback reverse-lookup(string);
+    callback type-to-focus(string);
+
+    public function focus-root() {
+        root-focus.focus();
+    }
+
+    public function focus-input() {
+        root.input-focus-seq += 1;
+    }
+
+    root-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(ev) => {
+            if (ev.text == Key.Escape) {
+                root.hide-requested();
+                return accept;
+            }
+            if (ev.text == Key.LeftArrow) {
+                root.nav-back();
+                return accept;
+            }
+            if (ev.text == Key.RightArrow) {
+                root.nav-forward();
+                return accept;
+            }
+            if (ev.modifiers.control || ev.modifiers.meta) {
+                if (ev.text == "1") { root.copy-card-by-index(0); return accept; }
+                if (ev.text == "2") { root.copy-card-by-index(1); return accept; }
+                if (ev.text == "3") { root.copy-card-by-index(2); return accept; }
+                if (ev.text == "4") { root.copy-card-by-index(3); return accept; }
+                if (ev.text == "5") { root.copy-card-by-index(4); return accept; }
+                if (ev.text == "6") { root.copy-card-by-index(5); return accept; }
+                if (ev.text == "7") { root.copy-card-by-index(6); return accept; }
+                if (ev.text == "8") { root.copy-card-by-index(7); return accept; }
+                if (ev.text == "9") { root.copy-card-by-index(8); return accept; }
+            }
+            if (!ev.modifiers.control && !ev.modifiers.alt && !ev.modifiers.meta
+                && ev.text != "" && ev.text != Key.Tab && ev.text != Key.Return
+                && ev.text != Key.Backspace && ev.text != Key.Delete
+                && ev.text != Key.UpArrow && ev.text != Key.DownArrow) {
+                root.type-to-focus(ev.text);
+                return accept;
+            }
+            return reject;
+        }
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    root.internal-click();
+                    root.selected-token = "";
+                    root-focus.focus();
+                }
+            }
+        }
+
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+            padding: 10px;
+            spacing: 8px;
+
+            // Topbar
+            HorizontalLayout {
+                min-height: max(28px, Theme.font-size + 14px);
+                spacing: 6px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    Image {
+                        source: @image-url("icons/app-icon.png");
+                        width: 18px;
+                        height: 18px;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    if root.width >= 340px: Text {
+                        text: "HoverDict";
+                        font-size: Theme.fs-sm;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        min-height: max(24px, Theme.font-size + 10px);
+                        border-radius: 99px;
+                        background: lang-ta.has-hover ? Theme.surface-alt : Theme.badge-bg;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: root.lang-badge;
+                                font-size: Theme.fs-xxs;
+                                font-weight: 600;
+                                color: Theme.accent;
+                                vertical-alignment: center;
+                            }
+                        }
+                        lang-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.internal-click();
+                                root.drawer-open = !root.drawer-open;
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 2px;
+                    alignment: end;
+
+                    if root.selected-token != "": Rectangle {
+                        height: 22px;
+                        border-radius: 99px;
+                        background: Theme.badge-bg;
+                        border-width: 1px;
+                        border-color: Theme.accent.transparentize(0.5);
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Text {
+                                text: "再点查「" + root.selected-token + "」";
+                                font-size: Theme.fs-xxs;
+                                color: Theme.accent;
+                                vertical-alignment: center;
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.internal-click();
+                                root.reverse-lookup(root.selected-token);
+                            }
+                        }
+                    }
+
+                    if root.has-history: IconBtn {
+                        icon: @image-url("icons/ui/arrow-left.svg");
+                        enabled: root.can-go-back;
+                        clicked => { root.nav-back(); root-focus.focus(); }
+                    }
+                    if root.has-history: IconBtn {
+                        icon: @image-url("icons/ui/arrow-right.svg");
+                        enabled: root.can-go-forward;
+                        clicked => { root.nav-forward(); root-focus.focus(); }
+                    }
+                    IconBtn {
+                        icon: @image-url("icons/ui/pin.svg");
+                        active: root.pinned;
+                        clicked => { root.toggle-pin(); }
+                    }
+                    IconBtn {
+                        icon: @image-url("icons/ui/settings.svg");
+                        clicked => { root.open-settings(); }
+                    }
+                }
+            }
+
+            // Narrow vertical mode (< 720px)
+            if !root.wide-mode: VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 0px;
+
+                QueryInputBox {
+                    height: root.drawer-open ? root.input-pane-height + 42px : root.input-pane-height;
+                    query-text <=> root.query-text;
+                    drawer-open <=> root.drawer-open;
+                    lang-labels: root.lang-labels;
+                    from-lang-idx <=> root.from-lang-idx;
+                    to-lang-idx <=> root.to-lang-idx;
+                    starred: root.starred;
+                    copy-source-flashed: root.copy-source-flashed;
+                    focus-seq: root.input-focus-seq;
+                    query-edited(t) => { root.query-edited(t); }
+                    translate-triggered => { root.translate-triggered(); }
+                    hide-requested => { root.hide-requested(); }
+                    nav-back => { root.nav-back(); }
+                    nav-forward => { root.nav-forward(); }
+                    copy-card-by-index(i) => { root.copy-card-by-index(i); }
+                    from-lang-changed(i) => { root.from-lang-changed(i); }
+                    to-lang-changed(i) => { root.to-lang-changed(i); }
+                    swap-langs => { root.swap-langs(); }
+                    toggle-star => { root.toggle-star(); }
+                    speak-source => { root.speak-source(); }
+                    copy-source => { root.copy-source(); }
+                    trigger-ocr => { root.trigger-ocr(); }
+                    clear-all => { root.clear-all(); }
+                }
+
+                // Splitter bar
+                Rectangle {
+                    height: 12px;
+                    Rectangle {
+                        width: split-ta.has-hover || split-ta.pressed ? 52px : 34px;
+                        height: 3px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 2px;
+                        background: split-ta.has-hover || split-ta.pressed ? Theme.accent : Theme.border;
+                        animate width { duration: 120ms; }
+                    }
+                    split-ta := TouchArea {
+                        mouse-cursor: row-resize;
+                        property <length> drag-start-h;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down) {
+                                root.internal-click();
+                                self.drag-start-h = root.input-pane-height;
+                            } else if (ev.kind == PointerEventKind.up) {
+                                root.internal-click();
+                            }
+                        }
+                        moved => {
+                            if (self.pressed) {
+                                root.manual-pane-height = true;
+                                root.input-pane-height = clamp(
+                                    self.drag-start-h + (self.mouse-y - self.pressed-y),
+                                    86px,
+                                    max(120px, root.height - 170px)
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Results list
+                res-sv-v := ScrollView {
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    VerticalLayout {
+                        width: res-sv-v.visible-width;
+                        padding-right: 4px;
+                        spacing: 8px;
+                        padding-bottom: 6px;
+
+                        if root.no-services: Rectangle {
+                            background: Theme.surface;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 8px;
+                                alignment: center;
+                                Text {
+                                    text: "尚未启用任何翻译服务";
+                                    font-size: Theme.fs-sm;
+                                    color: Theme.muted;
+                                    horizontal-alignment: center;
+                                }
+                                HorizontalLayout {
+                                    alignment: center;
+                                    PillBtn {
+                                        label: "前往设置";
+                                        primary: true;
+                                        clicked => { root.open-settings(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.global-error != "": Rectangle {
+                            background: Theme.surface;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: Theme.danger;
+                            VerticalLayout {
+                                padding: 10px;
+                                Text {
+                                    text: root.global-error;
+                                    font-size: Theme.fs-sm;
+                                    color: Theme.danger;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        for card in root.cards: ServiceCard {
+                            card: card;
+                            query-text: root.query-text;
+                            selected-token <=> root.selected-token;
+                            internal-click => { root.internal-click(); }
+                            card-expand(sid) => { root.card-expand(sid); }
+                            card-retry(sid) => { root.card-retry(sid); }
+                            card-copy(sid) => { root.card-copy(sid); }
+                            card-speak(sid) => { root.card-speak(sid); }
+                            phonetic-speak(w, u) => { root.phonetic-speak(w, u); }
+                            reverse-lookup(t) => { root.reverse-lookup(t); }
+                        }
+                    }
+                }
+            }
+
+            // Wide side-by-side mode (>= 720px)
+            if root.wide-mode: HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: 10px;
+
+                QueryInputBox {
+                    width: max(240px, root.width * 0.42);
+                    query-text <=> root.query-text;
+                    drawer-open <=> root.drawer-open;
+                    lang-labels: root.lang-labels;
+                    from-lang-idx <=> root.from-lang-idx;
+                    to-lang-idx <=> root.to-lang-idx;
+                    starred: root.starred;
+                    copy-source-flashed: root.copy-source-flashed;
+                    focus-seq: root.input-focus-seq;
+                    query-edited(t) => { root.query-edited(t); }
+                    translate-triggered => { root.translate-triggered(); }
+                    hide-requested => { root.hide-requested(); }
+                    nav-back => { root.nav-back(); }
+                    nav-forward => { root.nav-forward(); }
+                    copy-card-by-index(i) => { root.copy-card-by-index(i); }
+                    from-lang-changed(i) => { root.from-lang-changed(i); }
+                    to-lang-changed(i) => { root.to-lang-changed(i); }
+                    swap-langs => { root.swap-langs(); }
+                    toggle-star => { root.toggle-star(); }
+                    speak-source => { root.speak-source(); }
+                    copy-source => { root.copy-source(); }
+                    trigger-ocr => { root.trigger-ocr(); }
+                    clear-all => { root.clear-all(); }
+                }
+
+                res-sv-w := ScrollView {
+                    horizontal-stretch: 1;
+                    content-width: self.visible-width;
+                    VerticalLayout {
+                        width: res-sv-w.visible-width;
+                        spacing: 8px;
+                        padding-bottom: 4px;
+
+                        if root.no-services: Rectangle {
+                            background: Theme.surface;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 8px;
+                                alignment: center;
+                                Text {
+                                    text: "尚未启用任何翻译服务";
+                                    font-size: Theme.fs-sm;
+                                    color: Theme.muted;
+                                    horizontal-alignment: center;
+                                }
+                                HorizontalLayout {
+                                    alignment: center;
+                                    PillBtn {
+                                        label: "前往设置";
+                                        primary: true;
+                                        clicked => { root.open-settings(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.global-error != "": Rectangle {
+                            background: Theme.surface;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: Theme.danger;
+                            VerticalLayout {
+                                padding: 10px;
+                                Text {
+                                    text: root.global-error;
+                                    font-size: Theme.fs-sm;
+                                    color: Theme.danger;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        for card in root.cards: ServiceCard {
+                            card: card;
+                            query-text: root.query-text;
+                            selected-token <=> root.selected-token;
+                            internal-click => { root.internal-click(); }
+                            card-expand(sid) => { root.card-expand(sid); }
+                            card-retry(sid) => { root.card-retry(sid); }
+                            card-copy(sid) => { root.card-copy(sid); }
+                            card-speak(sid) => { root.card-speak(sid); }
+                            phonetic-speak(w, u) => { root.phonetic-speak(w, u); }
+                            reverse-lookup(t) => { root.reverse-lookup(t); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

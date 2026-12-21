@@ -1,0 +1,366 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod tray;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use hoverdict_core::core::cache::{
+    purge_temp_files, purge_tts_disk_cache, INTERNAL_CLICK_TTL, JANITOR_INITIAL_DELAY,
+    JANITOR_INTERVAL,
+};
+use hoverdict_core::core::config::AppConfig;
+use hoverdict_core::flows::{
+    handle_action, handle_dismiss, handle_hover_trigger, handle_outside_click,
+    handle_overlay_peek, handle_selection_gesture, handle_selection_hotkey_tap,
+};
+#[cfg(target_os = "linux")]
+use hoverdict_core::platform::hotkeys::{has_evdev_access, sync_gnome_hotkeys};
+use hoverdict_core::platform::hotkeys::{start_input_listener, InputAction, ListenerConfig};
+use hoverdict_core::platform::ipc;
+use hoverdict_core::platform::screencast::SilentCapturer;
+#[cfg(target_os = "linux")]
+use hoverdict_core::platform::selection;
+use hoverdict_core::platform::send_notification;
+use hoverdict_core::services::ServiceEngine;
+use hoverdict_core::state::AppState;
+use hoverdict_core::ui_host::{AppContext, UiEvent, WindowId};
+use hoverdict_ui_slint::{init_slint_backend, run_event_loop_until_quit, SlintHost};
+
+// ---- CLI --ctl mode (fast local IPC) ----
+fn try_handle_cli() -> Option<i32> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 3 && args[1] == "--ctl" {
+        let action = args[2].as_str();
+        let text = if args.len() > 3 {
+            Some(args[3..].join(" "))
+        } else {
+            None
+        };
+        if action == "quit" {
+            return Some(if ipc::send_command("quit", None) { 0 } else { 1 });
+        }
+        if !ipc::is_instance_running() {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe)
+                    .arg("--hidden")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                for _ in 0..40 {
+                    std::thread::sleep(Duration::from_millis(80));
+                    if ipc::is_instance_running() {
+                        break;
+                    }
+                }
+            }
+        }
+        return Some(if ipc::send_command(action, text.as_deref()) {
+            0
+        } else {
+            1
+        });
+    }
+    None
+}
+
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("unnamed");
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.as_str()))
+            .unwrap_or("non-string panic payload");
+        hoverdict_core::core::log::error(
+            "panic",
+            &format!("thread={thread_name} at={loc} msg={payload}"),
+        );
+        default_hook(info);
+    }));
+}
+
+fn spawn_input_listener(ctx: Arc<AppContext>, listener_cfg: Arc<Mutex<ListenerConfig>>) {
+    start_input_listener(listener_cfg, move |ev| {
+        let ctx_c = Arc::clone(&ctx);
+        match ev {
+            InputAction::Hotkey(act) => handle_action(&ctx_c, &act, None),
+            InputAction::SelectionHotkeyTap => handle_selection_hotkey_tap(ctx_c),
+            InputAction::SelectionGesture {
+                is_multi_click,
+                started_on_text,
+                drag_span,
+            } => handle_selection_gesture(ctx_c, is_multi_click, started_on_text, drag_span),
+            InputAction::HoverTrigger => handle_hover_trigger(ctx_c),
+            InputAction::HoverRelease => ctx_c.ui.emit(UiEvent::HoverRelease),
+            InputAction::OverlayPeek(peeking) => handle_overlay_peek(ctx_c, peeking),
+            InputAction::OutsideClick => handle_outside_click(ctx_c),
+            InputAction::Dismiss => handle_dismiss(ctx_c),
+        }
+    });
+}
+
+fn spawn_background_prewarm(ctx: Arc<AppContext>) {
+    hoverdict_core::runtime::spawn(async move {
+        #[cfg(target_os = "linux")]
+        {
+            let (hotkeys_snap, exe_path_snap) = {
+                let hk = ctx.state.config_snapshot().effective_hotkeys();
+                (hk, ctx.state.exe_path.clone())
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                if hoverdict_core::platform::desktop_env() == "gnome" {
+                    let _ = sync_gnome_hotkeys(&hotkeys_snap, &exe_path_snap);
+                }
+                if !has_evdev_access() {
+                    send_notification(
+                        "HoverDict 提示",
+                        "当前用户无 /dev/input 权限：划词翻译与快捷键已可用；如需悬停取词，请在托盘菜单点击「授权悬停取词权限」",
+                    );
+                }
+            })
+            .await;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(Some(init_sel)) =
+            tokio::task::spawn_blocking(|| selection::read_passive(None)).await
+        {
+            if !init_sel.is_empty() {
+                ctx.state.selection.set_last_primary_if_empty(init_sel);
+            }
+        }
+        {
+            let http = ctx.state.engine.http_client();
+            let cfg_snap = ctx.state.config_snapshot();
+            let mut warm_urls: Vec<&'static str> = Vec::new();
+            let primary_svc = if cfg_snap.hover_service != "auto" {
+                cfg_snap.hover_service.clone()
+            } else {
+                cfg_snap
+                    .service_order
+                    .iter()
+                    .find(|id| {
+                        cfg_snap
+                            .services
+                            .get(*id)
+                            .map(|s| s.enabled)
+                            .unwrap_or(false)
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| "youdao".into())
+            };
+            for svc in [primary_svc.as_str(), "bing_dict", "youdao"] {
+                let url = match svc {
+                    "bing_dict" | "bing" => {
+                        let ep = cfg_snap
+                            .services
+                            .get(svc)
+                            .map(|s| s.endpoint.as_str())
+                            .unwrap_or("");
+                        hoverdict_core::services::bing::warm_url(ep)
+                    }
+                    "youdao" => "https://dict.youdao.com/",
+                    "google" => "https://translate.googleapis.com/",
+                    _ => continue,
+                };
+                if !warm_urls.contains(&url) {
+                    warm_urls.push(url);
+                }
+            }
+            for url in warm_urls.into_iter().take(2) {
+                let c = http.clone();
+                hoverdict_core::runtime::spawn(async move {
+                    let _ = c.head(url).timeout(Duration::from_secs(4)).send().await;
+                });
+            }
+        }
+        if ctx.state.config_snapshot().enable_hover_lookup {
+            let _ = tokio::task::spawn_blocking(hoverdict_core::platform::ocr::prewarm_ocr).await;
+        }
+    });
+}
+
+fn spawn_periodic_janitor(ctx: Arc<AppContext>) {
+    hoverdict_core::runtime::spawn(async move {
+        tokio::time::sleep(JANITOR_INITIAL_DELAY).await;
+        let mut ticker = tokio::time::interval(JANITOR_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            ctx.state.engine.purge_expired_cache();
+            hoverdict_core::services::bing::purge_expired_creds().await;
+            ctx.state.capturer.purge_stale_frame();
+            ctx.state.purge_expired_internal_clicks(INTERNAL_CLICK_TTL);
+            ctx.state.selection.purge_expired_pending();
+            let _ = tokio::task::spawn_blocking(move || {
+                purge_tts_disk_cache();
+                purge_temp_files();
+                #[cfg(target_os = "windows")]
+                {
+                    #[link(name = "kernel32")]
+                    extern "system" {
+                        fn GetCurrentProcess() -> isize;
+                        fn SetProcessWorkingSetSize(
+                            h_process: isize,
+                            min_size: usize,
+                            max_size: usize,
+                        ) -> i32;
+                    }
+                    unsafe {
+                        let _ = SetProcessWorkingSetSize(
+                            GetCurrentProcess(),
+                            usize::MAX,
+                            usize::MAX,
+                        );
+                    }
+                }
+            })
+            .await;
+        }
+    });
+}
+
+fn handle_post_update_launch(
+    ctx: &Arc<AppContext>,
+    updated_open_ver: Option<String>,
+    updated_silent_ver: Option<String>,
+    auto_update_enabled: bool,
+) {
+    let just_updated_any = updated_open_ver.is_some() || updated_silent_ver.is_some();
+    if let Some(ver) = updated_open_ver {
+        send_notification("HoverDict 更新完成", &format!("已成功更新至 v{ver}"));
+        let ctx_u = Arc::clone(ctx);
+        hoverdict_core::runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            ctx_u.ui.show_managed_window(WindowId::Settings);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            ctx_u.ui.emit(UiEvent::UpdatedNotice(ver));
+        });
+    } else if let Some(ver) = updated_silent_ver {
+        send_notification("HoverDict 已自动更新", &format!("当前已是最新版本 v{ver}"));
+    } else if auto_update_enabled && !just_updated_any {
+        let ctx_a = Arc::clone(ctx);
+        hoverdict_core::runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            let http = ctx_a.state.engine.http_client();
+            if let Ok(res) =
+                hoverdict_core::core::updater::download_and_apply_update(&http, false).await
+            {
+                if res.status == "updating" {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    ctx_a.shutdown_and_quit();
+                }
+            }
+        });
+    }
+}
+
+fn main() {
+    install_panic_hook();
+
+    if let Some(code) = try_handle_cli() {
+        std::process::exit(code);
+    }
+
+    let args: Vec<String> = std::env::args().collect();
+    let start_hidden = args.iter().any(|a| a == "--hidden");
+    let updated_open_ver: Option<String> = args
+        .windows(2)
+        .find(|w| w[0] == "--updated")
+        .map(|w| w[1].clone());
+    let updated_silent_ver: Option<String> = args
+        .windows(2)
+        .find(|w| w[0] == "--updated-silent")
+        .map(|w| w[1].clone());
+
+    if ipc::is_instance_running() {
+        let _ = ipc::send_command("show_mini", None);
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WINIT_UNIX_BACKEND").is_none() && std::env::var_os("DISPLAY").is_some()
+        {
+            std::env::set_var("WINIT_UNIX_BACKEND", "x11");
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()
+        .expect("failed to build Tokio runtime");
+    hoverdict_core::runtime::init(rt.handle().clone());
+
+    init_slint_backend().expect("failed to initialize Slint backend");
+
+    let cfg = AppConfig::load();
+    hoverdict_core::core::log::set_enabled(cfg.enable_debug_log);
+    let auto_update_enabled = cfg.auto_update;
+    let start_hidden = start_hidden || cfg.start_hidden;
+    let exe_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| "hoverdict".into());
+
+    let listener_cfg = Arc::new(Mutex::new(ListenerConfig {
+        hotkeys: cfg.effective_hotkeys(),
+        enable_mouse_selection: cfg.selection_popup_enabled() || cfg.selection_hotkey_enabled(),
+        enable_hover_lookup: cfg.enable_hover_lookup,
+        hover_modifier: cfg.hover_lookup_modifier.clone(),
+        hover_delay_ms: cfg.hover_lookup_delay_ms,
+    }));
+
+    let initial_sc_token =
+        hoverdict_core::core::config::load_screencast_token(&cfg.screencast_restore_token);
+    let engine = Arc::new(ServiceEngine::new(&cfg.proxy_mode, &cfg.proxy_url));
+    let state = Arc::new(AppState::new(
+        cfg,
+        engine,
+        Arc::new(SilentCapturer::new(initial_sc_token)),
+        Arc::clone(&listener_cfg),
+        updated_open_ver.clone(),
+        exe_path,
+    ));
+
+    let slint_host = SlintHost::new();
+    let ctx = AppContext::new(state, slint_host.clone());
+    slint_host.bind_context(Arc::clone(&ctx));
+
+    #[cfg(target_os = "linux")]
+    let _tray_guard = tray::setup_tray(Arc::clone(&ctx), rt.handle())
+        .map_err(|e| hoverdict_core::core::log::warn("tray", &format!("tray init failed: {e}")))
+        .ok();
+    #[cfg(not(target_os = "linux"))]
+    let _tray_guard = tray::setup_tray(Arc::clone(&ctx))
+        .map_err(|e| hoverdict_core::core::log::warn("tray", &format!("tray init failed: {e}")))
+        .ok();
+
+    let ctx_ipc = Arc::clone(&ctx);
+    ipc::start_server(move |action, payload| {
+        handle_action(&ctx_ipc, &action, payload);
+    });
+
+    spawn_input_listener(Arc::clone(&ctx), listener_cfg);
+    spawn_background_prewarm(Arc::clone(&ctx));
+    spawn_periodic_janitor(Arc::clone(&ctx));
+
+    let should_show_mini = !start_hidden && updated_open_ver.is_none();
+    handle_post_update_launch(&ctx, updated_open_ver, updated_silent_ver, auto_update_enabled);
+    if should_show_mini {
+        ctx.ui.show_managed_window(WindowId::Mini);
+    }
+
+    if let Err(e) = run_event_loop_until_quit() {
+        hoverdict_core::core::log::error("slint", &format!("event loop error: {e}"));
+    }
+}

@@ -1,0 +1,367 @@
+mod hover;
+mod ocr;
+mod selection;
+
+pub use hover::{handle_hover_manual_lookup, handle_hover_trigger};
+pub use ocr::{run_ocr_flow, show_selection_overlay};
+pub use selection::handle_selection_gesture;
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::core::text::truncate_chars;
+use crate::platform::cursor::query_pointer_fast;
+use crate::platform::selection as sel_platform;
+#[cfg(target_os = "linux")]
+use crate::platform::send_notification;
+use crate::state::MAX_SELECTION_CHARS;
+use crate::ui_host::{AppContext, UiEvent, WindowId};
+
+pub fn handle_selection_hotkey_tap(ctx: Arc<AppContext>) {
+    crate::runtime::spawn(async move {
+        run_translate_selection(ctx, false).await;
+    });
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SelectionReadPlan {
+    UseCached(String, Option<[i32; 4]>),
+    ReadWithCopyFallback,
+    ReadPassive,
+}
+
+fn plan_selection_read(
+    cached_pending: Option<(String, Option<[i32; 4]>)>,
+    allow_copy_fallback: bool,
+    is_linux: bool,
+    recent_gesture: bool,
+) -> SelectionReadPlan {
+    if let Some((text, rect)) = cached_pending {
+        return SelectionReadPlan::UseCached(text, rect);
+    }
+    let effective_copy_fallback = if is_linux {
+        allow_copy_fallback
+    } else {
+        allow_copy_fallback || recent_gesture
+    };
+    if effective_copy_fallback {
+        SelectionReadPlan::ReadWithCopyFallback
+    } else {
+        SelectionReadPlan::ReadPassive
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn apply_linux_hotkey_filter(
+    raw_text: String,
+    allow_copy_fallback: bool,
+    max_chars: usize,
+    accept_recent_or_new: impl FnOnce(&str) -> bool,
+    record_primary: impl FnOnce(String),
+) -> String {
+    if !allow_copy_fallback && !raw_text.is_empty() {
+        let norm = truncate_chars(&raw_text, max_chars);
+        if accept_recent_or_new(&norm) {
+            norm
+        } else {
+            String::new()
+        }
+    } else {
+        if !raw_text.is_empty() {
+            record_primary(truncate_chars(&raw_text, max_chars));
+        }
+        raw_text
+    }
+}
+
+async fn run_translate_selection(ctx: Arc<AppContext>, allow_copy_fallback: bool) {
+    if ctx.ui.is_window_visible(WindowId::Pop) {
+        ctx.ui.hide_window(WindowId::Pop);
+    }
+
+    let st = &ctx.state;
+    if st.selection.probe_inflight.load(Ordering::SeqCst) {
+        for _ in 0..11 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if !st.selection.probe_inflight.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+    }
+    let cached_pending = st
+        .selection
+        .take_pending_for_trigger(Duration::from_secs(15));
+    #[cfg(not(target_os = "linux"))]
+    let recent_gesture = st.selection.last_gesture_within(Duration::from_secs(3));
+    #[cfg(target_os = "linux")]
+    let recent_gesture = false;
+    let plan = plan_selection_read(
+        cached_pending,
+        allow_copy_fallback,
+        cfg!(target_os = "linux"),
+        recent_gesture,
+    );
+
+    let (txt, sel_rect) = match plan {
+        SelectionReadPlan::UseCached(t, r) => (t, r),
+        SelectionReadPlan::ReadWithCopyFallback | SelectionReadPlan::ReadPassive => {
+            let use_copy_fallback = matches!(plan, SelectionReadPlan::ReadWithCopyFallback);
+            let t = tokio::task::spawn_blocking(move || {
+                let tctx = sel_platform::capture_target_ctx(None);
+                if use_copy_fallback {
+                    sel_platform::read_with_copy_fallback(Some(&tctx)).unwrap_or_default()
+                } else {
+                    sel_platform::read_passive(Some(&tctx)).unwrap_or_default()
+                }
+            })
+            .await
+            .unwrap_or_default();
+            #[cfg(target_os = "linux")]
+            let t = apply_linux_hotkey_filter(
+                t,
+                allow_copy_fallback,
+                MAX_SELECTION_CHARS,
+                |norm| {
+                    st.selection
+                        .accept_linux_hotkey_selection(norm, Duration::from_secs(6))
+                },
+                |norm| st.selection.set_last_primary_text(norm),
+            );
+            (t, None)
+        }
+    };
+    if !txt.is_empty() {
+        let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
+        if st.config_snapshot().selection_overlay_replace {
+            show_selection_overlay(&ctx, query, sel_rect).await;
+        } else {
+            ctx.query_in_mini(&query);
+        }
+    }
+}
+
+pub fn handle_action(ctx: &Arc<AppContext>, action: &str, payload: Option<String>) {
+    let norm = action.replace('-', "_");
+    match norm.as_str() {
+        "toggle_mini" => ctx.ui.toggle_mini(),
+        "show_mini" => ctx.ui.show_managed_window(WindowId::Mini),
+        "translate_selection" => {
+            let ctx_c = Arc::clone(ctx);
+            crate::runtime::spawn(async move {
+                run_translate_selection(ctx_c, true).await;
+            });
+        }
+        "ocr_translate" => run_ocr_flow(Arc::clone(ctx), false),
+        "ocr_silent" => run_ocr_flow(Arc::clone(ctx), true),
+        "query" => {
+            if let Some(t) = payload {
+                ctx.query_in_mini(&t);
+            }
+        }
+        "settings" => ctx.ui.show_managed_window(WindowId::Settings),
+        "grant_input_perm" => {
+            #[cfg(target_os = "linux")]
+            {
+                crate::runtime::spawn(async move {
+                    let ok = tokio::task::spawn_blocking(|| {
+                        let user = std::env::var("USER").unwrap_or_default();
+                        if user.is_empty() {
+                            return false;
+                        }
+                        std::process::Command::new("pkexec")
+                            .args(["usermod", "-aG", "input", &user])
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if ok {
+                        send_notification(
+                            "HoverDict 权限授权成功",
+                            "已将当前用户加入 input 组，请注销并重新登录后悬停取词即可生效",
+                        );
+                    } else {
+                        send_notification(
+                            "HoverDict 需要 input 权限",
+                            "请手动运行: sudo usermod -aG input $USER 并重新登录",
+                        );
+                    }
+                });
+            }
+        }
+        "quit" => ctx.shutdown_and_quit(),
+        _ => {}
+    }
+}
+
+pub fn handle_outside_click(ctx: Arc<AppContext>) {
+    crate::runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(85)).await;
+        let ptr_pos = tokio::task::spawn_blocking(query_pointer_fast)
+            .await
+            .ok()
+            .flatten();
+        let st = &ctx.state;
+        let (pop_recent, hover_recent, overlay_recent, mini_recent) = st.recent_popup_clicks();
+
+        if !pop_recent {
+            st.selection.clear_pending();
+        }
+
+        for (id, recent) in [
+            (WindowId::Pop, pop_recent),
+            (WindowId::Hover, hover_recent),
+            (WindowId::Overlay, overlay_recent),
+        ] {
+            if id == WindowId::Overlay && st.overlay.pinned.load(Ordering::SeqCst) {
+                continue;
+            }
+            if !recent && ctx.ui.is_window_visible(id) {
+                if id == WindowId::Overlay {
+                    st.overlay.reset();
+                    ctx.ui.destroy_window(WindowId::Overlay);
+                } else {
+                    if id == WindowId::Hover {
+                        st.hover.seq.fetch_add(1, Ordering::SeqCst);
+                        st.hover.card_hovered.store(false, Ordering::SeqCst);
+                        ctx.maybe_stop_tts();
+                    }
+                    ctx.ui.hide_window(id);
+                }
+            }
+        }
+        let mini_geom_recent = st.mini.geom_age() < Duration::from_millis(450);
+        let mini_pinned = st.mini.pinned.load(Ordering::SeqCst);
+        let mini_age = st.mini.shown_age();
+        let auto_hide = st.config_snapshot().mini_auto_hide;
+        if auto_hide
+            && !mini_pinned
+            && !mini_recent
+            && !mini_geom_recent
+            && mini_age > Duration::from_millis(650)
+            && ctx.ui.is_window_visible(WindowId::Mini)
+            && !ctx.ui.is_window_focused(WindowId::Mini)
+        {
+            let inside_frame = match (ctx.ui.window_outer_rect(WindowId::Mini), ptr_pos) {
+                (Some((wx, wy, ww, wh, _)), Some((cx, cy))) => {
+                    cx >= wx - 16 && cx <= wx + ww + 16 && cy >= wy - 44 && cy <= wy + wh + 16
+                }
+                _ => false,
+            };
+            if !inside_frame {
+                ctx.ui.hide_mini();
+            }
+        }
+    });
+}
+
+pub fn handle_overlay_peek(ctx: Arc<AppContext>, peeking: bool) {
+    if ctx.ui.is_window_visible(WindowId::Overlay) {
+        ctx.ui.emit(UiEvent::OverlayPeek(peeking));
+        return;
+    }
+    if peeking {
+        ctx.state.hover.card_hovered.store(false, Ordering::SeqCst);
+        for id in [WindowId::Pop, WindowId::Hover] {
+            if ctx.ui.is_window_visible(id) {
+                ctx.ui.hide_window(id);
+            }
+        }
+    }
+}
+
+pub fn handle_dismiss(ctx: Arc<AppContext>) {
+    let st = &ctx.state;
+    st.hover.seq.fetch_add(1, Ordering::SeqCst);
+    st.hover.card_hovered.store(false, Ordering::SeqCst);
+    for id in [WindowId::Pop, WindowId::Hover, WindowId::Overlay] {
+        if id == WindowId::Overlay && st.overlay.pinned.load(Ordering::SeqCst) {
+            continue;
+        }
+        if ctx.ui.is_window_visible(id) {
+            if id == WindowId::Overlay {
+                st.overlay.reset();
+                ctx.ui.destroy_window(WindowId::Overlay);
+            } else {
+                if id == WindowId::Hover {
+                    ctx.maybe_stop_tts();
+                }
+                ctx.ui.hide_window(id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_selection_read_matrix() {
+        assert_eq!(
+            plan_selection_read(
+                Some(("hello".into(), Some([1, 2, 3, 4]))),
+                false,
+                false,
+                false
+            ),
+            SelectionReadPlan::UseCached("hello".into(), Some([1, 2, 3, 4]))
+        );
+        assert_eq!(
+            plan_selection_read(None, true, false, false),
+            SelectionReadPlan::ReadWithCopyFallback
+        );
+        assert_eq!(
+            plan_selection_read(None, true, true, false),
+            SelectionReadPlan::ReadWithCopyFallback
+        );
+        assert_eq!(
+            plan_selection_read(None, false, false, true),
+            SelectionReadPlan::ReadWithCopyFallback
+        );
+        assert_eq!(
+            plan_selection_read(None, false, false, false),
+            SelectionReadPlan::ReadPassive
+        );
+        assert_eq!(
+            plan_selection_read(None, false, true, true),
+            SelectionReadPlan::ReadPassive
+        );
+    }
+
+    #[test]
+    fn linux_hotkey_filter_rejects_stale_primary_on_bare_tap() {
+        let mut recorded = Vec::<String>::new();
+        let dropped = apply_linux_hotkey_filter(
+            "stale text".into(),
+            false,
+            100,
+            |_| false,
+            |s| recorded.push(s),
+        );
+        assert!(dropped.is_empty());
+        assert!(recorded.is_empty());
+
+        let accepted = apply_linux_hotkey_filter(
+            "fresh text".into(),
+            false,
+            100,
+            |s| s == "fresh text",
+            |s| recorded.push(s),
+        );
+        assert_eq!(accepted, "fresh text");
+        assert!(recorded.is_empty());
+
+        let forced = apply_linux_hotkey_filter(
+            "explicit".into(),
+            true,
+            100,
+            |_| false,
+            |s| recorded.push(s),
+        );
+        assert_eq!(forced, "explicit");
+        assert_eq!(recorded, vec!["explicit".to_string()]);
+    }
+}

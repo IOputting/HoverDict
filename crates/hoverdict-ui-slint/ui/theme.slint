@@ -1,0 +1,273 @@
+// Shared theme tokens, data models, and reusable UI primitives for HoverDict.
+
+export global Theme {
+    in-out property <bool> dark: false;
+    in-out property <length> font-size: 14px;
+    in-out property <string> font-family: "Microsoft YaHei UI";
+
+    out property <length> fs-sm: root.font-size - 1px;
+    out property <length> fs-xs: root.font-size - 2px;
+    out property <length> fs-xxs: max(11px, root.font-size - 3px);
+    out property <length> fs-lg: root.font-size + 1px;
+
+    out property <color> bg: dark ? #11151d : #f6f8fb;
+    out property <color> surface: dark ? #191f2b : #ffffff;
+    out property <color> surface-alt: dark ? #222a3a : #eef2f8;
+    out property <color> border: dark ? #2a3447 : #dfe6f0;
+    out property <color> text: dark ? #f1f5f9 : #0f172a;
+    out property <color> muted: dark ? #94a3b8 : #64748b;
+    out property <color> accent: dark ? #4f8cff : #2563eb;
+    out property <color> accent-hover: dark ? #3b82f6 : #1d4ed8;
+    out property <color> badge-bg: dark ? #1d2d4a : #eaf1ff;
+    out property <color> danger: dark ? #f87171 : #dc2626;
+    out property <color> success: dark ? #4ade80 : #15803d;
+    out property <color> star-color: #f59e0b;
+    out property <color> check-green: #22c55e;
+}
+
+export struct LookupToken {
+    display: string,
+    query: string,
+}
+
+export struct TokenRow {
+    tokens: [LookupToken],
+}
+
+export struct PhoneticItem {
+    accent: string,
+    text: string,
+    audio-url: string,
+}
+
+export struct PartItem {
+    pos: string,
+    means: string,
+    token-rows: [TokenRow],
+}
+
+export struct ExchangeItem {
+    name: string,
+    value: string,
+}
+
+export struct ExampleItem {
+    source: string,
+    target: string,
+    source-rows: [TokenRow],
+    target-rows: [TokenRow],
+}
+
+export struct ServiceCardItem {
+    service-id: string,
+    service-name: string,
+    icon: image,
+    meta: string,
+    translated-text: string,
+    text-rows: [TokenRow],
+    error-text: string,
+    has-error: bool,
+    collapsed: bool,
+    hidden: bool,
+    copy-flashed: bool,
+    phonetics: [PhoneticItem],
+    parts: [PartItem],
+    exchanges: [ExchangeItem],
+    examples: [ExampleItem],
+}
+
+export struct OverlayBlockItem {
+    idx: int,
+    x-pct: float,
+    y-pct: float,
+    w-pct: float,
+    h-pct: float,
+    bg: color,
+    fg: color,
+    text: string,
+    original: string,
+    loading: bool,
+    has-error: bool,
+    font-size: length,
+    center-v: bool,
+}
+
+export struct SettingsServiceItem {
+    id: string,
+    name: string,
+    icon: image,
+    status: int, // 0=off, 1=manual, 2=on
+    selected: bool,
+    builtin: bool,
+}
+
+export struct VocabRowItem {
+    word: string,
+    phonetic: string,
+    meaning: string,
+    lang: string,
+    review-count: int,
+}
+
+export struct HistoryRowItem {
+    text: string,
+    preview: string,
+    summary: string,
+}
+
+export struct BlacklistRow {
+    items: [string],
+}
+
+export component IconBtn inherits Rectangle {
+    in property <image> icon;
+    in property <bool> active: false;
+    in property <bool> starred: false;
+    in property <bool> danger: false;
+    in property <bool> flashed: false;
+    in property <bool> enabled: true;
+    in property <length> btn-size: 26px;
+    in property <length> icon-size: 14px;
+    callback clicked();
+
+    width: root.btn-size;
+    height: root.btn-size;
+    border-radius: 6px;
+    background: !root.enabled ? transparent
+        : root.flashed ? #22c55e22
+        : root.active ? Theme.badge-bg
+        : ta.has-hover ? Theme.surface-alt
+        : transparent;
+    animate background { duration: 120ms; }
+
+    Image {
+        width: root.icon-size;
+        height: root.icon-size;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: root.flashed ? @image-url("icons/ui/check.svg") : root.icon;
+        colorize: !root.enabled ? Theme.muted.transparentize(0.55)
+            : root.flashed ? Theme.check-green
+            : root.starred ? Theme.star-color
+            : root.danger && ta.has-hover ? Theme.danger
+            : root.active ? Theme.accent
+            : Theme.muted;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component PillBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    min-height: max(30px, Theme.font-size + 16px);
+    border-radius: 7px;
+    border-width: root.primary ? 0px : 1px;
+    border-color: root.danger ? Theme.danger.transparentize(0.35)
+        : root.active ? Theme.accent
+        : Theme.border;
+    background: !root.enabled ? Theme.surface-alt
+        : root.primary ? (ta.pressed ? Theme.accent-hover : ta.has-hover ? Theme.accent-hover : Theme.accent)
+        : root.danger ? (ta.has-hover ? Theme.danger.transparentize(0.88) : Theme.surface)
+        : root.active ? Theme.badge-bg
+        : ta.has-hover ? Theme.surface-alt : Theme.surface;
+    animate background { duration: 120ms; }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-size: Theme.fs-xs;
+            font-weight: root.primary || root.active ? 600 : 400;
+            color: !root.enabled ? Theme.muted
+                : root.primary ? #ffffff
+                : root.danger ? Theme.danger
+                : root.active ? Theme.accent
+                : Theme.text;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component CheckRow inherits Rectangle {
+    in property <string> label;
+    in property <string> subtitle: "";
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    min-height: root.subtitle == "" ? max(30px, Theme.font-size + 14px) : max(44px, Theme.font-size * 2 + 18px);
+    opacity: root.enabled ? 1.0 : 0.48;
+
+    HorizontalLayout {
+        spacing: 8px;
+        padding-top: 3px;
+        padding-bottom: 3px;
+        alignment: start;
+
+        Rectangle {
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            border-width: 1.5px;
+            border-color: root.checked ? Theme.accent : Theme.border;
+            background: root.checked ? Theme.accent : Theme.surface;
+            Image {
+                visible: root.checked;
+                width: 11px;
+                height: 11px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                source: @image-url("icons/ui/check.svg");
+                colorize: #ffffff;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.label;
+                font-size: Theme.fs-sm;
+                color: Theme.text;
+                wrap: word-wrap;
+            }
+            if root.subtitle != "": Text {
+                text: root.subtitle;
+                font-size: Theme.fs-xxs;
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}

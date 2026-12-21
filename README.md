@@ -1,7 +1,7 @@
 <div align="center">
-  <img src="ui/app-icon.png" width="84" height="84" alt="HoverDict" />
+  <img src="crates/hoverdict-ui-slint/ui/icons/app-icon.png" width="84" height="84" alt="HoverDict" />
   <h1>HoverDict</h1>
-  <p>基于 <b>Rust + Tauri v2</b> 的轻量桌面翻译与生词复习工具<br/>支持悬浮 OCR 取词 · 划词/截图原地覆盖翻译 · 多引擎对照 · 生词本与刷词复习</p>
+  <p>基于 <b>Rust + Slint 原生 GUI</b> 的轻量桌面翻译与生词复习工具<br/>支持悬浮 OCR 取词 · 划词/截图原地覆盖翻译 · 多引擎对照 · 生词本与刷词复习</p>
   <p>
     <a href="https://github.com/IOputting/HoverDict/releases"><img src="https://img.shields.io/github/v/release/IOputting/HoverDict?color=2563eb&label=Release" alt="Release" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0" /></a>
@@ -11,7 +11,7 @@
 
 > 本意是想在Ubuntu上实现类似[Easydict](https://github.com/tisfeng/easydict)的鼠标悬停翻译、划词翻译等功能。后来ai神力，rust改写，干脆就适配了三个系统，目前测试了运行还不错的有Ubuntu24.04和Windows11。这段话应该是这个项目唯一我手敲的了吧 &
 
-> 现在逐渐不知道自己在干什么了，虽然本来也不知道吧，但至少知道大概脉络(应该) 。然而昨天ai review的:"**低级钩子 `down_vks` 漏掉 `WM_KEYUP` 后永久卡死**,**划完词马上按 `Ctrl` 的竞态 + `allow_copy_fallback = false`**..." 我是真的不知道在干什么了 钩子 竞态。 嗯，反正能用就行/ 有机会看看这些东西是什么吧。
+> /眩晕瘫坐，让[爱](https://zh.wikipedia.org/wiki/%E4%BA%BA%E5%B7%A5%E6%99%BA%E8%83%BD)重构了下，不用tauri2了 于是发布0.2 ([纯 RRRRust 开发，原生 UI。没有 Java，没有 Electron，没有 Tauri，没有 .NET。](https://b.cubk.cn/))
 
 > **兼容说明**：本项目目前仅在 **Ubuntu 24.04（Wayland）** 与 **Windows 11** 上实际试运行过；macOS 及其他 Linux 发行版 / 桌面环境已编写适配代码并提供构建产物，但暂未经过实机验证，使用中如有问题欢迎提 Issue 反馈。
 
@@ -23,7 +23,30 @@
 - **本地离线悬浮 OCR 取词**：鼠标停在单词上（可配 `Ctrl` / `Alt` / `Shift` 或免修饰键）即可本地取词并弹出卡片；支持中英混排拆分、桌面图标识别、点击词头就地修改重查，以及可选多源拼写纠错。
 - **多引擎对照 & 自定义 AI**：内置 Bing / 有道词典、Google / Bing 翻译、Free Dictionary、MyMemory、DeepL / DeepLX，并支持接入任意 OpenAI 兼容模型（DeepSeek、OpenAI、Gemini、Ollama 等）流式输出。
 - **生词本、查词历史与刷词复习**：悬停卡片与主窗一键 `★` 收藏生词，跨窗口实时同步；内置卡片刷词模式（揭晓自动朗读、正反向记忆、短间隔巩固不熟词），支持一键导出 **Anki (`.tsv`) / CSV / Markdown**。
-- **轻量、无账号、无遥测**：所有配置、生词本与查词历史仅存本地；API Key 在 Windows 端使用 Win32 DPAPI 加密落盘，在 Linux / macOS 端优先存入系统钥匙串（Secret Service / Keychain，无可用钥匙串时自动回退为 `0600` 权限未加密存储并在设置页标明）。Windows 端采用事件驱动低级钩子监听，待机接近 0% CPU。
+- **轻量原生界面、无账号、无遥测**：采用纯 Rust + Slint 原生界面，Windows 11 单文件约 **13.2 MB**，后台待机工作集约 **2–5 MB**、活跃使用约 **20–26 MB**、待机接近 0% CPU；所有配置、生词本与查词历史仅存本地；API Key 在 Windows 端使用 Win32 DPAPI 加密落盘，在 Linux / macOS 端优先存入系统钥匙串（Secret Service / Keychain，无可用钥匙串时自动回退为 `0600` 权限未加密存储并在设置页标明）。
+
+---
+
+## 体积与资源占用（Windows 11 实测）
+
+<sub>以下为 Windows 11 下的本地实测截图（正式版单文件进一步精简至约 13.2 MB），具体占用会随系统环境、启用服务数量与使用场景有所波动。</sub>
+
+<table>
+  <tr>
+    <td width="34%" align="center">
+      <b>单文件体积（14.9 MB）</b><br/><br/>
+      <img src="docs/perf-binary-size.png" alt="Windows 单文件体积 14.9 MB" width="100%" />
+    </td>
+    <td width="33%" align="center">
+      <b>后台待机（4.7 MB · 0% CPU）</b><br/><br/>
+      <img src="docs/perf-idle-ram.png" alt="后台待机内存 4.7 MB" width="100%" />
+    </td>
+    <td width="33%" align="center">
+      <b>打开窗口活跃查词（26.3 MB）</b><br/><br/>
+      <img src="docs/perf-active-ram.png" alt="活跃查词内存 26.3 MB" width="100%" />
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -145,7 +168,7 @@
   - 试验性「多源拼写纠错」（默认关闭）：手动开启后，英文悬停查无释义时会并发向有道 / Datamuse / Bing 建议接口查询拼写建议。
   - 自定义 AI 服务图标获取：添加自定义接口或点击「获取图标」时，会先尝试目标站点 `favicon`，失败后回退至 DuckDuckGo / Google Favicon 服务（会携带目标接口域名）。
   - 检查更新：向 GitHub Releases 查询最新版本并下载发布包与签名文件。
-- **Linux Wayland 说明**：在检测到 `DISPLAY`（XWayland）的 Wayland 桌面环境下，窗口层默认设置 `GDK_BACKEND=x11` 通过 XWayland 运行以保证跨屏绝对坐标与弹窗置顶稳定；静默截屏仍通过原生 Wayland PipeWire Portal 完成。
+- **Linux Wayland 说明**：在检测到 `DISPLAY`（XWayland）的 Wayland 桌面环境下，窗口层默认设置 `WINIT_UNIX_BACKEND=x11` 通过 XWayland 运行以保证跨屏绝对坐标与弹窗置顶稳定；静默截屏仍通过原生 Wayland PipeWire Portal 完成，系统托盘采用纯 Rust `ksni`（D-Bus StatusNotifierItem）。
 - **API Key 落盘保护**：Windows 使用 DPAPI 加密（账户迁移等导致无法解密时会保留原密文、界面提示并支持一键清除）；Linux 使用 Secret Service（GNOME Keyring / KWallet）、macOS 使用 Keychain，并在检测到系统钥匙串不可用时回退至 `0600` 明文且在设置页提示。
 
 ---
@@ -176,7 +199,7 @@
 
 ### Windows（已在 Windows 11 试运行）
 
-Windows 10 / 11 通常已自带原生 OCR 与 WebView2。
+Windows 10 / 11 开箱即用，自带原生 OCR，单文件直接运行。
 
 ```powershell
 # 安装最新版
@@ -227,20 +250,26 @@ curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/un
 
 ## 从源码构建
 
+项目采用三 Crate Cargo 工作区架构：
+- `crates/hoverdict-core`：纯 Rust 核心翻译引擎、平台钩子、OCR、生词本与业务流（零 GUI 依赖）
+- `crates/hoverdict-ui-slint`：Slint 原生界面与跨平台窗口宿主（`winit` + `renderer-software`）
+- `crates/hoverdict-app`：可执行程序入口、系统托盘（Windows/macOS `tray-icon`，Linux `ksni`）与本地 IPC
+
 需先安装 Rust 工具链：
 
-- **Linux** 需安装 GTK / WebKit / GStreamer 开发库（Ubuntu / Debian 示例）：
+- **Linux** 需安装基础字体、输入法、D-Bus 与 GStreamer 开发库（Ubuntu / Debian 示例）：
   ```bash
-  sudo apt install libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-    librsvg2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+  sudo apt install libunwind-dev libdbus-1-dev pkg-config libfontconfig1-dev \
+    libxkbcommon-dev libx11-dev libwayland-dev libgstreamer1.0-dev \
+    libgstreamer-plugins-base1.0-dev
   ```
-- 编译与单元测试：
+- 编译、静态检查与单元测试：
   ```bash
-  cd src-tauri
-  cargo test
-  cargo build --release
+  cargo clippy --workspace --all-targets -- -D warnings
+  cargo test --workspace
+  cargo build --release -p hoverdict
   ```
-  > 单元测试覆盖三平台共享的输入状态机（修饰键防误触、漏键清理、划词后轻按修饰键竞态）、IPC 并发回环、划词读取策略与 OCR 文本/选词逻辑；操作系统级钩子超时等底层交互仍需实机验证。
+  > 单元测试覆盖三平台共享的输入状态机（修饰键防误触、漏键清理、划词后轻按修饰键竞态）、IPC 并发回环、划词读取策略、中英文反查分词与 OCR 文本/选词逻辑；操作系统级钩子超时等底层交互仍需实机验证。
 
 ---
 

@@ -1,0 +1,21 @@
+[package]
+name = "hoverdict"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HoverDict — minimalist, fast native Rust + Slint translator for Linux, Windows, and macOS"
+
+[dependencies]
+hoverdict-core = { path = "../hoverdict-core" }
+hoverdict-ui-slint = { path = "../hoverdict-ui-slint" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tray-icon = "0.21"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", default-features = false, features = ["tokio"] }
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winres = "0.1"

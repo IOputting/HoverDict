@@ -1,0 +1,215 @@
+import { Theme, OverlayBlockItem, IconBtn } from "theme.slint";
+
+export component OverlayWindow inherits Window {
+    title: "";
+    preferred-width: 320px;
+    preferred-height: 120px;
+    no-frame: true;
+    always-on-top: true;
+    in-out property <color> stage-bg: transparent;
+    background: root.stage-bg;
+    default-font-family: Theme.font-family;
+
+    in-out property <bool> overlay-dark: false;
+    in-out property <bool> space-peeking: false;
+    in-out property <bool> eye-peeking: false;
+    in-out property <bool> pinned: false;
+    in-out property <bool> copy-flashed: false;
+    in-out property <length> content-x: 0px;
+    in-out property <length> content-y: 0px;
+    in-out property <length> content-w: 320px;
+    in-out property <length> content-h: 120px;
+    // 0 = top, 1 = bottom, 2 = inside
+    in-out property <int> tools-pos: 0;
+    in-out property <[OverlayBlockItem]> blocks: [];
+
+    property <bool> any-peeking: root.space-peeking || root.eye-peeking;
+    property <bool> tools-visible: false;
+
+    callback internal-click();
+    callback copy-all-clicked();
+    callback open-in-mini-clicked();
+    callback toggle-pin-clicked();
+    callback close-clicked();
+    callback peek-changed(bool);
+
+    public function focus-root() {
+        ov-focus.focus();
+    }
+
+    ov-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(ev) => {
+            if (ev.text == Key.Escape) {
+                root.close-clicked();
+                return accept;
+            }
+            if (ev.text == " " && !ev.repeat) {
+                root.space-peeking = true;
+                root.peek-changed(true);
+                return accept;
+            }
+            return reject;
+        }
+
+        key-released(ev) => {
+            if (ev.text == " ") {
+                root.space-peeking = false;
+                root.peek-changed(false);
+                return accept;
+            }
+            return reject;
+        }
+
+        stage-ta := TouchArea {
+            width: 100%;
+            height: 100%;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    root.internal-click();
+                    if (ev.button == PointerEventButton.right) {
+                        root.close-clicked();
+                    }
+                }
+            }
+            moved => {
+                let near-x = self.mouse-x >= toolbar.x - 36px && self.mouse-x <= toolbar.x + toolbar.width + 36px;
+                let near-y = self.mouse-y >= toolbar.y - 36px && self.mouse-y <= toolbar.y + toolbar.height + 36px;
+                root.tools-visible = near-x && near-y;
+            }
+        }
+
+        // Content stage containing all translated blocks
+        Rectangle {
+            x: root.content-x;
+            y: root.content-y;
+            width: root.content-w;
+            height: root.content-h;
+            visible: !root.any-peeking;
+
+            for blk in root.blocks: Rectangle {
+                x: blk.x-pct * parent.width;
+                y: blk.y-pct * parent.height;
+                width: blk.w-pct * parent.width;
+                height: blk.h-pct * parent.height;
+                background: blk.bg;
+                border-radius: 4px;
+                clip: true;
+
+                if blk.loading: Text {
+                    x: 4px;
+                    y: 1px;
+                    width: parent.width - 8px;
+                    height: parent.height - 2px;
+                    text: "…";
+                    color: blk.fg;
+                    opacity: 0.55;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+
+                if !blk.loading: TextInput {
+                    x: 4px;
+                    y: 1px;
+                    width: parent.width - 8px;
+                    height: parent.height - 2px;
+                    text: blk.text;
+                    color: blk.has-error ? Theme.danger : blk.fg;
+                    font-size: blk.font-size;
+                    read-only: true;
+                    single-line: false;
+                    wrap: word-wrap;
+                    vertical-alignment: blk.center-v ? center : top;
+                }
+            }
+        }
+
+        // Floating toolbar: stays subtly visible when not Space-peeking so Windows LWA_COLORKEY
+        // never makes it click-through; during Eye-button peek the toolbar stays opaque so
+        // pointer-up is always received.
+        toolbar := Rectangle {
+            width: 146px;
+            height: 28px;
+            x: max(4px, root.width - self.width - 4px);
+            y: root.tools-pos == 1 ? max(2px, root.height - self.height - 2px)
+                : root.tools-pos == 2 ? root.content-y + 4px
+                : 2px;
+            border-radius: 7px;
+            border-width: 1px;
+            border-color: root.overlay-dark ? #334155 : #cbd5e1;
+            background: root.overlay-dark ? #0f172aeb : #fffffff5;
+            visible: !root.space-peeking;
+            opacity: root.tools-visible || tb-ta.has-hover || root.eye-peeking ? 1.0 : 0.78;
+            animate opacity { duration: 120ms; }
+
+            tb-ta := TouchArea {
+                width: 100%;
+                height: 100%;
+            }
+
+            HorizontalLayout {
+                padding-left: 4px;
+                padding-right: 4px;
+                spacing: 2px;
+                alignment: center;
+
+                // Press-and-hold eye peek button
+                Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    y: 2px;
+                    border-radius: 5px;
+                    background: root.eye-peeking ? Theme.badge-bg
+                        : eye-ta.has-hover ? Theme.surface-alt : transparent;
+                    Image {
+                        width: 14px;
+                        height: 14px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("icons/ui/eye.svg");
+                        colorize: root.eye-peeking ? Theme.accent : Theme.muted;
+                    }
+                    eye-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down) {
+                                root.internal-click();
+                                root.eye-peeking = true;
+                                root.peek-changed(true);
+                            } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                                root.eye-peeking = false;
+                                root.peek-changed(false);
+                            }
+                        }
+                    }
+                }
+
+                IconBtn {
+                    icon: @image-url("icons/ui/copy.svg");
+                    btn-size: 24px;
+                    flashed: root.copy-flashed;
+                    clicked => { root.copy-all-clicked(); }
+                }
+                IconBtn {
+                    icon: @image-url("icons/ui/expand.svg");
+                    btn-size: 24px;
+                    clicked => { root.open-in-mini-clicked(); }
+                }
+                IconBtn {
+                    icon: @image-url("icons/ui/pin.svg");
+                    btn-size: 24px;
+                    active: root.pinned;
+                    clicked => { root.toggle-pin-clicked(); }
+                }
+                IconBtn {
+                    icon: @image-url("icons/ui/x.svg");
+                    btn-size: 24px;
+                    danger: true;
+                    clicked => { root.close-clicked(); }
+                }
+            }
+        }
+    }
+}
