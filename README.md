@@ -1,7 +1,7 @@
 <div align="center">
   <img src="crates/hoverdict-ui-slint/ui/icons/app-icon.png" width="84" height="84" alt="HoverDict" />
   <h1>HoverDict</h1>
-  <p>基于 <b>Rust + Slint 原生 GUI</b> 的轻量桌面翻译与生词复习工具（实验性分支 <code>Great_alchemy</code>）<br/>支持悬浮 OCR 取词 · 划词/截图原地覆盖翻译 · 多引擎对照 · 生词本与刷词复习</p>
+  <p>基于 <b>Rust + Slint 原生 GUI</b> 的轻量桌面翻译与生词复习工具<br/>支持悬浮 OCR 取词 · 划词/截图原地覆盖翻译 · 多引擎对照 · 生词本与刷词复习</p>
   <p>
     <a href="https://github.com/IOputting/HoverDict/releases"><img src="https://img.shields.io/github/v/release/IOputting/HoverDict?color=2563eb&label=Release" alt="Release" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0" /></a>
@@ -11,7 +11,7 @@
 
 > 本意是想在Ubuntu上实现类似[Easydict](https://github.com/tisfeng/easydict)的鼠标悬停翻译、划词翻译等功能。后来ai神力，rust改写，干脆就适配了三个系统，目前测试了运行还不错的有Ubuntu24.04和Windows11。这段话应该是这个项目唯一我手敲的了吧 &
 
-> 现在逐渐不知道自己在干什么了，虽然本来也不知道吧，但至少知道大概脉络(应该) 。然而昨天ai review的:"**低级钩子 `down_vks` 漏掉 `WM_KEYUP` 后永久卡死**,**划完词马上按 `Ctrl` 的竞态 + `allow_copy_fallback = false`**..." 我是真的不知道在干什么了 钩子 竞态。 嗯，反正能用就行/ 有机会看看这些东西是什么吧。
+> /眩晕瘫坐，让[爱](https://zh.wikipedia.org/wiki/%E4%BA%BA%E5%B7%A5%E6%99%BA%E8%83%BD)重构了下，不用tauri2了 于是发布0.2 ([纯 RRRRust 开发，原生 UI。没有 Java，没有 Electron，没有 Tauri，没有 .NET。](https://b.cubk.cn/))
 
 > **兼容说明**：本项目目前仅在 **Ubuntu 24.04（Wayland）** 与 **Windows 11** 上实际试运行过；macOS 及其他 Linux 发行版 / 桌面环境已编写适配代码并提供构建产物，但暂未经过实机验证，使用中如有问题欢迎提 Issue 反馈。
 
@@ -23,13 +23,13 @@
 - **本地离线悬浮 OCR 取词**：鼠标停在单词上（可配 `Ctrl` / `Alt` / `Shift` 或免修饰键）即可本地取词并弹出卡片；支持中英混排拆分、桌面图标识别、点击词头就地修改重查，以及可选多源拼写纠错。
 - **多引擎对照 & 自定义 AI**：内置 Bing / 有道词典、Google / Bing 翻译、Free Dictionary、MyMemory、DeepL / DeepLX，并支持接入任意 OpenAI 兼容模型（DeepSeek、OpenAI、Gemini、Ollama 等）流式输出。
 - **生词本、查词历史与刷词复习**：悬停卡片与主窗一键 `★` 收藏生词，跨窗口实时同步；内置卡片刷词模式（揭晓自动朗读、正反向记忆、短间隔巩固不熟词），支持一键导出 **Anki (`.tsv`) / CSV / Markdown**。
-- **轻量原生界面、无账号、无遥测**：采用纯 Rust + Slint 原生界面，Windows 11 单文件约 **14.9 MB**，待机内存约 **4–6 MB**、活跃使用约 **26 MB**、待机接近 0% CPU；所有配置、生词本与查词历史仅存本地；API Key 在 Windows 端使用 Win32 DPAPI 加密落盘，在 Linux / macOS 端优先存入系统钥匙串（Secret Service / Keychain，无可用钥匙串时自动回退为 `0600` 权限未加密存储并在设置页标明）。
+- **轻量原生界面、无账号、无遥测**：采用纯 Rust + Slint 原生界面，Windows 11 单文件约 **13.2 MB**，后台待机工作集约 **2–5 MB**、活跃使用约 **20–26 MB**、待机接近 0% CPU；所有配置、生词本与查词历史仅存本地；API Key 在 Windows 端使用 Win32 DPAPI 加密落盘，在 Linux / macOS 端优先存入系统钥匙串（Secret Service / Keychain，无可用钥匙串时自动回退为 `0600` 权限未加密存储并在设置页标明）。
 
 ---
 
 ## 体积与资源占用（Windows 11 实测）
 
-<sub>以下为 Windows 11 下的本地实测截图，具体占用会随系统环境、启用服务数量与使用场景有所波动。</sub>
+<sub>以下为 Windows 11 下的本地实测截图（正式版单文件进一步精简至约 13.2 MB），具体占用会随系统环境、启用服务数量与使用场景有所波动。</sub>
 
 <table>
   <tr>
