@@ -1057,33 +1057,6 @@ impl UiHost for SlintHost {
         layout
     }
 
-    fn resize_mini_height(&self, logical_h: u32) {
-        let clamped = logical_h.clamp(190, 660);
-        let _ = slint::invoke_from_event_loop(move || {
-            UI_REG.with(|cell| {
-                if let Some(reg) = cell.borrow_mut().as_mut() {
-                    // Never fight the user while dragging/resizing or crossing mixed-DPI monitors
-                    if reg.ctx.state.mini.geom_age() < Duration::from_millis(800) {
-                        return;
-                    }
-                    if let Some((win, _)) = &reg.mini {
-                        let _ = win.window().with_winit_window(|ww| {
-                            let cur = ww.inner_size();
-                            let sf = ww.scale_factor().max(0.5);
-                            let target_h = (clamped as f64 * sf).round() as u32;
-                            if (cur.height as i32 - target_h as i32).abs() > 14 {
-                                reg.ctx.state.mini.mark_geom_changed();
-                                let _ = ww.request_inner_size(winit::dpi::PhysicalSize::new(
-                                    cur.width, target_h,
-                                ));
-                            }
-                        });
-                    }
-                }
-            });
-        });
-    }
-
     fn resize_hover_height(&self, logical_h: u32) {
         let clamped = logical_h.clamp(44, 320);
         let _ = slint::invoke_from_event_loop(move || {

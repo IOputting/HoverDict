@@ -26,10 +26,10 @@ use crate::services::{
     TranslationResult,
 };
 use crate::state::{
-    LogInfo, OverlaySnapshot, QueryMeta, SaveConfigResponse, SecretStatus, ServiceCardInit,
-    ThemeInfo, MAX_SELECTION_CHARS,
+    LogInfo, QueryMeta, SaveConfigResponse, SecretStatus, ServiceCardInit, ThemeInfo,
+    MAX_SELECTION_CHARS,
 };
-use crate::ui_host::{resolve_dark, AppContext, HoverStatePayload, UiEvent, WindowId};
+use crate::ui_host::{resolve_dark, AppContext, UiEvent, WindowId};
 
 pub fn get_theme(ctx: &AppContext) -> ThemeInfo {
     let cfg = ctx.state.config_snapshot();
@@ -626,12 +626,4 @@ pub async fn record_query_history(ctx: &AppContext, text: String, summary: Strin
 pub async fn clear_query_history(ctx: &AppContext) {
     let _ = tokio::task::spawn_blocking(crate::core::vocab::clear_history).await;
     ctx.ui.emit(UiEvent::HistoryUpdated);
-}
-
-pub fn get_hover_snapshot(ctx: &AppContext) -> Option<HoverStatePayload> {
-    ctx.state.hover.latest_state_snapshot()
-}
-
-pub fn get_overlay_snapshot(ctx: &AppContext) -> OverlaySnapshot {
-    ctx.state.overlay.snapshot()
 }

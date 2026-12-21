@@ -12,7 +12,6 @@ use crate::core::sync::LockExt;
 use crate::platform::hotkeys::ListenerConfig;
 use crate::platform::screencast::SilentCapturer;
 use crate::services::ServiceEngine;
-use crate::ui_host::{HoverStatePayload, OverlayBlockUpdate, OverlayStatePayload};
 
 pub const MAX_SELECTION_CHARS: usize = 8000;
 
@@ -125,7 +124,6 @@ impl Default for MiniState {
 pub struct HoverState {
     pub seq: AtomicU64,
     pub card_hovered: AtomicBool,
-    latest_state: Mutex<Option<HoverStatePayload>>,
 }
 
 impl HoverState {
@@ -133,21 +131,11 @@ impl HoverState {
         Self {
             seq: AtomicU64::new(0),
             card_hovered: AtomicBool::new(false),
-            latest_state: Mutex::new(None),
         }
-    }
-
-    pub fn set_latest_state(&self, payload: HoverStatePayload) {
-        *self.latest_state.lock_safe() = Some(payload);
-    }
-
-    pub fn latest_state_snapshot(&self) -> Option<HoverStatePayload> {
-        self.latest_state.lock_safe().clone()
     }
 
     pub fn reset(&self) {
         self.card_hovered.store(false, Ordering::SeqCst);
-        *self.latest_state.lock_safe() = None;
     }
 }
 
@@ -157,16 +145,10 @@ impl Default for HoverState {
     }
 }
 
-struct OverlayInner {
-    latest_state: Option<OverlayStatePayload>,
-    latest_blocks: Vec<OverlayBlockUpdate>,
-}
-
 /// State owned by the in-place translation overlay (`overlay`).
 pub struct OverlayState {
     pub seq: AtomicU64,
     pub pinned: AtomicBool,
-    inner: Mutex<OverlayInner>,
 }
 
 impl OverlayState {
@@ -174,36 +156,11 @@ impl OverlayState {
         Self {
             seq: AtomicU64::new(0),
             pinned: AtomicBool::new(false),
-            inner: Mutex::new(OverlayInner {
-                latest_state: None,
-                latest_blocks: Vec::new(),
-            }),
-        }
-    }
-
-    pub fn set_state(&self, payload: OverlayStatePayload) {
-        let mut guard = self.inner.lock_safe();
-        guard.latest_state = Some(payload);
-        guard.latest_blocks.clear();
-    }
-
-    pub fn push_block(&self, payload: OverlayBlockUpdate) {
-        self.inner.lock_safe().latest_blocks.push(payload);
-    }
-
-    pub fn snapshot(&self) -> OverlaySnapshot {
-        let guard = self.inner.lock_safe();
-        OverlaySnapshot {
-            state: guard.latest_state.clone(),
-            updates: guard.latest_blocks.clone(),
         }
     }
 
     pub fn reset(&self) {
         self.pinned.store(false, Ordering::SeqCst);
-        let mut guard = self.inner.lock_safe();
-        guard.latest_state = None;
-        guard.latest_blocks.clear();
     }
 }
 
@@ -535,12 +492,6 @@ pub struct SaveConfigResponse {
 pub struct LogInfo {
     pub path: String,
     pub size_bytes: u64,
-}
-
-#[derive(Clone, Debug)]
-pub struct OverlaySnapshot {
-    pub state: Option<OverlayStatePayload>,
-    pub updates: Vec<OverlayBlockUpdate>,
 }
 
 #[derive(Serialize, Clone, Debug)]

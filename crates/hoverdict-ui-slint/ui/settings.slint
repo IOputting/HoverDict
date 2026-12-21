@@ -346,10 +346,12 @@ export component SettingsWindow inherits Window {
                 }
 
                 // Right content area
-                ScrollView {
+                right-sv := ScrollView {
                     horizontal-stretch: 1;
+                    viewport-width: self.visible-width;
 
                     VerticalLayout {
+                        width: right-sv.visible-width;
                         padding-right: 14px;
                         padding-bottom: 10px;
                         spacing: 12px;
@@ -433,12 +435,14 @@ export component SettingsWindow inherits Window {
                                     border-color: Theme.border;
                                     clip: true;
 
-                                    ScrollView {
+                                    svc-sv := ScrollView {
                                         width: 100%;
                                         height: 100%;
+                                        viewport-width: self.visible-width;
                                         VerticalLayout {
+                                            width: svc-sv.visible-width;
                                             padding-left: 6px;
-                                            padding-right: 14px;
+                                            padding-right: 12px;
                                             padding-top: 6px;
                                             padding-bottom: 6px;
                                             spacing: 2px;
@@ -1012,22 +1016,25 @@ export component SettingsWindow inherits Window {
                                         border-width: 1px;
                                         border-color: Theme.border;
                                         HorizontalLayout {
-                                            padding: 8px;
-                                            spacing: 8px;
+                                            padding: 6px;
+                                            spacing: 6px;
                                             ComboBox {
                                                 horizontal-stretch: 1;
+                                                min-width: 86px;
                                                 model: ["全部生词", "未掌握(<3次)"];
                                                 current-index <=> root.review-scope;
                                                 selected(_) => { root.review-option-changed(); }
                                             }
                                             ComboBox {
                                                 horizontal-stretch: 1;
+                                                min-width: 82px;
                                                 model: ["薄弱优先", "随机顺序"];
                                                 current-index <=> root.review-order;
                                                 selected(_) => { root.review-option-changed(); }
                                             }
                                             ComboBox {
                                                 horizontal-stretch: 1;
+                                                min-width: 82px;
                                                 model: ["看词想义", "看义想词"];
                                                 current-index <=> root.review-mode;
                                                 selected(_) => { root.review-option-changed(); }

@@ -20,13 +20,25 @@ pub fn apply_native_win_icon(win: &slint::Window) {
                 };
                 unsafe {
                     let hinst = GetModuleHandleW(std::ptr::null());
-                    let res_id = 32512usize as *const u16;
                     let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
                     let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
                     let bg_w = GetSystemMetrics(SM_CXICON).max(32);
                     let bg_h = GetSystemMetrics(SM_CYICON).max(32);
-                    let h_small = LoadImageW(hinst, res_id, IMAGE_ICON, sm_w, sm_h, LR_SHARED);
-                    let h_big = LoadImageW(hinst, res_id, IMAGE_ICON, bg_w, bg_h, LR_SHARED);
+                    // `winres` embeds the default app icon at resource ID 1 (Tauri used 32512).
+                    let mut h_small = std::ptr::null_mut();
+                    let mut h_big = std::ptr::null_mut();
+                    for id in [1usize, 32512usize] {
+                        let res_id = id as *const u16;
+                        if h_small.is_null() {
+                            h_small = LoadImageW(hinst, res_id, IMAGE_ICON, sm_w, sm_h, LR_SHARED);
+                        }
+                        if h_big.is_null() {
+                            h_big = LoadImageW(hinst, res_id, IMAGE_ICON, bg_w, bg_h, LR_SHARED);
+                        }
+                        if !h_small.is_null() && !h_big.is_null() {
+                            break;
+                        }
+                    }
                     if !h_small.is_null() {
                         SendMessageW(raw, WM_SETICON, ICON_SMALL as usize, h_small as isize);
                     }

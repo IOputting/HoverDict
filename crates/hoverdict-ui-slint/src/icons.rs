@@ -1,8 +1,12 @@
-//! Service icon & app window icon loader.
-//! Embeds all built-in PNGs (including `app-icon.png` used by Free Dictionary & MyMemory)
-//! and decodes `data:` URLs (PNG/JPEG/ICO/WebP) with fallback to `CustomOpenAI.png`.
+//! Service icon & app window icon loader with thread-local caching and downscaling.
+//! Built-in and custom icons are decoded once, capped at 48x48 RGBA (~9 KB each instead of 1 MB
+//! for 512x512), and reused via cheap `Rc` clones across cards, streaming updates, and settings.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use base64::Engine;
+use image::imageops::FilterType;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
 static ICON_APP: &[u8] = include_bytes!("../ui/icons/app-icon.png");
@@ -16,20 +20,53 @@ static ICON_OPENAI: &[u8] = include_bytes!("../ui/icons/OpenAI.png");
 static ICON_OLLAMA: &[u8] = include_bytes!("../ui/icons/Ollama.png");
 static ICON_CUSTOM: &[u8] = include_bytes!("../ui/icons/CustomOpenAI.png");
 
+const MAX_ICON_PX: u32 = 48;
+
+thread_local! {
+    static ICON_CACHE: RefCell<HashMap<String, Image>> = RefCell::new(HashMap::new());
+}
+
 fn decode_image_bytes(bytes: &[u8]) -> Option<Image> {
-    let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let img = image::load_from_memory(bytes).ok()?;
+    let resized = if img.width() > MAX_ICON_PX || img.height() > MAX_ICON_PX {
+        img.resize(MAX_ICON_PX, MAX_ICON_PX, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
     let (w, h) = rgba.dimensions();
     let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba.as_raw(), w, h);
     Some(Image::from_rgba8(buf))
 }
 
 pub fn app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
-    let rgba = image::load_from_memory(ICON_APP).ok()?.to_rgba8();
+    let img = image::load_from_memory(ICON_APP).ok()?;
+    let resized = if img.width() > 64 || img.height() > 64 {
+        img.resize(64, 64, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
     let (w, h) = rgba.dimensions();
     Some((rgba.into_raw(), w, h))
 }
 
 pub fn load_service_icon(icon_ref: &str) -> Image {
+    ICON_CACHE.with(|cell| {
+        if let Some(cached) = cell.borrow().get(icon_ref) {
+            return cached.clone();
+        }
+        let decoded = decode_uncached(icon_ref);
+        let mut map = cell.borrow_mut();
+        if map.len() > 64 {
+            map.clear();
+        }
+        map.insert(icon_ref.to_string(), decoded.clone());
+        decoded
+    })
+}
+
+fn decode_uncached(icon_ref: &str) -> Image {
     if let Some(b64) = icon_ref
         .strip_prefix("data:")
         .and_then(|rest| rest.split_once(";base64,"))

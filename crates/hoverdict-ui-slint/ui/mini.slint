@@ -525,7 +525,6 @@ export component MiniWindow inherits Window {
     callback phonetic-speak(string, string);
     callback copy-card-by-index(int);
     callback reverse-lookup-pos(string, float, float, float, float);
-    callback desired-height-changed(length);
 
     public function focus-root() {
         root-focus.focus();
@@ -727,9 +726,11 @@ export component MiniWindow inherits Window {
                 }
 
                 // Results list
-                ScrollView {
+                res-sv-v := ScrollView {
                     vertical-stretch: 1;
+                    viewport-width: self.visible-width;
                     VerticalLayout {
+                        width: res-sv-v.visible-width;
                         padding-right: 4px;
                         spacing: 8px;
                         padding-bottom: 6px;
@@ -822,9 +823,11 @@ export component MiniWindow inherits Window {
                     clear-all => { root.clear-all(); }
                 }
 
-                ScrollView {
+                res-sv-w := ScrollView {
                     horizontal-stretch: 1;
+                    viewport-width: self.visible-width;
                     VerticalLayout {
+                        width: res-sv-w.visible-width;
                         spacing: 8px;
                         padding-bottom: 4px;
 

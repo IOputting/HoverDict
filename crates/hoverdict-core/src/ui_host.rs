@@ -129,7 +129,6 @@ pub trait UiHost: Send + Sync + 'static {
     fn window_outer_rect(&self, id: WindowId) -> Option<(i32, i32, i32, i32, f64)>;
     fn show_popup_at(&self, id: WindowId, px: i32, py: i32);
     fn show_overlay_rect(&self, rx: i32, ry: i32, rw: i32, rh: i32) -> OverlayLayout;
-    fn resize_mini_height(&self, logical_h: u32);
     fn resize_hover_height(&self, logical_h: u32);
     #[cfg(target_os = "linux")]
     fn open_snip_windows(&self, frames: Vec<image::RgbImage>, geoms: Vec<SnipGeom>) -> usize;
@@ -157,17 +156,14 @@ impl AppContext {
     }
 
     pub fn emit_hover_state(&self, payload: HoverStatePayload) {
-        self.state.hover.set_latest_state(payload.clone());
         self.ui.emit(UiEvent::HoverState(payload));
     }
 
     pub fn emit_overlay_state(&self, payload: OverlayStatePayload) {
-        self.state.overlay.set_state(payload.clone());
         self.ui.emit(UiEvent::OverlayState(payload));
     }
 
     pub fn emit_overlay_block_update(&self, payload: OverlayBlockUpdate) {
-        self.state.overlay.push_block(payload.clone());
         self.ui.emit(UiEvent::OverlayBlockUpdate(payload));
     }
 
