@@ -263,7 +263,12 @@ impl SlintUiRegistry {
             let last_layout_lw = std::cell::Cell::new(0.0f64);
             let dpi_guard_until = std::cell::Cell::new(None::<std::time::Instant>);
             let dpi_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let chrome_applied = std::cell::Cell::new(false);
             win.window().on_winit_window_event(move |ww, ev| {
+                if !chrome_applied.replace(true) {
+                    apply_native_win_icon(ww);
+                    apply_window_titlebar_theme(ww, resolve_dark(&ctx_c.state.config_snapshot()));
+                }
                 match ev {
                     winit::event::WindowEvent::MouseInput {
                         state: winit::event::ElementState::Pressed,
@@ -638,13 +643,19 @@ impl SlintUiRegistry {
             });
         }
         {
+            let ctx_c = Arc::clone(&self.ctx);
             let cache_c = Arc::clone(&self.cache);
             let pending_mod = std::cell::Cell::new(None::<&'static str>);
             let dpi_state = std::cell::Cell::new((780.0f64, 560.0f64, 0.0f64));
             let dpi_guard_until = std::cell::Cell::new(None::<std::time::Instant>);
             let dpi_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let chrome_applied = std::cell::Cell::new(false);
             let weak = win.as_weak();
             win.window().on_winit_window_event(move |ww, ev| {
+                if !chrome_applied.replace(true) {
+                    apply_native_win_icon(ww);
+                    apply_window_titlebar_theme(ww, resolve_dark(&ctx_c.state.config_snapshot()));
+                }
                 match ev {
                     winit::event::WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                         let new_sf = (*scale_factor).max(0.5);

@@ -85,6 +85,7 @@ pub fn apply_window_titlebar_theme(win: &slint::Window, dark: bool) {
                         cb_attribute: u32,
                     ) -> i32;
                 }
+                const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
                 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
                 const DWMWA_CAPTION_COLOR: u32 = 35;
                 const DWMWA_TEXT_COLOR: u32 = 36;
@@ -95,12 +96,20 @@ pub fn apply_window_titlebar_theme(win: &slint::Window, dark: bool) {
                 let caption_color: u32 = if dark { 0x001e_1c1c } else { 0x00f4_f6f7 };
                 let text_color: u32 = if dark { 0x00ee_f6fa } else { 0x001c_1f21 };
                 unsafe {
-                    let _ = DwmSetWindowAttribute(
+                    if DwmSetWindowAttribute(
                         raw,
                         DWMWA_USE_IMMERSIVE_DARK_MODE,
                         &use_dark as *const u32 as *const _,
                         std::mem::size_of::<u32>() as u32,
-                    );
+                    ) != 0
+                    {
+                        let _ = DwmSetWindowAttribute(
+                            raw,
+                            DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                            &use_dark as *const u32 as *const _,
+                            std::mem::size_of::<u32>() as u32,
+                        );
+                    }
                     let _ = DwmSetWindowAttribute(
                         raw,
                         DWMWA_CAPTION_COLOR,
@@ -112,6 +121,19 @@ pub fn apply_window_titlebar_theme(win: &slint::Window, dark: bool) {
                         DWMWA_TEXT_COLOR,
                         &text_color as *const u32 as *const _,
                         std::mem::size_of::<u32>() as u32,
+                    );
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                        SWP_NOZORDER,
+                    };
+                    let _ = SetWindowPos(
+                        raw,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
                 }
             }

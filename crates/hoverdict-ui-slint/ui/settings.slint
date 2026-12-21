@@ -458,7 +458,7 @@ export component SettingsWindow inherits Window {
                         // ===== TAB 1: SERVICES =====
                         if root.active-tab == 1: HorizontalLayout {
                             spacing: 12px;
-                            min-height: 460px;
+                            min-height: max(472px, right-sv.visible-height - 16px);
 
                             // Left service list card + bottom controls (drag-and-drop reorderable, matching Tauri)
                             VerticalLayout {
@@ -480,12 +480,12 @@ export component SettingsWindow inherits Window {
 
                                         Rectangle {
                                             width: svc-sv.visible-width;
-                                            height: max(svc-sv.visible-height, root.services-list.length * (root.svc-row-h + 2px) + 12px);
+                                            height: max(svc-sv.visible-height, root.services-list.length * (root.svc-row-h + 4px) + 20px);
 
                                             for svc[idx] in root.services-list: Rectangle {
-                                                x: 6px;
-                                                y: 6px + idx * (root.svc-row-h + 2px) + (root.dragging-svc-idx == idx ? root.drag-offset-y : 0px);
-                                                width: parent.width - 18px;
+                                                x: 8px;
+                                                y: 10px + idx * (root.svc-row-h + 4px) + (root.dragging-svc-idx == idx ? root.drag-offset-y : 0px);
+                                                width: parent.width - 20px;
                                                 height: root.svc-row-h;
                                                 border-radius: 8px;
                                                 border-width: root.dragging-svc-idx == idx ? 1.5px : 0px;
@@ -498,14 +498,22 @@ export component SettingsWindow inherits Window {
                                                 animate y { duration: root.dragging-svc-idx == idx ? 0ms : 140ms; easing: ease-out; }
 
                                                 HorizontalLayout {
-                                                    padding-left: 6px;
-                                                    padding-right: 8px;
-                                                    spacing: 6px;
-                                                    Text {
-                                                        text: "⋮⋮";
-                                                        font-size: Theme.fs-xxs;
-                                                        color: root.dragging-svc-idx == idx || (svc-drag-ta.has-hover && svc-drag-ta.hover-idx == idx) ? Theme.accent : Theme.muted.transparentize(0.45);
-                                                        vertical-alignment: center;
+                                                    padding-left: 8px;
+                                                    padding-right: 10px;
+                                                    spacing: 8px;
+                                                    VerticalLayout {
+                                                        alignment: center;
+                                                        spacing: 2px;
+                                                        for _row in [0, 1, 2]: HorizontalLayout {
+                                                            spacing: 2px;
+                                                            for _col in [0, 1]: Rectangle {
+                                                                width: 2.5px;
+                                                                height: 2.5px;
+                                                                border-radius: 1.5px;
+                                                                background: root.dragging-svc-idx == idx || (svc-drag-ta.has-hover && svc-drag-ta.hover-idx == idx)
+                                                                    ? Theme.accent : Theme.muted.transparentize(0.25);
+                                                            }
+                                                        }
                                                     }
                                                     Image {
                                                         source: svc.icon;
@@ -542,13 +550,13 @@ export component SettingsWindow inherits Window {
                                                 property <bool> drag-moved: false;
                                                 property <length> drag-anchor-y: 0px;
                                                 property <int> hover-idx: self.has-hover
-                                                    ? Math.floor((self.mouse-y - 6px) / (root.svc-row-h + 2px))
+                                                    ? Math.floor((self.mouse-y - 10px) / (root.svc-row-h + 4px))
                                                     : -1;
                                                 mouse-cursor: root.dragging-svc-idx >= 0 ? grabbing
                                                     : (self.hover-idx >= 0 && self.hover-idx < root.services-list.length ? grab : default);
                                                 pointer-event(ev) => {
                                                     if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
-                                                        let hit = Math.floor((self.mouse-y - 6px) / (root.svc-row-h + 2px));
+                                                        let hit = Math.floor((self.mouse-y - 10px) / (root.svc-row-h + 4px));
                                                         if (hit >= 0 && hit < root.services-list.length) {
                                                             self.drag-moved = false;
                                                             self.drag-anchor-y = self.mouse-y;
@@ -574,14 +582,14 @@ export component SettingsWindow inherits Window {
                                                 }
                                                 moved => {
                                                     if (self.pressed && root.dragging-svc-idx >= 0) {
-                                                        let step-h = root.svc-row-h + 2px;
+                                                        let step-h = root.svc-row-h + 4px;
                                                         let dy = self.mouse-y - self.drag-anchor-y;
                                                         if (abs(dy) > 4px) {
                                                             self.drag-moved = true;
                                                         }
                                                         if (self.drag-moved) {
                                                             let target = clamp(
-                                                                Math.floor((self.mouse-y - 6px) / step-h),
+                                                                Math.floor((self.mouse-y - 10px) / step-h),
                                                                 0,
                                                                 max(0, root.services-list.length - 1)
                                                             );
