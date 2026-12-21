@@ -174,7 +174,12 @@ fn apply_dpi_inner_size<W: ComponentHandle>(weak_w: &slint::Weak<W>, tw: u32, th
                 let _ = ww2.request_inner_size(winit::dpi::PhysicalSize::new(tw, th));
             }
         });
+        // On Windows, let winit's `WM_SIZE` synchronize softbuffer & Slint's SoftwareRenderer
+        // atomically instead of calling `win.set_size(...)` ahead of the OS resize, which can
+        // cause a temporary stride mismatch (visual scanline distortion).
+        #[cfg(not(target_os = "windows"))]
         w.window().set_size(slint::PhysicalSize::new(tw, th));
+        w.window().request_redraw();
     }
 }
 
@@ -644,6 +649,7 @@ impl SlintUiRegistry {
             let ctx_c = Arc::clone(&self.ctx);
             let cache_c = Arc::clone(&self.cache);
             let pending_mod = std::cell::Cell::new(None::<&'static str>);
+            let mod_contaminated = std::cell::Cell::new(false);
             let dpi_state = std::cell::Cell::new((780.0f64, 560.0f64, 0.0f64));
             let dpi_guard_until = std::cell::Cell::new(None::<std::time::Instant>);
             let dpi_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -710,6 +716,7 @@ impl SlintUiRegistry {
                         cache_c.set_focused(WindowId::Settings, *focused);
                         if !*focused {
                             pending_mod.set(None);
+                            mod_contaminated.set(false);
                             hoverdict_core::controller::set_hotkey_recording(false);
                             if let Some(w) = weak.upgrade() {
                                 if w.get_recording_hk_idx() >= 0 {
@@ -719,8 +726,70 @@ impl SlintUiRegistry {
                         }
                     }
                     winit::event::WindowEvent::KeyboardInput { event, .. } => {
-                        if event.state == winit::event::ElementState::Pressed {
+                        let recording_sel = weak
+                            .upgrade()
+                            .map(|w| w.get_recording_hk_idx() == 1)
+                            .unwrap_or(false);
+                        let mod_key_name = match &event.logical_key {
+                            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Control) => {
+                                Some("Ctrl")
+                            }
+                            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Alt)
+                            | winit::keyboard::Key::Named(winit::keyboard::NamedKey::AltGraph) => {
+                                Some("Alt")
+                            }
+                            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Shift) => {
+                                Some("Shift")
+                            }
+                            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Super)
+                            | winit::keyboard::Key::Named(winit::keyboard::NamedKey::Meta) => {
+                                Some("Super")
+                            }
+                            _ => None,
+                        };
+                        if !recording_sel {
                             pending_mod.set(None);
+                            mod_contaminated.set(false);
+                        } else if let Some(name) = mod_key_name {
+                            match event.state {
+                                winit::event::ElementState::Pressed => {
+                                    if !event.repeat {
+                                        if pending_mod.get().is_none() && !mod_contaminated.get() {
+                                            pending_mod.set(Some(name));
+                                        } else if pending_mod.get() != Some(name) {
+                                            pending_mod.set(None);
+                                            mod_contaminated.set(true);
+                                        }
+                                    }
+                                }
+                                winit::event::ElementState::Released => {
+                                    if pending_mod.get() == Some(name) && !mod_contaminated.get() {
+                                        pending_mod.set(None);
+                                        let _ = slint::invoke_from_event_loop(move || {
+                                            UI_REG.with(|cell| {
+                                                if let Some(reg) = cell.borrow().as_ref() {
+                                                    if let Some((w, ctrl)) = &reg.settings {
+                                                        ctrl.on_single_modifier_captured(
+                                                            w, &reg.ctx, name,
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    } else if pending_mod.get() == Some(name) {
+                                        pending_mod.set(None);
+                                    }
+                                }
+                            }
+                            // Prevent bare Alt tap from activating Windows' system menu bar
+                            // and stealing focus away from the hotkey recorder.
+                            if name == "Alt" {
+                                return EventResult::PreventDefault;
+                            }
+                        } else if event.state == winit::event::ElementState::Pressed {
+                            // Non-modifier key pressed (combo like Ctrl+C): do not treat as single modifier tap.
+                            pending_mod.set(None);
+                            mod_contaminated.set(true);
                         }
                     }
                     winit::event::WindowEvent::ModifiersChanged(mods) => {
@@ -730,13 +799,14 @@ impl SlintUiRegistry {
                             .unwrap_or(false);
                         if !recording_sel {
                             pending_mod.set(None);
+                            mod_contaminated.set(false);
                         } else {
                             let st = mods.state();
                             let count = u8::from(st.control_key())
                                 + u8::from(st.alt_key())
                                 + u8::from(st.shift_key())
                                 + u8::from(st.super_key());
-                            if count == 1 {
+                            if count == 1 && !mod_contaminated.get() {
                                 let name = if st.control_key() {
                                     "Ctrl"
                                 } else if st.alt_key() {
@@ -746,23 +816,32 @@ impl SlintUiRegistry {
                                 } else {
                                     "Super"
                                 };
-                                pending_mod.set(Some(name));
-                            } else if count == 0 {
-                                if let Some(name) = pending_mod.take() {
-                                    let _ = slint::invoke_from_event_loop(move || {
-                                        UI_REG.with(|cell| {
-                                            if let Some(reg) = cell.borrow().as_ref() {
-                                                if let Some((w, ctrl)) = &reg.settings {
-                                                    ctrl.on_single_modifier_captured(
-                                                        w, &reg.ctx, name,
-                                                    );
-                                                }
-                                            }
-                                        });
-                                    });
+                                if pending_mod.get().is_none() {
+                                    pending_mod.set(Some(name));
+                                } else if pending_mod.get() != Some(name) {
+                                    pending_mod.set(None);
+                                    mod_contaminated.set(true);
                                 }
-                            } else {
+                            } else if count == 0 {
+                                let was_clean = !mod_contaminated.replace(false);
+                                if let Some(name) = pending_mod.take() {
+                                    if was_clean {
+                                        let _ = slint::invoke_from_event_loop(move || {
+                                            UI_REG.with(|cell| {
+                                                if let Some(reg) = cell.borrow().as_ref() {
+                                                    if let Some((w, ctrl)) = &reg.settings {
+                                                        ctrl.on_single_modifier_captured(
+                                                            w, &reg.ctx, name,
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    }
+                                }
+                            } else if count > 1 {
                                 pending_mod.set(None);
+                                mod_contaminated.set(true);
                             }
                         }
                     }
@@ -875,7 +954,6 @@ impl SlintUiRegistry {
             let _ = win.hide();
         }
         self.cache.set_visible(WindowId::Mini, false);
-        trim_process_working_set();
     }
 
     fn hide_window_now(&mut self, id: WindowId) {

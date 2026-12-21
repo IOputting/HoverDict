@@ -45,19 +45,6 @@ pub fn apply_native_win_icon(win: &slint::Window) {
                     if !h_big.is_null() {
                         SendMessageW(raw, WM_SETICON, ICON_BIG as usize, h_big as isize);
                     }
-                    use windows_sys::Win32::UI::WindowsAndMessaging::{
-                        SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-                        SWP_NOZORDER,
-                    };
-                    let _ = SetWindowPos(
-                        raw,
-                        std::ptr::null_mut(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    );
                     // Only fall back to PNG icon if the crisp multi-res .ico failed to load.
                     if !h_small.is_null() && !h_big.is_null() {
                         return;
@@ -130,19 +117,6 @@ pub fn apply_window_titlebar_theme(win: &slint::Window, dark: bool) {
                         DWMWA_TEXT_COLOR,
                         &text_color as *const u32 as *const _,
                         std::mem::size_of::<u32>() as u32,
-                    );
-                    use windows_sys::Win32::UI::WindowsAndMessaging::{
-                        SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-                        SWP_NOZORDER,
-                    };
-                    let _ = SetWindowPos(
-                        raw,
-                        std::ptr::null_mut(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
                 }
             }
@@ -424,7 +398,9 @@ pub fn position_popup_window(
                     let _ = InvalidateRect(raw, std::ptr::null(), 0);
                 }
             }
-            win.set_size(slint::PhysicalSize::new(tw as u32, th as u32));
+            // Do NOT call `win.set_size(...)` here on Windows: `SetWindowPos` synchronously
+            // delivers `WM_SIZE` to winit, which updates softbuffer and Slint's SoftwareRenderer
+            // atomically. Overriding Slint's size separately can desync framebuffer stride.
             win.request_redraw();
         }
         #[cfg(target_os = "macos")]
@@ -451,31 +427,17 @@ pub fn force_activate_overlay(win: &slint::Window) {
         #[cfg(target_os = "windows")]
         {
             if let Some(raw) = win32_hwnd(w) {
-                use windows_sys::Win32::System::Threading::{
-                    AttachThreadInput, GetCurrentThreadId,
-                };
-                use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
-                    SetForegroundWindow,
+                    BringWindowToTop, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
                 };
+                // Avoid `AttachThreadInput`: attaching to an elevated, UWP, or busy foreground
+                // thread can deadlock our UI thread or wedge Windows paint/focus delivery.
                 unsafe {
-                    let fg = GetForegroundWindow();
-                    let fg_tid = if fg.is_null() {
-                        0
-                    } else {
-                        GetWindowThreadProcessId(fg, std::ptr::null_mut())
-                    };
-                    let cur_tid = GetCurrentThreadId();
-                    let attached = fg_tid != 0
-                        && fg_tid != cur_tid
-                        && AttachThreadInput(fg_tid, cur_tid, 1) != 0;
+                    if IsIconic(raw) != 0 {
+                        let _ = ShowWindow(raw, SW_RESTORE);
+                    }
                     let _ = BringWindowToTop(raw);
                     let _ = SetForegroundWindow(raw);
-                    let _ = SetFocus(raw);
-                    if attached {
-                        let _ = AttachThreadInput(fg_tid, cur_tid, 0);
-                    }
                 }
             }
         }
@@ -499,6 +461,7 @@ pub fn set_window_pos_and_size_phys(
         {
             if let Some(raw) = win32_hwnd(ww) {
                 use windows_sys::Win32::Foundation::RECT;
+                use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
                     GetClientRect, GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE,
                     SWP_NOZORDER,
@@ -541,6 +504,7 @@ pub fn set_window_pos_and_size_phys(
                             }
                         }
                     }
+                    let _ = InvalidateRect(raw, std::ptr::null(), 0);
                 }
             } else {
                 ww.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));

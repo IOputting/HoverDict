@@ -1257,6 +1257,10 @@ fn format_captured_hotkey(
             let ch = s.chars().next()?;
             if ch.is_ascii_alphanumeric() {
                 (ch.to_ascii_uppercase().to_string(), false)
+            } else if ctrl && ('\x01'..='\x1a').contains(&ch) {
+                // On Windows, Ctrl+A..Z can occasionally arrive as ASCII control codes 0x01..0x1A.
+                let letter = ((ch as u8) - 1 + b'A') as char;
+                (letter.to_string(), false)
             } else {
                 return None;
             }
@@ -1730,5 +1734,33 @@ fn sync_review_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
             };
             win.set_review_back_main(back.into());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_captured_hotkey;
+
+    #[test]
+    fn format_captured_hotkey_supports_single_keys_fn_keys_and_ctrl_control_chars() {
+        // Single alphanumeric key allowed for translate_selection (idx=1), rejected for others
+        assert_eq!(
+            format_captured_hotkey(1, "q", false, false, false, false),
+            Some("Q".into())
+        );
+        assert_eq!(
+            format_captured_hotkey(0, "q", false, false, false, false),
+            None
+        );
+        // Function keys allowed as single key on all slots
+        assert_eq!(
+            format_captured_hotkey(0, "\u{f705}", false, false, false, false),
+            Some("F2".into())
+        );
+        // Ctrl + control-char normalized back to Ctrl+letter
+        assert_eq!(
+            format_captured_hotkey(0, "\x0e", true, true, false, false),
+            Some("Ctrl+Alt+N".into())
+        );
     }
 }
