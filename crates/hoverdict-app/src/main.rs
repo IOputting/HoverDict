@@ -181,7 +181,7 @@ fn spawn_background_prewarm(ctx: Arc<AppContext>) {
                 });
             }
         }
-        if cfg_snap.enable_hover_lookup {
+        if ctx.state.config_snapshot().enable_hover_lookup {
             let _ = tokio::task::spawn_blocking(hoverdict_core::platform::ocr::prewarm_ocr).await;
         }
     });
