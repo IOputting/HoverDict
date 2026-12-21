@@ -4,12 +4,65 @@ import {
     SettingsServiceItem, VocabRowItem, HistoryRowItem
 } from "theme.slint";
 
+component SectionCard inherits Rectangle {
+    in property <string> title: "";
+    in property <string> badge: "";
+    in property <bool> badge-active: false;
+
+    background: Theme.surface;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        alignment: start;
+
+        if root.title != "": VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: root.title;
+                    font-size: Theme.fs-sm;
+                    font-weight: 700;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+                if root.badge != "": Rectangle {
+                    height: 22px;
+                    border-radius: 99px;
+                    background: root.badge-active ? Theme.badge-bg : Theme.surface-alt;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        Text {
+                            text: root.badge;
+                            font-size: Theme.fs-xxs;
+                            font-weight: 600;
+                            color: root.badge-active ? Theme.accent : Theme.muted;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                height: 1px;
+                background: Theme.border.transparentize(0.35);
+            }
+        }
+
+        @children
+    }
+}
+
 export component SettingsWindow inherits Window {
     title: "HoverDict 设置";
-    preferred-width: 760px;
-    preferred-height: 540px;
-    min-width: 600px;
-    min-height: 440px;
+    preferred-width: 780px;
+    preferred-height: 560px;
+    min-width: 640px;
+    min-height: 460px;
     background: Theme.bg;
     default-font-family: Theme.font-family;
 
@@ -226,18 +279,26 @@ export component SettingsWindow inherits Window {
         }
 
         VerticalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-top: 12px;
+            padding-bottom: 6px;
+            spacing: 6px;
+
             HorizontalLayout {
                 vertical-stretch: 1;
+                spacing: 12px;
 
-                // Left sidebar nav
+                // Floating rounded left sidebar card (matching original Tauri settings)
                 Rectangle {
-                    width: 156px;
+                    width: 158px;
                     background: Theme.surface;
+                    border-radius: 12px;
                     border-width: 1px;
                     border-color: Theme.border;
 
                     VerticalLayout {
-                        padding: 10px;
+                        padding: 8px;
                         spacing: 4px;
                         alignment: start;
 
@@ -249,17 +310,18 @@ export component SettingsWindow inherits Window {
                             { icon: @image-url("icons/ui/book.svg"), label: "生词与历史" },
                             { icon: @image-url("icons/ui/globe.svg"), label: "网络与关于" },
                         ]: Rectangle {
-                            height: 34px;
-                            border-radius: 7px;
+                            height: 36px;
+                            border-radius: 8px;
                             background: root.active-tab == idx ? Theme.badge-bg
                                 : nav-ta.has-hover ? Theme.surface-alt : transparent;
+                            animate background { duration: 110ms; }
                             HorizontalLayout {
-                                padding-left: 10px;
-                                spacing: 8px;
+                                padding-left: 12px;
+                                spacing: 9px;
                                 alignment: start;
                                 Image {
-                                    width: 15px;
-                                    height: 15px;
+                                    width: 16px;
+                                    height: 16px;
                                     y: (parent.height - self.height) / 2;
                                     source: item.icon;
                                     colorize: root.active-tab == idx ? Theme.accent : Theme.muted;
@@ -283,137 +345,177 @@ export component SettingsWindow inherits Window {
                     }
                 }
 
-                // Right content pane
+                // Right content area
                 ScrollView {
                     horizontal-stretch: 1;
 
                     VerticalLayout {
-                        padding-left: 16px;
-                        padding-right: 22px;
-                        padding-top: 16px;
-                        padding-bottom: 16px;
+                        padding-right: 14px;
+                        padding-bottom: 10px;
                         spacing: 12px;
                         alignment: start;
 
                         // ===== TAB 0: GENERAL =====
                         if root.active-tab == 0: VerticalLayout {
-                            spacing: 10px;
-                            Text { text: "外观与行为"; font-size: Theme.fs-lg; font-weight: 700; color: Theme.text; }
+                            spacing: 12px;
 
-                            HorizontalLayout {
-                                spacing: 12px;
-                                Text { text: "外观主题"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 96px; }
-                                ComboBox {
-                                    width: 180px;
-                                    model: ["跟随系统", "深色模式", "浅色模式"];
-                                    current-index <=> root.theme-idx;
-                                    selected(_) => { root.general-changed(); }
-                                }
-                            }
-
-                            HorizontalLayout {
-                                spacing: 12px;
-                                Text { text: "界面字号"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 96px; }
-                                Slider {
-                                    width: 180px;
-                                    minimum: 12;
-                                    maximum: 20;
-                                    value: root.font-size-val;
-                                    changed(v) => {
-                                        root.font-size-val = Math.round(v);
-                                        root.general-changed();
+                            SectionCard {
+                                title: "外观与显示";
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "外观主题"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 120px; }
+                                    ComboBox {
+                                        horizontal-stretch: 1;
+                                        model: ["跟随系统", "深色模式", "浅色模式"];
+                                        current-index <=> root.theme-idx;
+                                        selected(_) => { root.general-changed(); }
                                     }
                                 }
-                                Text { text: root.font-size-val + "px"; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "界面字号"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 120px; }
+                                    Slider {
+                                        horizontal-stretch: 1;
+                                        minimum: 12;
+                                        maximum: 20;
+                                        value: root.font-size-val;
+                                        changed(v) => {
+                                            root.font-size-val = Math.round(v);
+                                            root.general-changed();
+                                        }
+                                    }
+                                    Text {
+                                        text: root.font-size-val + "px";
+                                        font-size: Theme.fs-sm;
+                                        font-weight: 700;
+                                        color: Theme.accent;
+                                        width: 38px;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                    }
+                                }
                             }
 
-                            CheckRow { label: "开机自动启动"; checked <=> root.auto-start; toggled(_) => { root.general-changed(); } }
-                            CheckRow { label: "静默启动（启动后隐藏到托盘）"; checked <=> root.start-hidden; toggled(_) => { root.general-changed(); } }
-                            CheckRow { label: "主窗口失焦自动隐藏"; checked <=> root.mini-auto-hide; toggled(_) => { root.general-changed(); } }
-                            CheckRow { label: "主窗口跟随鼠标位置弹出"; checked <=> root.mini-follow-cursor; toggled(_) => { root.general-changed(); } }
-                            CheckRow { label: "隐藏窗口时停止朗读"; checked <=> root.stop-tts-on-hide; toggled(_) => { root.general-changed(); } }
-                            CheckRow { label: "自动去除 PDF 复制多余换行"; checked <=> root.auto-remove-line-breaks; toggled(_) => { root.general-changed(); } }
-                            CheckRow { label: "自动拆分代码标识符 (camelCase / snake_case)"; checked <=> root.auto-split-code-identifier; toggled(_) => { root.general-changed(); } }
-                            CheckRow { label: "翻译完成后自动复制首选译文"; checked <=> root.auto-copy-translation; toggled(_) => { root.general-changed(); } }
-                            CheckRow { label: "隐藏翻译失败的服务卡片"; checked <=> root.hide-failed-services; toggled(_) => { root.general-changed(); } }
-                            CheckRow { label: "已返回结果的服务优先置顶展示"; checked <=> root.prioritize-ready-results; toggled(_) => { root.general-changed(); } }
+                            SectionCard {
+                                title: "启动与窗口";
+                                CheckRow { label: "开机自动启动"; checked <=> root.auto-start; toggled(_) => { root.general-changed(); } }
+                                CheckRow { label: "静默启动（启动时隐藏到系统托盘）"; checked <=> root.start-hidden; toggled(_) => { root.general-changed(); } }
+                                CheckRow { label: "翻译窗口失焦后自动隐藏（置顶锁定时除外）"; checked <=> root.mini-auto-hide; toggled(_) => { root.general-changed(); } }
+                                CheckRow { label: "翻译窗口弹出时跟随鼠标位置"; checked <=> root.mini-follow-cursor; toggled(_) => { root.general-changed(); } }
+                                CheckRow { label: "窗口失焦或关闭时自动停止朗读"; checked <=> root.stop-tts-on-hide; toggled(_) => { root.general-changed(); } }
+                            }
+
+                            SectionCard {
+                                title: "文本处理与结果显示";
+                                CheckRow { label: "PDF 自动去除句中断行"; checked <=> root.auto-remove-line-breaks; toggled(_) => { root.general-changed(); } }
+                                CheckRow { label: "自动拆分代码标识符（camelCase / snake_case）"; checked <=> root.auto-split-code-identifier; toggled(_) => { root.general-changed(); } }
+                                CheckRow { label: "翻译完成后自动复制首个译文"; checked <=> root.auto-copy-translation; toggled(_) => { root.general-changed(); } }
+                                CheckRow { label: "自动隐藏出错或未收录词条的服务"; checked <=> root.hide-failed-services; toggled(_) => { root.general-changed(); } }
+                                CheckRow { label: "已返回结果的服务优先置顶展示"; checked <=> root.prioritize-ready-results; toggled(_) => { root.general-changed(); } }
+                            }
                         }
 
                         // ===== TAB 1: SERVICES =====
                         if root.active-tab == 1: HorizontalLayout {
                             spacing: 12px;
-                            min-height: 430px;
+                            min-height: 460px;
 
-                            // Left service list
+                            // Left service list card + bottom controls (matching docs/settings-services.png)
                             VerticalLayout {
                                 width: 214px;
-                                spacing: 6px;
-                                HorizontalLayout {
-                                    spacing: 4px;
-                                    alignment: start;
-                                    PillBtn { label: "+ 自定义 AI"; clicked => { root.service-add-custom(); } }
-                                    IconBtn { icon: @image-url("icons/ui/arrow-up.svg"); clicked => { root.service-move-up(); } }
-                                    IconBtn { icon: @image-url("icons/ui/arrow-down.svg"); clicked => { root.service-move-down(); } }
-                                }
-                                ScrollView {
+                                spacing: 8px;
+
+                                Rectangle {
                                     vertical-stretch: 1;
-                                    VerticalLayout {
-                                        padding-right: 14px;
-                                        spacing: 4px;
-                                        for svc in root.services-list: Rectangle {
-                                            height: 32px;
-                                            border-radius: 6px;
-                                            background: svc.selected ? Theme.badge-bg
-                                                : sta.has-hover ? Theme.surface-alt : Theme.surface;
-                                            border-width: 1px;
-                                            border-color: svc.selected ? Theme.accent : Theme.border;
-                                            HorizontalLayout {
-                                                padding-left: 8px;
-                                                padding-right: 8px;
-                                                spacing: 6px;
-                                                Image { source: svc.icon; width: 16px; height: 16px; y: 8px; }
-                                                Text {
-                                                    horizontal-stretch: 1;
-                                                    text: svc.name;
-                                                    font-size: Theme.fs-xs;
-                                                    color: Theme.text;
-                                                    overflow: elide;
-                                                    vertical-alignment: center;
+                                    background: Theme.surface;
+                                    border-radius: 12px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    clip: true;
+
+                                    ScrollView {
+                                        width: 100%;
+                                        height: 100%;
+                                        VerticalLayout {
+                                            padding-left: 6px;
+                                            padding-right: 14px;
+                                            padding-top: 6px;
+                                            padding-bottom: 6px;
+                                            spacing: 2px;
+
+                                            for svc in root.services-list: Rectangle {
+                                                height: 34px;
+                                                border-radius: 8px;
+                                                background: svc.selected ? Theme.badge-bg
+                                                    : sta.has-hover ? Theme.surface-alt : transparent;
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    spacing: 7px;
+                                                    Image { source: svc.icon; width: 17px; height: 17px; y: 8px; }
+                                                    Text {
+                                                        horizontal-stretch: 1;
+                                                        text: svc.name;
+                                                        font-size: Theme.fs-xs;
+                                                        font-weight: svc.selected ? 600 : 400;
+                                                        color: svc.selected ? Theme.accent : Theme.text;
+                                                        overflow: elide;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    Rectangle {
+                                                        width: 7px;
+                                                        height: 7px;
+                                                        y: 13px;
+                                                        border-radius: 4px;
+                                                        border-width: svc.status == 1 ? 1.5px : 0px;
+                                                        border-color: Theme.accent;
+                                                        background: svc.status == 2 ? Theme.success
+                                                            : svc.status == 1 ? transparent : Theme.border;
+                                                    }
                                                 }
-                                                Rectangle {
-                                                    width: 7px;
-                                                    height: 7px;
-                                                    y: 12px;
-                                                    border-radius: 4px;
-                                                    background: svc.status == 2 ? Theme.success
-                                                        : svc.status == 1 ? Theme.star-color : Theme.border;
+                                                sta := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.service-selected(svc.id); }
                                                 }
-                                            }
-                                            sta := TouchArea {
-                                                mouse-cursor: pointer;
-                                                clicked => { root.service-selected(svc.id); }
                                             }
                                         }
                                     }
                                 }
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+                                    PillBtn { label: "+ 自定义 AI"; clicked => { root.service-add-custom(); } }
+                                    IconBtn { icon: @image-url("icons/ui/arrow-up.svg"); btn-size: 30px; clicked => { root.service-move-up(); } }
+                                    IconBtn { icon: @image-url("icons/ui/arrow-down.svg"); btn-size: 30px; clicked => { root.service-move-down(); } }
+                                }
                             }
 
-                            // Right detail pane
+                            // Right detail card
                             Rectangle {
                                 horizontal-stretch: 1;
                                 background: Theme.surface;
-                                border-radius: 10px;
+                                border-radius: 12px;
                                 border-width: 1px;
                                 border-color: Theme.border;
                                 VerticalLayout {
-                                    padding: 12px;
-                                    spacing: 8px;
+                                    padding: 18px;
+                                    spacing: 10px;
                                     alignment: start;
 
                                     HorizontalLayout {
                                         spacing: 8px;
-                                        Image { source: root.sel-svc-icon; width: 20px; height: 20px; }
+                                        Image { source: root.sel-svc-icon; width: 22px; height: 22px; }
                                         Text { text: root.sel-svc-name; font-size: Theme.fs-lg; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                                    }
+
+                                    CheckRow { label: "启用此服务"; checked <=> root.sel-svc-enabled; toggled(_) => { root.service-detail-changed(); } }
+                                    CheckRow { label: "自动翻译（关闭后折叠显示，点击卡片再触发）"; enabled: root.sel-svc-enabled; checked <=> root.sel-svc-auto-translate; toggled(_) => { root.service-detail-changed(); } }
+                                    HorizontalLayout {
+                                        spacing: 16px;
+                                        alignment: start;
+                                        CheckRow { label: "单词查询"; enabled: root.sel-svc-enabled; checked <=> root.sel-svc-query-word; toggled(_) => { root.service-detail-changed(); } }
+                                        CheckRow { label: "句子 / 段落翻译"; enabled: root.sel-svc-enabled; checked <=> root.sel-svc-query-sentence; toggled(_) => { root.service-detail-changed(); } }
                                     }
 
                                     if root.sel-svc-desc != "": Text {
@@ -423,41 +525,32 @@ export component SettingsWindow inherits Window {
                                         wrap: word-wrap;
                                     }
 
-                                    CheckRow { label: "启用此服务"; checked <=> root.sel-svc-enabled; toggled(_) => { root.service-detail-changed(); } }
-                                    HorizontalLayout {
-                                        spacing: 14px;
-                                        alignment: start;
-                                        CheckRow { label: "自动翻译"; enabled: root.sel-svc-enabled; checked <=> root.sel-svc-auto-translate; toggled(_) => { root.service-detail-changed(); } }
-                                        CheckRow { label: "查单词"; enabled: root.sel-svc-enabled; checked <=> root.sel-svc-query-word; toggled(_) => { root.service-detail-changed(); } }
-                                        CheckRow { label: "查句子"; enabled: root.sel-svc-enabled; checked <=> root.sel-svc-query-sentence; toggled(_) => { root.service-detail-changed(); } }
-                                    }
-
                                     if root.sel-svc-is-bing: HorizontalLayout {
-                                        spacing: 8px;
-                                        Text { text: "线路"; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; width: 56px; }
+                                        spacing: 10px;
+                                        Text { text: "线路域名"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 68px; }
                                         ComboBox {
                                             horizontal-stretch: 1;
-                                            model: ["自动选择", "cn.bing.com", "www.bing.com"];
+                                            model: ["自动（失败时自动切换）", "cn.bing.com", "www.bing.com"];
                                             current-index <=> root.sel-svc-bing-ep-idx;
                                             selected(_) => { root.service-detail-changed(); }
                                         }
                                     }
 
                                     if !root.sel-svc-builtin: HorizontalLayout {
-                                        spacing: 8px;
-                                        Text { text: "名称"; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; width: 56px; }
+                                        spacing: 10px;
+                                        Text { text: "服务名称"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 68px; }
                                         LineEdit { horizontal-stretch: 1; text <=> root.sel-svc-name; edited(_) => { root.service-detail-changed(); } }
                                     }
 
                                     if root.sel-svc-is-ai || root.sel-svc-is-deepl: HorizontalLayout {
-                                        spacing: 8px;
-                                        Text { text: "接口"; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; width: 56px; }
+                                        spacing: 10px;
+                                        Text { text: "接口地址"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 68px; }
                                         LineEdit { horizontal-stretch: 1; text <=> root.sel-svc-endpoint; edited(_) => { root.service-detail-changed(); } }
                                     }
 
                                     if root.sel-svc-is-ai || root.sel-svc-is-deepl: HorizontalLayout {
-                                        spacing: 8px;
-                                        Text { text: "API Key"; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; width: 56px; }
+                                        spacing: 10px;
+                                        Text { text: "API Key"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 68px; }
                                         LineEdit {
                                             horizontal-stretch: 1;
                                             input-type: password;
@@ -467,8 +560,8 @@ export component SettingsWindow inherits Window {
                                     }
 
                                     if root.sel-svc-is-ai: HorizontalLayout {
-                                        spacing: 8px;
-                                        Text { text: "模型"; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; width: 56px; }
+                                        spacing: 10px;
+                                        Text { text: "模型名称"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 68px; }
                                         LineEdit { horizontal-stretch: 1; text <=> root.sel-svc-model; edited(_) => { root.service-detail-changed(); } }
                                     }
 
@@ -484,6 +577,7 @@ export component SettingsWindow inherits Window {
 
                                     if root.sel-svc-undecryptable: HorizontalLayout {
                                         spacing: 8px;
+                                        alignment: start;
                                         Text { text: "旧密钥无法解密，请清除后重填"; font-size: Theme.fs-xs; color: Theme.danger; vertical-alignment: center; }
                                         PillBtn { label: "清除旧密钥"; danger: true; clicked => { root.service-clear-key-clicked(); } }
                                     }
@@ -497,7 +591,7 @@ export component SettingsWindow inherits Window {
                                     HorizontalLayout {
                                         spacing: 8px;
                                         alignment: start;
-                                        PillBtn { label: "测试连接"; primary: true; clicked => { root.service-test-clicked(); } }
+                                        PillBtn { label: "测试连接"; clicked => { root.service-test-clicked(); } }
                                         if !root.sel-svc-builtin: PillBtn { label: "获取图标"; clicked => { root.service-fetch-icon-clicked(); } }
                                         if !root.sel-svc-builtin: PillBtn {
                                             label: root.svc-delete-confirm ? "再次点击确认删除" : "删除";
@@ -519,487 +613,608 @@ export component SettingsWindow inherits Window {
 
                         // ===== TAB 2: CAPTURE =====
                         if root.active-tab == 2: VerticalLayout {
-                            spacing: 10px;
-                            Text { text: "划词与悬浮取词"; font-size: Theme.fs-lg; font-weight: 700; color: Theme.text; }
+                            spacing: 12px;
 
-                            HorizontalLayout {
-                                spacing: 6px;
-                                alignment: start;
-                                for mode[idx] in ["气泡+快捷键", "仅「译」气泡", "仅快捷键", "关闭划词"]: PillBtn {
-                                    label: mode;
-                                    active: root.selection-mode-idx == idx;
-                                    clicked => {
-                                        root.selection-mode-idx = idx;
-                                        root.capture-changed();
-                                    }
-                                }
-                            }
+                            SectionCard {
+                                title: "划词与双击取词";
+                                badge: root.selection-mode-idx == 0 ? "图标 + 快捷键"
+                                    : root.selection-mode-idx == 1 ? "仅「译」图标"
+                                    : root.selection-mode-idx == 2 ? "仅快捷键"
+                                    : "已关闭";
+                                badge-active: root.selection-mode-idx != 3;
 
-                            if root.selection-mode-idx == 0 || root.selection-mode-idx == 1: HorizontalLayout {
-                                spacing: 10px;
-                                Text { text: "气泡自动隐藏 (ms)"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 150px; }
-                                LineEdit { width: 100px; text <=> root.pop-auto-hide-str; edited(_) => { root.capture-changed(); } }
-                            }
-
-                            if root.selection-mode-idx == 0 || root.selection-mode-idx == 2: HorizontalLayout {
-                                spacing: 10px;
-                                Text { text: "划词翻译快捷键"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 150px; }
-                                Rectangle {
-                                    width: 180px;
-                                    height: 30px;
-                                    border-radius: 6px;
-                                    border-width: 1.5px;
-                                    border-color: root.recording-hk-idx == 1 ? Theme.accent : Theme.border;
-                                    background: root.recording-hk-idx == 1 ? Theme.badge-bg : Theme.surface;
-                                    Text {
-                                        x: 8px;
-                                        width: parent.width - 16px;
-                                        height: 100%;
-                                        text: root.recording-hk-idx == 1 ? "请按下快捷键…"
-                                            : (root.hk-translate-selection == "" ? "未设置" : root.hk-translate-selection);
-                                        font-size: Theme.fs-xs;
-                                        color: root.recording-hk-idx == 1 ? Theme.accent : Theme.text;
-                                        vertical-alignment: center;
-                                    }
-                                    TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => {
-                                            settings-focus.focus();
-                                            root.hotkey-record-start(1);
+                                // 4 rich 2-line mode cards (matching docs/settings-lookup.png)
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    for item[idx] in [
+                                        { title: "图标 + 快捷键", sub: "同时启用" },
+                                        { title: "仅「译」图标", sub: "选中即弹出" },
+                                        { title: "仅快捷键", sub: "选中后按键" },
+                                        { title: "关闭", sub: "不启用划词" },
+                                    ]: Rectangle {
+                                        horizontal-stretch: 1;
+                                        height: 52px;
+                                        border-radius: 9px;
+                                        border-width: root.selection-mode-idx == idx ? 1.5px : 1px;
+                                        border-color: root.selection-mode-idx == idx ? Theme.accent : Theme.border;
+                                        background: root.selection-mode-idx == idx ? Theme.badge-bg
+                                            : mode-ta.has-hover ? Theme.surface-alt : Theme.surface-alt.transparentize(0.4);
+                                        VerticalLayout {
+                                            alignment: center;
+                                            spacing: 2px;
+                                            Text {
+                                                text: item.title;
+                                                font-size: Theme.fs-xs;
+                                                font-weight: root.selection-mode-idx == idx ? 700 : 600;
+                                                color: root.selection-mode-idx == idx ? Theme.accent : Theme.text;
+                                                horizontal-alignment: center;
+                                            }
+                                            Text {
+                                                text: item.sub;
+                                                font-size: Theme.fs-xxs;
+                                                color: root.selection-mode-idx == idx ? Theme.accent : Theme.muted;
+                                                horizontal-alignment: center;
+                                            }
+                                        }
+                                        mode-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.selection-mode-idx = idx;
+                                                root.capture-changed();
+                                            }
                                         }
                                     }
                                 }
-                                IconBtn { icon: @image-url("icons/ui/x.svg"); danger: true; clicked => { root.hotkey-clear(1); } }
-                            }
 
-                            CheckRow { label: "启用鼠标悬浮 OCR 取词"; checked <=> root.enable-hover-lookup; toggled(_) => { root.capture-changed(); } }
-
-                            HorizontalLayout {
-                                spacing: 10px;
-                                Text { text: "悬停触发修饰键"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 150px; }
-                                ComboBox {
-                                    width: 160px;
-                                    model: ["Ctrl", "Alt", "Shift", "免修饰键（悬停即查）"];
-                                    current-index <=> root.hover-modifier-idx;
-                                    selected(_) => { root.capture-changed(); }
-                                }
-                            }
-
-                            HorizontalLayout {
-                                spacing: 10px;
-                                Text { text: "悬停取词服务"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 150px; }
-                                ComboBox {
-                                    width: 200px;
-                                    model: root.hover-service-labels;
-                                    current-index <=> root.hover-service-idx;
-                                    selected(_) => { root.capture-changed(); }
-                                }
-                            }
-
-                            HorizontalLayout {
-                                spacing: 10px;
-                                Text { text: "悬停延迟 / 隐藏 (ms)"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 150px; }
-                                LineEdit { width: 84px; text <=> root.hover-delay-str; edited(_) => { root.capture-changed(); } }
-                                LineEdit { width: 84px; text <=> root.hover-auto-hide-str; edited(_) => { root.capture-changed(); } }
-                            }
-
-                            CheckRow { label: "悬停查词自动朗读"; enabled: root.enable-hover-lookup; checked <=> root.hover-auto-speak; toggled(_) => { root.capture-changed(); } }
-                            CheckRow { label: "鼠标移开立即隐藏悬停卡片"; enabled: root.enable-hover-lookup; checked <=> root.hover-hide-on-move; toggled(_) => { root.capture-changed(); } }
-                            CheckRow { label: "持久化悬停查词本地缓存"; enabled: root.enable-hover-lookup; checked <=> root.keep-hover-cache; toggled(_) => { root.capture-changed(); } }
-                            CheckRow { label: "悬停英文拼写纠错（实验性）"; enabled: root.enable-hover-lookup; checked <=> root.hover-spell-suggest; toggled(_) => { root.capture-changed(); } }
-
-                            if root.can-reauth-screencast: HorizontalLayout {
-                                spacing: 8px;
-                                PillBtn { label: "重新授权多屏静默截屏"; clicked => { root.reauth-screencast-clicked(); } }
-                                if root.reauth-status != "": Text { text: root.reauth-status; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; }
-                            }
-
-                            CheckRow { label: "OCR 截图翻译使用原地覆盖贴片"; checked <=> root.ocr-overlay-replace; toggled(_) => { root.capture-changed(); } }
-                            CheckRow { label: "划词翻译使用原地覆盖贴片"; checked <=> root.selection-overlay-replace; toggled(_) => { root.capture-changed(); } }
-
-                            // App blacklist
-                            Text { text: "应用黑名单（不触发划词与悬停）"; font-size: Theme.fs-sm; font-weight: 600; color: Theme.text; }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                ComboBox {
-                                    width: 180px;
-                                    model: root.running-apps;
-                                    current-index <=> root.running-app-idx;
-                                    selected(v) => {
-                                        if (self.current-index > 0) {
-                                            root.add-blacklist-app(v);
-                                            self.current-index = 0;
-                                        }
-                                    }
-                                }
-                                PillBtn { label: "刷新列表"; clicked => { root.refresh-running-apps(); } }
-                                LineEdit {
-                                    horizontal-stretch: 1;
-                                    placeholder-text: "输入进程名…";
-                                    text <=> root.blacklist-input;
-                                    accepted(v) => {
-                                        if (v != "") {
-                                            root.add-blacklist-app(v);
-                                            root.blacklist-input = "";
-                                        }
-                                    }
-                                }
-                                PillBtn {
-                                    label: "添加";
-                                    clicked => {
-                                        if (root.blacklist-input != "") {
-                                            root.add-blacklist-app(root.blacklist-input);
-                                            root.blacklist-input = "";
-                                        }
-                                    }
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                alignment: start;
-                                for app in root.app-blacklist: Rectangle {
-                                    height: 24px;
-                                    border-radius: 99px;
-                                    background: Theme.surface-alt;
-                                    border-width: 1px;
-                                    border-color: Theme.border;
-                                    HorizontalLayout {
-                                        padding-left: 8px;
-                                        padding-right: 6px;
-                                        spacing: 4px;
-                                        Text { text: app; font-size: Theme.fs-xxs; color: Theme.text; vertical-alignment: center; }
+                                if root.selection-mode-idx == 0 || root.selection-mode-idx == 2: HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: "划词翻译快捷键"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 140px; }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        height: 32px;
+                                        border-radius: 8px;
+                                        border-width: 1.5px;
+                                        border-color: root.recording-hk-idx == 1 ? Theme.accent : Theme.border;
+                                        background: root.recording-hk-idx == 1 ? Theme.badge-bg : Theme.surface;
                                         Text {
-                                            text: "×";
-                                            font-size: Theme.fs-xs;
-                                            color: Theme.danger;
+                                            width: 100%;
+                                            height: 100%;
+                                            text: root.recording-hk-idx == 1 ? "请按下快捷键…"
+                                                : (root.hk-translate-selection == "" ? "未设置" : root.hk-translate-selection);
+                                            font-size: Theme.fs-sm;
+                                            font-weight: 600;
+                                            color: root.recording-hk-idx == 1 ? Theme.accent : Theme.text;
+                                            horizontal-alignment: center;
                                             vertical-alignment: center;
                                         }
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                settings-focus.focus();
+                                                root.hotkey-record-start(1);
+                                            }
+                                        }
                                     }
-                                    TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.remove-blacklist-app(app); }
+                                    IconBtn { icon: @image-url("icons/ui/x.svg"); btn-size: 32px; danger: true; clicked => { root.hotkey-clear(1); } }
+                                }
+
+                                if root.selection-mode-idx == 0 || root.selection-mode-idx == 1: HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: "「译」图标自动隐去 (ms)"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 165px; }
+                                    LineEdit { horizontal-stretch: 1; text <=> root.pop-auto-hide-str; edited(_) => { root.capture-changed(); } }
+                                }
+
+                                Text {
+                                    text: "划词或双击选中文字后，点击「译」图标或按下划词翻译快捷键即可翻译；快捷键支持单个修饰键（如 Ctrl / Alt / Shift）或组合键。";
+                                    font-size: Theme.fs-xxs;
+                                    color: Theme.muted;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            SectionCard {
+                                title: "鼠标悬浮取词 (OCR)";
+                                badge: root.enable-hover-lookup ? "已启用" : "已关闭";
+                                badge-active: root.enable-hover-lookup;
+
+                                CheckRow { label: "启用鼠标悬浮本地静默 OCR 取词"; checked <=> root.enable-hover-lookup; toggled(_) => { root.capture-changed(); } }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 4px;
+                                        Text { text: "触发修饰键"; font-size: Theme.fs-xs; color: Theme.muted; }
+                                        ComboBox {
+                                            model: ["Ctrl", "Alt", "Shift", "免修饰键（悬停即查）"];
+                                            current-index <=> root.hover-modifier-idx;
+                                            selected(_) => { root.capture-changed(); }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 4px;
+                                        Text { text: "悬浮取词翻译服务"; font-size: Theme.fs-xs; color: Theme.muted; }
+                                        ComboBox {
+                                            model: root.hover-service-labels;
+                                            current-index <=> root.hover-service-idx;
+                                            selected(_) => { root.capture-changed(); }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 4px;
+                                        Text { text: "鼠标悬停时长 (ms)"; font-size: Theme.fs-xs; color: Theme.muted; }
+                                        LineEdit { text <=> root.hover-delay-str; edited(_) => { root.capture-changed(); } }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 4px;
+                                        Text { text: "悬浮卡片自动隐去 (ms)"; font-size: Theme.fs-xs; color: Theme.muted; }
+                                        LineEdit { text <=> root.hover-auto-hide-str; edited(_) => { root.capture-changed(); } }
+                                    }
+                                }
+
+                                CheckRow { label: "悬停取词时自动朗读识别到的单词"; enabled: root.enable-hover-lookup; checked <=> root.hover-auto-speak; toggled(_) => { root.capture-changed(); } }
+                                CheckRow { label: "鼠标移开立即隐藏悬停卡片"; enabled: root.enable-hover-lookup; checked <=> root.hover-hide-on-move; toggled(_) => { root.capture-changed(); } }
+                                CheckRow { label: "持久化悬停查词本地缓存"; enabled: root.enable-hover-lookup; checked <=> root.keep-hover-cache; toggled(_) => { root.capture-changed(); } }
+                                CheckRow { label: "悬停英文拼写纠错（实验性）"; enabled: root.enable-hover-lookup; checked <=> root.hover-spell-suggest; toggled(_) => { root.capture-changed(); } }
+
+                                if root.can-reauth-screencast: HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    PillBtn { label: "重新授权多屏静默截屏"; clicked => { root.reauth-screencast-clicked(); } }
+                                    if root.reauth-status != "": Text { text: root.reauth-status; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; }
+                                }
+                            }
+
+                            SectionCard {
+                                title: "原地覆盖翻译";
+                                CheckRow { label: "OCR 截图翻译使用原地覆盖贴片"; checked <=> root.ocr-overlay-replace; toggled(_) => { root.capture-changed(); } }
+                                CheckRow { label: "划词翻译使用原地覆盖贴片"; checked <=> root.selection-overlay-replace; toggled(_) => { root.capture-changed(); } }
+                            }
+
+                            SectionCard {
+                                title: "应用黑名单（不触发划词与悬停）";
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    ComboBox {
+                                        width: 170px;
+                                        model: root.running-apps;
+                                        current-index <=> root.running-app-idx;
+                                        selected(v) => {
+                                            if (self.current-index > 0) {
+                                                root.add-blacklist-app(v);
+                                                self.current-index = 0;
+                                            }
+                                        }
+                                    }
+                                    PillBtn { label: "刷新"; clicked => { root.refresh-running-apps(); } }
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        placeholder-text: "输入进程名…";
+                                        text <=> root.blacklist-input;
+                                        accepted(v) => {
+                                            if (v != "") {
+                                                root.add-blacklist-app(v);
+                                                root.blacklist-input = "";
+                                            }
+                                        }
+                                    }
+                                    PillBtn {
+                                        label: "添加";
+                                        clicked => {
+                                            if (root.blacklist-input != "") {
+                                                root.add-blacklist-app(root.blacklist-input);
+                                                root.blacklist-input = "";
+                                            }
+                                        }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+                                    for app in root.app-blacklist: Rectangle {
+                                        height: 24px;
+                                        border-radius: 99px;
+                                        background: Theme.surface-alt;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 8px;
+                                            spacing: 5px;
+                                            Text { text: app; font-size: Theme.fs-xxs; color: Theme.text; vertical-alignment: center; }
+                                            Text { text: "×"; font-size: Theme.fs-xs; color: Theme.danger; vertical-alignment: center; }
+                                        }
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.remove-blacklist-app(app); }
+                                        }
                                     }
                                 }
                             }
                         }
 
                         // ===== TAB 3: HOTKEYS =====
-                        if root.active-tab == 3: VerticalLayout {
-                            spacing: 10px;
-                            Text { text: "全局快捷键"; font-size: Theme.fs-lg; font-weight: 700; color: Theme.text; }
-                            Text {
-                                text: "点击快捷键框后按下新组合键；Esc 取消，Backspace 清除。划词翻译支持单按修饰键（Ctrl / Alt / Shift）。";
-                                font-size: Theme.fs-xs;
-                                color: Theme.muted;
-                                wrap: word-wrap;
-                            }
+                        if root.active-tab == 3: Rectangle {
+                            background: Theme.surface;
+                            border-radius: 12px;
+                            border-width: 1px;
+                            border-color: Theme.border;
 
-                            for hk[idx] in [
-                                { label: "显示 / 隐藏主窗口", val: root.hk-toggle-mini },
-                                { label: "翻译选中文字", val: root.hk-translate-selection },
-                                { label: "OCR 截图翻译", val: root.hk-ocr-translate },
-                                { label: "静默 OCR（仅复制）", val: root.hk-ocr-silent },
-                            ]: HorizontalLayout {
-                                spacing: 8px;
-                                Text { text: hk.label; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 160px; }
-                                Rectangle {
-                                    width: 210px;
-                                    height: 30px;
-                                    border-radius: 6px;
-                                    border-width: 1.5px;
-                                    border-color: root.recording-hk-idx == idx ? Theme.accent : Theme.border;
-                                    background: root.recording-hk-idx == idx ? Theme.badge-bg : Theme.surface;
-                                    Text {
-                                        x: 8px;
-                                        width: parent.width - 16px;
-                                        height: 100%;
-                                        text: root.recording-hk-idx == idx ? "请按下快捷键…"
-                                            : (hk.val == "" ? "未设置" : hk.val);
-                                        font-size: Theme.fs-xs;
-                                        color: root.recording-hk-idx == idx ? Theme.accent : Theme.text;
-                                        vertical-alignment: center;
-                                    }
-                                    TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => {
-                                            settings-focus.focus();
-                                            root.hotkey-record-start(idx);
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 12px;
+                                alignment: start;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: "全局快捷键"; font-size: Theme.fs-sm; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                                    Rectangle {
+                                        height: 24px;
+                                        Text {
+                                            text: "恢复推荐预设";
+                                            font-size: Theme.fs-xs;
+                                            font-weight: 600;
+                                            color: Theme.accent;
+                                            vertical-alignment: center;
+                                        }
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.hotkey-reset-presets(); }
                                         }
                                     }
                                 }
-                                IconBtn { icon: @image-url("icons/ui/x.svg"); danger: true; clicked => { root.hotkey-clear(idx); } }
-                            }
+                                Rectangle { height: 1px; background: Theme.border.transparentize(0.35); }
 
-                            HorizontalLayout {
-                                alignment: start;
-                                PillBtn { label: "恢复推荐预设"; clicked => { root.hotkey-reset-presets(); } }
+                                for hk[idx] in [
+                                    { label: "显示 / 隐藏翻译窗口", val: root.hk-toggle-mini },
+                                    { label: "划词与双击翻译", val: root.hk-translate-selection },
+                                    { label: "OCR 截图翻译", val: root.hk-ocr-translate },
+                                    { label: "静默 OCR 仅复制", val: root.hk-ocr-silent },
+                                ]: HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: hk.label; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 145px; }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        height: 34px;
+                                        border-radius: 8px;
+                                        border-width: 1.5px;
+                                        border-color: root.recording-hk-idx == idx ? Theme.accent : Theme.border;
+                                        background: root.recording-hk-idx == idx ? Theme.badge-bg : Theme.surface;
+                                        Text {
+                                            width: 100%;
+                                            height: 100%;
+                                            text: root.recording-hk-idx == idx ? "请按下快捷键…"
+                                                : (hk.val == "" ? "未设置" : hk.val);
+                                            font-size: Theme.fs-sm;
+                                            font-weight: 600;
+                                            color: root.recording-hk-idx == idx ? Theme.accent : Theme.text;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                settings-focus.focus();
+                                                root.hotkey-record-start(idx);
+                                            }
+                                        }
+                                    }
+                                    IconBtn { icon: @image-url("icons/ui/x.svg"); btn-size: 34px; danger: true; clicked => { root.hotkey-clear(idx); } }
+                                }
+
+                                Text {
+                                    text: "点击输入框按键录入（录入时自动暂停取词）；「划词与双击翻译」支持单修饰键（如 Ctrl）。按 Esc 取消，Backspace 清除。";
+                                    font-size: Theme.fs-xs;
+                                    color: Theme.muted;
+                                    wrap: word-wrap;
+                                }
                             }
                         }
 
                         // ===== TAB 4: VOCAB & HISTORY =====
-                        if root.active-tab == 4: VerticalLayout {
-                            spacing: 10px;
+                        if root.active-tab == 4: Rectangle {
+                            background: Theme.surface;
+                            border-radius: 12px;
+                            border-width: 1px;
+                            border-color: Theme.border;
 
-                            HorizontalLayout {
-                                spacing: 6px;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 12px;
                                 alignment: start;
-                                PillBtn {
-                                    label: "生词本 (" + root.vocab-total + ")";
-                                    active: root.vocab-subtab == 0;
-                                    clicked => { root.vocab-subtab = 0; root.vocab-subtab-changed(0); }
-                                }
-                                PillBtn {
-                                    label: "刷词复习";
-                                    active: root.vocab-subtab == 1;
-                                    clicked => {
-                                        root.vocab-subtab = 1;
-                                        root.vocab-subtab-changed(1);
-                                        settings-focus.focus();
-                                    }
-                                }
-                                PillBtn {
-                                    label: "历史记录 (" + root.history-total + ")";
-                                    active: root.vocab-subtab == 2;
-                                    clicked => { root.vocab-subtab = 2; root.vocab-subtab-changed(2); }
-                                }
-                            }
 
-                            // Sub-tab 0: Vocab list
-                            if root.vocab-subtab == 0: VerticalLayout {
-                                spacing: 8px;
                                 HorizontalLayout {
-                                    spacing: 6px;
-                                    LineEdit {
-                                        horizontal-stretch: 1;
-                                        placeholder-text: "搜索生词或释义…";
-                                        text <=> root.vocab-search;
-                                        edited(v) => { root.vocab-search-changed(v); }
-                                    }
-                                    PillBtn { label: "Anki"; clicked => { root.vocab-export("anki"); } }
-                                    PillBtn { label: "CSV"; clicked => { root.vocab-export("csv"); } }
-                                    PillBtn { label: "MD"; clicked => { root.vocab-export("markdown"); } }
-                                }
-                                if root.vocab-status != "": Text { text: root.vocab-status; font-size: Theme.fs-xs; color: Theme.success; }
-                                for row in root.vocab-rows: Rectangle {
-                                    background: Theme.surface;
-                                    border-radius: 8px;
-                                    border-width: 1px;
-                                    border-color: Theme.border;
-                                    VerticalLayout {
-                                        padding: 8px;
-                                        spacing: 4px;
-                                        HorizontalLayout {
-                                            alignment: space-between;
-                                            HorizontalLayout {
-                                                spacing: 6px;
-                                                Rectangle {
-                                                    Text { text: row.word; font-size: Theme.fs-sm; font-weight: 700; color: Theme.accent; vertical-alignment: center; }
-                                                    TouchArea { mouse-cursor: pointer; clicked => { root.vocab-open-word(row.word); } }
-                                                }
-                                                if row.phonetic != "": Text { text: row.phonetic; font-size: Theme.fs-xxs; color: Theme.muted; vertical-alignment: center; }
-                                                Text { text: "复习 " + row.review-count; font-size: Theme.fs-xxs; color: Theme.muted; vertical-alignment: center; }
-                                            }
-                                            HorizontalLayout {
-                                                spacing: 4px;
-                                                PillBtn { label: "+1 复习"; clicked => { root.vocab-bump(row.word); } }
-                                                PillBtn { label: "删除"; danger: true; clicked => { root.vocab-delete(row.word); } }
-                                            }
-                                        }
-                                        Text { text: row.meaning; font-size: Theme.fs-xs; color: Theme.text; wrap: word-wrap; }
-                                    }
-                                }
-                            }
-
-                            // Sub-tab 1: Flashcard Review
-                            if root.vocab-subtab == 1: VerticalLayout {
-                                spacing: 10px;
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    ComboBox {
-                                        width: 110px;
-                                        model: ["全部生词", "未掌握(<3次)"];
-                                        current-index <=> root.review-scope;
-                                        selected(_) => { root.review-option-changed(); }
-                                    }
-                                    ComboBox {
-                                        width: 100px;
-                                        model: ["最不熟优先", "随机顺序"];
-                                        current-index <=> root.review-order;
-                                        selected(_) => { root.review-option-changed(); }
-                                    }
-                                    ComboBox {
-                                        width: 100px;
-                                        model: ["看词想义", "看义想词"];
-                                        current-index <=> root.review-mode;
-                                        selected(_) => { root.review-option-changed(); }
-                                    }
-                                    CheckRow {
-                                        label: "揭晓朗读";
-                                        checked <=> root.review-auto-speak;
-                                        toggled(_) => { root.review-option-changed(); }
-                                    }
-                                }
-
-                                if root.review-empty: VerticalLayout {
-                                    spacing: 8px;
-                                    Text {
-                                        text: root.review-scope == 1 && root.vocab-total > 0
-                                            ? "所有生词均已复习 3 次以上！"
-                                            : "暂无可复习生词，请先收藏单词或切换复习范围。";
-                                        font-size: Theme.fs-sm;
-                                        color: Theme.muted;
-                                    }
-                                    if root.review-scope == 1 && root.vocab-total > 0: HorizontalLayout {
-                                        alignment: start;
+                                    alignment: space-between;
+                                    Text { text: "生词本与查词历史"; font-size: Theme.fs-sm; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                                    HorizontalLayout {
+                                        spacing: 6px;
                                         PillBtn {
-                                            label: "复习全部生词";
-                                            primary: true;
+                                            label: "生词本 (" + root.vocab-total + ")";
+                                            primary: root.vocab-subtab == 0;
+                                            clicked => { root.vocab-subtab = 0; root.vocab-subtab-changed(0); }
+                                        }
+                                        PillBtn {
+                                            label: "刷词复习";
+                                            primary: root.vocab-subtab == 1;
                                             clicked => {
-                                                root.review-scope = 0;
-                                                root.review-option-changed();
+                                                root.vocab-subtab = 1;
+                                                root.vocab-subtab-changed(1);
                                                 settings-focus.focus();
                                             }
                                         }
-                                    }
-                                }
-
-                                if root.review-done: Rectangle {
-                                    background: Theme.surface;
-                                    border-radius: 10px;
-                                    border-width: 1px;
-                                    border-color: Theme.border;
-                                    VerticalLayout {
-                                        padding: 20px;
-                                        spacing: 10px;
-                                        alignment: center;
-                                        Text { text: root.review-done-title; font-size: Theme.fs-lg; font-weight: 700; color: Theme.text; horizontal-alignment: center; }
-                                        Text { text: root.review-done-sub; font-size: Theme.fs-xs; color: Theme.muted; horizontal-alignment: center; }
-                                        HorizontalLayout {
-                                            spacing: 8px;
-                                            alignment: center;
-                                            if root.review-weak-count > 0: PillBtn {
-                                                label: "重刷不熟词 (" + root.review-weak-count + ")";
-                                                primary: true;
-                                                clicked => { root.review-restart(true); }
-                                            }
-                                            PillBtn { label: "再来一轮"; clicked => { root.review-restart(false); } }
+                                        PillBtn {
+                                            label: "历史记录 (" + root.history-total + ")";
+                                            primary: root.vocab-subtab == 2;
+                                            clicked => { root.vocab-subtab = 2; root.vocab-subtab-changed(2); }
                                         }
                                     }
                                 }
 
-                                if !root.review-empty && !root.review-done: VerticalLayout {
+                                // Sub-tab 0: Vocab list
+                                if root.vocab-subtab == 0: VerticalLayout {
                                     spacing: 8px;
-                                    // Progress bar
-                                    Rectangle {
-                                        height: 6px;
-                                        border-radius: 3px;
-                                        background: Theme.surface-alt;
-                                        Rectangle {
-                                            width: parent.width * clamp(root.review-progress, 0.0, 1.0);
-                                            height: 100%;
-                                            border-radius: 3px;
-                                            background: Theme.accent;
-                                            animate width { duration: 220ms; }
-                                        }
-                                    }
                                     HorizontalLayout {
-                                        alignment: space-between;
-                                        Text { text: root.review-stats; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; }
-                                        HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "搜索生词或释义…";
+                                            text <=> root.vocab-search;
+                                            edited(v) => { root.vocab-search-changed(v); }
+                                        }
+                                        PillBtn { label: "Anki"; clicked => { root.vocab-export("anki"); } }
+                                        PillBtn { label: "CSV"; clicked => { root.vocab-export("csv"); } }
+                                        PillBtn { label: "MD"; clicked => { root.vocab-export("markdown"); } }
+                                    }
+                                    if root.vocab-status != "": Text { text: root.vocab-status; font-size: Theme.fs-xs; color: Theme.success; }
+                                    for row in root.vocab-rows: Rectangle {
+                                        background: Theme.surface-alt.transparentize(0.45);
+                                        border-radius: 10px;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        VerticalLayout {
+                                            padding: 10px;
                                             spacing: 4px;
-                                            PillBtn { label: "朗读 (R)"; clicked => { root.review-speak(); } }
-                                            PillBtn { label: "主窗"; clicked => { root.review-open-mini(); } }
-                                            PillBtn { label: "跳过 (S)"; clicked => { root.review-skip(); } }
-                                            PillBtn { label: "重来"; clicked => { root.review-restart(false); } }
+                                            HorizontalLayout {
+                                                alignment: space-between;
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    Rectangle {
+                                                        Text { text: row.word; font-size: Theme.fs-sm; font-weight: 700; color: Theme.accent; vertical-alignment: center; }
+                                                        TouchArea { mouse-cursor: pointer; clicked => { root.vocab-open-word(row.word); } }
+                                                    }
+                                                    if row.phonetic != "": Text { text: row.phonetic; font-size: Theme.fs-xxs; color: Theme.muted; vertical-alignment: center; }
+                                                    Text { text: "复习 " + row.review-count; font-size: Theme.fs-xxs; color: Theme.muted; vertical-alignment: center; }
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 4px;
+                                                    PillBtn { label: "+1 复习"; clicked => { root.vocab-bump(row.word); } }
+                                                    PillBtn { label: "删除"; danger: true; clicked => { root.vocab-delete(row.word); } }
+                                                }
+                                            }
+                                            Text { text: row.meaning; font-size: Theme.fs-xs; color: Theme.text; wrap: word-wrap; }
                                         }
                                     }
+                                }
+
+                                // Sub-tab 1: Flashcard Review (matching docs/settings-vocab.png)
+                                if root.vocab-subtab == 1: VerticalLayout {
+                                    spacing: 10px;
                                     Rectangle {
-                                        min-height: 180px;
-                                        background: Theme.surface;
+                                        border-radius: 10px;
+                                        background: Theme.surface-alt;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        HorizontalLayout {
+                                            padding: 8px;
+                                            spacing: 8px;
+                                            ComboBox {
+                                                horizontal-stretch: 1;
+                                                model: ["全部生词", "未掌握(<3次)"];
+                                                current-index <=> root.review-scope;
+                                                selected(_) => { root.review-option-changed(); }
+                                            }
+                                            ComboBox {
+                                                horizontal-stretch: 1;
+                                                model: ["薄弱优先", "随机顺序"];
+                                                current-index <=> root.review-order;
+                                                selected(_) => { root.review-option-changed(); }
+                                            }
+                                            ComboBox {
+                                                horizontal-stretch: 1;
+                                                model: ["看词想义", "看义想词"];
+                                                current-index <=> root.review-mode;
+                                                selected(_) => { root.review-option-changed(); }
+                                            }
+                                            CheckRow {
+                                                label: "揭晓朗读";
+                                                checked <=> root.review-auto-speak;
+                                                toggled(_) => { root.review-option-changed(); }
+                                            }
+                                        }
+                                    }
+
+                                    if root.review-empty: VerticalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: root.review-scope == 1 && root.vocab-total > 0
+                                                ? "所有生词均已复习 3 次以上！"
+                                                : "暂无可复习生词，请先收藏单词或切换复习范围。";
+                                            font-size: Theme.fs-sm;
+                                            color: Theme.muted;
+                                        }
+                                        if root.review-scope == 1 && root.vocab-total > 0: HorizontalLayout {
+                                            alignment: start;
+                                            PillBtn {
+                                                label: "复习全部生词";
+                                                primary: true;
+                                                clicked => {
+                                                    root.review-scope = 0;
+                                                    root.review-option-changed();
+                                                    settings-focus.focus();
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if root.review-done: Rectangle {
+                                        background: Theme.surface-alt;
                                         border-radius: 12px;
                                         border-width: 1px;
                                         border-color: Theme.border;
-                                        TouchArea {
-                                            width: 100%;
-                                            height: 100%;
-                                            mouse-cursor: !root.review-revealed ? pointer : default;
-                                            clicked => {
-                                                settings-focus.focus();
-                                                if (!root.review-revealed) {
-                                                    root.review-reveal();
-                                                }
-                                            }
-                                        }
                                         VerticalLayout {
-                                            padding: 20px;
+                                            padding: 24px;
                                             spacing: 10px;
                                             alignment: center;
-                                            Text {
-                                                text: root.review-front-main;
-                                                font-size: 20px;
-                                                font-weight: 700;
-                                                color: Theme.text;
-                                                horizontal-alignment: center;
-                                                wrap: word-wrap;
-                                            }
-                                            if root.review-front-sub != "": Text {
-                                                text: root.review-front-sub;
-                                                font-size: Theme.fs-xs;
-                                                color: Theme.muted;
-                                                horizontal-alignment: center;
-                                            }
-                                            if !root.review-revealed: HorizontalLayout {
+                                            Text { text: root.review-done-title; font-size: Theme.fs-lg; font-weight: 700; color: Theme.text; horizontal-alignment: center; }
+                                            Text { text: root.review-done-sub; font-size: Theme.fs-xs; color: Theme.muted; horizontal-alignment: center; }
+                                            HorizontalLayout {
+                                                spacing: 8px;
                                                 alignment: center;
-                                                PillBtn { label: "显示答案 (Space)"; primary: true; clicked => { settings-focus.focus(); root.review-reveal(); } }
+                                                if root.review-weak-count > 0: PillBtn {
+                                                    label: "重刷不熟词 (" + root.review-weak-count + ")";
+                                                    primary: true;
+                                                    clicked => { root.review-restart(true); }
+                                                }
+                                                PillBtn { label: "再来一轮"; clicked => { root.review-restart(false); } }
                                             }
-                                            if root.review-revealed: VerticalLayout {
-                                                spacing: 12px;
+                                        }
+                                    }
+
+                                    if !root.review-empty && !root.review-done: VerticalLayout {
+                                        spacing: 10px;
+                                        Rectangle {
+                                            height: 5px;
+                                            border-radius: 3px;
+                                            background: Theme.surface-alt;
+                                            Rectangle {
+                                                width: parent.width * clamp(root.review-progress, 0.0, 1.0);
+                                                height: 100%;
+                                                border-radius: 3px;
+                                                background: Theme.accent;
+                                                animate width { duration: 220ms; }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            alignment: space-between;
+                                            Text { text: root.review-stats; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; }
+                                            HorizontalLayout {
+                                                spacing: 4px;
+                                                IconBtn { icon: @image-url("icons/ui/volume.svg"); clicked => { settings-focus.focus(); root.review-speak(); } }
+                                                IconBtn { icon: @image-url("icons/ui/expand.svg"); clicked => { settings-focus.focus(); root.review-open-mini(); } }
+                                                PillBtn { label: "跳过"; clicked => { settings-focus.focus(); root.review-skip(); } }
+                                                PillBtn { label: "重来"; clicked => { settings-focus.focus(); root.review-restart(false); } }
+                                            }
+                                        }
+                                        Rectangle {
+                                            min-height: 190px;
+                                            background: Theme.surface-alt;
+                                            border-radius: 12px;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            TouchArea {
+                                                width: 100%;
+                                                height: 100%;
+                                                mouse-cursor: !root.review-revealed ? pointer : default;
+                                                clicked => {
+                                                    settings-focus.focus();
+                                                    if (!root.review-revealed) {
+                                                        root.review-reveal();
+                                                    }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                padding: 22px;
+                                                spacing: 10px;
+                                                alignment: center;
                                                 Text {
-                                                    text: root.review-back-main;
-                                                    font-size: Theme.font-size;
+                                                    text: root.review-front-main;
+                                                    font-size: 22px;
+                                                    font-weight: 700;
                                                     color: Theme.text;
                                                     horizontal-alignment: center;
                                                     wrap: word-wrap;
                                                 }
-                                                HorizontalLayout {
-                                                    spacing: 10px;
-                                                    alignment: center;
-                                                    PillBtn { label: "不熟，稍后重来 (1/←)"; danger: true; clicked => { settings-focus.focus(); root.review-again(); } }
-                                                    PillBtn { label: "记住了 +1 (2/→/Enter)"; primary: true; clicked => { settings-focus.focus(); root.review-know(); } }
+                                                if root.review-front-sub != "": Text {
+                                                    text: root.review-front-sub;
+                                                    font-size: Theme.fs-xs;
+                                                    color: Theme.muted;
+                                                    horizontal-alignment: center;
                                                 }
+                                                if !root.review-revealed: Text {
+                                                    text: "点击卡片或按 Space 揭晓答案";
+                                                    font-size: Theme.fs-xs;
+                                                    color: Theme.muted;
+                                                    horizontal-alignment: center;
+                                                }
+                                                if root.review-revealed: VerticalLayout {
+                                                    spacing: 10px;
+                                                    Rectangle { height: 1px; background: Theme.border; }
+                                                    Text {
+                                                        text: root.review-back-main;
+                                                        font-size: Theme.font-size;
+                                                        color: Theme.text;
+                                                        horizontal-alignment: center;
+                                                        wrap: word-wrap;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            alignment: center;
+                                            if !root.review-revealed: PillBtn {
+                                                label: "显示答案 (Space)";
+                                                primary: true;
+                                                clicked => { settings-focus.focus(); root.review-reveal(); }
+                                            }
+                                            if root.review-revealed: PillBtn {
+                                                label: "不熟，稍后重来 (1 / ←)";
+                                                clicked => { settings-focus.focus(); root.review-again(); }
+                                            }
+                                            if root.review-revealed: PillBtn {
+                                                label: "记住了 +1 (2 / → / Enter)";
+                                                primary: true;
+                                                clicked => { settings-focus.focus(); root.review-know(); }
                                             }
                                         }
                                     }
                                 }
-                            }
 
-                            // Sub-tab 2: History
-                            if root.vocab-subtab == 2: VerticalLayout {
-                                spacing: 8px;
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    LineEdit {
-                                        horizontal-stretch: 1;
-                                        placeholder-text: "搜索历史记录…";
-                                        text <=> root.history-search;
-                                        edited(v) => { root.history-search-changed(v); }
+                                // Sub-tab 2: History
+                                if root.vocab-subtab == 2: VerticalLayout {
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "搜索历史记录…";
+                                            text <=> root.history-search;
+                                            edited(v) => { root.history-search-changed(v); }
+                                        }
+                                        PillBtn { label: "清空历史"; danger: true; clicked => { root.history-clear(); } }
                                     }
-                                    PillBtn { label: "清空历史"; danger: true; clicked => { root.history-clear(); } }
-                                }
-                                for h in root.history-rows: Rectangle {
-                                    background: Theme.surface;
-                                    border-radius: 8px;
-                                    border-width: 1px;
-                                    border-color: Theme.border;
-                                    VerticalLayout {
-                                        padding: 8px;
-                                        spacing: 2px;
-                                        Text { text: h.preview; font-size: Theme.fs-sm; font-weight: 600; color: Theme.accent; overflow: elide; }
-                                        Text { text: h.summary; font-size: Theme.fs-xs; color: Theme.muted; overflow: elide; }
-                                    }
-                                    TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.vocab-open-word(h.text); }
+                                    for h in root.history-rows: Rectangle {
+                                        background: Theme.surface-alt.transparentize(0.45);
+                                        border-radius: 10px;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 2px;
+                                            Text { text: h.preview; font-size: Theme.fs-sm; font-weight: 600; color: Theme.accent; overflow: elide; }
+                                            Text { text: h.summary; font-size: Theme.fs-xs; color: Theme.muted; overflow: elide; }
+                                        }
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.vocab-open-word(h.text); }
+                                        }
                                     }
                                 }
                             }
@@ -1007,86 +1222,87 @@ export component SettingsWindow inherits Window {
 
                         // ===== TAB 5: NETWORK & ABOUT =====
                         if root.active-tab == 5: VerticalLayout {
-                            spacing: 10px;
-                            Text { text: "网络代理"; font-size: Theme.fs-lg; font-weight: 700; color: Theme.text; }
-                            HorizontalLayout {
-                                spacing: 10px;
-                                Text { text: "代理模式"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 96px; }
-                                ComboBox {
-                                    width: 180px;
-                                    model: ["跟随系统代理", "自定义代理", "直连（不使用代理）"];
-                                    current-index <=> root.proxy-mode-idx;
-                                    selected(_) => { root.network-changed(); }
+                            spacing: 12px;
+
+                            SectionCard {
+                                title: "网络代理";
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "代理模式"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 100px; }
+                                    ComboBox {
+                                        horizontal-stretch: 1;
+                                        model: ["跟随系统代理", "自定义代理", "直连（不使用代理）"];
+                                        current-index <=> root.proxy-mode-idx;
+                                        selected(_) => { root.network-changed(); }
+                                    }
                                 }
-                            }
-                            if root.proxy-mode-idx == 1: HorizontalLayout {
-                                spacing: 10px;
-                                Text { text: "代理地址"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 96px; }
-                                LineEdit {
-                                    horizontal-stretch: 1;
-                                    placeholder-text: "http://127.0.0.1:7890";
-                                    text <=> root.proxy-url;
-                                    edited(_) => { root.network-changed(); }
+                                if root.proxy-mode-idx == 1: HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "代理地址"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: 100px; }
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        placeholder-text: "http://127.0.0.1:7890";
+                                        text <=> root.proxy-url;
+                                        edited(_) => { root.network-changed(); }
+                                    }
                                 }
                             }
 
-                            Text { text: "版本与更新"; font-size: Theme.fs-lg; font-weight: 700; color: Theme.text; }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                alignment: start;
-                                Text { text: "当前版本 v" + root.app-version; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; }
-                                PillBtn { label: "检查更新"; clicked => { root.check-update-clicked(); } }
-                                if root.has-update: PillBtn {
-                                    label: "一键更新到 v" + root.latest-version;
-                                    primary: true;
-                                    clicked => { root.apply-update-clicked(); }
+                            SectionCard {
+                                title: "版本与更新";
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    alignment: start;
+                                    Text { text: "当前版本 v" + root.app-version; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; }
+                                    PillBtn { label: "检查更新"; clicked => { root.check-update-clicked(); } }
+                                    if root.has-update: PillBtn {
+                                        label: "一键更新到 v" + root.latest-version;
+                                        primary: true;
+                                        clicked => { root.apply-update-clicked(); }
+                                    }
                                 }
-                            }
-                            if root.update-status != "": Text {
-                                text: root.update-status;
-                                font-size: Theme.fs-xs;
-                                color: root.update-status-kind == 1 ? Theme.success
-                                    : root.update-status-kind == 2 ? Theme.danger : Theme.accent;
-                                wrap: word-wrap;
-                            }
-                            CheckRow { label: "启动时自动检查并静默更新"; checked <=> root.auto-update; toggled(_) => { root.network-changed(); } }
-
-                            Text { text: "诊断日志"; font-size: Theme.fs-lg; font-weight: 700; color: Theme.text; }
-                            CheckRow { label: "启用调试日志"; checked <=> root.enable-debug-log; toggled(_) => { root.network-changed(); } }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                Text {
-                                    horizontal-stretch: 1;
-                                    text: root.log-path + " (" + root.log-size-label + ")";
+                                if root.update-status != "": Text {
+                                    text: root.update-status;
                                     font-size: Theme.fs-xs;
-                                    color: Theme.muted;
-                                    overflow: elide;
-                                    vertical-alignment: center;
+                                    color: root.update-status-kind == 1 ? Theme.success
+                                        : root.update-status-kind == 2 ? Theme.danger : Theme.accent;
+                                    wrap: word-wrap;
                                 }
-                                PillBtn { label: "复制路径"; clicked => { root.copy-log-path(); } }
-                                PillBtn { label: "清空"; danger: true; clicked => { root.clear-log-clicked(); } }
+                                CheckRow { label: "启动时自动检查并静默更新"; checked <=> root.auto-update; toggled(_) => { root.network-changed(); } }
+                            }
+
+                            SectionCard {
+                                title: "诊断日志";
+                                CheckRow { label: "启用调试日志"; checked <=> root.enable-debug-log; toggled(_) => { root.network-changed(); } }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: root.log-path + " (" + root.log-size-label + ")";
+                                        font-size: Theme.fs-xs;
+                                        color: Theme.muted;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                    PillBtn { label: "复制路径"; clicked => { root.copy-log-path(); } }
+                                    PillBtn { label: "清空"; danger: true; clicked => { root.clear-log-clicked(); } }
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // Footer status bar
-            Rectangle {
-                height: 30px;
-                background: Theme.surface;
-                border-width: 1px;
-                border-color: Theme.border;
-                HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 14px;
-                    Text {
-                        text: root.footer-status;
-                        font-size: Theme.fs-xs;
-                        color: root.footer-status-kind == 1 ? Theme.success
-                            : root.footer-status-kind == 2 ? Theme.danger : Theme.muted;
-                        vertical-alignment: center;
-                    }
+            // Borderless subtle footer status (matching original Tauri screenshots)
+            HorizontalLayout {
+                height: 22px;
+                padding-left: 4px;
+                Text {
+                    text: root.footer-status;
+                    font-size: Theme.fs-xs;
+                    color: root.footer-status-kind == 1 ? Theme.success
+                        : root.footer-status-kind == 2 ? Theme.danger : Theme.muted;
+                    vertical-alignment: center;
                 }
             }
         }

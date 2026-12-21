@@ -159,6 +159,7 @@ impl HoverController {
                     g.state_kind = 0;
                 }
                 win.set_card_state(0);
+                request_hover_fit(win, ctx);
             }
             HoverStatePayload::NeedAuth { title, message } => {
                 if let Ok(mut g) = self.meta.lock() {
@@ -175,6 +176,7 @@ impl HoverController {
                         .into(),
                 );
                 win.set_card_state(1);
+                request_hover_fit(win, ctx);
             }
             HoverStatePayload::Miss { message } => {
                 if let Ok(mut g) = self.meta.lock() {
@@ -182,6 +184,7 @@ impl HoverController {
                 }
                 win.set_status_message(message.unwrap_or_else(|| "未识别到单词".into()).into());
                 win.set_card_state(2);
+                request_hover_fit(win, ctx);
                 schedule_hide(Arc::clone(ctx), Arc::clone(&self.timer_gen), 1100);
             }
             HoverStatePayload::Loading { word } => {
@@ -191,6 +194,7 @@ impl HoverController {
                 }
                 win.set_word(word.into());
                 win.set_card_state(3);
+                request_hover_fit(win, ctx);
                 let gen = self.timer_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 let tg = Arc::clone(&self.timer_gen);
                 let ctx_c = Arc::clone(ctx);
@@ -296,6 +300,7 @@ impl HoverController {
                 win.set_parts(ModelRc::from(Rc::new(VecModel::from(parts_vec))));
                 win.set_has_more_hint(has_more);
                 win.set_card_state(4);
+                request_hover_fit(win, ctx);
 
                 if !self.hovered.load(Ordering::SeqCst) {
                     let ms = ctx
@@ -371,6 +376,19 @@ impl HoverController {
             .clamp(800, 30_000);
         schedule_hide(Arc::clone(ctx), Arc::clone(&self.timer_gen), ms);
     }
+}
+
+fn request_hover_fit(win: &HoverWindow, ctx: &Arc<AppContext>) {
+    let h_now = (win.get_desired_height().round() as u32).clamp(44, 320);
+    ctx.ui.resize_hover_height(h_now);
+    let weak = win.as_weak();
+    let ctx_c = Arc::clone(ctx);
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(w) = weak.upgrade() {
+            let h = (w.get_desired_height().round() as u32).clamp(44, 320);
+            ctx_c.ui.resize_hover_height(h);
+        }
+    });
 }
 
 fn schedule_hide(ctx: Arc<AppContext>, timer_gen: Arc<AtomicU64>, ms: u64) {

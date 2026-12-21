@@ -10,6 +10,35 @@ use crate::icons::app_icon_rgba;
 
 pub fn apply_native_win_icon(win: &slint::Window) {
     let _ = win.with_winit_window(|w| {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(raw) = win32_hwnd(w) {
+                use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    GetSystemMetrics, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON,
+                    LR_SHARED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+                };
+                unsafe {
+                    let hinst = GetModuleHandleW(std::ptr::null());
+                    let res_id = 32512usize as *const u16;
+                    let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
+                    let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
+                    let bg_w = GetSystemMetrics(SM_CXICON).max(32);
+                    let bg_h = GetSystemMetrics(SM_CYICON).max(32);
+                    let h_small = LoadImageW(hinst, res_id, IMAGE_ICON, sm_w, sm_h, LR_SHARED);
+                    let h_big = LoadImageW(hinst, res_id, IMAGE_ICON, bg_w, bg_h, LR_SHARED);
+                    if !h_small.is_null() {
+                        SendMessageW(raw, WM_SETICON, ICON_SMALL as usize, h_small as isize);
+                    }
+                    if !h_big.is_null() {
+                        SendMessageW(raw, WM_SETICON, ICON_BIG as usize, h_big as isize);
+                    }
+                    if !h_small.is_null() || !h_big.is_null() {
+                        return;
+                    }
+                }
+            }
+        }
         if let Some((rgba, iw, ih)) = app_icon_rgba() {
             if let Ok(icon) = winit::window::Icon::from_rgba(rgba, iw, ih) {
                 w.set_window_icon(Some(icon));

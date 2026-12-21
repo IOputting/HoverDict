@@ -507,8 +507,8 @@ impl MiniController {
             let inner_c = Arc::clone(&inner);
             let ctx_c = Arc::clone(&ctx);
             let weak = win.as_weak();
-            win.on_reverse_lookup_at(move |raw, x_ratio| {
-                let candidate = extract_clicked_term(raw.as_str(), x_ratio);
+            win.on_reverse_lookup_pos(move |raw, mx, my, box_w, font_px| {
+                let candidate = extract_clicked_term(raw.as_str(), mx, my, box_w, font_px);
                 if candidate.is_empty() || candidate.chars().count() > 48 {
                     return;
                 }
@@ -621,7 +621,22 @@ impl MiniController {
     }
 }
 
-fn extract_clicked_term(raw: &str, x_ratio: f32) -> String {
+fn approx_char_width(ch: char, font_px: f64) -> f64 {
+    if ch == ' ' {
+        font_px * 0.30
+    } else if ch.is_ascii_uppercase() || ch == 'W' || ch == 'M' {
+        font_px * 0.66
+    } else if ch.is_ascii() {
+        font_px * 0.52
+    } else {
+        font_px * 1.02
+    }
+}
+
+/// Pixel-accurate word/gloss hit-tester matching Slint word-wrap layout.
+/// Uses actual `(mouse_x, mouse_y, box_w, font_px)` instead of naive `x / width` ratio,
+/// so clicking a word on any wrapped line hits that exact word or semicolon-separated gloss.
+fn extract_clicked_term(raw: &str, mx: f32, my: f32, box_w: f32, font_px: f32) -> String {
     let trimmed = raw.trim().trim_start_matches('•').trim();
     if trimmed.is_empty() {
         return String::new();
@@ -659,70 +674,116 @@ fn extract_clicked_term(raw: &str, x_ratio: f32) -> String {
             .to_string()
     };
 
-    let ratio = x_ratio.clamp(0.0, 1.0) as f64;
+    let fs = (font_px as f64).clamp(10.0, 28.0);
+    let avail_w = ((box_w as f64) - 4.0).max(40.0);
+    let line_h = fs * 1.42;
+    let target_line = ((my.max(0.0) as f64) / line_h).floor() as usize;
+    let target_x = (mx.max(0.0) as f64 - 2.0).max(0.0);
 
     // 1. Dictionary gloss list separated by semicolons ("编辑；已编辑；被编辑")
     if trimmed.contains('；') || trimmed.contains(';') {
-        let mut segs: Vec<(usize, usize, &str)> = Vec::new();
-        let mut cursor = 0usize;
-        for part in trimmed.split(['；', ';']) {
-            let len = part.chars().count();
-            let p = part.trim();
+        let mut line = 0usize;
+        let mut x = 0.0f64;
+        let mut spans: Vec<(usize, f64, f64, &str)> = Vec::new();
+        for seg in trimmed.split(['；', ';']) {
+            let seg_w: f64 = seg.chars().map(|c| approx_char_width(c, fs)).sum();
+            let sep_w = fs * 1.02;
+            if x > 0.0 && x + seg_w > avail_w {
+                line += 1;
+                x = 0.0;
+            }
+            let p = seg.trim();
             if !p.is_empty() {
-                segs.push((cursor, cursor + len.max(1), p));
+                spans.push((line, x, x + seg_w, p));
             }
-            cursor += len + 1;
+            x += seg_w + sep_w;
+            if x > avail_w {
+                line += 1;
+                x = 0.0;
+            }
         }
-        if !segs.is_empty() {
-            let total = cursor.max(1) as f64;
-            let target = (ratio * total).round() as usize;
-            let chosen = segs
+        if !spans.is_empty() {
+            let chosen = spans
                 .iter()
-                .find(|(s, e, _)| target >= *s && target <= *e)
-                .or_else(|| {
-                    segs.iter()
-                        .min_by_key(|(s, e, _)| ((s + e) / 2).abs_diff(target))
+                .filter(|(l, _, _, _)| *l == target_line)
+                .min_by(|(_, s1, e1, _), (_, s2, e2, _)| {
+                    let d1 = if target_x < *s1 {
+                        *s1 - target_x
+                    } else if target_x > *e1 {
+                        target_x - *e1
+                    } else {
+                        0.0
+                    };
+                    let d2 = if target_x < *s2 {
+                        *s2 - target_x
+                    } else if target_x > *e2 {
+                        target_x - *e2
+                    } else {
+                        0.0
+                    };
+                    d1.partial_cmp(&d2).unwrap_or(std::cmp::Ordering::Equal)
                 })
-                .map(|(_, _, p)| *p)
-                .unwrap_or(segs[0].2);
+                .or_else(|| {
+                    spans.iter().min_by_key(|(l, _, _, _)| l.abs_diff(target_line))
+                })
+                .map(|(_, _, _, p)| *p)
+                .unwrap_or(spans[0].3);
             return clean_piece(chosen);
         }
     }
 
-    // 2. Single-line multi-word sentence (e.g. English example/translation): pick word at x_ratio
-    if !trimmed.contains('\n') && trimmed.contains(' ') && trimmed.chars().count() > 24 {
-        let mut words: Vec<(usize, usize, &str)> = Vec::new();
-        let mut char_idx = 0usize;
-        let mut in_word = false;
-        let mut start_byte = 0usize;
-        let mut start_char = 0usize;
-        for (bi, ch) in trimmed.char_indices() {
-            let is_sep = ch.is_whitespace() || matches!(ch, ',' | '.' | ';' | ':' | '!' | '?' | '(' | ')');
-            if !is_sep && !in_word {
-                in_word = true;
-                start_byte = bi;
-                start_char = char_idx;
-            } else if is_sep && in_word {
-                in_word = false;
-                words.push((start_char, char_idx, &trimmed[start_byte..bi]));
+    // 2. Multi-word English/mixed sentence: simulate word-wrap to hit exact (line, x) word
+    if trimmed.contains(' ') {
+        let mut line = 0usize;
+        let mut x = 0.0f64;
+        let mut word_spans: Vec<(usize, f64, f64, &str)> = Vec::new();
+        let space_w = approx_char_width(' ', fs);
+        for para in trimmed.split('\n') {
+            for word in para.split_whitespace() {
+                let ww: f64 = word.chars().map(|c| approx_char_width(c, fs)).sum();
+                if x > 0.0 && x + ww > avail_w {
+                    line += 1;
+                    x = 0.0;
+                }
+                word_spans.push((line, x, x + ww, word));
+                x += ww + space_w;
             }
-            char_idx += 1;
+            line += 1;
+            x = 0.0;
         }
-        if in_word {
-            words.push((start_char, char_idx, &trimmed[start_byte..]));
-        }
-        if !words.is_empty() {
-            let target = (ratio * (char_idx.max(1) as f64)).round() as usize;
-            let chosen = words
+        if !word_spans.is_empty() {
+            let chosen = word_spans
                 .iter()
-                .min_by_key(|(s, e, _)| ((s + e) / 2).abs_diff(target))
-                .map(|(_, _, w)| *w)
-                .unwrap_or(words[0].2);
+                .filter(|(l, _, _, _)| *l == target_line)
+                .min_by(|(_, s1, e1, _), (_, s2, e2, _)| {
+                    let d1 = if target_x < *s1 {
+                        *s1 - target_x
+                    } else if target_x > *e1 {
+                        target_x - *e1
+                    } else {
+                        0.0
+                    };
+                    let d2 = if target_x < *s2 {
+                        *s2 - target_x
+                    } else if target_x > *e2 {
+                        target_x - *e2
+                    } else {
+                        0.0
+                    };
+                    d1.partial_cmp(&d2).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .or_else(|| {
+                    word_spans
+                        .iter()
+                        .min_by_key(|(l, _, _, _)| l.abs_diff(target_line))
+                })
+                .map(|(_, _, _, w)| *w)
+                .unwrap_or(word_spans[0].3);
             return clean_piece(chosen);
         }
     }
 
-    // 3. Short phrase or CJK gloss
+    // 3. Short CJK phrase / single word
     let first_line = trimmed
         .split(['\n', '，', ','])
         .map(str::trim)
