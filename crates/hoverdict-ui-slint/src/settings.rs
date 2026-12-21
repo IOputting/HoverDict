@@ -162,7 +162,7 @@ impl SettingsController {
                     let g_theme = w.global::<crate::Theme>();
                     g_theme.set_dark(theme.dark);
                     g_theme.set_font_size(theme.font_size as f32);
-                    ctx_c.host.emit(hoverdict_core::ui_host::UiEvent::ThemeChanged(theme));
+                    ctx_c.ui.emit(hoverdict_core::ui_host::UiEvent::ThemeChanged(theme));
                 }
                 schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 200);
             });
