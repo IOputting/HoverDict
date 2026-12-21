@@ -3,10 +3,19 @@
 use super::super::{looks_garbled_latin, score_ocr_text};
 use super::{clean_word_token, is_cjk, is_strong_hit, HoverOcrHints};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HitTier {
+    SameLine = 0,
+    Near = 1,
+    Inside = 2,
+}
+
 #[derive(Debug, Clone)]
 pub struct HitCandidate {
     pub word: String,
     pub direct: bool,
+    pub tier: HitTier,
+    pub x_range: Option<(i32, i32)>,
     pub weight: i32,
     pub pass_id: u8,
 }
@@ -30,12 +39,13 @@ pub(super) fn keys_equivalent(a: &str, b: &str) -> bool {
             return true;
         }
     }
-    // Treat classic OCR glyph confusions ('rn' <-> 'm', '0' <-> 'o', '1' <-> 'l')
-    // as the same vote bucket when both tokens are predominantly alphabetic.
+    // Treat classic OCR glyph confusions ('0' <-> 'o', '1' <-> 'l') as the same vote bucket
+    // when both tokens are predominantly alphabetic. Avoid collapsing 'rn' <-> 'm' so distinct
+    // real words (e.g. "modern" vs "modem") never merge into the same vote bucket.
     let a_alpha = a.bytes().filter(|c| c.is_ascii_alphabetic()).count();
     let b_alpha = b.bytes().filter(|c| c.is_ascii_alphabetic()).count();
     let canon = |s: &str| {
-        let base = s.replace("rn", "m").replace('0', "o");
+        let base = s.replace('0', "o");
         if a_alpha >= 3 && b_alpha >= 3 {
             base.replace('1', "l")
         } else {
@@ -99,6 +109,25 @@ struct VoteGroup {
     distinct_passes: u64,
     total_weight: i32,
     has_direct: bool,
+    best_tier: HitTier,
+    x_range: Option<(i32, i32)>,
+}
+
+fn merge_x_range(cur: Option<(i32, i32)>, next: Option<(i32, i32)>) -> Option<(i32, i32)> {
+    match (cur, next) {
+        (Some((a0, a1)), Some((b0, b1))) => Some((a0.min(b0), a1.max(b1))),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn ranges_overlap(a: Option<(i32, i32)>, b: Option<(i32, i32)>) -> bool {
+    match (a, b) {
+        (Some((ax0, ax1)), Some((bx0, bx1))) => ax0 < bx1 && bx0 < ax1,
+        // If either candidate has no spatial x_range (e.g. legacy caller/test), allow comparison.
+        _ => true,
+    }
 }
 
 fn build_vote_groups(candidates: &[HitCandidate]) -> Vec<VoteGroup> {
@@ -128,6 +157,10 @@ fn build_vote_groups(candidates: &[HitCandidate]) -> Vec<VoteGroup> {
             g.distinct_passes |= pass_bit;
             g.total_weight += c.weight;
             g.has_direct |= c.direct;
+            if c.tier > g.best_tier {
+                g.best_tier = c.tier;
+            }
+            g.x_range = merge_x_range(g.x_range, c.x_range);
             if let Some(sf) = g.surfaces.iter_mut().find(|(s, _, _)| s == &cleaned) {
                 sf.1 += 1;
                 sf.2 = sf.2.max(c.weight);
@@ -143,6 +176,8 @@ fn build_vote_groups(candidates: &[HitCandidate]) -> Vec<VoteGroup> {
                 distinct_passes: pass_bit,
                 total_weight: c.weight,
                 has_direct: c.direct,
+                best_tier: c.tier,
+                x_range: c.x_range,
             });
         }
     }
@@ -164,26 +199,41 @@ fn build_vote_groups(candidates: &[HitCandidate]) -> Vec<VoteGroup> {
     groups
 }
 
-/// Early return only when at least 2 independent passes agree on a clean, substantial word.
+/// Early return only when at least 2 independent passes agree on a clean, substantial word
+/// with a strict `Inside` hit and no strong conflicting competitor.
 pub fn has_consensus_early_return(candidates: &[HitCandidate]) -> Option<String> {
     if candidates.len() < 2 {
         return None;
     }
     let groups = build_vote_groups(candidates);
-    let best = groups
+    let (best_idx, best) = groups
         .iter()
-        .max_by_key(|g| (g.distinct_passes.count_ones(), g.votes, g.total_weight))?;
+        .enumerate()
+        .max_by_key(|(_, g)| (g.best_tier, g.distinct_passes.count_ones(), g.votes, g.total_weight))?;
+    let best_dp = best.distinct_passes.count_ones();
     let char_len = best.rep.chars().count();
     let substantial = best.rep.chars().any(is_cjk) || char_len >= 3;
-    if best.distinct_passes.count_ones() >= 2
-        && best.has_direct
-        && substantial
-        && is_strong_hit(&best.rep)
-        && !looks_garbled_latin(&best.rep)
+    if best_dp < 2
+        || best.best_tier != HitTier::Inside
+        || !substantial
+        || !is_strong_hit(&best.rep)
+        || looks_garbled_latin(&best.rep)
     {
-        return Some(best.rep.clone());
+        return None;
     }
-    None
+    // Do not early-return if another clean `Inside` candidate competes closely.
+    let has_strong_conflict = groups.iter().enumerate().any(|(i, other)| {
+        i != best_idx
+            && other.best_tier == HitTier::Inside
+            && is_strong_hit(&other.rep)
+            && !looks_garbled_latin(&other.rep)
+            && (other.distinct_passes.count_ones() >= best_dp
+                || other.total_weight > best.total_weight)
+    });
+    if has_strong_conflict {
+        return None;
+    }
+    Some(best.rep.clone())
 }
 
 pub fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOcrHints) -> Option<String> {
@@ -199,8 +249,13 @@ pub fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOcrHints)
         let dp = g.distinct_passes.count_ones() as i32;
         let extra_votes = (g.votes as i32 - dp).max(0);
         let mut sc: i32 = dp * 100 + extra_votes * 30 + g.total_weight;
-        if g.has_direct {
-            sc += 30;
+        sc += match g.best_tier {
+            HitTier::Inside => 45,
+            HitTier::Near => 20,
+            HitTier::SameLine => 0,
+        };
+        if g.has_direct && g.best_tier == HitTier::SameLine {
+            sc += 10;
         }
         if is_strong_hit(&g.rep) {
             sc += 40;
@@ -232,7 +287,7 @@ pub fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOcrHints)
         let mut is_fragment = false;
         let mut absorbs_fragment = false;
         for (j, other) in groups.iter().enumerate() {
-            if i == j {
+            if i == j || !ranges_overlap(g.x_range, other.x_range) {
                 continue;
             }
             let other_pure_alpha = other.rep.chars().all(|c| c.is_ascii_alphabetic());

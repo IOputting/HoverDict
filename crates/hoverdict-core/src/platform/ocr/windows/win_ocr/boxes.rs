@@ -10,7 +10,7 @@ use super::super::super::word_hit::{
     clean_word_token, filter_en_boxes_overlapping_cjk, is_cjk, split_mixed_script_boxes, OcrBox,
 };
 use super::super::super::{looks_garbled_latin, score_ocr_text, OcrBlock};
-use super::{ocr_result_text, recognize_all_langs_rgba, recognize_rgba};
+use super::{ocr_result_text, recognize_all_langs_rgba, recognize_en_only_rgba, recognize_rgba};
 
 fn extract_line_blocks(res: &OcrResult, scale_x: f32, scale_y: f32) -> Vec<OcrBlock> {
     let Ok(lines) = res.Lines() else {
@@ -210,11 +210,18 @@ fn extract_boxes(res: &OcrResult, scale: i32, pad_px: u32) -> Option<Vec<OcrBox>
                 continue;
             }
             let Ok(raw_text) = word.Text() else { continue };
-            let text = raw_text.to_string();
-            let cleaned = clean_word_token(&text);
-            if cleaned.is_empty() {
+            let raw_trimmed = raw_text.to_string().trim().to_string();
+            if raw_trimmed.is_empty() {
                 continue;
             }
+            let cleaned = clean_word_token(&raw_trimmed);
+            // Keep punctuation-only boxes intact so hit-testing sees geometric word boundaries
+            // (e.g. "保存，取消" must not pair "存" and "取" across the comma).
+            let stored_text = if cleaned.is_empty() {
+                raw_trimmed
+            } else {
+                cleaned
+            };
             let x0 = (rect.X - pad_f).max(0.0);
             let y0 = (rect.Y - pad_f).max(0.0);
             let x1 = (rect.X + rect.Width - pad_f).max(x0 + 1.0);
@@ -229,7 +236,7 @@ fn extract_boxes(res: &OcrResult, scale: i32, pad_px: u32) -> Option<Vec<OcrBox>
                 continue;
             }
             boxes.push(OcrBox {
-                text: cleaned,
+                text: stored_text,
                 x: bx,
                 y: by,
                 w: rw,
@@ -302,6 +309,25 @@ pub fn ocr_boxes_from_rgb(rgb: &image::RgbImage, scale: u32) -> Vec<Vec<OcrBox>>
     let sc = scale.max(1) as i32;
     let results = recognize_all_langs_rgba(&rgba);
     extract_filtered_box_sets(&results, sc, WIN_BOX_PAD)
+}
+
+pub fn ocr_boxes_from_rgb_en(rgb: &image::RgbImage, scale: u32) -> Vec<OcrBox> {
+    let scaled = if scale > 1 {
+        image::imageops::resize(
+            rgb,
+            rgb.width() * scale,
+            rgb.height() * scale,
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else {
+        rgb.clone()
+    };
+    let padded = pad_border_rgb(&scaled, WIN_BOX_PAD);
+    let rgba = image::DynamicImage::ImageRgb8(padded).to_rgba8();
+    let sc = scale.max(1) as i32;
+    recognize_en_only_rgba(&rgba)
+        .and_then(|r| extract_boxes(&r, sc, WIN_BOX_PAD))
+        .unwrap_or_default()
 }
 
 pub fn ocr_boxes_from_gray(gray: &image::GrayImage, scale: i32) -> Vec<Vec<OcrBox>> {

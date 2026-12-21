@@ -1,5 +1,6 @@
 //! OCR token normalization, mixed-script box splitting, and cursor word refinement.
 
+mod cjk_seg;
 mod hit;
 mod vote;
 
@@ -8,7 +9,7 @@ pub(super) use hit::{hit_test, merge_tight_fragments};
 #[cfg(any(target_os = "windows", test))]
 pub(super) use hit::hit_test_below_icon;
 pub(super) use hit::hit_test_candidate;
-pub(super) use vote::{has_consensus_early_return, select_best_candidate, HitCandidate};
+pub(super) use vote::{has_consensus_early_return, select_best_candidate, HitCandidate, HitTier};
 
 const PUNCT_STRIP: &[char] = &[
     ' ', '\t', '\r', '\n', '.', ',', ';', ':', '!', '?', '"', '\'', '(', ')', '[', ']', '{', '}',
@@ -18,9 +19,41 @@ const PUNCT_STRIP: &[char] = &[
     '×', '≡', '「', '」', '『', '』', '【', '】', '《', '》', '、', '，', '。', '；', '：', '！', '？',
 ];
 
+fn preserve_tech_token(raw: &str) -> Option<String> {
+    let t = raw.trim().trim_matches(|c: char| {
+        matches!(
+            c,
+            ' ' | '\t' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '，'
+                | '。' | '；' | '：' | '（' | '）' | '【' | '】'
+        )
+    });
+    if matches!(
+        t.to_ascii_lowercase().as_str(),
+        "c++" | "c#" | "f#" | "g++" | ".net"
+    ) {
+        return Some(t.to_string());
+    }
+    None
+}
+
+/// True when the raw OCR box contains only punctuation/whitespace (no lookup word).
+pub(super) fn is_punct_only(raw: &str) -> bool {
+    clean_word_token(raw).is_empty()
+}
+
+/// True when a tiny box is a classic OCR misread of the Chinese full stop `。` (`o`, `O`, `0`, `°`, `〇`)
+/// or vertical stroke `丨`. When immediately adjacent to CJK on the same row, it must act as a
+/// punctuation boundary rather than a bogus 1-letter English lookup hit.
+pub(super) fn is_cjk_period_misread(raw: &str) -> bool {
+    matches!(raw.trim(), "o" | "O" | "0" | "°" | "。" | "〇" | "丨")
+}
+
 /// Clean OCR noise characters (e.g. `æ`, `•`, `#`, `_`) that frequently stick to English words
 /// when an OCR engine misreads wallpaper texture or drop-shadows next to glyphs.
 pub(super) fn clean_word_token(raw: &str) -> String {
+    if let Some(tech) = preserve_tech_token(raw) {
+        return tech;
+    }
     let mut s = raw.trim().trim_matches(PUNCT_STRIP).to_string();
     if s.is_empty() {
         return s;
@@ -194,7 +227,11 @@ pub(super) fn filter_en_boxes_overlapping_cjk(
                 let x_left = eb.x.max(cb.x);
                 let x_right = (eb.x + eb.w).min(cb.x + cb.w);
                 let x_ov = (x_right - x_left).max(0);
-                x_ov >= 2
+                let min_w = eb.w.min(cb.w).max(1);
+                // Require meaningful horizontal overlap (>= 25% of narrower box) so a clean
+                // English word tightly touching CJK by 1-2px is not discarded, while CJK
+                // hallucinations glued onto English ("Forbric0F") are still dropped.
+                x_ov >= 2 && (x_ov * 4 >= min_w || (eb.w <= 16 && x_ov >= 3))
             })
         })
         .collect()
@@ -262,24 +299,46 @@ pub(super) fn refine_word(b: &OcrBox, rel_x: i32) -> String {
         }
     }
 
-    // 1. Long CJK phrase: pick 3-4 chars centered around cursor
-    if chars.len() > 5 && has_cjk {
-        let ratio = ((rel_x - b.x) as f32 / b.w.max(1) as f32).clamp(0.0, 0.999);
-        let idx = (ratio * chars.len() as f32) as usize;
-        let start = idx.saturating_sub(1);
-        let end = (start + 4).min(chars.len());
-        return chars[start..end].iter().collect();
+    // 1. Multi-char CJK box: segment the CJK run into words and pick the exact span under rel_x.
+    if chars.len() > 2 && has_cjk && !has_latin {
+        let spans = cjk_seg::segment_cjk_spans(&b.text);
+        if !spans.is_empty() {
+            let ratio = ((rel_x - b.x) as f32 / b.w.max(1) as f32).clamp(0.0, 0.999);
+            let idx = (ratio * chars.len() as f32) as usize;
+            if let Some(&(s, e)) = spans
+                .iter()
+                .find(|&&(s, e)| idx >= s && idx < e)
+                .or_else(|| spans.iter().min_by_key(|&&(s, e)| ((s + e) / 2).abs_diff(idx)))
+            {
+                return chars[s..e].iter().collect();
+            }
+        }
     }
-    // 2. Compound tokens like "README.md", "dismiss/crash", "hover_lookup", "foo-bar",
-    //    or multi-word OCR boxes: split on separators and pick the exact sub-word under rel_x.
+    // 2. Compound tokens like "README.md", "dismiss/crash", "hover_lookup",
+    //    or multi-word OCR boxes: split on separators and pick the exact sub-word under rel_x,
+    //    then recursively split camelCase (e.g. "getUserName_v2" -> "getUserName" -> "User").
+    //    Keep natural lowercase hyphenated compounds (e.g. "well-known", "re-enter") intact.
+    let is_natural_hyphen = chars.contains(&'-')
+        && !chars.iter().any(|&c| {
+            c.is_whitespace()
+                || matches!(c, '.' | '/' | '\\' | '_' | ':' | ';' | ',' | '(' | ')' | '[' | ']')
+        })
+        && {
+            let parts: Vec<&str> = b.text.split('-').collect();
+            parts.len() == 2
+                && parts
+                    .iter()
+                    .all(|p| p.len() >= 2 && p.chars().all(|c| c.is_ascii_lowercase()))
+        };
     let is_sep = |c: char| {
         c.is_whitespace()
             || matches!(
                 c,
-                '.' | '/' | '\\' | '_' | '-' | ':' | ';' | ',' | '(' | ')' | '[' | ']'
+                '.' | '/' | '\\' | '_' | ':' | ';' | ',' | '(' | ')' | '[' | ']'
             )
+            || (c == '-' && !is_natural_hyphen)
     };
-    if chars.iter().any(|&c| is_sep(c)) {
+    if preserve_tech_token(&b.text).is_none() && chars.iter().any(|&c| is_sep(c)) {
         let mut segs: Vec<(usize, usize, String)> = Vec::new();
         let mut i = 0;
         while i < chars.len() {
@@ -300,7 +359,7 @@ pub(super) fn refine_word(b: &OcrBox, rel_x: i32) -> String {
         if !segs.is_empty() {
             let ratio = ((rel_x - b.x) as f32 / b.w.max(1) as f32).clamp(0.0, 0.999);
             let target_idx = (ratio * chars.len() as f32) as usize;
-            if let Some((_, _, hit)) = segs
+            if let Some(&(s, e, ref hit)) = segs
                 .iter()
                 .find(|(s, e, _)| target_idx >= *s && target_idx < *e)
                 .or_else(|| {
@@ -310,18 +369,29 @@ pub(super) fn refine_word(b: &OcrBox, rel_x: i32) -> String {
                     })
                 })
             {
-                return hit.clone();
+                let total_len = chars.len().max(1) as f32;
+                let sub_x = b.x + ((s as f32 / total_len) * b.w as f32).round() as i32;
+                let sub_w = ((((e - s) as f32 / total_len) * b.w as f32).round() as i32).max(1);
+                let sub_box = OcrBox {
+                    text: hit.clone(),
+                    x: sub_x,
+                    y: b.y,
+                    w: sub_w,
+                    h: b.h,
+                };
+                return refine_word(&sub_box, rel_x);
             }
         }
     }
-    // 3. camelCase / PascalCase code identifiers (e.g. "hoverLookupDelay"):
+    // 3. camelCase / PascalCase / AcronymTitle identifiers (e.g. "hoverLookupDelay", "HTTPServer"):
     //    pick the exact sub-word under rel_x so hovering over code hits the right word.
-    if chars.len() >= 5
-        && chars.iter().all(|c| c.is_ascii_alphanumeric())
-        && chars
-            .windows(2)
-            .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
-    {
+    let has_camel_boundary = chars
+        .windows(2)
+        .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+        || chars.windows(3).any(|w| {
+            w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase() && w[2].is_ascii_lowercase()
+        });
+    if chars.len() >= 5 && chars.iter().all(|c| c.is_ascii_alphanumeric()) && has_camel_boundary {
         let mut segs: Vec<(usize, usize, String)> = Vec::new();
         let mut start = 0usize;
         for i in 1..chars.len() {
@@ -368,6 +438,9 @@ pub(super) fn refine_word(b: &OcrBox, rel_x: i32) -> String {
 
 pub(super) fn is_strong_hit(word: &str) -> bool {
     if word.chars().any(is_cjk) {
+        return true;
+    }
+    if preserve_tech_token(word).is_some() {
         return true;
     }
     word.chars().filter(|c| c.is_alphabetic()).count() >= 2

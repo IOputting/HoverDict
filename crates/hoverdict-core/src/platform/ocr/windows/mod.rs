@@ -21,6 +21,10 @@ pub(super) fn run_windows_ocr_boxes_rgb(rgb: &RgbImage, scale: u32) -> Vec<Vec<O
     win_ocr::ocr_boxes_from_rgb(rgb, scale)
 }
 
+pub(super) fn run_windows_ocr_boxes_rgb_en(rgb: &RgbImage, scale: u32) -> Vec<OcrBox> {
+    win_ocr::ocr_boxes_from_rgb_en(rgb, scale)
+}
+
 pub(super) fn run_windows_ocr_boxes_gray(gray: &GrayImage, scale: i32) -> Vec<Vec<OcrBox>> {
     win_ocr::ocr_boxes_from_gray(gray, scale)
 }

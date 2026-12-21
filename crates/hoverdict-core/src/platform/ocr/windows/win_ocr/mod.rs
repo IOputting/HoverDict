@@ -2,7 +2,7 @@
 
 mod boxes;
 
-pub use boxes::{ocr_boxes_from_gray, ocr_boxes_from_rgb, ocr_file_lines};
+pub use boxes::{ocr_boxes_from_gray, ocr_boxes_from_rgb, ocr_boxes_from_rgb_en, ocr_file_lines};
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -289,6 +289,47 @@ fn recognize_all_langs_rgba(rgba: &image::RgbaImage) -> Vec<(OcrResult, bool)> {
         }
     }
     results
+}
+
+fn recognize_en_only_rgba(rgba: &image::RgbaImage) -> Option<OcrResult> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let engines = get_engines();
+    let en_eng = engines
+        .english
+        .as_ref()
+        .or_else(|| {
+            if engines.primary_is_english {
+                engines.primary.as_ref()
+            } else {
+                None
+            }
+        })?;
+
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for px in rgba.pixels() {
+        bgra.push(px[2]);
+        bgra.push(px[1]);
+        bgra.push(px[0]);
+        bgra.push(px[3]);
+    }
+    let writer = DataWriter::new().ok()?;
+    writer.WriteBytes(&bgra).ok()?;
+    let ibuf = writer.DetachBuffer().ok()?;
+    let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+        &ibuf,
+        BitmapPixelFormat::Bgra8,
+        w as i32,
+        h as i32,
+        BitmapAlphaMode::Premultiplied,
+    )
+    .ok()?;
+    en_eng.RecognizeAsync(&bitmap).ok()?.join().ok()
 }
 
 pub fn prewarm() {

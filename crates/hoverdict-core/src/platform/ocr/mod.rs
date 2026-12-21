@@ -41,7 +41,7 @@ use windows::{run_windows_ocr, run_windows_ocr_lines, win_ocr, win_snip};
 #[cfg(test)]
 use word_hit::{
     clean_word_token, has_consensus_early_return, hit_test, hit_test_below_icon, is_strong_hit,
-    merge_tight_fragments, select_best_candidate, HitCandidate, OcrBox,
+    merge_tight_fragments, select_best_candidate, HitCandidate, HitTier, OcrBox,
 };
 /// Perform OCR on an image file and return `(full_text, visual_blocks, img_w, img_h)`
 /// so in-place overlay translation can replace each paragraph/option/section individually.

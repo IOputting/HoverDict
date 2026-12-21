@@ -84,18 +84,24 @@ fn consensus_voting_prefers_convert_over_fragment_vete() {
         HitCandidate {
             word: "vete".into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 10,
             pass_id: 1,
         },
         HitCandidate {
             word: "convert".into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 28,
             pass_id: 2,
         },
         HitCandidate {
             word: "convert".into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 24,
             pass_id: 3,
         },
@@ -112,18 +118,24 @@ fn consensus_voting_unifies_l_and_i_and_prefers_internet() {
         HitCandidate {
             word: "Internee".into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 18,
             pass_id: 1,
         },
         HitCandidate {
             word: "lnternet".into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 20,
             pass_id: 2,
         },
         HitCandidate {
             word: "Internet".into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 24,
             pass_id: 3,
         },
@@ -139,6 +151,8 @@ fn uia_context_words_correct_minor_ocr_typo() {
     let candidates = vec![HitCandidate {
         word: "Internee".into(),
         direct: true,
+        tier: HitTier::Inside,
+        x_range: None,
         weight: 18,
         pass_id: 1,
     }];
@@ -158,6 +172,8 @@ fn early_return_requires_at_least_two_agreeing_passes() {
     let single = vec![HitCandidate {
         word: "vete".into(),
         direct: true,
+        tier: HitTier::Inside,
+        x_range: None,
         weight: 18,
         pass_id: 1,
     }];
@@ -167,12 +183,16 @@ fn early_return_requires_at_least_two_agreeing_passes() {
         HitCandidate {
             word: "Internet".into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 18,
             pass_id: 1,
         },
         HitCandidate {
             word: "Internet".into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 18,
             pass_id: 1,
         },
@@ -183,12 +203,16 @@ fn early_return_requires_at_least_two_agreeing_passes() {
         HitCandidate {
             word: "Internee".into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 18,
             pass_id: 1,
         },
         HitCandidate {
             word: "Internet".into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 18,
             pass_id: 2,
         },
@@ -199,12 +223,16 @@ fn early_return_requires_at_least_two_agreeing_passes() {
         HitCandidate {
             word: "Internet".into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 18,
             pass_id: 1,
         },
         HitCandidate {
             word: "Internet".into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 18,
             pass_id: 2,
         },
@@ -419,24 +447,32 @@ fn consensus_voting_prefers_distinct_passes_over_single_pass_duplicates() {
         HitCandidate {
             word: "confi".into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 18,
             pass_id: 1,
         },
         HitCandidate {
             word: "confi".into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 18,
             pass_id: 1,
         },
         HitCandidate {
             word: "config".into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 18,
             pass_id: 2,
         },
         HitCandidate {
             word: "config".into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 18,
             pass_id: 3,
         },
@@ -473,12 +509,16 @@ fn mixed_cjk_latin_forbric_beats_en_hallucination_forbric0f() {
         HitCandidate {
             word: "Forbric".into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 18,
             pass_id: 1,
         },
         HitCandidate {
             word: "Forbric0F".into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 18,
             pass_id: 1,
         },
@@ -544,12 +584,16 @@ fn garbled_cjk_en_line_is_rejected_in_favor_of_modloader() {
         HitCandidate {
             word: garbled.into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 18,
             pass_id: 1,
         },
         HitCandidate {
             word: "modloader".into(),
             direct: true,
+            tier: HitTier::Inside,
+            x_range: None,
             weight: 18,
             pass_id: 1,
         },
@@ -624,4 +668,225 @@ fn hover_crop_fingerprint_and_cache_roundtrip() {
 
     hover_crop_cache_put(fp3, Some("hoverdict".into()));
     assert_eq!(hover_crop_cache_get(fp3), Some(Some("hoverdict".into())));
+}
+
+#[test]
+fn cjk_period_misread_as_o_returns_none_and_breaks_cjk_word() {
+    let boxes = vec![
+        OcrBox { text: "模".into(), x: 0, y: 20, w: 18, h: 18 },
+        OcrBox { text: "型".into(), x: 18, y: 20, w: 18, h: 18 },
+        OcrBox { text: "训".into(), x: 36, y: 20, w: 18, h: 18 },
+        OcrBox { text: "练".into(), x: 54, y: 20, w: 18, h: 18 },
+        OcrBox { text: "o".into(), x: 72, y: 20, w: 14, h: 18 },
+        OcrBox { text: "下".into(), x: 86, y: 20, w: 18, h: 18 },
+        OcrBox { text: "一".into(), x: 104, y: 20, w: 18, h: 18 },
+    ];
+    // Hovering directly on "o" (misread "。") must return None, never "o".
+    assert_eq!(hit_test(&boxes, 79, 29, 8), None);
+    // Hovering on "练" must segment within "模型训练" -> "训练", not cross "o" into "下".
+    assert_eq!(hit_test(&boxes, 63, 29, 8), Some("训练".into()));
+}
+
+#[test]
+fn cjk_line_segmentation_for_char_by_char_and_single_box() {
+    let chars = ["机", "器", "学", "习", "模", "型", "训", "练"];
+    let char_boxes: Vec<OcrBox> = chars
+        .iter()
+        .enumerate()
+        .map(|(i, &ch)| OcrBox {
+            text: ch.into(),
+            x: (i as i32) * 18,
+            y: 20,
+            w: 18,
+            h: 18,
+        })
+        .collect();
+    // Hovering on "学" (x=45) and "习" (x=63) should both yield "学习" (never "习模").
+    assert_eq!(hit_test(&char_boxes, 45, 29, 8), Some("学习".into()));
+    assert_eq!(hit_test(&char_boxes, 63, 29, 8), Some("学习".into()));
+    assert_eq!(hit_test(&char_boxes, 81, 29, 8), Some("模型".into()));
+    assert_eq!(hit_test(&char_boxes, 135, 29, 8), Some("训练".into()));
+
+    let single_box = vec![OcrBox {
+        text: "机器学习模型训练".into(),
+        x: 0,
+        y: 20,
+        w: 144,
+        h: 18,
+    }];
+    assert_eq!(hit_test(&single_box, 45, 29, 8), Some("学习".into()));
+    assert_eq!(hit_test(&single_box, 63, 29, 8), Some("学习".into()));
+}
+
+#[test]
+fn cjk_punctuation_box_breaks_adjacent_words() {
+    let boxes = vec![
+        OcrBox { text: "保".into(), x: 0, y: 20, w: 18, h: 18 },
+        OcrBox { text: "存".into(), x: 18, y: 20, w: 18, h: 18 },
+        OcrBox { text: "，".into(), x: 36, y: 20, w: 18, h: 18 },
+        OcrBox { text: "取".into(), x: 54, y: 20, w: 18, h: 18 },
+        OcrBox { text: "消".into(), x: 72, y: 20, w: 18, h: 18 },
+    ];
+    assert_eq!(hit_test(&boxes, 27, 29, 8), Some("保存".into()));
+    assert_eq!(hit_test(&boxes, 45, 29, 8), None);
+    assert_eq!(hit_test(&boxes, 63, 29, 8), Some("取消".into()));
+}
+
+#[test]
+fn merge_tight_fragments_does_not_glue_backport_to() {
+    let boxes = vec![
+        OcrBox { text: "backport".into(), x: 12, y: 20, w: 54, h: 16 },
+        OcrBox { text: "to".into(), x: 68, y: 20, w: 12, h: 16 },
+    ];
+    let merged = merge_tight_fragments(&boxes);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].text, "backport");
+    assert_eq!(merged[1].text, "to");
+}
+
+#[test]
+fn tech_tokens_and_code_identifiers_preserved_and_split_cleanly() {
+    assert_eq!(clean_word_token("C++"), "C++");
+    assert_eq!(clean_word_token("C#"), "C#");
+    assert_eq!(clean_word_token(".NET"), ".NET");
+    assert!(is_strong_hit("C++"));
+    assert!(is_strong_hit("C#"));
+
+    let cpp_box = vec![OcrBox { text: "C++".into(), x: 10, y: 20, w: 28, h: 16 }];
+    assert_eq!(hit_test(&cpp_box, 24, 28, 8), Some("C++".into()));
+
+    let acronym = vec![OcrBox { text: "HTTPServer".into(), x: 0, y: 20, w: 100, h: 16 }];
+    assert_eq!(hit_test(&acronym, 15, 28, 8), Some("HTTP".into()));
+    assert_eq!(hit_test(&acronym, 70, 28, 8), Some("Server".into()));
+
+    let snake_camel = vec![OcrBox { text: "getUserName_v2".into(), x: 0, y: 20, w: 140, h: 16 }];
+    assert_eq!(hit_test(&snake_camel, 45, 28, 8), Some("User".into()));
+    assert_eq!(hit_test(&snake_camel, 85, 28, 8), Some("Name".into()));
+
+    let hyphen = vec![OcrBox { text: "well-known".into(), x: 0, y: 20, w: 90, h: 16 }];
+    assert_eq!(hit_test(&hyphen, 45, 28, 8), Some("well-known".into()));
+}
+
+#[test]
+fn blank_whitespace_between_lines_returns_none() {
+    let boxes = vec![
+        OcrBox { text: "FirstLine".into(), x: 10, y: 10, w: 80, h: 16 },
+        OcrBox { text: "SecondLine".into(), x: 10, y: 48, w: 90, h: 16 },
+    ];
+    // Cursor at y=37 is 11px away from both lines (> tol=8 and > line_ytol=6).
+    assert_eq!(hit_test(&boxes, 50, 37, 8), None);
+}
+
+#[test]
+fn position_aware_fragment_suppression_keeps_distinct_in_and_input() {
+    let candidates = vec![
+        HitCandidate {
+            word: "in".into(),
+            direct: true,
+            tier: HitTier::Inside,
+            x_range: Some((20, 34)),
+            weight: 22,
+            pass_id: 1,
+        },
+        HitCandidate {
+            word: "in".into(),
+            direct: true,
+            tier: HitTier::Inside,
+            x_range: Some((20, 34)),
+            weight: 22,
+            pass_id: 2,
+        },
+        HitCandidate {
+            word: "input".into(),
+            direct: true,
+            tier: HitTier::Near,
+            x_range: Some((44, 90)),
+            weight: 18,
+            pass_id: 3,
+        },
+    ];
+    assert_eq!(
+        select_best_candidate(&candidates, &HoverOcrHints::default()),
+        Some("in".into())
+    );
+}
+
+#[test]
+fn early_return_rejects_near_tier_and_conflicting_inside_passes() {
+    let near_only = vec![
+        HitCandidate {
+            word: "Internet".into(),
+            direct: true,
+            tier: HitTier::Near,
+            x_range: Some((10, 80)),
+            weight: 18,
+            pass_id: 1,
+        },
+        HitCandidate {
+            word: "Internet".into(),
+            direct: true,
+            tier: HitTier::Near,
+            x_range: Some((10, 80)),
+            weight: 18,
+            pass_id: 2,
+        },
+    ];
+    assert_eq!(has_consensus_early_return(&near_only), None);
+
+    let conflict = vec![
+        HitCandidate {
+            word: "config".into(),
+            direct: true,
+            tier: HitTier::Inside,
+            x_range: Some((10, 60)),
+            weight: 18,
+            pass_id: 1,
+        },
+        HitCandidate {
+            word: "config".into(),
+            direct: true,
+            tier: HitTier::Inside,
+            x_range: Some((10, 60)),
+            weight: 18,
+            pass_id: 2,
+        },
+        HitCandidate {
+            word: "confirm".into(),
+            direct: true,
+            tier: HitTier::Inside,
+            x_range: Some((10, 65)),
+            weight: 18,
+            pass_id: 3,
+        },
+        HitCandidate {
+            word: "confirm".into(),
+            direct: true,
+            tier: HitTier::Inside,
+            x_range: Some((10, 65)),
+            weight: 18,
+            pass_id: 4,
+        },
+    ];
+    assert_eq!(has_consensus_early_return(&conflict), None);
+}
+
+#[test]
+fn filter_en_boxes_keeps_clean_word_with_tiny_edge_overlap() {
+    let en_boxes = vec![OcrBox {
+        text: "Download".into(),
+        x: 40,
+        y: 20,
+        w: 80,
+        h: 18,
+    }];
+    let cjk_boxes = vec![OcrBox {
+        text: "件".into(),
+        x: 118,
+        y: 20,
+        w: 18,
+        h: 18,
+    }];
+    let kept = word_hit::filter_en_boxes_overlapping_cjk(en_boxes, &cjk_boxes);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].text, "Download");
 }
