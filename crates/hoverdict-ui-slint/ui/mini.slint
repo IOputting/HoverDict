@@ -16,7 +16,7 @@ component TokenFlow inherits VerticalLayout {
         spacing: 2px;
         alignment: start;
 
-        for tok in row.tokens: Rectangle {
+        for tok in row.tokens: chip := Rectangle {
             property <bool> selectable: tok.query != "";
             property <bool> is-selected: self.selectable && root.selected-token == tok.query;
             border-radius: 5px;
@@ -28,22 +28,22 @@ component TokenFlow inherits VerticalLayout {
             animate background { duration: 90ms; }
 
             HorizontalLayout {
-                padding-left: parent.selectable ? 3px : 0px;
-                padding-right: parent.selectable ? 3px : 0px;
+                padding-left: chip.selectable ? 3px : 0px;
+                padding-right: chip.selectable ? 3px : 0px;
                 padding-top: 1px;
                 padding-bottom: 1px;
                 Text {
                     text: tok.display;
                     font-size: root.font-size;
-                    font-weight: parent.parent.is-selected ? 600 : 400;
-                    color: parent.parent.is-selected ? Theme.accent : root.text-color;
+                    font-weight: chip.is-selected ? 600 : 400;
+                    color: chip.is-selected ? Theme.accent : root.text-color;
                     vertical-alignment: center;
                 }
             }
 
             tok-ta := TouchArea {
-                enabled: parent.selectable;
-                mouse-cursor: parent.selectable ? pointer : default;
+                enabled: chip.selectable;
+                mouse-cursor: chip.selectable ? pointer : default;
                 clicked => {
                     root.internal-click();
                     if (root.selected-token == tok.query) {
