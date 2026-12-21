@@ -180,11 +180,11 @@ pub fn setup_tray(
     let (rgba, w, h) = decode_tray_rgba_32()?;
     // StatusNotifierItem expects network byte order ARGB32 (32x32 = 4 KB instead of 1 MB)
     let mut argb = Vec::with_capacity((w * h * 4) as usize);
-    for px in rgba.chunks_exact(4) {
-        argb.push(px[3]);
-        argb.push(px[0]);
-        argb.push(px[1]);
-        argb.push(px[2]);
+    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
+        argb.push(a);
+        argb.push(r);
+        argb.push(g);
+        argb.push(b);
     }
     let tray = LinuxTray {
         ctx,
