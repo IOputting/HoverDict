@@ -571,12 +571,29 @@ impl SettingsController {
         // Tab 3: Hotkeys
         {
             let weak = win.as_weak();
+            let rec_gen = Arc::new(AtomicU64::new(0));
             win.on_hotkey_record_start(move |idx| {
+                let g = rec_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 controller::set_hotkey_recording(true);
                 if let Some(w) = weak.upgrade() {
                     w.set_recording_hk_idx(idx);
                     w.invoke_focus_root();
                 }
+                let weak_t = weak.clone();
+                let rec_gen_c = Arc::clone(&rec_gen);
+                hoverdict_core::runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    if rec_gen_c.load(Ordering::SeqCst) == g {
+                        controller::set_hotkey_recording(false);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = weak_t.upgrade() {
+                                if w.get_recording_hk_idx() == idx {
+                                    w.set_recording_hk_idx(-1);
+                                }
+                            }
+                        });
+                    }
+                });
             });
         }
         {

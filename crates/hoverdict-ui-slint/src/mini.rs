@@ -507,22 +507,13 @@ impl MiniController {
             let inner_c = Arc::clone(&inner);
             let ctx_c = Arc::clone(&ctx);
             let weak = win.as_weak();
-            win.on_reverse_lookup(move |raw| {
-                // Extract the first clean term if the user double-clicked a semicolon/comma-separated gloss
-                let first_seg = raw
-                    .split(['；', ';', '\n', '，', ','])
-                    .map(str::trim)
-                    .find(|s| !s.is_empty())
-                    .unwrap_or("");
-                let candidate = first_seg
-                    .trim_matches(|c: char| matches!(c, '“' | '”' | '"' | '\'' | '(' | ')' | '（' | '）' | '【' | '】' | '…' | '.'))
-                    .trim()
-                    .to_string();
+            win.on_reverse_lookup_at(move |raw, x_ratio| {
+                let candidate = extract_clicked_term(raw.as_str(), x_ratio);
                 if candidate.is_empty() || candidate.chars().count() > 48 {
                     return;
                 }
                 if let Some(w) = weak.upgrade() {
-                    if w.get_query_text().trim() != candidate {
+                    if !w.get_query_text().trim().eq_ignore_ascii_case(&candidate) {
                         w.set_query_text(candidate.clone().into());
                         do_translate(&w, &ctx_c, &inner_c, candidate, false, true);
                     }
@@ -628,6 +619,116 @@ impl MiniController {
             });
         });
     }
+}
+
+fn extract_clicked_term(raw: &str, x_ratio: f32) -> String {
+    let trimmed = raw.trim().trim_start_matches('•').trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let clean_piece = |s: &str| -> String {
+        s.trim()
+            .trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '“' | '”'
+                        | '"'
+                        | '\''
+                        | '('
+                        | ')'
+                        | '（'
+                        | '）'
+                        | '【'
+                        | '】'
+                        | '['
+                        | ']'
+                        | '…'
+                        | '.'
+                        | ','
+                        | '，'
+                        | '。'
+                        | '!'
+                        | '！'
+                        | '?'
+                        | '？'
+                        | ':'
+                        | '：'
+                )
+            })
+            .trim()
+            .to_string()
+    };
+
+    let ratio = x_ratio.clamp(0.0, 1.0) as f64;
+
+    // 1. Dictionary gloss list separated by semicolons ("编辑；已编辑；被编辑")
+    if trimmed.contains('；') || trimmed.contains(';') {
+        let mut segs: Vec<(usize, usize, &str)> = Vec::new();
+        let mut cursor = 0usize;
+        for part in trimmed.split(['；', ';']) {
+            let len = part.chars().count();
+            let p = part.trim();
+            if !p.is_empty() {
+                segs.push((cursor, cursor + len.max(1), p));
+            }
+            cursor += len + 1;
+        }
+        if !segs.is_empty() {
+            let total = cursor.max(1) as f64;
+            let target = (ratio * total).round() as usize;
+            let chosen = segs
+                .iter()
+                .find(|(s, e, _)| target >= *s && target <= *e)
+                .or_else(|| {
+                    segs.iter()
+                        .min_by_key(|(s, e, _)| ((s + e) / 2).abs_diff(target))
+                })
+                .map(|(_, _, p)| *p)
+                .unwrap_or(segs[0].2);
+            return clean_piece(chosen);
+        }
+    }
+
+    // 2. Single-line multi-word sentence (e.g. English example/translation): pick word at x_ratio
+    if !trimmed.contains('\n') && trimmed.contains(' ') && trimmed.chars().count() > 24 {
+        let mut words: Vec<(usize, usize, &str)> = Vec::new();
+        let mut char_idx = 0usize;
+        let mut in_word = false;
+        let mut start_byte = 0usize;
+        let mut start_char = 0usize;
+        for (bi, ch) in trimmed.char_indices() {
+            let is_sep = ch.is_whitespace() || matches!(ch, ',' | '.' | ';' | ':' | '!' | '?' | '(' | ')');
+            if !is_sep && !in_word {
+                in_word = true;
+                start_byte = bi;
+                start_char = char_idx;
+            } else if is_sep && in_word {
+                in_word = false;
+                words.push((start_char, char_idx, &trimmed[start_byte..bi]));
+            }
+            char_idx += 1;
+        }
+        if in_word {
+            words.push((start_char, char_idx, &trimmed[start_byte..]));
+        }
+        if !words.is_empty() {
+            let target = (ratio * (char_idx.max(1) as f64)).round() as usize;
+            let chosen = words
+                .iter()
+                .min_by_key(|(s, e, _)| ((s + e) / 2).abs_diff(target))
+                .map(|(_, _, w)| *w)
+                .unwrap_or(words[0].2);
+            return clean_piece(chosen);
+        }
+    }
+
+    // 3. Short phrase or CJK gloss
+    let first_line = trimmed
+        .split(['\n', '，', ','])
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    clean_piece(first_line)
 }
 
 fn nav_flags(g: &MiniInner) -> (bool, bool, bool) {

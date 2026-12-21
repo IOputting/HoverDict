@@ -42,32 +42,6 @@ impl HoverController {
         {
             let ctx_c = Arc::clone(&ctx);
             let tg = Arc::clone(&timer_gen);
-            let hov = Arc::clone(&hovered);
-            let m = Arc::clone(&meta);
-            win.on_hover_changed(move |is_hov| {
-                let prev = hov.swap(is_hov, Ordering::SeqCst);
-                if prev != is_hov {
-                    controller::set_hover_card_hovered(&ctx_c, is_hov);
-                }
-                let state_kind = m.lock().map(|g| g.state_kind).unwrap_or(0);
-                if is_hov {
-                    if state_kind != 3 {
-                        tg.fetch_add(1, Ordering::SeqCst);
-                    }
-                } else if !matches!(state_kind, 0 | 1 | 3) {
-                    let ms = ctx_c
-                        .state
-                        .config_snapshot()
-                        .hover_auto_hide_ms
-                        .clamp(800, 30_000)
-                        .min(1200);
-                    schedule_hide(Arc::clone(&ctx_c), Arc::clone(&tg), ms);
-                }
-            });
-        }
-        {
-            let ctx_c = Arc::clone(&ctx);
-            let tg = Arc::clone(&timer_gen);
             win.on_close_requested(move || {
                 tg.fetch_add(1, Ordering::SeqCst);
                 controller::hide_window(&ctx_c, WindowId::Hover);
@@ -149,7 +123,7 @@ impl HoverController {
         {
             let ctx_c = Arc::clone(&ctx);
             win.on_height_changed(move |h| {
-                let logical_h = (h.round() as u32).clamp(56, 320);
+                let logical_h = (h.round() as u32).clamp(44, 320);
                 ctx_c.ui.resize_hover_height(logical_h);
             });
         }
@@ -178,7 +152,6 @@ impl HoverController {
         payload: HoverStatePayload,
     ) {
         self.timer_gen.fetch_add(1, Ordering::SeqCst);
-        win.set_editing_word(false);
 
         match payload {
             HoverStatePayload::Focusing => {
@@ -314,6 +287,7 @@ impl HoverController {
                 }
 
                 win.set_word(SharedString::from(word.clone()));
+                win.set_edit_word(SharedString::from(word.clone()));
                 win.set_corrected_from(corrected_from.unwrap_or_default().into());
                 win.set_service_name(result.service_name.into());
                 win.set_phonetics_line(phonetics_line.into());
@@ -322,6 +296,15 @@ impl HoverController {
                 win.set_parts(ModelRc::from(Rc::new(VecModel::from(parts_vec))));
                 win.set_has_more_hint(has_more);
                 win.set_card_state(4);
+
+                if !self.hovered.load(Ordering::SeqCst) {
+                    let ms = ctx
+                        .state
+                        .config_snapshot()
+                        .hover_auto_hide_ms
+                        .clamp(800, 30_000);
+                    schedule_hide(Arc::clone(ctx), Arc::clone(&self.timer_gen), ms);
+                }
 
                 let weak = win.as_weak();
                 hoverdict_core::runtime::spawn(async move {
@@ -333,6 +316,27 @@ impl HoverController {
                     });
                 });
             }
+        }
+    }
+
+    pub fn set_hovered(&self, ctx: &Arc<AppContext>, is_hov: bool) {
+        let prev = self.hovered.swap(is_hov, Ordering::SeqCst);
+        if prev != is_hov {
+            controller::set_hover_card_hovered(ctx, is_hov);
+        }
+        let state_kind = self.meta.lock().map(|g| g.state_kind).unwrap_or(0);
+        if is_hov {
+            if state_kind != 3 {
+                self.timer_gen.fetch_add(1, Ordering::SeqCst);
+            }
+        } else if !matches!(state_kind, 0 | 1 | 3) {
+            let ms = ctx
+                .state
+                .config_snapshot()
+                .hover_auto_hide_ms
+                .clamp(800, 30_000)
+                .min(1200);
+            schedule_hide(Arc::clone(ctx), Arc::clone(&self.timer_gen), ms);
         }
     }
 

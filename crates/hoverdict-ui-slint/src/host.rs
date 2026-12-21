@@ -38,6 +38,7 @@ use crate::SnipWindow;
 struct WindowSnap {
     visible: bool,
     focused: bool,
+    minimized: bool,
     outer_rect: Option<(i32, i32, i32, i32, f64)>,
 }
 
@@ -68,6 +69,20 @@ impl WindowCache {
         if let Ok(mut m) = self.snaps.lock() {
             m.entry(id).or_default().focused = focused;
         }
+    }
+
+    fn set_minimized(&self, id: WindowId, minimized: bool) {
+        if let Ok(mut m) = self.snaps.lock() {
+            m.entry(id).or_default().minimized = minimized;
+        }
+    }
+
+    fn is_minimized(&self, id: WindowId) -> bool {
+        self.snaps
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&id).map(|s| s.minimized))
+            .unwrap_or(false)
     }
 
     fn set_outer_rect(&self, id: WindowId, rect: Option<(i32, i32, i32, i32, f64)>) {
@@ -225,30 +240,37 @@ impl SlintUiRegistry {
                         ctx_c.state.mark_internal_click("mini");
                     }
                     winit::event::WindowEvent::Moved(_) | winit::event::WindowEvent::Resized(_) => {
-                        let is_resize = matches!(ev, winit::event::WindowEvent::Resized(_));
-                        let was_user_resize = is_resize
-                            && ctx_c.state.mini.shown_age() > Duration::from_millis(500)
-                            && ctx_c.state.mini.geom_age() > Duration::from_millis(250);
-                        ctx_c.state.mini.mark_geom_changed();
-                        if let Some(w) = weak.upgrade() {
-                            if was_user_resize {
-                                w.set_manual_pane_height(true);
-                            }
-                            cache_c.set_outer_rect(WindowId::Mini, read_window_outer_rect(w.window()));
-                            if cache_c
-                                .snaps
-                                .lock()
-                                .ok()
-                                .and_then(|m| m.get(&WindowId::Mini).map(|s| s.visible))
-                                .unwrap_or(false)
-                            {
-                                if let Some(geom) = read_window_inner_geom(w.window()) {
-                                    persist_window_geom(
-                                        Arc::clone(&ctx_c.state),
-                                        "mini",
-                                        geom,
-                                        false,
-                                    );
+                        let is_min = ww.is_minimized().unwrap_or(false);
+                        cache_c.set_minimized(WindowId::Mini, is_min);
+                        if !is_min {
+                            let is_resize = matches!(ev, winit::event::WindowEvent::Resized(_));
+                            let was_user_resize = is_resize
+                                && ctx_c.state.mini.shown_age() > Duration::from_millis(500)
+                                && ctx_c.state.mini.geom_age() > Duration::from_millis(250);
+                            ctx_c.state.mini.mark_geom_changed();
+                            if let Some(w) = weak.upgrade() {
+                                if was_user_resize {
+                                    w.set_manual_pane_height(true);
+                                }
+                                cache_c.set_outer_rect(
+                                    WindowId::Mini,
+                                    read_window_outer_rect(w.window()),
+                                );
+                                if cache_c
+                                    .snaps
+                                    .lock()
+                                    .ok()
+                                    .and_then(|m| m.get(&WindowId::Mini).map(|s| s.visible))
+                                    .unwrap_or(false)
+                                {
+                                    if let Some(geom) = read_window_inner_geom(w.window()) {
+                                        persist_window_geom(
+                                            Arc::clone(&ctx_c.state),
+                                            "mini",
+                                            geom,
+                                            false,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -364,6 +386,29 @@ impl SlintUiRegistry {
             let weak = win.as_weak();
             win.window().on_winit_window_event(move |_, ev| {
                 match ev {
+                    winit::event::WindowEvent::CursorEntered { .. }
+                    | winit::event::WindowEvent::CursorMoved { .. } => {
+                        let _ = slint::invoke_from_event_loop(|| {
+                            UI_REG.with(|cell| {
+                                if let Some(reg) = cell.borrow().as_ref() {
+                                    if let Some((_, ctrl)) = &reg.hover {
+                                        ctrl.set_hovered(&reg.ctx, true);
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    winit::event::WindowEvent::CursorLeft { .. } => {
+                        let _ = slint::invoke_from_event_loop(|| {
+                            UI_REG.with(|cell| {
+                                if let Some(reg) = cell.borrow().as_ref() {
+                                    if let Some((_, ctrl)) = &reg.hover {
+                                        ctrl.set_hovered(&reg.ctx, false);
+                                    }
+                                }
+                            });
+                        });
+                    }
                     winit::event::WindowEvent::MouseInput {
                         state: winit::event::ElementState::Pressed,
                         ..
@@ -613,9 +658,12 @@ impl SlintUiRegistry {
                         set_window_pos_and_size_phys(win.window(), x, y, Some(cw), Some(ch));
                     }
                     let _ = win.window().with_winit_window(|ww| {
+                        ww.set_minimized(false);
                         ww.focus_window();
                     });
+                    force_activate_overlay(win.window());
                     self.cache.set_visible(WindowId::Mini, true);
+                    self.cache.set_minimized(WindowId::Mini, false);
                     self.cache.set_focused(WindowId::Mini, true);
                     self.cache
                         .set_outer_rect(WindowId::Mini, read_window_outer_rect(win.window()));
@@ -627,9 +675,12 @@ impl SlintUiRegistry {
                     let _ = win.show();
                     apply_native_win_icon(win.window());
                     let _ = win.window().with_winit_window(|ww| {
+                        ww.set_minimized(false);
                         ww.focus_window();
                     });
+                    force_activate_overlay(win.window());
                     self.cache.set_visible(WindowId::Settings, true);
+                    self.cache.set_minimized(WindowId::Settings, false);
                     self.cache.set_focused(WindowId::Settings, true);
                     self.cache
                         .set_outer_rect(WindowId::Settings, read_window_outer_rect(win.window()));
@@ -739,11 +790,11 @@ impl SlintUiRegistry {
                     let _ = win.show();
                     configure_popup_window(win.window(), false);
                     #[cfg(target_os = "macos")]
-                    let (pw, ph) = (320, 180);
+                    let (pw, ph) = (320, 48);
                     #[cfg(not(target_os = "macos"))]
                     let (pw, ph) = {
                         let sf = monitor_scale_at(self.ctx.ui.as_ref(), px, py);
-                        ((320.0 * sf).round() as i32, (180.0 * sf).round() as i32)
+                        ((320.0 * sf).round() as i32, (48.0 * sf).round() as i32)
                     };
                     position_popup_window(win.window(), px, py, pw, ph, false);
                     apply_rounded_region(win.window(), 11.0, 2.0);
@@ -922,7 +973,8 @@ impl UiHost for SlintHost {
     }
 
     fn toggle_mini(&self) {
-        let visible = self.is_window_visible(WindowId::Mini);
+        let visible = self.is_window_visible(WindowId::Mini)
+            && !self.cache.is_minimized(WindowId::Mini);
         if visible {
             if let Some(ctx) = self.ctx_slot.get() {
                 if ctx.state.mini.shown_age() < Duration::from_millis(450) {
@@ -1027,7 +1079,7 @@ impl UiHost for SlintHost {
     }
 
     fn resize_hover_height(&self, logical_h: u32) {
-        let clamped = logical_h.clamp(56, 320);
+        let clamped = logical_h.clamp(44, 320);
         let _ = slint::invoke_from_event_loop(move || {
             UI_REG.with(|cell| {
                 if let Some(reg) = cell.borrow_mut().as_mut() {

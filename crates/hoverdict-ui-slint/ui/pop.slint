@@ -21,21 +21,22 @@ export component PopWindow inherits Window {
         height: 32px;
         border-radius: 9px;
         border-width: 1px;
-        border-color: #ffffff44;
+        border-color: ta.has-hover ? #ffffff66 : #ffffff48;
         background: ta.pressed
             ? @linear-gradient(145deg, #2563eb 0%, #1d4ed8 100%)
             : ta.has-hover
-                ? @linear-gradient(145deg, #6099ff 0%, #3b82f6 50%, #2563eb 100%)
-                : @linear-gradient(145deg, #4f8cff 0%, #2563eb 55%, #1d4ed8 100%);
-        animate background { duration: 140ms; }
+                ? @linear-gradient(145deg, #60a5fa 0%, #2563eb 55%, #1e40af 100%)
+                : @linear-gradient(145deg, #4f8cff 0%, #2563eb 58%, #1d4ed8 100%);
+        animate background { duration: 120ms; }
 
-        Text {
-            text: "译";
-            color: #ffffff;
-            font-size: 16px;
-            font-weight: 700;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+        Image {
+            width: ta.pressed ? 16px : (ta.has-hover ? 18px : 17px);
+            height: ta.pressed ? 16px : (ta.has-hover ? 18px : 17px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            source: @image-url("icons/ui/pop-translate.svg");
+            colorize: #ffffff;
+            animate width, height { duration: 100ms; }
         }
 
         ta := TouchArea {

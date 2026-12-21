@@ -1,10 +1,9 @@
-import { ScrollView } from "std-widgets.slint";
 import { Theme, PartItem, IconBtn, PillBtn } from "theme.slint";
 
 export component HoverWindow inherits Window {
     title: "";
     width: 320px;
-    height: 180px;
+    height: 48px;
     no-frame: true;
     always-on-top: true;
     background: transparent;
@@ -14,7 +13,6 @@ export component HoverWindow inherits Window {
     in-out property <int> card-state: 0;
     in-out property <string> word: "";
     in-out property <string> edit-word: "";
-    in-out property <bool> editing-word: false;
     in-out property <string> corrected-from: "";
     in-out property <string> service-name: "";
     in-out property <string> phonetics-line: "";
@@ -22,14 +20,13 @@ export component HoverWindow inherits Window {
     in-out property <string> error-text: "";
     in-out property <bool> has-more-hint: false;
     in-out property <bool> starred: false;
-    in-out property <string> status-title: "需要静默截屏权限";
+    in-out property <string> status-title: "需要一次静默截屏授权";
     in-out property <string> status-message: "授权后即可使用鼠标悬停取词功能";
     in-out property <[PartItem]> parts: [];
 
-    out property <length> desired-height: card.preferred-height + 8px;
+    out property <length> desired-height: card.preferred-height + 4px;
 
     callback internal-click();
-    callback hover-changed(bool);
     callback close-requested();
     callback authorize-clicked();
     callback star-clicked();
@@ -43,17 +40,13 @@ export component HoverWindow inherits Window {
         root.height-changed(root.desired-height);
     }
 
-    FocusScope {
+    card-focus := FocusScope {
         width: 100%;
         height: 100%;
 
         key-pressed(ev) => {
             if (ev.text == Key.Escape) {
-                if (root.editing-word) {
-                    root.editing-word = false;
-                } else {
-                    root.close-requested();
-                }
+                root.close-requested();
                 return accept;
             }
             return reject;
@@ -69,16 +62,14 @@ export component HoverWindow inherits Window {
             border-color: Theme.border;
             clip: true;
 
-            card-ta := TouchArea {
+            TouchArea {
                 width: 100%;
                 height: 100%;
                 pointer-event(ev) => {
                     if (ev.kind == PointerEventKind.down) {
                         root.internal-click();
+                        card-focus.focus();
                     }
-                }
-                changed has-hover => {
-                    root.hover-changed(self.has-hover);
                 }
             }
 
@@ -89,13 +80,13 @@ export component HoverWindow inherits Window {
                 padding-bottom: 10px;
                 spacing: 6px;
 
-                // 0: focusing
+                // 0: focusing (compact pill matching original Tauri hover card)
                 if root.card-state == 0: HorizontalLayout {
-                    spacing: 8px;
+                    spacing: 10px;
                     alignment: start;
                     Image {
-                        width: 15px;
-                        height: 15px;
+                        width: 20px;
+                        height: 20px;
                         y: (parent.height - self.height) / 2;
                         source: @image-url("icons/ui/reticle.svg");
                         colorize: Theme.accent;
@@ -125,16 +116,16 @@ export component HoverWindow inherits Window {
                         wrap: word-wrap;
                     }
                     HorizontalLayout {
-                        spacing: 8px;
+                        spacing: 6px;
                         alignment: end;
                         PillBtn {
                             label: "取消";
-                            clicked => { root.close-requested(); }
+                            clicked => { root.internal-click(); root.close-requested(); }
                         }
                         PillBtn {
                             label: "立即授权";
                             primary: true;
-                            clicked => { root.authorize-clicked(); }
+                            clicked => { root.internal-click(); root.authorize-clicked(); }
                         }
                     }
                 }
@@ -144,8 +135,8 @@ export component HoverWindow inherits Window {
                     spacing: 8px;
                     alignment: start;
                     Image {
-                        width: 14px;
-                        height: 14px;
+                        width: 16px;
+                        height: 16px;
                         y: (parent.height - self.height) / 2;
                         source: @image-url("icons/ui/x.svg");
                         colorize: Theme.danger;
@@ -179,6 +170,7 @@ export component HoverWindow inherits Window {
                 if root.card-state == 4: VerticalLayout {
                     spacing: 5px;
 
+                    // Header row: seamless click-anywhere inline TextInput + action icons
                     HorizontalLayout {
                         spacing: 6px;
 
@@ -187,52 +179,40 @@ export component HoverWindow inherits Window {
                             min-width: 80px;
                             height: 26px;
                             border-radius: 5px;
-                            border-width: root.editing-word ? 1px : 0px;
+                            border-width: word-input.has-focus ? 1px : 0px;
                             border-color: Theme.accent;
-                            background: root.editing-word ? Theme.surface-alt : transparent;
+                            background: word-input.has-focus ? Theme.surface-alt : transparent;
 
-                            if !root.editing-word: Text {
-                                width: 100%;
-                                height: 100%;
-                                text: root.word;
-                                font-size: Theme.fs-lg;
-                                font-weight: 700;
-                                color: Theme.text;
-                                overflow: elide;
-                                vertical-alignment: center;
-                            }
-                            if !root.editing-word: TouchArea {
-                                width: 100%;
-                                height: 100%;
-                                mouse-cursor: text;
-                                clicked => {
-                                    root.internal-click();
-                                    root.edit-word = root.word;
-                                    root.editing-word = true;
-                                    root.activate-for-edit();
-                                    edit-input.focus();
-                                }
-                            }
-
-                            edit-input := TextInput {
-                                visible: root.editing-word;
-                                enabled: root.editing-word;
-                                x: 6px;
-                                width: parent.width - 12px;
+                            word-input := TextInput {
+                                x: word-input.has-focus ? 6px : 0px;
+                                width: word-input.has-focus ? parent.width - 12px : parent.width;
                                 height: 100%;
                                 text <=> root.edit-word;
-                                font-size: Theme.fs-sm;
+                                font-size: word-input.has-focus ? Theme.fs-sm : Theme.fs-lg;
+                                font-weight: 700;
                                 color: Theme.text;
                                 vertical-alignment: center;
-                                accepted => {
-                                    root.editing-word = false;
-                                    if (root.edit-word != root.word && root.edit-word != "") {
-                                        root.lookup-word-submitted(root.edit-word);
+                                single-line: true;
+                                changed has-focus => {
+                                    if (self.has-focus) {
+                                        root.internal-click();
+                                        root.activate-for-edit();
+                                    } else {
+                                        root.edit-word = root.word;
                                     }
+                                }
+                                accepted => {
+                                    if (root.edit-word != "" && root.edit-word != root.word) {
+                                        root.lookup-word-submitted(root.edit-word);
+                                    } else {
+                                        root.edit-word = root.word;
+                                    }
+                                    card-focus.focus();
                                 }
                                 key-pressed(ev) => {
                                     if (ev.text == Key.Escape) {
-                                        root.editing-word = false;
+                                        root.edit-word = root.word;
+                                        card-focus.focus();
                                         return accept;
                                     }
                                     return reject;
@@ -241,7 +221,7 @@ export component HoverWindow inherits Window {
                         }
 
                         HorizontalLayout {
-                            spacing: 2px;
+                            spacing: 1px;
                             IconBtn {
                                 icon: root.starred ? @image-url("icons/ui/star-filled.svg") : @image-url("icons/ui/star.svg");
                                 starred: root.starred;
@@ -267,6 +247,7 @@ export component HoverWindow inherits Window {
                         }
                     }
 
+                    // Meta row: spell correction badge + service name
                     if root.corrected-from != "" || root.service-name != "": HorizontalLayout {
                         spacing: 6px;
                         alignment: start;
@@ -293,6 +274,7 @@ export component HoverWindow inherits Window {
                         }
                     }
 
+                    // Phonetics
                     if root.phonetics-line != "": Text {
                         text: root.phonetics-line;
                         font-size: Theme.fs-xs;
@@ -300,57 +282,55 @@ export component HoverWindow inherits Window {
                         wrap: word-wrap;
                     }
 
-                    ScrollView {
-                        max-height: 200px;
-                        VerticalLayout {
+                    // Body (clean auto-fit without ugly scrollbar)
+                    VerticalLayout {
+                        spacing: 4px;
+                        if root.error-text != "": Text {
+                            text: root.error-text;
+                            font-size: Theme.fs-sm;
+                            color: Theme.danger;
+                            wrap: word-wrap;
+                        }
+                        if root.error-text == "" && root.parts.length > 0: VerticalLayout {
                             spacing: 4px;
-                            if root.error-text != "": Text {
-                                text: root.error-text;
-                                font-size: Theme.fs-sm;
-                                color: Theme.danger;
-                                wrap: word-wrap;
-                            }
-                            if root.error-text == "" && root.parts.length > 0: VerticalLayout {
-                                spacing: 4px;
-                                for p in root.parts: HorizontalLayout {
-                                    spacing: 6px;
-                                    alignment: start;
-                                    if p.pos != "": Rectangle {
-                                        border-radius: 4px;
-                                        background: Theme.badge-bg;
-                                        height: 18px;
-                                        HorizontalLayout {
-                                            padding-left: 5px;
-                                            padding-right: 5px;
-                                            Text {
-                                                text: p.pos;
-                                                font-size: Theme.fs-xxs;
-                                                font-weight: 600;
-                                                color: Theme.accent;
-                                                vertical-alignment: center;
-                                            }
+                            for p in root.parts: HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                if p.pos != "": Rectangle {
+                                    border-radius: 4px;
+                                    background: Theme.badge-bg;
+                                    height: 18px;
+                                    HorizontalLayout {
+                                        padding-left: 5px;
+                                        padding-right: 5px;
+                                        Text {
+                                            text: p.pos;
+                                            font-size: Theme.fs-xxs;
+                                            font-weight: 600;
+                                            color: Theme.accent;
+                                            vertical-alignment: center;
                                         }
                                     }
-                                    Text {
-                                        horizontal-stretch: 1;
-                                        text: p.means;
-                                        font-size: Theme.fs-sm;
-                                        color: Theme.text;
-                                        wrap: word-wrap;
-                                    }
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: p.means;
+                                    font-size: Theme.fs-sm;
+                                    color: Theme.text;
+                                    wrap: word-wrap;
                                 }
                             }
-                            if root.error-text == "" && root.parts.length == 0 && root.translated-text != "": Text {
-                                text: root.translated-text;
-                                font-size: Theme.fs-sm;
-                                color: Theme.text;
-                                wrap: word-wrap;
-                            }
-                            if root.has-more-hint: Text {
-                                text: "更多释义可点击右上角展开";
-                                font-size: Theme.fs-xxs;
-                                color: Theme.muted;
-                            }
+                        }
+                        if root.error-text == "" && root.parts.length == 0 && root.translated-text != "": Text {
+                            text: root.translated-text;
+                            font-size: Theme.fs-sm;
+                            color: Theme.text;
+                            wrap: word-wrap;
+                        }
+                        if root.has-more-hint: Text {
+                            text: "更多释义可点击右上角展开";
+                            font-size: Theme.fs-xxs;
+                            color: Theme.muted;
                         }
                     }
                 }

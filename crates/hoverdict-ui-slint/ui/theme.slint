@@ -10,15 +10,15 @@ export global Theme {
     out property <length> fs-xxs: max(11px, root.font-size - 3px);
     out property <length> fs-lg: root.font-size + 1px;
 
-    out property <color> bg: dark ? #12151c : #f5f7fa;
-    out property <color> surface: dark ? #1a1e28 : #ffffff;
-    out property <color> surface-alt: dark ? #232937 : #eef2f7;
-    out property <color> border: dark ? #283042 : #e2e8f0;
+    out property <color> bg: dark ? #11151d : #f6f8fb;
+    out property <color> surface: dark ? #191f2b : #ffffff;
+    out property <color> surface-alt: dark ? #222a3a : #eef2f8;
+    out property <color> border: dark ? #2a3447 : #dfe6f0;
     out property <color> text: dark ? #f1f5f9 : #0f172a;
-    out property <color> muted: dark ? #8b98ae : #475569;
-    out property <color> accent: dark ? #3b82f6 : #2563eb;
-    out property <color> accent-hover: dark ? #2563eb : #1d4ed8;
-    out property <color> badge-bg: dark ? #1e2d47 : #e8f0fe;
+    out property <color> muted: dark ? #94a3b8 : #64748b;
+    out property <color> accent: dark ? #4f8cff : #2563eb;
+    out property <color> accent-hover: dark ? #3b82f6 : #1d4ed8;
+    out property <color> badge-bg: dark ? #1d2d4a : #eaf1ff;
     out property <color> danger: dark ? #f87171 : #dc2626;
     out property <color> success: dark ? #4ade80 : #15803d;
     out property <color> star-color: #f59e0b;
@@ -152,20 +152,22 @@ export component PillBtn inherits Rectangle {
     in property <bool> enabled: true;
     callback clicked();
 
-    height: 28px;
+    height: 30px;
     border-radius: 7px;
     border-width: root.primary ? 0px : 1px;
-    border-color: root.danger ? Theme.danger : root.active ? Theme.accent : Theme.border;
+    border-color: root.danger ? Theme.danger.transparentize(0.35)
+        : root.active ? Theme.accent
+        : Theme.border;
     background: !root.enabled ? Theme.surface-alt
-        : root.primary ? (ta.has-hover ? Theme.accent-hover : Theme.accent)
-        : root.danger ? (ta.has-hover ? Theme.danger.transparentize(0.85) : transparent)
+        : root.primary ? (ta.pressed ? Theme.accent-hover : ta.has-hover ? Theme.accent-hover : Theme.accent)
+        : root.danger ? (ta.has-hover ? Theme.danger.transparentize(0.88) : Theme.surface)
         : root.active ? Theme.badge-bg
         : ta.has-hover ? Theme.surface-alt : Theme.surface;
     animate background { duration: 120ms; }
 
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
+        padding-left: 12px;
+        padding-right: 12px;
         alignment: center;
         Text {
             text: root.label;
