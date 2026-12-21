@@ -1,4 +1,4 @@
-import { ComboBox, ScrollView, TextEdit } from "std-widgets.slint";
+import { Palette, ComboBox, ScrollView, TextEdit } from "std-widgets.slint";
 import { Theme, TokenRow, ServiceCardItem, IconBtn, PillBtn } from "theme.slint";
 
 component TokenFlow inherits VerticalLayout {
@@ -95,8 +95,8 @@ component ServiceCard inherits Rectangle {
                 }
                 Text {
                     text: root.card.service-name;
-                    font-size: Theme.fs-xs;
-                    font-weight: 600;
+                    font-size: Theme.fs-sm;
+                    font-weight: 700;
                     color: Theme.text;
                     vertical-alignment: center;
                 }
@@ -133,6 +133,10 @@ component ServiceCard inherits Rectangle {
         }
 
         // Collapsed manual trigger
+        if !root.card.collapsed: Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
         if root.card.collapsed: Rectangle {
             min-height: max(28px, Theme.font-size + 14px);
             border-radius: 6px;
@@ -329,6 +333,35 @@ component QueryInputBox inherits Rectangle {
         padding-bottom: 8px;
         spacing: 6px;
 
+        if root.drawer-open: Rectangle {
+            height: 34px;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: Theme.surface-alt;
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                spacing: 6px;
+                ComboBox {
+                    horizontal-stretch: 1;
+                    model: root.lang-labels;
+                    current-index <=> root.from-lang-idx;
+                    selected(_) => { root.from-lang-changed(self.current-index); }
+                }
+                IconBtn {
+                    icon: @image-url("icons/ui/swap.svg");
+                    clicked => { root.swap-langs(); }
+                }
+                ComboBox {
+                    horizontal-stretch: 1;
+                    model: root.lang-labels;
+                    current-index <=> root.to-lang-idx;
+                    selected(_) => { root.to-lang-changed(self.current-index); }
+                }
+            }
+        }
+
         src-edit := TextEdit {
             vertical-stretch: 1;
             text <=> root.query-text;
@@ -367,35 +400,6 @@ component QueryInputBox inherits Rectangle {
             }
         }
 
-        if root.drawer-open: Rectangle {
-            height: 34px;
-            border-radius: 6px;
-            border-width: 1px;
-            border-color: Theme.border;
-            background: Theme.surface-alt;
-            HorizontalLayout {
-                padding-left: 6px;
-                padding-right: 6px;
-                spacing: 6px;
-                ComboBox {
-                    horizontal-stretch: 1;
-                    model: root.lang-labels;
-                    current-index <=> root.from-lang-idx;
-                    selected(_) => { root.from-lang-changed(self.current-index); }
-                }
-                IconBtn {
-                    icon: @image-url("icons/ui/swap.svg");
-                    clicked => { root.swap-langs(); }
-                }
-                ComboBox {
-                    horizontal-stretch: 1;
-                    model: root.lang-labels;
-                    current-index <=> root.to-lang-idx;
-                    selected(_) => { root.to-lang-changed(self.current-index); }
-                }
-            }
-        }
-
         Rectangle {
             height: 1px;
             background: Theme.border.transparentize(0.35);
@@ -431,6 +435,7 @@ component QueryInputBox inherits Rectangle {
             }
             PillBtn {
                 label: "翻译";
+                min-width: 66px;
                 primary: true;
                 clicked => { root.translate-triggered(); }
             }
@@ -439,6 +444,7 @@ component QueryInputBox inherits Rectangle {
 }
 
 export component MiniWindow inherits Window {
+    init => { Palette.color-scheme = Theme.dark ? ColorScheme.dark : ColorScheme.light; }
     title: "HoverDict";
     preferred-width: 440px;
     preferred-height: 380px;
@@ -450,7 +456,7 @@ export component MiniWindow inherits Window {
 
     in-out property <string> query-text: "";
     in-out property <string> lang-badge: "中英自动";
-    in-out property <bool> drawer-open: false;
+    in-out property <bool> drawer-open: root.width >= 380px && root.height >= 340px;
     in-out property <[string]> lang-labels: [
         "自动检测", "简体中文", "英语", "日语", "韩语", "法语", "德语", "西班牙语", "俄语", "繁体中文"
     ];
@@ -575,11 +581,11 @@ export component MiniWindow inherits Window {
 
                     Image {
                         source: @image-url("icons/app-icon.png");
-                        width: 18px;
-                        height: 18px;
+                        width: 22px;
+                        height: 22px;
                         y: (parent.height - self.height) / 2;
                     }
-                    if root.width >= 340px: Text {
+                    if root.width >= 380px && root.selected-token == "": Text {
                         text: "HoverDict";
                         font-size: Theme.fs-sm;
                         font-weight: 700;
@@ -588,7 +594,7 @@ export component MiniWindow inherits Window {
                     }
                     Rectangle {
                         min-height: max(24px, Theme.font-size + 10px);
-                        border-radius: 99px;
+                        border-radius: 7px;
                         background: lang-ta.has-hover ? Theme.surface-alt : Theme.badge-bg;
                         HorizontalLayout {
                             padding-left: 10px;

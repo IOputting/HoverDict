@@ -103,6 +103,12 @@ impl HoverController {
                 }
             });
         }
+        win.on_copy_word(|word| {
+            let text = word.trim();
+            if !text.is_empty() {
+                controller::copy_text(text.to_owned());
+            }
+        });
         {
             let ctx_c = Arc::clone(&ctx);
             let m = Arc::clone(&meta);

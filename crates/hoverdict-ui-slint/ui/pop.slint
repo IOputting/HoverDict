@@ -21,12 +21,9 @@ export component PopWindow inherits Window {
         height: 32px;
         border-radius: 9px;
         border-width: 1px;
-        border-color: ta.has-hover ? #ffffff66 : #ffffff48;
-        background: ta.pressed
-            ? @linear-gradient(145deg, #2563eb 0%, #1d4ed8 100%)
-            : ta.has-hover
-                ? @linear-gradient(145deg, #60a5fa 0%, #2563eb 55%, #1e40af 100%)
-                : @linear-gradient(145deg, #4f8cff 0%, #2563eb 58%, #1d4ed8 100%);
+        border-color: Theme.primary-pressed;
+        background: ta.pressed ? Theme.primary-pressed
+            : ta.has-hover ? Theme.primary-hover : Theme.primary;
         animate background { duration: 120ms; }
 
         Image {
@@ -35,7 +32,7 @@ export component PopWindow inherits Window {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             source: @image-url("icons/ui/pop-translate.svg");
-            colorize: #ffffff;
+            colorize: Theme.on-primary;
             animate width, height { duration: 100ms; }
         }
 

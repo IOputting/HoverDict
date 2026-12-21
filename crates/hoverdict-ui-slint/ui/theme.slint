@@ -1,6 +1,17 @@
 // Shared theme tokens, data models, and reusable UI primitives for HoverDict.
 
+import { Palette } from "std-widgets.slint";
+
 export global Theme {
+    changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    // Filled controls use ink on gold. Inline links need a darker amber on white.
+    out property <color> primary: #ffcf22;
+    out property <color> primary-hover: #ffdc57;
+    out property <color> primary-pressed: #f6b908;
+    out property <color> on-primary: #251a0a;
+    out property <color> toggle: dark ? #ff8426 : #cf5500;
+    out property <color> popup: dark ? #29292a : #ffffff;
+    out property <color> outline: dark ? #585759 : #c9c5bf;
     in-out property <bool> dark: false;
     in-out property <length> font-size: 14px;
     in-out property <string> font-family: "Microsoft YaHei UI";
@@ -10,18 +21,18 @@ export global Theme {
     out property <length> fs-xxs: max(11px, root.font-size - 3px);
     out property <length> fs-lg: root.font-size + 1px;
 
-    out property <color> bg: dark ? #11151d : #f6f8fb;
-    out property <color> surface: dark ? #191f2b : #ffffff;
-    out property <color> surface-alt: dark ? #222a3a : #eef2f8;
-    out property <color> border: dark ? #2a3447 : #dfe6f0;
-    out property <color> text: dark ? #f1f5f9 : #0f172a;
-    out property <color> muted: dark ? #94a3b8 : #64748b;
-    out property <color> accent: dark ? #4f8cff : #2563eb;
-    out property <color> accent-hover: dark ? #3b82f6 : #1d4ed8;
-    out property <color> badge-bg: dark ? #1d2d4a : #eaf1ff;
+    out property <color> bg: dark ? #1c1c1e : #f7f6f4;
+    out property <color> surface: dark ? #242426 : #ffffff;
+    out property <color> surface-alt: dark ? #303032 : #f1efeb;
+    out property <color> border: dark ? #454547 : #dedbd6;
+    out property <color> text: dark ? #faf6ee : #211f1c;
+    out property <color> muted: dark ? #c0bcb6 : #69645f;
+    out property <color> accent: dark ? #ffda68 : #824500;
+    out property <color> accent-hover: dark ? #ffe396 : #663600;
+    out property <color> badge-bg: dark ? #51411c : #fff0b9;
     out property <color> danger: dark ? #f87171 : #dc2626;
     out property <color> success: dark ? #4ade80 : #15803d;
-    out property <color> star-color: #f59e0b;
+    out property <color> star-color: dark ? #ffcf22 : #bc5900;
     out property <color> check-green: #22c55e;
 }
 
@@ -151,7 +162,7 @@ export component IconBtn inherits Rectangle {
             : root.starred ? Theme.star-color
             : root.danger && ta.has-hover ? Theme.danger
             : root.active ? Theme.accent
-            : Theme.muted;
+            : ta.has-hover ? Theme.text : Theme.muted;
     }
 
     ta := TouchArea {
@@ -170,13 +181,13 @@ export component PillBtn inherits Rectangle {
     callback clicked();
 
     min-height: max(30px, Theme.font-size + 16px);
-    border-radius: 7px;
-    border-width: root.primary ? 0px : 1px;
+    border-radius: 8px;
+    border-width: root.primary && root.enabled ? 0px : 1px;
     border-color: root.danger ? Theme.danger.transparentize(0.35)
         : root.active ? Theme.accent
         : Theme.border;
     background: !root.enabled ? Theme.surface-alt
-        : root.primary ? (ta.pressed ? Theme.accent-hover : ta.has-hover ? Theme.accent-hover : Theme.accent)
+        : root.primary ? (ta.pressed ? Theme.primary-pressed : ta.has-hover ? Theme.primary-hover : Theme.primary)
         : root.danger ? (ta.has-hover ? Theme.danger.transparentize(0.88) : Theme.surface)
         : root.active ? Theme.badge-bg
         : ta.has-hover ? Theme.surface-alt : Theme.surface;
@@ -193,7 +204,7 @@ export component PillBtn inherits Rectangle {
             font-size: Theme.fs-xs;
             font-weight: root.primary || root.active ? 600 : 400;
             color: !root.enabled ? Theme.muted
-                : root.primary ? #ffffff
+                : root.primary ? Theme.on-primary
                 : root.danger ? Theme.danger
                 : root.active ? Theme.accent
                 : Theme.text;
@@ -231,7 +242,7 @@ export component CheckRow inherits Rectangle {
             border-radius: 4px;
             border-width: 1.5px;
             border-color: root.checked ? Theme.accent : Theme.border;
-            background: root.checked ? Theme.accent : Theme.surface;
+            background: root.checked ? Theme.primary : Theme.surface;
             Image {
                 visible: root.checked;
                 width: 11px;
@@ -239,7 +250,7 @@ export component CheckRow inherits Rectangle {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 source: @image-url("icons/ui/check.svg");
-                colorize: #ffffff;
+                colorize: Theme.on-primary;
             }
         }
 

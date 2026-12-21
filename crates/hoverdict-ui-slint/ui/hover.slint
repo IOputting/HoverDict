@@ -31,6 +31,14 @@ export component HoverWindow inherits Window {
     callback authorize-clicked();
     callback star-clicked();
     callback speak-clicked();
+    callback copy-word(string);
+    private property <bool> copied: false;
+    changed word => { root.copied = false; }
+    Timer {
+        interval: 900ms;
+        running: root.copied;
+        triggered => { root.copied = false; }
+    }
     callback open-in-mini-clicked();
     callback lookup-word-submitted(string);
     callback height-changed(length);
@@ -57,10 +65,10 @@ export component HoverWindow inherits Window {
             y: 2px;
             width: parent.width - 4px;
             height: self.preferred-height;
-            background: Theme.surface;
-            border-radius: 11px;
+            background: Theme.popup;
+            border-radius: 12px;
             border-width: 1px;
-            border-color: Theme.border;
+            border-color: Theme.outline;
             clip: true;
 
             TouchArea {
@@ -189,6 +197,8 @@ export component HoverWindow inherits Window {
                                 width: word-input.has-focus ? parent.width - 12px : parent.width;
                                 height: 100%;
                                 text <=> root.edit-word;
+                                selection-background-color: Theme.primary;
+                                selection-foreground-color: Theme.on-primary;
                                 font-size: word-input.has-focus ? Theme.fs-sm : Theme.fs-lg;
                                 font-weight: 700;
                                 color: Theme.text;
@@ -233,6 +243,17 @@ export component HoverWindow inherits Window {
                                 icon: @image-url("icons/ui/volume.svg");
                                 btn-size: 24px;
                                 clicked => { root.internal-click(); root.speak-clicked(); }
+                            }
+                            IconBtn {
+                                icon: @image-url("icons/ui/copy.svg");
+                                btn-size: 24px;
+                                flashed: root.copied;
+                                enabled: root.word != "";
+                                clicked => {
+                                    root.internal-click();
+                                    root.copy-word(root.word);
+                                    root.copied = true;
+                                }
                             }
                             IconBtn {
                                 icon: @image-url("icons/ui/expand.svg");

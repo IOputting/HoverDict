@@ -1,4 +1,4 @@
-import { ComboBox, LineEdit, ScrollView, Slider, TextEdit } from "std-widgets.slint";
+import { Palette, ComboBox, LineEdit, ScrollView, Slider, TextEdit } from "std-widgets.slint";
 import {
     Theme, CheckRow, IconBtn, PillBtn,
     SettingsServiceItem, VocabRowItem, HistoryRowItem, BlacklistRow
@@ -8,6 +8,9 @@ component SectionCard inherits Rectangle {
     in property <string> title: "";
     in property <string> badge: "";
     in property <bool> badge-active: false;
+    in property <bool> show-switch: false;
+    in property <bool> switched: false;
+    callback switch-clicked();
 
     background: Theme.surface;
     border-radius: 12px;
@@ -25,10 +28,30 @@ component SectionCard inherits Rectangle {
                 alignment: space-between;
                 Text {
                     text: root.title;
-                    font-size: Theme.fs-sm;
+                    font-size: Theme.fs-lg;
                     font-weight: 700;
                     color: Theme.text;
                     vertical-alignment: center;
+                }
+                if root.show-switch: Rectangle {
+                    width: 38px;
+                    height: 22px;
+                    border-radius: 11px;
+                    background: root.switched ? Theme.toggle : Theme.muted;
+                    animate background { duration: 120ms; }
+                    Rectangle {
+                        x: root.switched ? 19px : 3px;
+                        y: 3px;
+                        width: 16px;
+                        height: 16px;
+                        border-radius: 8px;
+                        background: #ffffff;
+                        animate x { duration: 120ms; }
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.switch-clicked(); }
+                    }
                 }
                 if root.badge != "": Rectangle {
                     min-height: max(22px, Theme.font-size + 8px);
@@ -58,6 +81,7 @@ component SectionCard inherits Rectangle {
 }
 
 export component SettingsWindow inherits Window {
+    init => { Palette.color-scheme = Theme.dark ? ColorScheme.dark : ColorScheme.light; }
     title: "HoverDict 设置";
     preferred-width: 780px;
     preferred-height: 560px;
@@ -723,8 +747,8 @@ export component SettingsWindow inherits Window {
                                         min-height: max(52px, Theme.font-size * 3.5);
                                         border-radius: 9px;
                                         border-width: root.selection-mode-idx == idx ? 1.5px : 1px;
-                                        border-color: root.selection-mode-idx == idx ? Theme.accent : Theme.border;
-                                        background: root.selection-mode-idx == idx ? Theme.badge-bg
+                                        border-color: root.selection-mode-idx == idx ? Theme.primary-pressed : Theme.border;
+                                        background: root.selection-mode-idx == idx ? Theme.primary
                                             : mode-ta.has-hover ? Theme.surface-alt : Theme.surface-alt.transparentize(0.4);
                                         VerticalLayout {
                                             padding: 6px;
@@ -734,13 +758,13 @@ export component SettingsWindow inherits Window {
                                                 text: item.title;
                                                 font-size: Theme.fs-xs;
                                                 font-weight: root.selection-mode-idx == idx ? 700 : 600;
-                                                color: root.selection-mode-idx == idx ? Theme.accent : Theme.text;
+                                                color: root.selection-mode-idx == idx ? Theme.on-primary : Theme.text;
                                                 horizontal-alignment: center;
                                             }
                                             Text {
                                                 text: item.sub;
                                                 font-size: Theme.fs-xxs;
-                                                color: root.selection-mode-idx == idx ? Theme.accent : Theme.muted;
+                                                color: root.selection-mode-idx == idx ? Theme.on-primary : Theme.muted;
                                                 horizontal-alignment: center;
                                             }
                                         }
@@ -802,10 +826,12 @@ export component SettingsWindow inherits Window {
 
                             SectionCard {
                                 title: "鼠标悬浮取词 (OCR)";
-                                badge: root.enable-hover-lookup ? "已启用" : "已关闭";
-                                badge-active: root.enable-hover-lookup;
-
-                                CheckRow { label: "启用鼠标悬浮本地静默 OCR 取词"; checked <=> root.enable-hover-lookup; toggled(_) => { root.capture-changed(); } }
+                                show-switch: true;
+                                switched: root.enable-hover-lookup;
+                                switch-clicked => {
+                                    root.enable-hover-lookup = !root.enable-hover-lookup;
+                                    root.capture-changed();
+                                }
 
                                 HorizontalLayout {
                                     spacing: 12px;
@@ -1232,7 +1258,7 @@ export component SettingsWindow inherits Window {
                                                 width: parent.width * clamp(root.review-progress, 0.0, 1.0);
                                                 height: 100%;
                                                 border-radius: 3px;
-                                                background: Theme.accent;
+                                                background: Theme.primary;
                                                 animate width { duration: 220ms; }
                                             }
                                         }
@@ -1248,8 +1274,8 @@ export component SettingsWindow inherits Window {
                                             }
                                         }
                                         Rectangle {
-                                            min-height: 190px;
-                                            background: Theme.surface-alt;
+                                            min-height: 224px;
+                                            background: Theme.bg;
                                             border-radius: 12px;
                                             border-width: 1px;
                                             border-color: Theme.border;
@@ -1265,9 +1291,17 @@ export component SettingsWindow inherits Window {
                                                 }
                                             }
                                             VerticalLayout {
-                                                padding: 22px;
-                                                spacing: 10px;
+                                                padding: 14px;
+                                                spacing: 8px;
                                                 alignment: center;
+                                                HorizontalLayout {
+                                                    alignment: center;
+                                                    Image {
+                                                        source: @image-url("icons/reader.png");
+                                                        width: 48px;
+                                                        height: 48px;
+                                                    }
+                                                }
                                                 Text {
                                                     text: root.review-front-main;
                                                     font-size: 22px;
