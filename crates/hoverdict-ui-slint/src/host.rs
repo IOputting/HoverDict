@@ -240,7 +240,7 @@ impl SlintUiRegistry {
                         ctx_c.state.mark_internal_click("mini");
                     }
                     winit::event::WindowEvent::Moved(_) | winit::event::WindowEvent::Resized(_) => {
-                        let is_min = ww.is_minimized().unwrap_or(false);
+                        let is_min = ww.is_minimized();
                         cache_c.set_minimized(WindowId::Mini, is_min);
                         if !is_min {
                             let is_resize = matches!(ev, winit::event::WindowEvent::Resized(_));
