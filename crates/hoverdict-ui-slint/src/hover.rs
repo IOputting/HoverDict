@@ -260,6 +260,7 @@ impl HoverController {
                         PartItem {
                             pos: p.pos.clone().into(),
                             means: means.into(),
+                            token_rows: ModelRc::default(),
                         }
                     })
                     .collect();

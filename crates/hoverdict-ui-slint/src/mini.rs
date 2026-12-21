@@ -11,7 +11,10 @@ use hoverdict_core::ui_host::{AppContext, WindowId};
 use slint::{ComponentHandle, ModelRc, VecModel};
 
 use crate::icons::load_service_icon;
-use crate::{ExampleItem, ExchangeItem, MiniWindow, PartItem, PhoneticItem, ServiceCardItem};
+use crate::{
+    ExampleItem, ExchangeItem, LookupToken, MiniWindow, PartItem, PhoneticItem, ServiceCardItem,
+    TokenRow,
+};
 
 const LANG_CODES: [&str; 10] = [
     "auto", "zh-CN", "en", "ja", "ko", "fr", "de", "es", "ru", "zh-TW",
@@ -408,6 +411,7 @@ impl MiniController {
                     w.set_global_error("".into());
                     w.set_no_services(false);
                     w.set_starred(false);
+                    w.set_selected_token("".into());
                     w.set_cards(ModelRc::from(Rc::new(VecModel::<ServiceCardItem>::default())));
                 }
             });
@@ -507,12 +511,13 @@ impl MiniController {
             let inner_c = Arc::clone(&inner);
             let ctx_c = Arc::clone(&ctx);
             let weak = win.as_weak();
-            win.on_reverse_lookup_pos(move |raw, mx, my, box_w, font_px| {
-                let candidate = extract_clicked_term(raw.as_str(), mx, my, box_w, font_px);
+            win.on_reverse_lookup(move |raw| {
+                let candidate = raw.trim().to_string();
                 if candidate.is_empty() || candidate.chars().count() > 48 {
                     return;
                 }
                 if let Some(w) = weak.upgrade() {
+                    w.set_selected_token("".into());
                     if !w.get_query_text().trim().eq_ignore_ascii_case(&candidate) {
                         w.set_query_text(candidate.clone().into());
                         do_translate(&w, &ctx_c, &inner_c, candidate, false, true);
@@ -595,6 +600,17 @@ impl MiniController {
         }
     }
 
+    pub fn on_resized(&self, win: &MiniWindow, ctx: &Arc<AppContext>) {
+        let has_cards = self
+            .inner
+            .lock()
+            .map(|g| !g.cards.is_empty())
+            .unwrap_or(false);
+        if has_cards {
+            sync_cards_to_ui(win, ctx, &self.inner);
+        }
+    }
+
     pub fn refresh_star(&self, win: &MiniWindow) {
         let word = win.get_query_text().trim().to_string();
         let weak = win.as_weak();
@@ -613,175 +629,238 @@ impl MiniController {
     }
 }
 
-fn approx_char_width(ch: char, font_px: f64) -> f64 {
-    if ch == ' ' {
-        font_px * 0.30
-    } else if ch.is_ascii_uppercase() || ch == 'W' || ch == 'M' {
-        font_px * 0.66
-    } else if ch.is_ascii() {
-        font_px * 0.52
-    } else {
-        font_px * 1.02
+fn token_units(s: &str) -> f64 {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_uppercase() {
+                0.68
+            } else if c.is_ascii() {
+                0.56
+            } else {
+                1.05
+            }
+        })
+        .sum::<f64>()
+        + 0.65
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
+    )
+}
+
+fn is_cjk_split_particle(c: char) -> bool {
+    matches!(
+        c,
+        '的' | '了' | '在' | '是' | '和' | '与' | '或' | '将' | '把' | '被' | '给' | '对' | '从'
+            | '向' | '为' | '以' | '而' | '并' | '且' | '但' | '则' | '也' | '都' | '就' | '着'
+            | '过' | '于' | '之'
+    )
+}
+
+fn clean_lookup_query(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '“' | '”'
+                    | '"'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '（'
+                    | '）'
+                    | '【'
+                    | '】'
+                    | '['
+                    | ']'
+                    | '…'
+                    | '.'
+                    | ','
+                    | '，'
+                    | '。'
+                    | ';'
+                    | '；'
+                    | '!'
+                    | '！'
+                    | '?'
+                    | '？'
+                    | ':'
+                    | '：'
+                    | '、'
+                    | '—'
+                    | '《'
+                    | '》'
+                    | '「'
+                    | '」'
+            )
+        })
+        .trim()
+        .to_string()
+}
+
+/// Segment a CJK run into natural 2-4 char selectable terms instead of one giant sentence.
+fn segment_cjk_run(run: &str, out: &mut Vec<(String, String)>) {
+    let chars: Vec<char> = run.chars().collect();
+    if chars.len() <= 4 {
+        let s: String = chars.into_iter().collect();
+        out.push((s.clone(), s));
+        return;
+    }
+    // Split on grammatical particles when the run is long
+    let mut cur = String::new();
+    for ch in chars {
+        if is_cjk_split_particle(ch) && cur.chars().count() >= 2 {
+            push_cjk_chunk(&cur, out);
+            cur.clear();
+            let p = ch.to_string();
+            out.push((p, String::new())); // particle stays visible as non-lookup glue
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        push_cjk_chunk(&cur, out);
     }
 }
 
-/// Pixel-accurate word/gloss hit-tester matching Slint word-wrap layout.
-/// Uses actual `(mouse_x, mouse_y, box_w, font_px)` instead of naive `x / width` ratio,
-/// so clicking a word on any wrapped line hits that exact word or semicolon-separated gloss.
-fn extract_clicked_term(raw: &str, mx: f32, my: f32, box_w: f32, font_px: f32) -> String {
-    let trimmed = raw.trim().trim_start_matches('•').trim();
-    if trimmed.is_empty() {
-        return String::new();
+fn push_cjk_chunk(chunk: &str, out: &mut Vec<(String, String)>) {
+    let chars: Vec<char> = chunk.chars().collect();
+    if chars.len() <= 4 {
+        let s: String = chars.into_iter().collect();
+        let q = if s.chars().count() >= 1 {
+            s.clone()
+        } else {
+            String::new()
+        };
+        out.push((s, q));
+        return;
     }
-    let clean_piece = |s: &str| -> String {
-        s.trim()
-            .trim_matches(|c: char| {
-                matches!(
-                    c,
-                    '“' | '”'
-                        | '"'
-                        | '\''
-                        | '('
-                        | ')'
-                        | '（'
-                        | '）'
-                        | '【'
-                        | '】'
-                        | '['
-                        | ']'
-                        | '…'
-                        | '.'
-                        | ','
-                        | '，'
-                        | '。'
-                        | '!'
-                        | '！'
-                        | '?'
-                        | '？'
-                        | ':'
-                        | '：'
-                )
-            })
-            .trim()
-            .to_string()
+    // Chunk remaining long CJK runs into clean 2-3 char selectable words
+    let mut i = 0;
+    while i < chars.len() {
+        let rem = chars.len() - i;
+        let step = if rem <= 4 { rem } else if rem == 5 { 2 } else { 3 };
+        let s: String = chars[i..i + step].iter().collect();
+        out.push((s.clone(), s));
+        i += step;
+    }
+}
+
+/// Tokenize a sentence (English, Chinese, or mixed) into `(display, query)` pairs.
+fn tokenize_sentence_pairs(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut buf = String::new();
+    let mut mode: u8 = 0; // 0=none, 1=latin/digit, 2=cjk
+
+    let flush = |buf: &mut String, mode: &mut u8, out: &mut Vec<(String, String)>| {
+        if buf.is_empty() {
+            return;
+        }
+        match *mode {
+            1 => {
+                let q = clean_lookup_query(buf);
+                out.push((buf.clone(), q));
+            }
+            2 => segment_cjk_run(buf, out),
+            _ => {}
+        }
+        buf.clear();
+        *mode = 0;
     };
 
-    let fs = (font_px as f64).clamp(10.0, 28.0);
-    let avail_w = ((box_w as f64) - 4.0).max(40.0);
-    let line_h = fs * 1.42;
-    let target_line = ((my.max(0.0) as f64) / line_h).floor() as usize;
-    let target_x = (mx.max(0.0) as f64 - 2.0).max(0.0);
-
-    // 1. Dictionary gloss list separated by semicolons ("编辑；已编辑；被编辑")
-    if trimmed.contains('；') || trimmed.contains(';') {
-        let mut line = 0usize;
-        let mut x = 0.0f64;
-        let mut spans: Vec<(usize, f64, f64, &str)> = Vec::new();
-        for seg in trimmed.split(['；', ';']) {
-            let seg_w: f64 = seg.chars().map(|c| approx_char_width(c, fs)).sum();
-            let sep_w = fs * 1.02;
-            if x > 0.0 && x + seg_w > avail_w {
-                line += 1;
-                x = 0.0;
+    for ch in text.chars() {
+        if ch == '\n' {
+            flush(&mut buf, &mut mode, &mut out);
+            out.push(("\n".into(), String::new()));
+        } else if ch.is_whitespace() {
+            flush(&mut buf, &mut mode, &mut out);
+        } else if is_cjk(ch) {
+            if mode != 2 {
+                flush(&mut buf, &mut mode, &mut out);
+                mode = 2;
             }
-            let p = seg.trim();
-            if !p.is_empty() {
-                spans.push((line, x, x + seg_w, p));
+            buf.push(ch);
+        } else if ch.is_alphanumeric() || ch == '\'' || ch == '-' {
+            if mode != 1 {
+                flush(&mut buf, &mut mode, &mut out);
+                mode = 1;
             }
-            x += seg_w + sep_w;
-            if x > avail_w {
-                line += 1;
-                x = 0.0;
-            }
-        }
-        if !spans.is_empty() {
-            let chosen = spans
-                .iter()
-                .filter(|(l, _, _, _)| *l == target_line)
-                .min_by(|(_, s1, e1, _), (_, s2, e2, _)| {
-                    let d1 = if target_x < *s1 {
-                        *s1 - target_x
-                    } else if target_x > *e1 {
-                        target_x - *e1
-                    } else {
-                        0.0
-                    };
-                    let d2 = if target_x < *s2 {
-                        *s2 - target_x
-                    } else if target_x > *e2 {
-                        target_x - *e2
-                    } else {
-                        0.0
-                    };
-                    d1.partial_cmp(&d2).unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .or_else(|| {
-                    spans.iter().min_by_key(|(l, _, _, _)| l.abs_diff(target_line))
-                })
-                .map(|(_, _, _, p)| *p)
-                .unwrap_or(spans[0].3);
-            return clean_piece(chosen);
+            buf.push(ch);
+        } else {
+            flush(&mut buf, &mut mode, &mut out);
+            out.push((ch.to_string(), String::new()));
         }
     }
+    flush(&mut buf, &mut mode, &mut out);
+    out
+}
 
-    // 2. Multi-word English/mixed sentence: simulate word-wrap to hit exact (line, x) word
-    if trimmed.contains(' ') {
-        let mut line = 0usize;
-        let mut x = 0.0f64;
-        let mut word_spans: Vec<(usize, f64, f64, &str)> = Vec::new();
-        let space_w = approx_char_width(' ', fs);
-        for para in trimmed.split('\n') {
-            for word in para.split_whitespace() {
-                let ww: f64 = word.chars().map(|c| approx_char_width(c, fs)).sum();
-                if x > 0.0 && x + ww > avail_w {
-                    line += 1;
-                    x = 0.0;
-                }
-                word_spans.push((line, x, x + ww, word));
-                x += ww + space_w;
+fn pack_pairs_into_rows(pairs: Vec<(String, String)>, max_units: f64) -> ModelRc<TokenRow> {
+    let mut rows: Vec<TokenRow> = Vec::new();
+    let mut cur: Vec<LookupToken> = Vec::new();
+    let mut cur_u = 0.0f64;
+
+    for (disp, q) in pairs {
+        if disp == "\n" {
+            if !cur.is_empty() {
+                rows.push(TokenRow {
+                    tokens: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
+                });
+                cur_u = 0.0;
             }
-            line += 1;
-            x = 0.0;
+            continue;
         }
-        if !word_spans.is_empty() {
-            let chosen = word_spans
-                .iter()
-                .filter(|(l, _, _, _)| *l == target_line)
-                .min_by(|(_, s1, e1, _), (_, s2, e2, _)| {
-                    let d1 = if target_x < *s1 {
-                        *s1 - target_x
-                    } else if target_x > *e1 {
-                        target_x - *e1
-                    } else {
-                        0.0
-                    };
-                    let d2 = if target_x < *s2 {
-                        *s2 - target_x
-                    } else if target_x > *e2 {
-                        target_x - *e2
-                    } else {
-                        0.0
-                    };
-                    d1.partial_cmp(&d2).unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .or_else(|| {
-                    word_spans
-                        .iter()
-                        .min_by_key(|(l, _, _, _)| l.abs_diff(target_line))
-                })
-                .map(|(_, _, _, w)| *w)
-                .unwrap_or(word_spans[0].3);
-            return clean_piece(chosen);
+        let u = token_units(&disp);
+        if !cur.is_empty() && cur_u + u > max_units {
+            rows.push(TokenRow {
+                tokens: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
+            });
+            cur_u = 0.0;
+        }
+        cur.push(LookupToken {
+            display: disp.into(),
+            query: q.into(),
+        });
+        cur_u += u;
+    }
+    if !cur.is_empty() {
+        rows.push(TokenRow {
+            tokens: ModelRc::from(Rc::new(VecModel::from(cur))),
+        });
+    }
+    ModelRc::from(Rc::new(VecModel::from(rows)))
+}
+
+fn tokenize_glosses_to_rows(means: &[String], max_units: f64) -> ModelRc<TokenRow> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for (idx, m) in means.iter().enumerate() {
+        let t = m.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if idx > 0 && !pairs.is_empty() {
+            pairs.push(("；".into(), String::new()));
+        }
+        let q = clean_lookup_query(t);
+        if q.chars().count() > 10 && !q.contains(' ') {
+            pairs.extend(tokenize_sentence_pairs(t));
+        } else {
+            pairs.push((t.to_string(), q));
         }
     }
+    pack_pairs_into_rows(pairs, max_units)
+}
 
-    // 3. Short CJK phrase / single word
-    let first_line = trimmed
-        .split(['\n', '，', ','])
-        .map(str::trim)
-        .find(|s| !s.is_empty())
-        .unwrap_or(trimmed);
-    clean_piece(first_line)
+fn tokenize_text_to_rows(text: &str, prefix: &str, max_units: f64) -> ModelRc<TokenRow> {
+    let mut pairs = Vec::new();
+    if !prefix.is_empty() {
+        pairs.push((prefix.to_string(), String::new()));
+    }
+    pairs.extend(tokenize_sentence_pairs(text));
+    pack_pairs_into_rows(pairs, max_units)
 }
 
 fn nav_flags(g: &MiniInner) -> (bool, bool, bool) {
@@ -870,6 +949,7 @@ fn do_translate(
             };
 
             win.set_lang_badge(format!("{} → {}", meta.detected_label, meta.target_label).into());
+            win.set_selected_token("".into());
             win.set_has_history(has_h);
             win.set_can_go_back(can_b);
             win.set_can_go_forward(can_f);
@@ -984,6 +1064,21 @@ fn copy_card(
 
 fn sync_cards_to_ui(win: &MiniWindow, ctx: &Arc<AppContext>, inner: &Arc<Mutex<MiniInner>>) {
     let hide_failed = ctx.state.config_snapshot().hide_failed_services;
+    let win_logical_w = {
+        let sz = win.window().size();
+        let sf = (win.window().scale_factor() as f64).max(0.5);
+        (sz.width as f64 / sf).max(320.0)
+    };
+    let card_w = if win_logical_w >= 720.0 {
+        (win_logical_w * 0.54 - 56.0).max(200.0)
+    } else {
+        (win_logical_w - 56.0).max(200.0)
+    };
+    let font_px = (ctx.state.config_snapshot().font_size as f64).clamp(12.0, 20.0);
+    let max_units = (card_w / font_px).clamp(14.0, 48.0);
+    let part_units = (max_units - 4.0).max(12.0);
+    let ex_units = (card_w / (font_px - 2.0).max(10.0)).clamp(16.0, 56.0);
+
     let items: Vec<ServiceCardItem> = {
         let Ok(g) = inner.lock() else { return };
         let total = g.cards.len();
@@ -998,91 +1093,115 @@ fn sync_cards_to_ui(win: &MiniWindow, ctx: &Arc<AppContext>, inner: &Arc<Mutex<M
             .iter()
             .map(|c| {
                 let hidden = allow_hide && is_card_hidden(c, hide_failed, total);
-                let (meta, translated_text, error_text, has_error, phonetics, parts, exchanges, examples) =
-                    if c.collapsed {
-                        (
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            false,
-                            Vec::new(),
-                            Vec::new(),
-                            Vec::new(),
-                            Vec::new(),
-                        )
-                    } else if let Some(r) = &c.result {
-                        let meta = if r.is_streaming {
-                            "流式输出…".to_string()
-                        } else if !r.is_finished {
-                            "翻译中…".to_string()
-                        } else if r.timing_ms == 0 {
-                            "缓存".to_string()
-                        } else {
-                            format!("{} ms", r.timing_ms)
-                        };
-                        let err_msg = match &r.error {
-                            Some(e) if !r.translated_text.trim().is_empty() => {
-                                format!("流式传输中断：{e}")
-                            }
-                            Some(e) => e.clone(),
-                            None => String::new(),
-                        };
-                        let phs = r
-                            .phonetics
-                            .iter()
-                            .map(|p| PhoneticItem {
-                                accent: p.accent.clone().into(),
-                                text: p.text.clone().into(),
-                                audio_url: p.audio_url.clone().into(),
-                            })
-                            .collect();
-                        let pts = r
-                            .parts
-                            .iter()
-                            .map(|p| PartItem {
-                                pos: p.pos.clone().into(),
-                                means: p.means.join("；").into(),
-                            })
-                            .collect();
-                        let exs = r
-                            .exchanges
-                            .iter()
-                            .map(|e| ExchangeItem {
-                                name: e.name.clone().into(),
-                                value: e.value.clone().into(),
-                            })
-                            .collect();
-                        let exms = r
-                            .examples
-                            .iter()
-                            .take(3)
-                            .map(|e| ExampleItem {
-                                source: e.source.clone().into(),
-                                target: e.target.clone().into(),
-                            })
-                            .collect();
-                        (
-                            meta,
-                            r.translated_text.clone(),
-                            err_msg,
-                            r.error.is_some(),
-                            phs,
-                            pts,
-                            exs,
-                            exms,
-                        )
+                let (
+                    meta,
+                    translated_text,
+                    text_rows,
+                    error_text,
+                    has_error,
+                    phonetics,
+                    parts,
+                    exchanges,
+                    examples,
+                ) = if c.collapsed {
+                    (
+                        String::new(),
+                        String::new(),
+                        ModelRc::default(),
+                        String::new(),
+                        false,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                } else if let Some(r) = &c.result {
+                    let meta = if r.is_streaming {
+                        "流式输出…".to_string()
+                    } else if !r.is_finished {
+                        "翻译中…".to_string()
+                    } else if r.timing_ms == 0 {
+                        "缓存".to_string()
                     } else {
-                        (
-                            "翻译中…".to_string(),
-                            String::new(),
-                            String::new(),
-                            false,
-                            Vec::new(),
-                            Vec::new(),
-                            Vec::new(),
-                            Vec::new(),
-                        )
+                        format!("{} ms", r.timing_ms)
                     };
+                    let err_msg = match &r.error {
+                        Some(e) if !r.translated_text.trim().is_empty() => {
+                            format!("流式传输中断：{e}")
+                        }
+                        Some(e) => e.clone(),
+                        None => String::new(),
+                    };
+                    let phs = r
+                        .phonetics
+                        .iter()
+                        .map(|p| PhoneticItem {
+                            accent: p.accent.clone().into(),
+                            text: p.text.clone().into(),
+                            audio_url: p.audio_url.clone().into(),
+                        })
+                        .collect();
+                    let pts = r
+                        .parts
+                        .iter()
+                        .map(|p| PartItem {
+                            pos: p.pos.clone().into(),
+                            means: p.means.join("；").into(),
+                            token_rows: tokenize_glosses_to_rows(&p.means, part_units),
+                        })
+                        .collect();
+                    let exs = r
+                        .exchanges
+                        .iter()
+                        .map(|e| ExchangeItem {
+                            name: e.name.clone().into(),
+                            value: e.value.clone().into(),
+                        })
+                        .collect();
+                    let exms = r
+                        .examples
+                        .iter()
+                        .take(3)
+                        .map(|e| ExampleItem {
+                            source: e.source.clone().into(),
+                            target: e.target.clone().into(),
+                            source_rows: tokenize_text_to_rows(&e.source, "•", ex_units),
+                            target_rows: if e.target.trim().is_empty() {
+                                ModelRc::default()
+                            } else {
+                                tokenize_text_to_rows(&e.target, "", ex_units)
+                            },
+                        })
+                        .collect();
+                    let t_rows = if r.parts.is_empty() && !r.translated_text.trim().is_empty() {
+                        tokenize_text_to_rows(&r.translated_text, "", max_units)
+                    } else {
+                        ModelRc::default()
+                    };
+                    (
+                        meta,
+                        r.translated_text.clone(),
+                        t_rows,
+                        err_msg,
+                        r.error.is_some(),
+                        phs,
+                        pts,
+                        exs,
+                        exms,
+                    )
+                } else {
+                    (
+                        "翻译中…".to_string(),
+                        String::new(),
+                        ModelRc::default(),
+                        String::new(),
+                        false,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                };
 
                 ServiceCardItem {
                     service_id: c.service_id.clone().into(),
@@ -1090,6 +1209,7 @@ fn sync_cards_to_ui(win: &MiniWindow, ctx: &Arc<AppContext>, inner: &Arc<Mutex<M
                     icon: load_service_icon(&c.icon_ref),
                     meta: meta.into(),
                     translated_text: translated_text.into(),
+                    text_rows,
                     error_text: error_text.into(),
                     has_error,
                     collapsed: c.collapsed,
@@ -1105,4 +1225,36 @@ fn sync_cards_to_ui(win: &MiniWindow, ctx: &Arc<AppContext>, inner: &Arc<Mutex<M
     };
 
     win.set_cards(ModelRc::from(Rc::new(VecModel::from(items))));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokenize_chinese_sentence_splits_into_short_terms() {
+        let pairs = tokenize_sentence_pairs("wiki 用户通常可以创建指向尚不存在的页面的链接");
+        let queries: Vec<&str> = pairs
+            .iter()
+            .filter(|(_, q)| !q.is_empty())
+            .map(|(_, q)| q.as_str())
+            .collect();
+        assert!(queries.contains(&"wiki"));
+        assert!(queries.len() >= 4, "expected multiple terms, got {queries:?}");
+        assert!(
+            queries.iter().all(|q| q.chars().count() <= 4),
+            "no CJK token should be a whole sentence: {queries:?}"
+        );
+    }
+
+    #[test]
+    fn tokenize_english_sentence_splits_per_word() {
+        let pairs = tokenize_sentence_pairs("Wiki users can create links.");
+        let queries: Vec<&str> = pairs
+            .iter()
+            .filter(|(_, q)| !q.is_empty())
+            .map(|(_, q)| q.as_str())
+            .collect();
+        assert_eq!(queries, vec!["Wiki", "users", "can", "create", "links"]);
+    }
 }

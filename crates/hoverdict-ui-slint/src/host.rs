@@ -231,6 +231,9 @@ impl SlintUiRegistry {
             let ctx_c = Arc::clone(&self.ctx);
             let cache_c = Arc::clone(&self.cache);
             let weak = win.as_weak();
+            // Track logical size across mixed-DPI monitor drags so moving between
+            // e.g. 150% and 100% monitors preserves exact visual size and restores cleanly.
+            let dpi_state = std::cell::Cell::new((440.0f64, 380.0f64, 0.0f64));
             win.window().on_winit_window_event(move |ww, ev| {
                 match ev {
                     winit::event::WindowEvent::MouseInput {
@@ -239,12 +242,68 @@ impl SlintUiRegistry {
                     } => {
                         ctx_c.state.mark_internal_click("mini");
                     }
+                    winit::event::WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                        let new_sf = (*scale_factor).max(0.5);
+                        let (mut lw, mut lh, old_sf) = dpi_state.get();
+                        if old_sf <= 0.1 {
+                            let sz = ww.size();
+                            let prev_sf = (ww.scale_factor() as f64).max(0.5);
+                            lw = (sz.width as f64 / prev_sf).clamp(280.0, 1920.0);
+                            lh = (sz.height as f64 / prev_sf).clamp(190.0, 1200.0);
+                        }
+                        dpi_state.set((lw, lh, new_sf));
+                        ctx_c.state.mini.mark_geom_changed();
+                        let tw = (lw * new_sf).round().clamp(280.0 * new_sf, 3840.0) as u32;
+                        let th = (lh * new_sf).round().clamp(190.0 * new_sf, 2160.0) as u32;
+                        let weak_dpi = weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = weak_dpi.upgrade() {
+                                let _ = w.window().with_winit_window(|ww2| {
+                                    let cur = ww2.inner_size();
+                                    if (cur.width as i32 - tw as i32).abs() > 4
+                                        || (cur.height as i32 - th as i32).abs() > 4
+                                    {
+                                        let _ = ww2.request_inner_size(
+                                            winit::dpi::PhysicalSize::new(tw, th),
+                                        );
+                                    }
+                                });
+                                w.window().set_size(slint::PhysicalSize::new(tw, th));
+                            }
+                        });
+                    }
                     winit::event::WindowEvent::Moved(_)
-                    | winit::event::WindowEvent::Resized(_)
-                    | winit::event::WindowEvent::ScaleFactorChanged { .. } => {
+                    | winit::event::WindowEvent::Resized(_) => {
                         let is_min = ww.is_minimized();
                         cache_c.set_minimized(WindowId::Mini, is_min);
                         if !is_min {
+                            if let winit::event::WindowEvent::Resized(new_sz) = ev {
+                                if new_sz.width > 0 && new_sz.height > 0 {
+                                    let cur_sf = (ww.scale_factor() as f64).max(0.5);
+                                    let (_, _, last_sf) = dpi_state.get();
+                                    if last_sf <= 0.1 || (cur_sf - last_sf).abs() < 0.01 {
+                                        let prev_lw = dpi_state.get().0;
+                                        let next_lw =
+                                            (new_sz.width as f64 / cur_sf).clamp(280.0, 1920.0);
+                                        dpi_state.set((
+                                            next_lw,
+                                            (new_sz.height as f64 / cur_sf).clamp(190.0, 1200.0),
+                                            cur_sf,
+                                        ));
+                                        if (next_lw - prev_lw).abs() > 28.0 {
+                                            let _ = slint::invoke_from_event_loop(|| {
+                                                UI_REG.with(|cell| {
+                                                    if let Some(reg) = cell.borrow().as_ref() {
+                                                        if let Some((w, ctrl)) = &reg.mini {
+                                                            ctrl.on_resized(w, &reg.ctx);
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                        }
+                                    }
+                                }
+                            }
                             let is_resize = matches!(ev, winit::event::WindowEvent::Resized(_));
                             let was_user_resize = is_resize
                                 && ctx_c.state.mini.shown_age() > Duration::from_millis(500)
@@ -540,9 +599,52 @@ impl SlintUiRegistry {
         {
             let cache_c = Arc::clone(&self.cache);
             let pending_mod = std::cell::Cell::new(None::<&'static str>);
+            let dpi_state = std::cell::Cell::new((780.0f64, 560.0f64, 0.0f64));
             let weak = win.as_weak();
-            win.window().on_winit_window_event(move |_, ev| {
+            win.window().on_winit_window_event(move |ww, ev| {
                 match ev {
+                    winit::event::WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                        let new_sf = (*scale_factor).max(0.5);
+                        let (mut lw, mut lh, old_sf) = dpi_state.get();
+                        if old_sf <= 0.1 {
+                            let sz = ww.size();
+                            let prev_sf = (ww.scale_factor() as f64).max(0.5);
+                            lw = (sz.width as f64 / prev_sf).clamp(640.0, 1920.0);
+                            lh = (sz.height as f64 / prev_sf).clamp(460.0, 1200.0);
+                        }
+                        dpi_state.set((lw, lh, new_sf));
+                        let tw = (lw * new_sf).round().clamp(640.0 * new_sf, 3840.0) as u32;
+                        let th = (lh * new_sf).round().clamp(460.0 * new_sf, 2160.0) as u32;
+                        let weak_dpi = weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = weak_dpi.upgrade() {
+                                let _ = w.window().with_winit_window(|ww2| {
+                                    let cur = ww2.inner_size();
+                                    if (cur.width as i32 - tw as i32).abs() > 4
+                                        || (cur.height as i32 - th as i32).abs() > 4
+                                    {
+                                        let _ = ww2.request_inner_size(
+                                            winit::dpi::PhysicalSize::new(tw, th),
+                                        );
+                                    }
+                                });
+                                w.window().set_size(slint::PhysicalSize::new(tw, th));
+                            }
+                        });
+                    }
+                    winit::event::WindowEvent::Resized(new_sz) => {
+                        if !ww.is_minimized() && new_sz.width > 0 && new_sz.height > 0 {
+                            let cur_sf = (ww.scale_factor() as f64).max(0.5);
+                            let (_, _, last_sf) = dpi_state.get();
+                            if last_sf <= 0.1 || (cur_sf - last_sf).abs() < 0.01 {
+                                dpi_state.set((
+                                    (new_sz.width as f64 / cur_sf).clamp(640.0, 1920.0),
+                                    (new_sz.height as f64 / cur_sf).clamp(460.0, 1200.0),
+                                    cur_sf,
+                                ));
+                            }
+                        }
+                    }
                     winit::event::WindowEvent::Focused(focused) => {
                         cache_c.set_focused(WindowId::Settings, *focused);
                         if !*focused {

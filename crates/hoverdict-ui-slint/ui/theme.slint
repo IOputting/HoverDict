@@ -25,6 +25,15 @@ export global Theme {
     out property <color> check-green: #22c55e;
 }
 
+export struct LookupToken {
+    display: string,
+    query: string,
+}
+
+export struct TokenRow {
+    tokens: [LookupToken],
+}
+
 export struct PhoneticItem {
     accent: string,
     text: string,
@@ -34,6 +43,7 @@ export struct PhoneticItem {
 export struct PartItem {
     pos: string,
     means: string,
+    token-rows: [TokenRow],
 }
 
 export struct ExchangeItem {
@@ -44,6 +54,8 @@ export struct ExchangeItem {
 export struct ExampleItem {
     source: string,
     target: string,
+    source-rows: [TokenRow],
+    target-rows: [TokenRow],
 }
 
 export struct ServiceCardItem {
@@ -52,6 +64,7 @@ export struct ServiceCardItem {
     icon: image,
     meta: string,
     translated-text: string,
+    text-rows: [TokenRow],
     error-text: string,
     has-error: bool,
     collapsed: bool,

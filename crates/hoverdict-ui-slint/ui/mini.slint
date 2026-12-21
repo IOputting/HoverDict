@@ -1,16 +1,74 @@
 import { ComboBox, ScrollView, TextEdit } from "std-widgets.slint";
-import { Theme, ServiceCardItem, IconBtn, PillBtn } from "theme.slint";
+import { Theme, TokenRow, ServiceCardItem, IconBtn, PillBtn } from "theme.slint";
+
+component TokenFlow inherits VerticalLayout {
+    in property <[TokenRow]> rows;
+    in-out property <string> selected-token;
+    in property <length> font-size: Theme.font-size;
+    in property <color> text-color: Theme.text;
+
+    callback lookup-token(string);
+    callback internal-click();
+
+    spacing: 3px;
+
+    for row in root.rows: HorizontalLayout {
+        spacing: 2px;
+        alignment: start;
+
+        for tok in row.tokens: Rectangle {
+            property <bool> selectable: tok.query != "";
+            property <bool> is-selected: self.selectable && root.selected-token == tok.query;
+            border-radius: 5px;
+            border-width: self.is-selected ? 1px : 0px;
+            border-color: Theme.accent;
+            background: self.is-selected ? Theme.badge-bg
+                : (self.selectable && tok-ta.has-hover) ? Theme.surface-alt
+                : transparent;
+            animate background { duration: 90ms; }
+
+            HorizontalLayout {
+                padding-left: parent.selectable ? 3px : 0px;
+                padding-right: parent.selectable ? 3px : 0px;
+                padding-top: 1px;
+                padding-bottom: 1px;
+                Text {
+                    text: tok.display;
+                    font-size: root.font-size;
+                    font-weight: parent.parent.is-selected ? 600 : 400;
+                    color: parent.parent.is-selected ? Theme.accent : root.text-color;
+                    vertical-alignment: center;
+                }
+            }
+
+            tok-ta := TouchArea {
+                enabled: parent.selectable;
+                mouse-cursor: parent.selectable ? pointer : default;
+                clicked => {
+                    root.internal-click();
+                    if (root.selected-token == tok.query) {
+                        root.selected-token = "";
+                        root.lookup-token(tok.query);
+                    } else {
+                        root.selected-token = tok.query;
+                    }
+                }
+            }
+        }
+    }
+}
 
 component ServiceCard inherits Rectangle {
     in property <ServiceCardItem> card;
     in property <string> query-text;
+    in-out property <string> selected-token;
 
     callback card-expand(string);
     callback card-retry(string);
     callback card-copy(string);
     callback card-speak(string);
     callback phonetic-speak(string, string);
-    callback reverse-lookup-pos(string, float, float, float, float);
+    callback reverse-lookup(string);
     callback internal-click();
 
     visible: !root.card.hidden;
@@ -139,70 +197,26 @@ component ServiceCard inherits Rectangle {
                         }
                     }
                 }
-                Rectangle {
+                TokenFlow {
                     horizontal-stretch: 1;
-                    min-height: 20px;
-                    preferred-height: p-txt.preferred-height + 2px;
-                    border-radius: 4px;
-                    background: p-ta.has-hover ? Theme.surface-alt.transparentize(0.4) : transparent;
-                    p-txt := Text {
-                        x: 2px;
-                        y: 1px;
-                        width: parent.width - 4px;
-                        text: p.means;
-                        font-size: Theme.font-size;
-                        color: Theme.text;
-                        wrap: word-wrap;
-                    }
-                    p-ta := TouchArea {
-                        width: 100%;
-                        height: 100%;
-                        mouse-cursor: pointer;
-                        double-clicked => {
-                            root.internal-click();
-                            root.reverse-lookup-pos(
-                                p.means,
-                                self.mouse-x / 1px,
-                                self.mouse-y / 1px,
-                                max(1px, self.width) / 1px,
-                                Theme.font-size / 1px
-                            );
-                        }
-                    }
+                    rows: p.token-rows;
+                    selected-token <=> root.selected-token;
+                    font-size: Theme.font-size;
+                    text-color: Theme.text;
+                    internal-click => { root.internal-click(); }
+                    lookup-token(q) => { root.reverse-lookup(q); }
                 }
             }
         }
 
-        // Plain translated text (shown when no parts; double-click reverse lookup)
-        if !root.card.collapsed && root.card.parts.length == 0 && root.card.translated-text != "": Rectangle {
-            min-height: 22px;
-            preferred-height: tr-txt.preferred-height + 2px;
-            border-radius: 4px;
-            background: tr-ta.has-hover ? Theme.surface-alt.transparentize(0.4) : transparent;
-            tr-txt := Text {
-                x: 2px;
-                y: 1px;
-                width: parent.width - 4px;
-                text: root.card.translated-text;
-                font-size: Theme.font-size;
-                color: Theme.text;
-                wrap: word-wrap;
-            }
-            tr-ta := TouchArea {
-                width: 100%;
-                height: 100%;
-                mouse-cursor: pointer;
-                double-clicked => {
-                    root.internal-click();
-                    root.reverse-lookup-pos(
-                        root.card.translated-text,
-                        self.mouse-x / 1px,
-                        self.mouse-y / 1px,
-                        max(1px, self.width) / 1px,
-                        Theme.font-size / 1px
-                    );
-                }
-            }
+        // Plain translated text (shown when no parts; click to select word, click again to lookup)
+        if !root.card.collapsed && root.card.parts.length == 0 && root.card.text-rows.length > 0: TokenFlow {
+            rows: root.card.text-rows;
+            selected-token <=> root.selected-token;
+            font-size: Theme.font-size;
+            text-color: Theme.text;
+            internal-click => { root.internal-click(); }
+            lookup-token(q) => { root.reverse-lookup(q); }
         }
 
         // Error text
@@ -242,76 +256,32 @@ component ServiceCard inherits Rectangle {
                     mouse-cursor: pointer;
                     clicked => {
                         root.internal-click();
-                        root.reverse-lookup-pos(ex.value, 0.0, 0.0, 200.0, Theme.fs-xxs / 1px);
+                        root.reverse-lookup(ex.value);
                     }
                 }
             }
         }
 
-        // Examples (double-click any word/phrase to reverse lookup)
+        // Examples (click to select word, click again to reverse lookup)
         if !root.card.collapsed && root.card.examples.length > 0: VerticalLayout {
-            spacing: 4px;
+            spacing: 5px;
             for exm in root.card.examples: VerticalLayout {
                 spacing: 2px;
-                Rectangle {
-                    min-height: 18px;
-                    preferred-height: ex-src.preferred-height + 2px;
-                    border-radius: 4px;
-                    background: ex-src-ta.has-hover ? Theme.surface-alt.transparentize(0.45) : transparent;
-                    ex-src := Text {
-                        x: 2px;
-                        y: 1px;
-                        width: parent.width - 4px;
-                        text: "• " + exm.source;
-                        font-size: Theme.fs-xs;
-                        color: Theme.text;
-                        wrap: word-wrap;
-                    }
-                    ex-src-ta := TouchArea {
-                        width: 100%;
-                        height: 100%;
-                        mouse-cursor: pointer;
-                        double-clicked => {
-                            root.internal-click();
-                            root.reverse-lookup-pos(
-                                exm.source,
-                                self.mouse-x / 1px,
-                                self.mouse-y / 1px,
-                                max(1px, self.width) / 1px,
-                                Theme.fs-xs / 1px
-                            );
-                        }
-                    }
+                TokenFlow {
+                    rows: exm.source-rows;
+                    selected-token <=> root.selected-token;
+                    font-size: Theme.fs-xs;
+                    text-color: Theme.text;
+                    internal-click => { root.internal-click(); }
+                    lookup-token(q) => { root.reverse-lookup(q); }
                 }
-                if exm.target != "": Rectangle {
-                    min-height: 18px;
-                    preferred-height: ex-tgt.preferred-height + 2px;
-                    border-radius: 4px;
-                    background: ex-tgt-ta.has-hover ? Theme.surface-alt.transparentize(0.45) : transparent;
-                    ex-tgt := Text {
-                        x: 2px;
-                        y: 1px;
-                        width: parent.width - 4px;
-                        text: "  " + exm.target;
-                        font-size: Theme.fs-xs;
-                        color: Theme.muted;
-                        wrap: word-wrap;
-                    }
-                    ex-tgt-ta := TouchArea {
-                        width: 100%;
-                        height: 100%;
-                        mouse-cursor: pointer;
-                        double-clicked => {
-                            root.internal-click();
-                            root.reverse-lookup-pos(
-                                exm.target,
-                                self.mouse-x / 1px,
-                                self.mouse-y / 1px,
-                                max(1px, self.width) / 1px,
-                                Theme.fs-xs / 1px
-                            );
-                        }
-                    }
+                if exm.target-rows.length > 0: TokenFlow {
+                    rows: exm.target-rows;
+                    selected-token <=> root.selected-token;
+                    font-size: Theme.fs-xs;
+                    text-color: Theme.muted;
+                    internal-click => { root.internal-click(); }
+                    lookup-token(q) => { root.reverse-lookup(q); }
                 }
             }
         }
@@ -498,6 +468,7 @@ export component MiniWindow inherits Window {
     in-out property <[ServiceCardItem]> cards: [];
     in-out property <length> input-pane-height: 112px;
     in-out property <bool> manual-pane-height: false;
+    in-out property <string> selected-token: "";
 
     property <bool> wide-mode: root.width >= 720px;
     property <int> input-focus-seq: 0;
@@ -524,7 +495,7 @@ export component MiniWindow inherits Window {
     callback card-speak(string);
     callback phonetic-speak(string, string);
     callback copy-card-by-index(int);
-    callback reverse-lookup-pos(string, float, float, float, float);
+    callback reverse-lookup(string);
 
     public function focus-root() {
         root-focus.focus();
@@ -571,6 +542,7 @@ export component MiniWindow inherits Window {
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down) {
                     root.internal-click();
+                    root.selected-token = "";
                     root-focus.focus();
                 }
             }
@@ -635,6 +607,31 @@ export component MiniWindow inherits Window {
                 HorizontalLayout {
                     spacing: 2px;
                     alignment: end;
+
+                    if root.selected-token != "": Rectangle {
+                        height: 22px;
+                        border-radius: 99px;
+                        background: Theme.badge-bg;
+                        border-width: 1px;
+                        border-color: Theme.accent.transparentize(0.5);
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Text {
+                                text: "再点查「" + root.selected-token + "」";
+                                font-size: Theme.fs-xxs;
+                                color: Theme.accent;
+                                vertical-alignment: center;
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.internal-click();
+                                root.reverse-lookup(root.selected-token);
+                            }
+                        }
+                    }
 
                     if root.has-history: IconBtn {
                         icon: @image-url("icons/ui/arrow-left.svg");
@@ -780,13 +777,14 @@ export component MiniWindow inherits Window {
                         for card in root.cards: ServiceCard {
                             card: card;
                             query-text: root.query-text;
+                            selected-token <=> root.selected-token;
                             internal-click => { root.internal-click(); }
                             card-expand(sid) => { root.card-expand(sid); }
                             card-retry(sid) => { root.card-retry(sid); }
                             card-copy(sid) => { root.card-copy(sid); }
                             card-speak(sid) => { root.card-speak(sid); }
                             phonetic-speak(w, u) => { root.phonetic-speak(w, u); }
-                            reverse-lookup-pos(t, mx, my, bw, fs) => { root.reverse-lookup-pos(t, mx, my, bw, fs); }
+                            reverse-lookup(t) => { root.reverse-lookup(t); }
                         }
                     }
                 }
@@ -876,13 +874,14 @@ export component MiniWindow inherits Window {
                         for card in root.cards: ServiceCard {
                             card: card;
                             query-text: root.query-text;
+                            selected-token <=> root.selected-token;
                             internal-click => { root.internal-click(); }
                             card-expand(sid) => { root.card-expand(sid); }
                             card-retry(sid) => { root.card-retry(sid); }
                             card-copy(sid) => { root.card-copy(sid); }
                             card-speak(sid) => { root.card-speak(sid); }
                             phonetic-speak(w, u) => { root.phonetic-speak(w, u); }
-                            reverse-lookup-pos(t, mx, my, bw, fs) => { root.reverse-lookup-pos(t, mx, my, bw, fs); }
+                            reverse-lookup(t) => { root.reverse-lookup(t); }
                         }
                     }
                 }
