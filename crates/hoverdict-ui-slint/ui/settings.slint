@@ -36,8 +36,9 @@ component SectionCard inherits Rectangle {
                 if root.show-switch: Rectangle {
                     width: 38px;
                     height: 22px;
+                    y: (parent.height - self.height) / 2;
                     border-radius: 11px;
-                    background: root.switched ? Theme.toggle : Theme.muted;
+                    background: root.switched ? Theme.toggle : Theme.outline;
                     animate background { duration: 120ms; }
                     Rectangle {
                         x: root.switched ? 19px : 3px;
@@ -483,19 +484,20 @@ export component SettingsWindow inherits Window {
                                             height: max(svc-sv.visible-height, root.services-list.length * (root.svc-row-h + 4px) + 20px);
 
                                             for svc[idx] in root.services-list: Rectangle {
+                                                property <bool> is-dragging: root.dragging-svc-idx == idx && svc-drag-ta.drag-moved;
                                                 x: 8px;
-                                                y: 10px + idx * (root.svc-row-h + 4px) + (root.dragging-svc-idx == idx ? root.drag-offset-y : 0px);
-                                                width: parent.width - 20px;
+                                                y: 10px + idx * (root.svc-row-h + 4px) + (self.is-dragging ? root.drag-offset-y : 0px);
+                                                width: parent.width - 16px;
                                                 height: root.svc-row-h;
                                                 border-radius: 8px;
-                                                border-width: root.dragging-svc-idx == idx ? 1.5px : 0px;
+                                                border-width: self.is-dragging ? 1.5px : 0px;
                                                 border-color: Theme.primary;
-                                                background: root.dragging-svc-idx == idx ? Theme.badge-bg
+                                                background: self.is-dragging ? Theme.badge-bg
                                                     : svc.selected ? Theme.badge-bg
                                                     : (svc-drag-ta.has-hover && root.dragging-svc-idx < 0 && svc-drag-ta.hover-idx == idx) ? Theme.surface-alt
                                                     : transparent;
-                                                z: root.dragging-svc-idx == idx ? 10 : 1;
-                                                animate y { duration: root.dragging-svc-idx == idx ? 0ms : 140ms; easing: ease-out; }
+                                                z: self.is-dragging ? 10 : 1;
+                                                animate y { duration: self.is-dragging ? 0ms : 140ms; easing: ease-out; }
 
                                                 HorizontalLayout {
                                                     padding-left: 8px;
@@ -552,7 +554,7 @@ export component SettingsWindow inherits Window {
                                                 property <int> hover-idx: self.has-hover
                                                     ? Math.floor((self.mouse-y - 10px) / (root.svc-row-h + 4px))
                                                     : -1;
-                                                mouse-cursor: root.dragging-svc-idx >= 0 ? grabbing
+                                                mouse-cursor: (root.dragging-svc-idx >= 0 && self.drag-moved) ? grabbing
                                                     : (self.hover-idx >= 0 && self.hover-idx < root.services-list.length ? grab : default);
                                                 pointer-event(ev) => {
                                                     if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
@@ -629,7 +631,7 @@ export component SettingsWindow inherits Window {
                                 border-width: 1px;
                                 border-color: Theme.border;
                                 VerticalLayout {
-                                    padding: 18px;
+                                    padding: 16px;
                                     spacing: 10px;
                                     alignment: start;
 
@@ -859,6 +861,7 @@ export component SettingsWindow inherits Window {
 
                                 HorizontalLayout {
                                     spacing: 12px;
+                                    opacity: root.enable-hover-lookup ? 1.0 : 0.48;
                                     VerticalLayout {
                                         horizontal-stretch: 1;
                                         spacing: 4px;
@@ -885,6 +888,7 @@ export component SettingsWindow inherits Window {
 
                                 HorizontalLayout {
                                     spacing: 12px;
+                                    opacity: root.enable-hover-lookup ? 1.0 : 0.48;
                                     VerticalLayout {
                                         horizontal-stretch: 1;
                                         spacing: 4px;
@@ -1013,20 +1017,10 @@ export component SettingsWindow inherits Window {
 
                                 HorizontalLayout {
                                     alignment: space-between;
-                                    Text { text: "全局快捷键"; font-size: Theme.fs-sm; font-weight: 700; color: Theme.text; vertical-alignment: center; }
-                                    Rectangle {
-                                        height: 24px;
-                                        Text {
-                                            text: "恢复推荐预设";
-                                            font-size: Theme.fs-xs;
-                                            font-weight: 600;
-                                            color: Theme.accent;
-                                            vertical-alignment: center;
-                                        }
-                                        TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => { root.hotkey-reset-presets(); }
-                                        }
+                                    Text { text: "全局快捷键"; font-size: Theme.fs-lg; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                                    PillBtn {
+                                        label: "恢复推荐预设";
+                                        clicked => { root.hotkey-reset-presets(); }
                                     }
                                 }
                                 Rectangle { height: 1px; background: Theme.border.transparentize(0.35); }
@@ -1109,7 +1103,7 @@ export component SettingsWindow inherits Window {
 
                                 HorizontalLayout {
                                     alignment: space-between;
-                                    Text { text: "生词本与查词历史"; font-size: Theme.fs-sm; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                                    Text { text: "生词本与查词历史"; font-size: Theme.fs-lg; font-weight: 700; color: Theme.text; vertical-alignment: center; }
                                     HorizontalLayout {
                                         spacing: 6px;
                                         PillBtn {
@@ -1328,7 +1322,7 @@ export component SettingsWindow inherits Window {
                                                 }
                                                 Text {
                                                     text: root.review-front-main;
-                                                    font-size: 22px;
+                                                    font-size: root.review-mode == 0 ? Theme.font-size + 8px : Theme.font-size + 2px;
                                                     font-weight: 700;
                                                     color: Theme.text;
                                                     horizontal-alignment: center;

@@ -117,6 +117,8 @@ export component OverlayWindow inherits Window {
                     height: parent.height - 2px;
                     text: blk.text;
                     color: blk.has-error ? Theme.danger : blk.fg;
+                    selection-background-color: Theme.primary;
+                    selection-foreground-color: Theme.on-primary;
                     font-size: blk.font-size;
                     read-only: true;
                     single-line: false;
@@ -138,10 +140,10 @@ export component OverlayWindow inherits Window {
                 : 2px;
             border-radius: 7px;
             border-width: 1px;
-            border-color: root.overlay-dark ? #585759 : #c9c5bf;
-            background: root.overlay-dark ? #242426f5 : #fffffff5;
+            border-color: Theme.outline;
+            background: Theme.surface.transparentize(0.04);
             visible: !root.space-peeking;
-            opacity: root.tools-visible || tb-ta.has-hover || root.eye-peeking ? 1.0 : 0.78;
+            opacity: (stage-ta.has-hover && root.tools-visible) || tb-ta.has-hover || root.eye-peeking ? 1.0 : 0.78;
             animate opacity { duration: 120ms; }
 
             tb-ta := TouchArea {

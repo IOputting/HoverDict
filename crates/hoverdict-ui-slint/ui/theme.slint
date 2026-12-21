@@ -33,7 +33,7 @@ export global Theme {
     out property <color> danger: dark ? #f87171 : #dc2626;
     out property <color> success: dark ? #4ade80 : #15803d;
     out property <color> star-color: dark ? #ffcf22 : #bc5900;
-    out property <color> check-green: #22c55e;
+    out property <color> check-green: dark ? #4ade80 : #15803d;
 }
 
 export struct LookupToken {
@@ -145,7 +145,7 @@ export component IconBtn inherits Rectangle {
     height: root.btn-size;
     border-radius: 6px;
     background: !root.enabled ? transparent
-        : root.flashed ? #22c55e22
+        : root.flashed ? Theme.success.transparentize(0.86)
         : root.active ? Theme.badge-bg
         : ta.has-hover ? Theme.surface-alt
         : transparent;
@@ -241,7 +241,7 @@ export component CheckRow inherits Rectangle {
             y: (parent.height - self.height) / 2;
             border-radius: 4px;
             border-width: 1.5px;
-            border-color: root.checked ? Theme.accent : Theme.border;
+            border-color: root.checked ? Theme.primary-pressed : Theme.border;
             background: root.checked ? Theme.primary : Theme.surface;
             Image {
                 visible: root.checked;

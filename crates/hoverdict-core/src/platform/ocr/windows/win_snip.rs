@@ -116,8 +116,8 @@ unsafe extern "system" fn snip_wnd_proc(
                 let h = y1 - y0;
                 if w > 0 && h > 0 {
                     BitBlt(st.back_dc, x0, y0, w, h, st.orig_dc, x0, y0, SRCCOPY);
-                    // Blue selection border (#3B82F6 -> BGR 0x00F6823B)
-                    let pen = CreatePen(PS_SOLID, 2, 0x00F6_823B);
+                    // Ghost gold selection border (#FFCF22 -> BGR 0x0022CFFF)
+                    let pen = CreatePen(PS_SOLID, 2, 0x0022_CFFF);
                     if !pen.is_null() {
                         let old_pen = SelectObject(st.back_dc, pen as _);
                         MoveToEx(st.back_dc, x0, y0, std::ptr::null_mut());

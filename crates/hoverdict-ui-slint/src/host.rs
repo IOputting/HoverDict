@@ -217,7 +217,7 @@ impl SlintUiRegistry {
         }
         if let Some((w, _)) = &self.overlay {
             let g = w.global::<Theme>();
-            g.set_dark(theme.dark);
+            // Keep overlay's `dark` synced to the captured region luminance (set in OverlayController::apply_state)
             g.set_font_size(theme.font_size as f32);
             g.set_font_family(font.into());
         }
@@ -524,7 +524,7 @@ impl SlintUiRegistry {
                     winit::event::WindowEvent::Resized(_)
                     | winit::event::WindowEvent::ScaleFactorChanged { .. } => {
                         if let Some(w) = weak.upgrade() {
-                            apply_rounded_region(w.window(), 11.0, 2.0);
+                            apply_rounded_region(w.window(), 12.0, 2.0);
                             cache_c.set_outer_rect(
                                 WindowId::Hover,
                                 read_window_outer_rect(w.window()),
@@ -979,7 +979,7 @@ impl SlintUiRegistry {
                         ((320.0 * sf).round() as i32, (48.0 * sf).round() as i32)
                     };
                     position_popup_window(win.window(), px, py, pw, ph, false, true);
-                    apply_rounded_region_phys(win.window(), pw, ph, 11.0, 2.0);
+                    apply_rounded_region_phys(win.window(), pw, ph, 12.0, 2.0);
                     self.cache.set_visible(WindowId::Hover, true);
                     self.cache
                         .set_outer_rect(WindowId::Hover, read_window_outer_rect(win.window()));
@@ -1248,7 +1248,7 @@ impl UiHost for SlintHost {
     }
 
     fn resize_hover_height(&self, logical_h: u32) {
-        let clamped = logical_h.clamp(44, 320);
+        let clamped = logical_h.clamp(44, 380);
         let _ = slint::invoke_from_event_loop(move || {
             UI_REG.with(|cell| {
                 if let Some(reg) = cell.borrow_mut().as_mut() {
@@ -1281,10 +1281,10 @@ impl UiHost for SlintHost {
                                 false,
                                 false,
                             );
-                            apply_rounded_region_phys(win.window(), target_w, target_h, 11.0, 2.0);
+                            apply_rounded_region_phys(win.window(), target_w, target_h, 12.0, 2.0);
                         } else {
                             set_window_logical_size(win.window(), 320.0, clamped as f64);
-                            apply_rounded_region(win.window(), 11.0, 2.0);
+                            apply_rounded_region(win.window(), 12.0, 2.0);
                         }
                         reg.cache
                             .set_outer_rect(WindowId::Hover, read_window_outer_rect(win.window()));

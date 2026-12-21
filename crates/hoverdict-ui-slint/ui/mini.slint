@@ -86,6 +86,7 @@ component ServiceCard inherits Rectangle {
             spacing: 6px;
             alignment: space-between;
             HorizontalLayout {
+                horizontal-stretch: 1;
                 spacing: 6px;
                 Image {
                     source: root.card.icon;
@@ -94,10 +95,12 @@ component ServiceCard inherits Rectangle {
                     y: (parent.height - self.height) / 2;
                 }
                 Text {
+                    horizontal-stretch: 1;
                     text: root.card.service-name;
                     font-size: Theme.fs-sm;
                     font-weight: 700;
                     color: Theme.text;
+                    overflow: elide;
                     vertical-alignment: center;
                 }
                 Text {
@@ -141,11 +144,16 @@ component ServiceCard inherits Rectangle {
             min-height: max(28px, Theme.font-size + 14px);
             border-radius: 6px;
             background: exp-ta.has-hover ? Theme.surface-alt : transparent;
-            Text {
-                text: "点击展开翻译 ›";
-                font-size: Theme.fs-xs;
-                color: Theme.accent;
-                vertical-alignment: center;
+            animate background { duration: 100ms; }
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                Text {
+                    text: "点击展开翻译 ›";
+                    font-size: Theme.fs-xs;
+                    color: Theme.accent;
+                    vertical-alignment: center;
+                }
             }
             exp-ta := TouchArea {
                 mouse-cursor: pointer;
@@ -324,7 +332,8 @@ component QueryInputBox inherits Rectangle {
     background: Theme.surface;
     border-radius: 12px;
     border-width: 1px;
-    border-color: Theme.border;
+    border-color: src-edit.has-focus ? Theme.accent : Theme.border;
+    animate border-color { duration: 120ms; }
 
     VerticalLayout {
         padding-left: 10px;
@@ -334,8 +343,8 @@ component QueryInputBox inherits Rectangle {
         spacing: 6px;
 
         if root.drawer-open: Rectangle {
-            height: 34px;
-            border-radius: 6px;
+            min-height: max(34px, Theme.font-size + 20px);
+            border-radius: 8px;
             border-width: 1px;
             border-color: Theme.border;
             background: Theme.surface-alt;
@@ -406,22 +415,25 @@ component QueryInputBox inherits Rectangle {
         }
 
         HorizontalLayout {
-            height: 30px;
+            min-height: max(30px, Theme.font-size + 16px);
             alignment: space-between;
             HorizontalLayout {
                 spacing: 2px;
                 IconBtn {
                     icon: root.starred ? @image-url("icons/ui/star-filled.svg") : @image-url("icons/ui/star.svg");
                     starred: root.starred;
+                    enabled: root.query-text != "";
                     clicked => { root.toggle-star(); }
                 }
                 IconBtn {
                     icon: @image-url("icons/ui/volume.svg");
+                    enabled: root.query-text != "";
                     clicked => { root.speak-source(); }
                 }
                 IconBtn {
                     icon: @image-url("icons/ui/copy.svg");
                     flashed: root.copy-source-flashed;
+                    enabled: root.query-text != "";
                     clicked => { root.copy-source(); }
                 }
                 IconBtn {
@@ -430,6 +442,7 @@ component QueryInputBox inherits Rectangle {
                 }
                 IconBtn {
                     icon: @image-url("icons/ui/x.svg");
+                    enabled: root.query-text != "";
                     clicked => { root.clear-all(); }
                 }
             }
@@ -615,7 +628,8 @@ export component MiniWindow inherits Window {
                     alignment: end;
 
                     if root.selected-token != "": Rectangle {
-                        height: 22px;
+                        min-height: max(22px, Theme.font-size + 8px);
+                        max-width: 140px;
                         border-radius: 99px;
                         background: Theme.badge-bg;
                         border-width: 1px;
@@ -627,6 +641,7 @@ export component MiniWindow inherits Window {
                                 text: "再点查「" + root.selected-token + "」";
                                 font-size: Theme.fs-xxs;
                                 color: Theme.accent;
+                                overflow: elide;
                                 vertical-alignment: center;
                             }
                         }

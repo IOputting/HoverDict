@@ -814,7 +814,6 @@ impl SettingsController {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_c.upgrade() {
                             sync_vocab_and_history_ui(&w, &inner_r);
-                            w.set_history_status("✓ 已清空查词历史".into());
                         }
                     });
                 });
@@ -836,7 +835,6 @@ impl SettingsController {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_c.upgrade() {
                             sync_vocab_and_history_ui(&w, &inner_r);
-                            w.set_history_status("✓ 已清空查词历史".into());
                         }
                     });
                 });

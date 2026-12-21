@@ -58,11 +58,20 @@ pub fn apply_native_win_icon(win: &slint::Window) {
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
+                    // Only fall back to PNG icon if the crisp multi-res .ico failed to load.
+                    if !h_small.is_null() && !h_big.is_null() {
+                        return;
+                    }
                 }
             }
         }
         if let Some((rgba, iw, ih)) = app_icon_rgba() {
             if let Ok(icon) = winit::window::Icon::from_rgba(rgba, iw, ih) {
+                #[cfg(target_os = "windows")]
+                {
+                    use winit::platform::windows::WindowExtWindows;
+                    w.set_taskbar_icon(Some(icon.clone()));
+                }
                 w.set_window_icon(Some(icon));
             }
         }

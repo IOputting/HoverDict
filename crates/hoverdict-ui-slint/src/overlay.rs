@@ -172,6 +172,7 @@ impl OverlayController {
             g.blocks = payload.blocks.into_iter().map(|b| (b, None)).collect();
         }
         win.set_overlay_dark(payload.dark);
+        win.global::<crate::Theme>().set_dark(payload.dark);
         win.set_space_peeking(false);
         win.set_eye_peeking(false);
         win.set_pinned(false);
@@ -254,7 +255,7 @@ fn build_block_item(
     let raw_bg = parse_css_color(
         &b.bg,
         if b.dark {
-            Color::from_rgb_u8(26, 30, 40)
+            Color::from_rgb_u8(36, 36, 38)
         } else {
             Color::from_rgb_u8(255, 255, 255)
         },
@@ -269,9 +270,9 @@ fn build_block_item(
         fg: parse_css_color(
             &b.fg,
             if b.dark {
-                Color::from_rgb_u8(241, 245, 249)
+                Color::from_rgb_u8(250, 246, 238)
             } else {
-                Color::from_rgb_u8(15, 23, 42)
+                Color::from_rgb_u8(33, 31, 28)
             },
         ),
         text: display_text.into(),

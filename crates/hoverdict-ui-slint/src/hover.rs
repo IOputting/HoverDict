@@ -129,7 +129,7 @@ impl HoverController {
         {
             let ctx_c = Arc::clone(&ctx);
             win.on_height_changed(move |h| {
-                let logical_h = (h.round() as u32).clamp(44, 320);
+                let logical_h = (h.round() as u32).clamp(44, 380);
                 ctx_c.ui.resize_hover_height(logical_h);
             });
         }
@@ -141,7 +141,7 @@ impl HoverController {
                 if let Some(w) = weak.upgrade() {
                     crate::win_native::configure_popup_window(w.window(), false);
                     crate::win_native::force_activate_overlay(w.window());
-                    crate::win_native::apply_rounded_region(w.window(), 11.0, 2.0);
+                    crate::win_native::apply_rounded_region(w.window(), 12.0, 2.0);
                     w.window().request_redraw();
                 }
             });
@@ -389,13 +389,13 @@ impl HoverController {
 }
 
 fn request_hover_fit(win: &HoverWindow, ctx: &Arc<AppContext>) {
-    let h_now = (win.get_desired_height().round() as u32).clamp(44, 320);
+    let h_now = (win.get_desired_height().round() as u32).clamp(44, 380);
     ctx.ui.resize_hover_height(h_now);
     let weak = win.as_weak();
     let ctx_c = Arc::clone(ctx);
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(w) = weak.upgrade() {
-            let h = (w.get_desired_height().round() as u32).clamp(44, 320);
+            let h = (w.get_desired_height().round() as u32).clamp(44, 380);
             ctx_c.ui.resize_hover_height(h);
         }
     });
