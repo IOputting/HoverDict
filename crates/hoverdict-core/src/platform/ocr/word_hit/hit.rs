@@ -2,9 +2,11 @@
 
 use super::cjk_seg::segment_cjk_spans;
 use super::vote::{HitCandidate, HitTier};
+#[cfg(any(target_os = "windows", test))]
+use super::{has_embedded_digit_anomaly, has_suspicious_internal_i};
 use super::{
     clean_word_token, is_cjk, is_cjk_period_misread, is_punct_only, is_strong_hit, refine_word,
-    split_mixed_script_boxes, OcrBox,
+    refine_word_with_span, split_mixed_script_boxes, OcrBox,
 };
 
 fn is_common_short_en_word(s: &str) -> bool {
@@ -340,7 +342,7 @@ pub fn hit_test_candidate(
         return None;
     }
 
-    let direct: Vec<(&OcrBox, String)> = boxes
+    let direct: Vec<(&OcrBox, String, (i32, i32))> = boxes
         .iter()
         .filter(|b| !is_boundary_box(b, &boxes))
         .filter(|b| {
@@ -350,7 +352,8 @@ pub fn hit_test_candidate(
                 && rel_y <= b.y + b.h + tol
         })
         .filter_map(|b| {
-            let word = clean_word_token(&refine_word(b, rel_x));
+            let refined = refine_word_with_span(b, rel_x);
+            let word = clean_word_token(&refined.word);
             if word.is_empty() {
                 return None;
             }
@@ -363,11 +366,11 @@ pub fn hit_test_candidate(
                     return None;
                 }
             }
-            Some((b, word))
+            Some((b, word, refined.x_range))
         })
         .collect();
 
-    if let Some((best, word)) = direct.into_iter().min_by_key(|(b, w)| {
+    if let Some((best, word, refined_x_range)) = direct.into_iter().min_by_key(|(b, w, _)| {
         let inside = rel_x >= b.x
             && rel_x <= b.x + b.w
             && rel_y >= b.y
@@ -404,7 +407,7 @@ pub fn hit_test_candidate(
             word,
             direct: true,
             tier,
-            x_range: Some((best.x, best.x + best.w)),
+            x_range: Some(refined_x_range),
             weight,
             pass_id: 0,
         });
@@ -428,10 +431,8 @@ pub fn hit_test_candidate(
             let (word, x_range) = if best.text.chars().any(is_cjk) {
                 extract_cjk_line_word(&boxes, best, rel_x)
             } else {
-                (
-                    clean_word_token(&refine_word(best, rel_x)),
-                    (best.x, best.x + best.w),
-                )
+                let refined = refine_word_with_span(best, rel_x);
+                (clean_word_token(&refined.word), refined.x_range)
             };
             if is_strong_hit(&word) {
                 return Some(HitCandidate {
@@ -481,18 +482,21 @@ pub fn hit_test_below_icon(boxes: &[OcrBox], rel_x: i32, weight: i32) -> Option<
 
 #[cfg(any(target_os = "windows", test))]
 /// Inspect full OCR box sets around `(rel_x, rel_y)` to detect a suspicious mixed-script
-/// Latin cluster (e.g. `读取 Down [gap] ad 文件` or `读取 Down 丨 oad 文件`) where a CJK-primary
-/// engine fragmented or dropped letters from an English word.
-/// Returns a tight `(x0, y0, x1, y1)` crop rectangle excluding flanking CJK boxes so a
-/// single targeted English-only re-OCR pass sees the clean English word in isolation.
-pub fn find_mixed_latin_reocr_rect(
+/// Latin cluster (e.g. `读取 Down [gap] ad 文件`, `读取 Down 丨 oad 文件`, `读取DownIoad文件`,
+/// `读取Down10ad文件`, `读取 D 。 皿 1 。 ad 文件`) where a CJK-primary engine fragmented,
+/// misread, or dropped letters from an English word.
+/// Returns up to 2 deduplicated `(x0, y0, x1, y1)` crop rectangles ordered by boundary
+/// stability: continuous outer CJK boundary (Method B) first, then nearest CJK boundary
+/// (Method A) if distinct, while preserving single-sided CJK fallback.
+pub fn find_mixed_latin_reocr_rects(
     box_sets: &[Vec<OcrBox>],
     rel_x: i32,
     rel_y: i32,
     img_w: i32,
     img_h: i32,
-) -> Option<(i32, i32, i32, i32)> {
-    let mut best: Option<(usize, (i32, i32, i32, i32))> = None;
+) -> Vec<(i32, i32, i32, i32)> {
+    // (rect, base_stability_score, is_continuous_outer)
+    let mut proposals: Vec<((i32, i32, i32, i32), i32, bool)> = Vec::new();
 
     for raw_boxes in box_sets {
         let split = split_mixed_script_boxes(raw_boxes);
@@ -505,149 +509,255 @@ pub fn find_mixed_latin_reocr_rect(
         }
         row.sort_by_key(|b| b.x);
 
-        // Treat real CJK boxes (excluding '丨', which zh-Hans often emits for lowercase 'l')
-        // as hard left/right script boundaries around the cursor.
         let is_real_cjk = |b: &OcrBox| {
             let t = b.text.trim();
             t != "丨" && t.chars().any(is_cjk)
+        };
+        let is_broken_noise = |b: &OcrBox| {
+            let t = b.text.trim();
+            t == "丨"
+                || is_punct_only(t)
+                || is_cjk_period_misread(t)
+                || t.chars().all(|c| c.is_ascii_digit())
         };
         let is_latin_or_glitch = |b: &OcrBox| {
             let t = b.text.trim();
             t == "丨"
                 || t.chars().any(|c| c.is_ascii_alphabetic())
                 || is_cjk_period_misread(t)
+                || t.chars().all(|c| c.is_ascii_digit())
         };
 
-        let left_cjk_end = row
-            .iter()
-            .filter(|b| is_real_cjk(b) && b.x + b.w <= rel_x + 4)
-            .map(|b| b.x + b.w)
-            .max();
-        let right_cjk_start = row
-            .iter()
-            .filter(|b| is_real_cjk(b) && b.x >= rel_x - 4)
-            .map(|b| b.x)
-            .min();
-
-        let bound_l = left_cjk_end.unwrap_or((rel_x - 120).max(0));
-        let bound_r = right_cjk_start.unwrap_or((rel_x + 120).min(img_w));
-        if bound_r <= bound_l + 8 {
-            continue;
-        }
-
-        // Collect all Latin / vertical-bar glitch boxes strictly inside the CJK boundaries
-        // around the cursor, breaking if there is a wide whitespace gap (> 1.6x row height).
-        let in_bounds: Vec<&OcrBox> = row
-            .iter()
-            .copied()
-            .filter(|b| {
-                !is_real_cjk(b)
-                    && is_latin_or_glitch(b)
-                    && b.x + b.w > bound_l - 2
-                    && b.x < bound_r + 2
-            })
-            .collect();
-        if in_bounds.is_empty() {
-            continue;
-        }
-
-        // Find the box closest to rel_x inside `in_bounds`, then expand left/right within
-        // reasonable word-fragment gap so we never merge distant unrelated English words.
-        let anchor = in_bounds
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, b)| (b.x - rel_x).max(0).max(rel_x - (b.x + b.w)))
-            .map(|(i, _)| i)?;
-        let anchor_dist = (in_bounds[anchor].x - rel_x)
-            .max(0)
-            .max(rel_x - (in_bounds[anchor].x + in_bounds[anchor].w));
-        let row_h = in_bounds[anchor].h.max(12);
-        if anchor_dist > (row_h * 2).max(26) {
-            continue;
-        }
-
-        let max_frag_gap = ((row_h as f32) * 1.6).round().max(22.0) as i32;
-        let mut l = anchor;
-        while l > 0 {
-            let gap = in_bounds[l].x - (in_bounds[l - 1].x + in_bounds[l - 1].w);
-            if gap <= max_frag_gap {
-                l -= 1;
-            } else {
-                break;
+        // Helper: detect if a 1-char CJK box at `row[idx]` is likely a misread Latin stroke
+        // (e.g. '皿' in `D / 。 / 皿 / 1 / 。 / ad`) rather than a real Chinese word (`输入A和B保存`):
+        // requires tight contact (<= 6px) with broken noise (punct/digit/single-char fragment)
+        // on at least one side AND non-CJK Latin/noise on both sides within a tight span.
+        let is_pseudo_cjk_inside_broken_latin = |idx: usize| -> bool {
+            let b = row[idx];
+            if !is_real_cjk(b) || b.text.chars().count() != 1 {
+                return false;
             }
-        }
-        let mut r = anchor;
-        while r + 1 < in_bounds.len() {
-            let gap = in_bounds[r + 1].x - (in_bounds[r].x + in_bounds[r].w);
-            if gap <= max_frag_gap {
-                r += 1;
-            } else {
-                break;
+            if idx == 0 || idx + 1 >= row.len() {
+                return false;
             }
-        }
+            let left = row[idx - 1];
+            let right = row[idx + 1];
+            let gap_l = b.x - (left.x + left.w);
+            let gap_r = right.x - (b.x + b.w);
+            if gap_l > 8 || gap_r > 8 {
+                return false;
+            }
+            if is_real_cjk(left) || is_real_cjk(right) {
+                return false;
+            }
+            // Must have actual broken noise (digit/punct/'丨') adjacent on at least one side
+            // so clean connectors like `输入A和B保存` are NEVER crossed!
+            let has_adjacent_noise = is_broken_noise(left) || is_broken_noise(right);
+            if !has_adjacent_noise {
+                return false;
+            }
+            // Confirm there is actual ASCII Latin on at least one side within 48px
+            let has_nearby_latin = row.iter().any(|o| {
+                !is_real_cjk(o)
+                    && o.text.chars().any(|c| c.is_ascii_alphabetic())
+                    && (o.x - (b.x + b.w)).max(0).max(b.x - (o.x + o.w)) <= 48
+            });
+            has_nearby_latin
+        };
 
-        let cluster = &in_bounds[l..=r];
-        let has_ascii = cluster
-            .iter()
-            .any(|b| b.text.chars().any(|c| c.is_ascii_alphabetic()));
-        if !has_ascii {
-            continue;
-        }
+        // Build two boundary candidates for this row:
+        // 1) Continuous outer CJK boundary (skipping internal pseudo-CJK glyphs like '皿'/'艹')
+        // 2) Nearest CJK boundary (excluding only '丨')
+        for skip_pseudo in [true, false] {
+            let is_boundary_cjk = |idx: usize| -> bool {
+                let b = row[idx];
+                is_real_cjk(b) && !(skip_pseudo && is_pseudo_cjk_inside_broken_latin(idx))
+            };
 
-        let has_cjk_flank = left_cjk_end.is_some() || right_cjk_start.is_some();
-        let has_glitch_box = cluster
-            .iter()
-            .any(|b| b.text.trim() == "丨" || is_cjk_period_misread(&b.text));
-        let cursor_in_gap = !cluster
-            .iter()
-            .any(|b| rel_x >= b.x && rel_x <= b.x + b.w && b.text.trim() != "丨");
-        let cluster_left = cluster.first().map(|b| b.x).unwrap_or(bound_l);
-        let cluster_right = cluster.last().map(|b| b.x + b.w).unwrap_or(bound_r);
-        let short_flanked = has_cjk_flank
-            && cluster.len() == 1
-            && cluster[0].text.chars().count() <= 6
-            && (left_cjk_end.map(|lc| cluster_left - lc >= 4).unwrap_or(false)
-                || right_cjk_start.map(|rc| rc - cluster_right >= 4).unwrap_or(false));
+            let left_cjk_end = row
+                .iter()
+                .enumerate()
+                .filter(|(i, b)| is_boundary_cjk(*i) && b.x + b.w <= rel_x + 4)
+                .map(|(_, b)| b.x + b.w)
+                .max();
+            let right_cjk_start = row
+                .iter()
+                .enumerate()
+                .filter(|(i, b)| is_boundary_cjk(*i) && b.x >= rel_x - 4)
+                .map(|(_, b)| b.x)
+                .min();
 
-        let suspicious = cluster.len() >= 2 || has_glitch_box || cursor_in_gap || short_flanked;
-        if !suspicious {
-            continue;
-        }
+            let bound_l = left_cjk_end.unwrap_or((rel_x - 120).max(0));
+            let bound_r = right_cjk_start.unwrap_or((rel_x + 120).min(img_w));
+            if bound_r <= bound_l + 8 {
+                continue;
+            }
 
-        // Compute exact tight crop rect excluding flanking CJK glyphs.
-        let x0 = match left_cjk_end {
-            Some(lc) if cluster_left - lc <= 40 => lc,
-            _ => cluster_left - 6,
-        }
-        .clamp(0, img_w);
-        let x1 = match right_cjk_start {
-            Some(rc) if rc - cluster_right <= 40 => rc,
-            _ => cluster_right + 6,
-        }
-        .clamp(0, img_w);
-        let y_top = cluster.iter().map(|b| b.y).min().unwrap_or(rel_y - 10);
-        let y_bot = cluster
-            .iter()
-            .map(|b| b.y + b.h)
-            .max()
-            .unwrap_or(rel_y + 10);
-        let y0 = (y_top - 6).clamp(0, img_h);
-        let y1 = (y_bot + 6).clamp(0, img_h);
-        if x1 - x0 < 12 || y1 - y0 < 8 {
-            continue;
-        }
+            let in_bounds: Vec<&OcrBox> = row
+                .iter()
+                .enumerate()
+                .filter(|(i, b)| {
+                    !is_boundary_cjk(*i)
+                        && (is_latin_or_glitch(b) || (skip_pseudo && is_pseudo_cjk_inside_broken_latin(*i)))
+                        && b.x + b.w > bound_l - 2
+                        && b.x < bound_r + 2
+                })
+                .map(|(_, b)| *b)
+                .collect();
+            if in_bounds.is_empty() {
+                continue;
+            }
 
-        // Prefer the box set that reveals the richest fragmentation (more fragments + CJK bounds).
-        let score = cluster.len() * 10
-            + usize::from(left_cjk_end.is_some()) * 5
-            + usize::from(right_cjk_start.is_some()) * 5
-            + usize::from(has_glitch_box) * 4;
-        if best.map(|(bs, _)| score > bs).unwrap_or(true) {
-            best = Some((score, (x0, y0, x1, y1)));
+            let Some(anchor) = in_bounds
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, b)| (b.x - rel_x).max(0).max(rel_x - (b.x + b.w)))
+                .map(|(i, _)| i)
+            else {
+                continue;
+            };
+            let anchor_dist = (in_bounds[anchor].x - rel_x)
+                .max(0)
+                .max(rel_x - (in_bounds[anchor].x + in_bounds[anchor].w));
+            let row_h = in_bounds[anchor].h.max(12);
+            if anchor_dist > (row_h * 2).max(26) {
+                continue;
+            }
+
+            // Expand only across word-fragment gaps so two separate English words never merge.
+            let max_frag_gap = ((row_h as f32) * 1.5).round().max(20.0) as i32;
+            let mut l = anchor;
+            while l > 0 {
+                let gap = in_bounds[l].x - (in_bounds[l - 1].x + in_bounds[l - 1].w);
+                if gap <= max_frag_gap {
+                    l -= 1;
+                } else {
+                    break;
+                }
+            }
+            let mut r = anchor;
+            while r + 1 < in_bounds.len() {
+                let gap = in_bounds[r + 1].x - (in_bounds[r].x + in_bounds[r].w);
+                if gap <= max_frag_gap {
+                    r += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let cluster = &in_bounds[l..=r];
+            let has_ascii = cluster
+                .iter()
+                .any(|b| b.text.chars().any(|c| c.is_ascii_alphabetic()));
+            if !has_ascii {
+                continue;
+            }
+
+            let has_cjk_flank = left_cjk_end.is_some() || right_cjk_start.is_some();
+            let has_both_cjk = left_cjk_end.is_some() && right_cjk_start.is_some();
+            let has_glitch_box = cluster.iter().any(|b| {
+                b.text.trim() == "丨"
+                    || is_cjk_period_misread(&b.text)
+                    || (skip_pseudo && is_real_cjk(b))
+            });
+            let cursor_in_gap = !cluster
+                .iter()
+                .any(|b| rel_x >= b.x && rel_x <= b.x + b.w && b.text.trim() != "丨" && !is_real_cjk(b));
+            let cluster_left = cluster.first().map(|b| b.x).unwrap_or(bound_l);
+            let cluster_right = cluster.last().map(|b| b.x + b.w).unwrap_or(bound_r);
+
+            let single_box_anomaly = cluster.len() == 1
+                && has_cjk_flank
+                && (has_suspicious_internal_i(&cluster[0].text)
+                    || has_embedded_digit_anomaly(&cluster[0].text)
+                    || (cluster[0].text.chars().count() <= 6
+                        && (left_cjk_end.map(|lc| cluster_left - lc >= 4).unwrap_or(false)
+                            || right_cjk_start.map(|rc| rc - cluster_right >= 4).unwrap_or(false))));
+
+            let suspicious =
+                cluster.len() >= 2 || has_glitch_box || cursor_in_gap || single_box_anomaly;
+            if !suspicious {
+                continue;
+            }
+
+            let x0 = match left_cjk_end {
+                Some(lc) if cluster_left - lc <= 40 => lc,
+                _ => cluster_left - 6,
+            }
+            .clamp(0, img_w);
+            let x1 = match right_cjk_start {
+                Some(rc) if rc - cluster_right <= 40 => rc,
+                _ => cluster_right + 6,
+            }
+            .clamp(0, img_w);
+            let y_top = cluster.iter().map(|b| b.y).min().unwrap_or(rel_y - 10);
+            let y_bot = cluster
+                .iter()
+                .map(|b| b.y + b.h)
+                .max()
+                .unwrap_or(rel_y + 10);
+            let y0 = (y_top - 6).clamp(0, img_h);
+            let y1 = (y_bot + 6).clamp(0, img_h);
+            if x1 - x0 < 12 || y1 - y0 < 8 {
+                continue;
+            }
+
+            // Rank by boundary stability (bilateral CJK bounds > single-sided), NOT chaotic fragment count.
+            let mut score = if has_both_cjk {
+                25
+            } else if has_cjk_flank {
+                12
+            } else {
+                4
+            };
+            if skip_pseudo && has_both_cjk {
+                score += 6;
+            }
+            proposals.push(((x0, y0, x1, y1), score, skip_pseudo));
         }
     }
 
-    best.map(|(_, rect)| rect)
+    if proposals.is_empty() {
+        return Vec::new();
+    }
+
+    // Aggregate cross-view support for matching horizontal bounds (within 4px).
+    let mut ranked: Vec<((i32, i32, i32, i32), i32)> = Vec::new();
+    for &(rect, base_sc, _) in &proposals {
+        let support = proposals
+            .iter()
+            .filter(|&&(other, _, _)| (other.0 - rect.0).abs() <= 4 && (other.2 - rect.2).abs() <= 4)
+            .count() as i32;
+        ranked.push((rect, base_sc + support * 10));
+    }
+    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let mut out: Vec<(i32, i32, i32, i32)> = Vec::new();
+    for (rect, _) in ranked {
+        let dup = out
+            .iter()
+            .any(|o| (o.0 - rect.0).abs() <= 4 && (o.2 - rect.2).abs() <= 4);
+        if !dup {
+            out.push(rect);
+            if out.len() >= 2 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub fn find_mixed_latin_reocr_rect(
+    box_sets: &[Vec<OcrBox>],
+    rel_x: i32,
+    rel_y: i32,
+    img_w: i32,
+    img_h: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    find_mixed_latin_reocr_rects(box_sets, rel_x, rel_y, img_w, img_h)
+        .into_iter()
+        .next()
 }
 
 #[cfg(test)]

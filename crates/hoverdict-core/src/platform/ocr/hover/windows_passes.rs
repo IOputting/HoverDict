@@ -9,7 +9,7 @@ use super::super::windows::{
     run_windows_ocr_boxes_gray, run_windows_ocr_boxes_rgb, run_windows_ocr_boxes_rgb_en,
 };
 use super::super::word_hit::{
-    find_mixed_latin_reocr_rect, has_consensus_early_return, hit_test_below_icon,
+    find_mixed_latin_reocr_rects, has_consensus_early_return, hit_test_below_icon,
     hit_test_candidate, is_strong_hit, select_best_candidate, HitCandidate, HitTier,
     HoverOcrHints, OcrBox,
 };
@@ -152,6 +152,37 @@ fn run_windows_desktop_passes(
     });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReocrOutcome {
+    TrustedFullWord,
+    WeakOrEmpty,
+}
+
+#[derive(Default)]
+struct ReocrState {
+    succeeded: bool,
+    tried: Vec<(i32, i32, u32)>,
+}
+
+impl ReocrState {
+    fn can_try(&self, rect: (i32, i32, i32, i32), scale: u32) -> bool {
+        if self.succeeded || self.tried.len() >= 2 {
+            return false;
+        }
+        !self
+            .tried
+            .iter()
+            .any(|&(tx0, tx1, ts)| ts == scale && (tx0 - rect.0).abs() <= 4 && (tx1 - rect.2).abs() <= 4)
+    }
+
+    fn record(&mut self, rect: (i32, i32, i32, i32), scale: u32, outcome: ReocrOutcome) {
+        self.tried.push((rect.0, rect.2, scale));
+        if outcome == ReocrOutcome::TrustedFullWord {
+            self.succeeded = true;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_windows_normal_phase2(
     crop: &RgbImage,
@@ -165,7 +196,7 @@ fn run_windows_normal_phase2(
     win_p2_scale: u32,
     candidates: &mut Vec<HitCandidate>,
     strip_box_sets: &mut Vec<Vec<OcrBox>>,
-    reocr_done: &mut bool,
+    reocr: &mut ReocrState,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<String> {
     // Phase 2A (high-yield tier): local-polarity prep + color contrast + high-scale RGB
@@ -223,22 +254,37 @@ fn run_windows_normal_phase2(
     if is_cancelled() {
         return None;
     }
-    let suspicious_rect = if !*reocr_done {
-        find_mixed_latin_reocr_rect(
-            strip_box_sets,
-            rel_x,
-            sry,
-            strip.width() as i32,
-            strip.height() as i32,
-        )
-    } else {
-        None
-    };
-    if let Some(rect) = suspicious_rect {
-        *reocr_done = true;
-        try_local_en_reocr_rect(strip, rect, rel_x, sry, tuning.strip_hit_tol, win_p2_scale, candidates);
-    } else if let Some(early) = has_consensus_early_return(candidates) {
-        return select_best_candidate(candidates, hints).or(Some(early));
+    let rects = find_mixed_latin_reocr_rects(
+        strip_box_sets,
+        rel_x,
+        sry,
+        strip.width() as i32,
+        strip.height() as i32,
+    );
+    if !reocr.succeeded {
+        for rect in &rects {
+            if reocr.can_try(*rect, win_p2_scale) {
+                let outcome = try_local_en_reocr_rect(
+                    strip,
+                    *rect,
+                    rel_x,
+                    sry,
+                    tuning.strip_hit_tol,
+                    win_p2_scale,
+                    12,
+                    candidates,
+                );
+                reocr.record(*rect, win_p2_scale, outcome);
+                if reocr.succeeded {
+                    break;
+                }
+            }
+        }
+    }
+    if rects.is_empty() || reocr.succeeded {
+        if let Some(early) = has_consensus_early_return(candidates) {
+            return select_best_candidate(candidates, hints).or(Some(early));
+        }
     }
 
     // Phase 2B (fallback tier): oversized headings, white-text masks & adaptive binarization
@@ -326,6 +372,9 @@ fn run_windows_normal_phase2(
 
 /// Targeted single-pass English re-OCR on the exact CJK-excluded bounding rectangle
 /// `(x0, y0, x1, y1)` in `strip` coordinates (e.g. `45..126` for `读取Download文件`).
+/// Returns `TrustedFullWord` only when it yields a clean pure-ASCII word (`>= 3` letters)
+/// covering `rel_x` (strictly `Inside`, or `Near` vertically while horizontally inside the word).
+#[allow(clippy::too_many_arguments)]
 fn try_local_en_reocr_rect(
     strip: &RgbImage,
     rect: (i32, i32, i32, i32),
@@ -333,15 +382,16 @@ fn try_local_en_reocr_rect(
     sry: i32,
     tol: i32,
     scale: u32,
+    pass_id: u8,
     candidates: &mut Vec<HitCandidate>,
-) {
+) -> ReocrOutcome {
     let (sw, sh) = (strip.width() as i32, strip.height() as i32);
     let x0 = rect.0.clamp(0, sw);
     let y0 = rect.1.clamp(0, sh);
     let x1 = rect.2.clamp(0, sw);
     let y1 = rect.3.clamp(0, sh);
     if x1 - x0 < 12 || y1 - y0 < 8 {
-        return;
+        return ReocrOutcome::WeakOrEmpty;
     }
 
     let sub = imageops::crop_imm(strip, x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32)
@@ -352,16 +402,25 @@ fn try_local_en_reocr_rect(
         b.y += y0;
     }
     if let Some(mut hit) = hit_test_candidate(&boxes, rel_x, sry, tol, 28) {
-        let ascii_letters = hit.word.chars().filter(|c| c.is_ascii_alphabetic()).count();
-        if hit.tier == HitTier::Inside
-            && ascii_letters >= 3
-            && hit.word.is_ascii()
-            && !looks_garbled_latin(&hit.word)
-        {
-            hit.pass_id = 11;
+        let pure_ascii_alpha = hit.word.chars().all(|c| c.is_ascii_alphabetic());
+        let ascii_letters = hit.word.len();
+        let x_inside = hit
+            .x_range
+            .map(|(hx0, hx1)| rel_x >= hx0 && rel_x <= hx1)
+            .unwrap_or(false);
+        let tier_ok = hit.tier == HitTier::Inside || (hit.tier == HitTier::Near && x_inside);
+        if tier_ok && ascii_letters >= 3 && !looks_garbled_latin(&hit.word) {
+            hit.pass_id = pass_id;
+            if hit.tier == HitTier::Near {
+                hit.weight = 22;
+            }
             candidates.push(hit);
+            if pure_ascii_alpha {
+                return ReocrOutcome::TrustedFullWord;
+            }
         }
     }
+    ReocrOutcome::WeakOrEmpty
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -431,30 +490,40 @@ pub(super) fn run_windows_hover_passes(
             return None;
         }
 
-        let mut reocr_done = false;
+        let mut reocr = ReocrState::default();
+        let mut p1_suspicious = false;
         if let Some((strip, sry)) = strip_opt {
-            if let Some(rect) = find_mixed_latin_reocr_rect(
+            let rects = find_mixed_latin_reocr_rects(
                 &strip_box_sets,
                 rel_x,
                 *sry,
                 strip.width() as i32,
                 strip.height() as i32,
-            ) {
-                reocr_done = true;
-                try_local_en_reocr_rect(
-                    strip,
-                    rect,
-                    rel_x,
-                    *sry,
-                    tuning.strip_hit_tol,
-                    win_p2_scale,
-                    candidates,
-                );
+            );
+            p1_suspicious = !rects.is_empty();
+            // Method D first pass: try the continuous CJK boundary (B) at 2x scale.
+            // If it returns WeakOrEmpty, leave the 2nd budget slot for Phase 2's 3x boundary (C).
+            let p1_reocr_scale = win_p1_scale.max(2);
+            if let Some(&first_rect) = rects.first() {
+                if reocr.can_try(first_rect, p1_reocr_scale) {
+                    let outcome = try_local_en_reocr_rect(
+                        strip,
+                        first_rect,
+                        rel_x,
+                        *sry,
+                        tuning.strip_hit_tol,
+                        p1_reocr_scale,
+                        11,
+                        candidates,
+                    );
+                    reocr.record(first_rect, p1_reocr_scale, outcome);
+                }
             }
         }
 
-        // Only allow Phase 1 early return when no suspicious mixed-script fragmentation was detected.
-        if !reocr_done {
+        // Only allow Phase 1 early return when no suspicious mixed-script fragmentation was detected
+        // (or if local EN re-OCR already yielded a trusted full word, wait for final scoring only if needed).
+        if !p1_suspicious {
             if let Some(early) = has_consensus_early_return(candidates) {
                 return select_best_candidate(candidates, hints).or(Some(early));
             }
@@ -473,7 +542,7 @@ pub(super) fn run_windows_hover_passes(
                 win_p2_scale,
                 candidates,
                 &mut strip_box_sets,
-                &mut reocr_done,
+                &mut reocr,
                 is_cancelled,
             ) {
                 return Some(early);

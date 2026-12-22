@@ -959,3 +959,117 @@ fn vote_coverage_lets_single_pass_download_beat_two_pass_down_fragment() {
         Some("Download".into())
     );
 }
+
+#[test]
+fn downioad_subword_keeps_narrow_x_range_and_triggers_reocr() {
+    let boxes = vec![
+        OcrBox { text: "取".into(), x: 184, y: 20, w: 16, h: 18 },
+        OcrBox { text: "DownIoad".into(), x: 200, y: 20, w: 80, h: 18 },
+        OcrBox { text: "文".into(), x: 280, y: 20, w: 16, h: 18 },
+    ];
+    // Split subword "Down" must carry its narrow sub-span (200..240), NOT parent (200..280).
+    let mut c1 = hit_test_candidate(&boxes, 220, 29, 8, 18).unwrap();
+    c1.pass_id = 1;
+    assert_eq!(c1.word, "Down");
+    assert_eq!(c1.x_range, Some((200, 240)));
+
+    // Single-box internal 'I' flanked by CJK triggers local EN re-OCR on [200, 280].
+    let rects = find_mixed_latin_reocr_rects(&[boxes], 220, 29, 400, 60);
+    assert!(!rects.is_empty());
+    assert_eq!((rects[0].0, rects[0].2), (200, 280));
+
+    // With narrow x_range preserved, single local EN "Download" beats two-pass "Down".
+    let mut c2 = c1.clone();
+    c2.pass_id = 2;
+    let en = HitCandidate {
+        word: "Download".into(),
+        direct: true,
+        tier: HitTier::Inside,
+        x_range: Some((200, 280)),
+        weight: 28,
+        pass_id: 11,
+    };
+    assert_eq!(
+        select_best_candidate(&[c1, c2, en], &HoverOcrHints::default()),
+        Some("Download".into())
+    );
+}
+
+#[test]
+fn down10ad_and_download2_trigger_reocr_while_windows11_is_safe() {
+    let down10ad = vec![
+        OcrBox { text: "取".into(), x: 184, y: 20, w: 16, h: 20 },
+        OcrBox { text: "Down10ad".into(), x: 200, y: 20, w: 84, h: 20 },
+        OcrBox { text: "文".into(), x: 284, y: 20, w: 16, h: 20 },
+    ];
+    let r1 = find_mixed_latin_reocr_rects(&[down10ad], 240, 30, 400, 60);
+    assert!(!r1.is_empty());
+    assert_eq!((r1[0].0, r1[0].2), (200, 284));
+
+    let download2 = vec![
+        OcrBox { text: "取".into(), x: 184, y: 20, w: 16, h: 16 },
+        OcrBox { text: "Download2".into(), x: 200, y: 20, w: 94, h: 16 },
+        OcrBox { text: "件".into(), x: 294, y: 20, w: 16, h: 16 },
+    ];
+    let r2 = find_mixed_latin_reocr_rects(&[download2], 240, 28, 400, 60);
+    assert!(!r2.is_empty());
+    assert_eq!((r2[0].0, r2[0].2), (200, 294));
+
+    // Genuine tech token "Windows11" tightly flanked by CJK must NOT trigger false anomaly.
+    let win11 = vec![
+        OcrBox { text: "装".into(), x: 184, y: 20, w: 16, h: 16 },
+        OcrBox { text: "Windows11".into(), x: 200, y: 20, w: 88, h: 16 },
+        OcrBox { text: "系".into(), x: 288, y: 20, w: 16, h: 16 },
+    ];
+    assert!(find_mixed_latin_reocr_rects(&[win11], 240, 28, 400, 60).is_empty());
+}
+
+#[test]
+fn pseudo_cjk_min_inside_broken_latin_produces_continuous_outer_cjk_rect() {
+    // SimSun 18px case: 读 / 取 / D / 。 / 皿 / 1 / 。 / ad / 文 / 件
+    let boxes = vec![
+        OcrBox { text: "读".into(), x: 171, y: 20, w: 16, h: 18 },
+        OcrBox { text: "取".into(), x: 187, y: 20, w: 16, h: 18 },
+        OcrBox { text: "D".into(), x: 204, y: 20, w: 10, h: 18 },
+        OcrBox { text: "。".into(), x: 215, y: 20, w: 5, h: 18 },
+        OcrBox { text: "皿".into(), x: 221, y: 20, w: 19, h: 18 },
+        OcrBox { text: "1".into(), x: 241, y: 20, w: 5, h: 18 },
+        OcrBox { text: "。".into(), x: 247, y: 20, w: 5, h: 18 },
+        OcrBox { text: "ad".into(), x: 253, y: 20, w: 24, h: 18 },
+        OcrBox { text: "文".into(), x: 277, y: 20, w: 16, h: 18 },
+        OcrBox { text: "件".into(), x: 293, y: 20, w: 16, h: 18 },
+    ];
+    let rects = find_mixed_latin_reocr_rects(&[boxes], 240, 29, 400, 60);
+    assert!(!rects.is_empty());
+    // First proposal must be the continuous outer CJK boundary [203, 277], skipping pseudo-CJK '皿'.
+    assert_eq!((rects[0].0, rects[0].2), (203, 277));
+}
+
+#[test]
+fn real_cjk_connector_and_separate_english_segments_stay_isolated() {
+    // Real CJK connector "和" in "输入A和B保存" must NOT be crossed.
+    let connector = vec![
+        OcrBox { text: "输".into(), x: 10, y: 20, w: 16, h: 16 },
+        OcrBox { text: "入".into(), x: 26, y: 20, w: 16, h: 16 },
+        OcrBox { text: "A".into(), x: 44, y: 20, w: 10, h: 16 },
+        OcrBox { text: "和".into(), x: 56, y: 20, w: 16, h: 16 },
+        OcrBox { text: "B".into(), x: 74, y: 20, w: 10, h: 16 },
+        OcrBox { text: "保".into(), x: 86, y: 20, w: 16, h: 16 },
+        OcrBox { text: "存".into(), x: 102, y: 20, w: 16, h: 16 },
+    ];
+    assert_eq!(hit_test(&connector, 64, 28, 8), Some("和".into()));
+
+    // Two distinct English words separated by CJK ("读取Download文件并点击Save按钮") must NOT merge.
+    let two_words = vec![
+        OcrBox { text: "取".into(), x: 29, y: 20, w: 16, h: 16 },
+        OcrBox { text: "Down".into(), x: 47, y: 20, w: 45, h: 16 },
+        OcrBox { text: "ad".into(), x: 107, y: 20, w: 19, h: 16 },
+        OcrBox { text: "文".into(), x: 126, y: 20, w: 16, h: 16 },
+        OcrBox { text: "件".into(), x: 142, y: 20, w: 16, h: 16 },
+        OcrBox { text: "Save".into(), x: 190, y: 20, w: 36, h: 16 },
+        OcrBox { text: "按".into(), x: 226, y: 20, w: 16, h: 16 },
+    ];
+    let rects = find_mixed_latin_reocr_rects(&[two_words], 80, 28, 300, 60);
+    assert!(!rects.is_empty());
+    assert_eq!((rects[0].0, rects[0].2), (45, 126));
+}

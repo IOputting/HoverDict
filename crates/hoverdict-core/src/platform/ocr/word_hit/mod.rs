@@ -7,7 +7,9 @@ mod vote;
 #[cfg(test)]
 pub(super) use hit::{hit_test, merge_tight_fragments};
 #[cfg(any(target_os = "windows", test))]
-pub(super) use hit::{find_mixed_latin_reocr_rect, hit_test_below_icon};
+pub(super) use hit::{find_mixed_latin_reocr_rects, hit_test_below_icon};
+#[cfg(test)]
+pub(super) use hit::find_mixed_latin_reocr_rect;
 pub(super) use hit::hit_test_candidate;
 pub(super) use vote::{has_consensus_early_return, select_best_candidate, HitCandidate};
 #[cfg(any(target_os = "windows", test))]
@@ -239,10 +241,83 @@ pub(super) fn filter_en_boxes_overlapping_cjk(
         .collect()
 }
 
-pub(super) fn refine_word(b: &OcrBox, rel_x: i32) -> String {
+pub(super) struct RefinedWord {
+    pub word: String,
+    pub x_range: (i32, i32),
+}
+
+/// True when `text` is a single pure-ASCII alphabetic token whose sole camelCase boundary
+/// comes from an internal uppercase `'I'` followed by a lowercase letter (e.g. `"DownIoad"`,
+/// where OCR confused lowercase `'l'` for uppercase `'I'`). Does not match `"userID"` or `"HTTPServer"`.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn has_suspicious_internal_i(text: &str) -> bool {
+    let chars: Vec<char> = text.trim().chars().collect();
+    if chars.len() < 5 || !chars.iter().all(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    let mut split_indices = Vec::new();
+    for i in 1..chars.len() {
+        let prev = chars[i - 1];
+        let cur = chars[i];
+        let next = chars.get(i + 1).copied();
+        let boundary = (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
+            || (prev.is_ascii_uppercase()
+                && cur.is_ascii_uppercase()
+                && next.map(|n| n.is_ascii_lowercase()).unwrap_or(false));
+        if boundary {
+            split_indices.push(i);
+        }
+    }
+    if split_indices.len() != 1 {
+        return false;
+    }
+    let idx = split_indices[0];
+    chars[idx] == 'I'
+        && chars.get(idx + 1).map(|c| c.is_ascii_lowercase()).unwrap_or(false)
+}
+
+/// True when an ASCII token flanked by CJK contains OCR digit confusion:
+/// - embedded digit(s) between ASCII letters (e.g. `"Down10ad"`), or
+/// - a word of >= 4 ASCII letters followed by a single trailing digit (e.g. `"Download2"` where
+///   adjacent `"文"` was swallowed). Preserves `"Windows11"`, `"H264"`, `"IPv6"`.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn has_embedded_digit_anomaly(text: &str) -> bool {
+    let chars: Vec<char> = text.trim().chars().collect();
+    if chars.len() < 4 || !chars.iter().all(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let first_alpha = chars.iter().position(|c| c.is_ascii_alphabetic());
+    let last_alpha = chars.iter().rposition(|c| c.is_ascii_alphabetic());
+    if let (Some(fa), Some(la)) = (first_alpha, last_alpha) {
+        if chars[fa..=la].iter().any(|c| c.is_ascii_digit()) {
+            // Embedded digit between letters (e.g. "Down10ad")
+            return true;
+        }
+        // Single trailing digit after >= 4 letters (e.g. "Download2")
+        let trailing_digits = chars.len().saturating_sub(la + 1);
+        let alpha_count = chars.iter().filter(|c| c.is_ascii_alphabetic()).count();
+        if trailing_digits == 1 && alpha_count >= 4 {
+            return true;
+        }
+    }
+    false
+}
+
+fn sub_x_range(b: &OcrBox, total_chars: usize, s: usize, e: usize) -> (i32, i32) {
+    let total = total_chars.max(1) as f32;
+    let x0 = b.x + ((s as f32 / total) * b.w as f32).round() as i32;
+    let x1 = b.x + ((e as f32 / total) * b.w as f32).round() as i32;
+    (x0, x1.max(x0 + 1))
+}
+
+pub(super) fn refine_word_with_span(b: &OcrBox, rel_x: i32) -> RefinedWord {
+    let full_range = (b.x, b.x + b.w.max(1));
     let chars: Vec<char> = b.text.chars().collect();
     if chars.is_empty() {
-        return String::new();
+        return RefinedWord {
+            word: String::new(),
+            x_range: full_range,
+        };
     }
 
     // 0. Mixed CJK + ASCII-Latin token (e.g. "点击Download下载", "打开Settings页面"):
@@ -286,17 +361,15 @@ pub(super) fn refine_word(b: &OcrBox, rel_x: i32) -> String {
                 })
             {
                 let sub_text: String = chars[s..e].iter().collect();
-                let total_len = chars.len().max(1) as f32;
-                let sub_x = b.x + ((s as f32 / total_len) * b.w as f32).round() as i32;
-                let sub_w = ((((e - s) as f32 / total_len) * b.w as f32).round() as i32).max(1);
+                let (sx0, sx1) = sub_x_range(b, chars.len(), s, e);
                 let sub_box = OcrBox {
                     text: sub_text,
-                    x: sub_x,
+                    x: sx0,
                     y: b.y,
-                    w: sub_w,
+                    w: (sx1 - sx0).max(1),
                     h: b.h,
                 };
-                return refine_word(&sub_box, rel_x);
+                return refine_word_with_span(&sub_box, rel_x);
             }
         }
     }
@@ -312,7 +385,10 @@ pub(super) fn refine_word(b: &OcrBox, rel_x: i32) -> String {
                 .find(|&&(s, e)| idx >= s && idx < e)
                 .or_else(|| spans.iter().min_by_key(|&&(s, e)| ((s + e) / 2).abs_diff(idx)))
             {
-                return chars[s..e].iter().collect();
+                return RefinedWord {
+                    word: chars[s..e].iter().collect(),
+                    x_range: sub_x_range(b, chars.len(), s, e),
+                };
             }
         }
     }
@@ -371,22 +447,21 @@ pub(super) fn refine_word(b: &OcrBox, rel_x: i32) -> String {
                     })
                 })
             {
-                let total_len = chars.len().max(1) as f32;
-                let sub_x = b.x + ((s as f32 / total_len) * b.w as f32).round() as i32;
-                let sub_w = ((((e - s) as f32 / total_len) * b.w as f32).round() as i32).max(1);
+                let (sx0, sx1) = sub_x_range(b, chars.len(), s, e);
                 let sub_box = OcrBox {
                     text: hit.clone(),
-                    x: sub_x,
+                    x: sx0,
                     y: b.y,
-                    w: sub_w,
+                    w: (sx1 - sx0).max(1),
                     h: b.h,
                 };
-                return refine_word(&sub_box, rel_x);
+                return refine_word_with_span(&sub_box, rel_x);
             }
         }
     }
     // 3. camelCase / PascalCase / AcronymTitle identifiers (e.g. "hoverLookupDelay", "HTTPServer"):
-    //    pick the exact sub-word under rel_x so hovering over code hits the right word.
+    //    pick the exact sub-word under rel_x and return its proportional sub-span so a split
+    //    sub-word never falsely inherits the full parent width in spatial coverage voting.
     let has_camel_boundary = chars
         .windows(2)
         .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
@@ -421,7 +496,7 @@ pub(super) fn refine_word(b: &OcrBox, rel_x: i32) -> String {
         if segs.len() >= 2 {
             let ratio = ((rel_x - b.x) as f32 / b.w.max(1) as f32).clamp(0.0, 0.999);
             let target_idx = (ratio * chars.len() as f32) as usize;
-            if let Some((_, _, hit)) = segs
+            if let Some(&(s, e, ref hit)) = segs
                 .iter()
                 .find(|(s, e, _)| target_idx >= *s && target_idx < *e)
                 .or_else(|| {
@@ -431,11 +506,21 @@ pub(super) fn refine_word(b: &OcrBox, rel_x: i32) -> String {
                     })
                 })
             {
-                return hit.clone();
+                return RefinedWord {
+                    word: hit.clone(),
+                    x_range: sub_x_range(b, chars.len(), s, e),
+                };
             }
         }
     }
-    b.text.clone()
+    RefinedWord {
+        word: b.text.clone(),
+        x_range: full_range,
+    }
+}
+
+pub(super) fn refine_word(b: &OcrBox, rel_x: i32) -> String {
+    refine_word_with_span(b, rel_x).word
 }
 
 pub(super) fn is_strong_hit(word: &str) -> bool {

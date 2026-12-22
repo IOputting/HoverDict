@@ -242,7 +242,13 @@ pub fn has_consensus_early_return(candidates: &[HitCandidate]) -> Option<String>
     if has_strong_conflict {
         return None;
     }
-    Some(best.rep.clone())
+    // Confirm that this consensus group is also the actual final scorer's winner
+    // so early return never diverges from `select_best_candidate`.
+    let final_winner = select_best_candidate(candidates, &HoverOcrHints::default())?;
+    if !keys_equivalent(&normalize_vote_key(&final_winner), &best.key) {
+        return None;
+    }
+    Some(final_winner)
 }
 
 pub fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOcrHints) -> Option<String> {
