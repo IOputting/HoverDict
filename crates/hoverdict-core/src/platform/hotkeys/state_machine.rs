@@ -323,18 +323,9 @@ impl InputStateMachine {
         mask
     }
 
-    #[cfg(any(target_os = "windows", target_os = "linux", test))]
-    pub fn active_mods<M: KeyMap>(&self) -> Vec<&'static str> {
-        let mut mods: Vec<&'static str> = Vec::new();
-        for &code in &self.down_codes {
-            if let Some(name) = M::modifier_name(code) {
-                if !mods.contains(&name) {
-                    mods.push(name);
-                }
-            }
-        }
-        mods.sort_unstable();
-        mods
+    #[cfg(target_os = "windows")]
+    pub fn has_non_shift_mod<M: KeyMap>(&self) -> bool {
+        (self.active_mod_mask::<M>() & !MOD_SHIFT) != 0
     }
 
     #[cfg(any(target_os = "windows", target_os = "linux", test))]

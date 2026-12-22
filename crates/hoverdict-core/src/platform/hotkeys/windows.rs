@@ -170,11 +170,7 @@ impl HookAdapter {
                 } else {
                     crate::platform::selection::is_text_cursor()
                 };
-                let ctrl_or_alt_held = self
-                    .sm
-                    .active_mods::<WinKeyMap>()
-                    .iter()
-                    .any(|&m| m != "shift");
+                let ctrl_or_alt_held = self.sm.has_non_shift_mod::<WinKeyMap>();
                 let acts = self.sm.on_lbutton_up(
                     pos,
                     now,
