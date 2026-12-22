@@ -8,7 +8,10 @@ use std::time::Duration;
 
 use crate::geometry::monitor_scale_at;
 use crate::platform::clipboard::write_clipboard;
-use crate::platform::ocr::{capture_interactive_area, ocr_image_blocks, ocr_image_file};
+use crate::platform::ocr::{
+    capture_interactive_area, ocr_image_blocks, ocr_image_file, ocr_rgb_blocks, ocr_rgb_text,
+    OcrBlocksOutcome,
+};
 use crate::platform::send_notification;
 use crate::ui_host::AppContext;
 
@@ -71,6 +74,7 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
             return;
         };
         let path = captured.path;
+        let rgb_opt = captured.rgb;
         let rect_opt = captured.rect.map(|[rx, ry, rw, rh]| {
             if captured.rect_is_logical && !cfg!(target_os = "macos") {
                 let sf = monitor_scale_at(ctx.ui.as_ref(), rx + rw / 2, ry + rh / 2);
@@ -88,21 +92,44 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
             !silent && rect_opt.is_some() && ctx.state.config_snapshot().ocr_overlay_replace;
 
         if use_overlay {
+            // Allocate overlay generation BEFORE OCR starts so a newer capture immediately
+            // supersedes any older in-flight OCR/translation pass.
+            let seq = ctx.state.overlay.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            ctx.state.overlay.pinned.store(false, Ordering::SeqCst);
+
             let parsed = tokio::task::spawn_blocking({
                 let p = path.clone();
                 move || {
-                    let ocr = ocr_image_blocks(&p);
-                    let rgb = image::open(&p).ok().map(|i| i.to_rgb8());
-                    (ocr, rgb)
+                    if let Some(rgb) = rgb_opt {
+                        let ocr = ocr_rgb_blocks(&rgb);
+                        (ocr, Some(rgb))
+                    } else if let Some(ref p) = p {
+                        let ocr = ocr_image_blocks(p);
+                        let rgb = image::open(p).ok().map(|i| i.to_rgb8());
+                        (ocr, rgb)
+                    } else {
+                        (Ok(OcrBlocksOutcome::Empty), None)
+                    }
                 }
             })
             .await
             .unwrap_or_else(|_| (Err("OCR 线程异常".into()), None));
 
-            let _ = std::fs::remove_file(&path);
+            if let Some(ref p) = path {
+                let _ = std::fs::remove_file(p);
+            }
+
+            if ctx.state.overlay.seq.load(Ordering::SeqCst) != seq {
+                return;
+            }
 
             match parsed.0 {
-                Ok((full_text, blocks, img_w, img_h)) if !blocks.is_empty() => {
+                Ok(OcrBlocksOutcome::Blocks {
+                    full_text,
+                    blocks,
+                    img_w,
+                    img_h,
+                }) if !blocks.is_empty() => {
                     crate::core::log::info(
                         "ocr",
                         &format!(
@@ -114,6 +141,7 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                     if let Some([rx, ry, rw, rh]) = rect_opt {
                         overlay::run_ocr_blocks_overlay(
                             &ctx,
+                            seq,
                             full_text,
                             blocks,
                             img_w,
@@ -129,6 +157,10 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                         ctx.query_in_mini(&full_text);
                     }
                 }
+                Ok(OcrBlocksOutcome::FilteredGraphicOnly) => {
+                    crate::core::log::info("ocr", "interactive overlay skipped pure-graphic region");
+                    send_notification("HoverDict OCR", "未检测到可翻译文字");
+                }
                 Ok(_) => send_notification("HoverDict OCR", "未识别到文字"),
                 Err(e) => {
                     crate::core::log::warn("ocr", &e);
@@ -140,12 +172,22 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
 
         let ocr_res = tokio::task::spawn_blocking({
             let p = path.clone();
-            move || ocr_image_file(&p)
+            move || {
+                if let Some(ref rgb) = rgb_opt {
+                    ocr_rgb_text(rgb)
+                } else if let Some(ref p) = p {
+                    ocr_image_file(p)
+                } else {
+                    Ok(String::new())
+                }
+            }
         })
         .await
         .unwrap_or_else(|_| Err("OCR 线程异常".into()));
 
-        let _ = std::fs::remove_file(&path);
+        if let Some(ref p) = path {
+            let _ = std::fs::remove_file(p);
+        }
 
         match ocr_res {
             Ok(text) if !text.trim().is_empty() => {

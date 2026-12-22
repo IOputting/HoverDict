@@ -232,8 +232,8 @@ pub fn compute_overlay_layout(
     rw: i32,
     rh: i32,
 ) -> (i32, i32, i32, i32, OverlayLayout) {
-    let cw = rw.clamp(40, 7680);
-    let ch = rh.clamp(24, 4320);
+    let cw = rw.clamp(1, 7680);
+    let ch = rh.clamp(1, 4320);
     let (mon_x, mon_y, mon_w, mon_h, coord_scale, is_primary) =
         if let Some(m) = crate::geometry::pick_monitor_rect(monitors, rx + cw / 2, ry + ch / 2) {
             #[cfg(target_os = "macos")]

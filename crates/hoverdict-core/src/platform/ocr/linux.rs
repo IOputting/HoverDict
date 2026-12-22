@@ -47,7 +47,8 @@ pub(super) async fn capture_interactive_area() -> Option<CapturedArea> {
             // Once slurp+grim is available, a non-success means user cancelled (Esc/right-click);
             // return None directly instead of cascading into another screenshot tool.
             return res.map(|rect| CapturedArea {
-                path: out,
+                path: Some(out),
+                rgb: None,
                 rect,
                 rect_is_logical: true,
             });
@@ -70,7 +71,8 @@ pub(super) async fn capture_interactive_area() -> Option<CapturedArea> {
             if let Some(ok) = spawned_ok {
                 return if ok && out.exists() {
                     Some(CapturedArea {
-                        path: out,
+                        path: Some(out),
+                        rgb: None,
                         rect: None,
                         rect_is_logical: false,
                     })
@@ -99,7 +101,8 @@ pub(super) async fn capture_interactive_area() -> Option<CapturedArea> {
             if let Some(ok) = spawned_ok {
                 return if ok && out.exists() {
                     Some(CapturedArea {
-                        path: out,
+                        path: Some(out),
+                        rgb: None,
                         rect: None,
                         rect_is_logical: false,
                     })
@@ -127,7 +130,8 @@ pub(super) async fn capture_interactive_area() -> Option<CapturedArea> {
             if let Some(ok) = spawned_ok {
                 return if ok && out.exists() {
                     Some(CapturedArea {
-                        path: out,
+                        path: Some(out),
+                        rgb: None,
                         rect: None,
                         rect_is_logical: false,
                     })
@@ -189,7 +193,8 @@ pub(super) async fn capture_interactive_area() -> Option<CapturedArea> {
         let parsed = url::Url::parse(&uri_str).ok()?;
         let path = parsed.to_file_path().ok()?;
         Some(CapturedArea {
-            path,
+            path: Some(path),
+            rgb: None,
             rect: None,
             rect_is_logical: false,
         })

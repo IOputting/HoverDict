@@ -36,19 +36,32 @@ pub(super) fn sample_subrect_border_color(
     let y0 = (by - 3).clamp(0, ih as i32 - 1) as u32;
     let x1 = (bx + bw + 3).clamp(x0 as i32 + 1, iw as i32) as u32;
     let y1 = (by + bh + 3).clamp(y0 as i32 + 1, ih as i32) as u32;
-    let sub = image::imageops::crop_imm(rgb, x0, y0, x1 - x0, y1 - y0).to_image();
-    sample_rgb_border_color(&sub, false)
+    sample_rgb_rect_border_color(rgb, x0, y0, x1 - x0, y1 - y0, false)
 }
 
 pub(super) fn sample_rgb_border_color(
     rgb: &image::RgbImage,
     filter_selection_blue: bool,
 ) -> (String, String, bool) {
-    let fallback = ("#ffffff".to_string(), "#211f1c".to_string(), false);
     let (w, h) = rgb.dimensions();
-    if w == 0 || h == 0 {
+    sample_rgb_rect_border_color(rgb, 0, 0, w, h, filter_selection_blue)
+}
+
+fn sample_rgb_rect_border_color(
+    rgb: &image::RgbImage,
+    rx: u32,
+    ry: u32,
+    w: u32,
+    h: u32,
+    filter_selection_blue: bool,
+) -> (String, String, bool) {
+    let fallback = ("#ffffff".to_string(), "#211f1c".to_string(), false);
+    let (iw, ih) = rgb.dimensions();
+    if w == 0 || h == 0 || rx >= iw || ry >= ih {
         return fallback;
     }
+    let w = w.min(iw - rx);
+    let h = h.min(ih - ry);
     // Quantize border pixels into 4-bit-per-channel color buckets and pick the dominant
     // background cluster (avoids synthesizing fake colors from independent R/G/B medians).
     let mut all_buckets: std::collections::HashMap<u16, (u32, u64, u64, u64)> =
@@ -73,18 +86,20 @@ pub(super) fn sample_rgb_border_color(
     };
     let step_x = (w / 60).max(1);
     let step_y = (h / 40).max(1);
-    for y in [0, 1.min(h - 1), h.saturating_sub(2), h - 1] {
-        let mut x = 0;
-        while x < w {
-            push_px(rgb.get_pixel(x, y).0);
-            x += step_x;
+    for dy in [0, 1.min(h - 1), h.saturating_sub(2), h - 1] {
+        let y = ry + dy;
+        let mut dx = 0;
+        while dx < w {
+            push_px(rgb.get_pixel(rx + dx, y).0);
+            dx += step_x;
         }
     }
-    for x in [0, 1.min(w - 1), w.saturating_sub(2), w - 1] {
-        let mut y = 0;
-        while y < h {
-            push_px(rgb.get_pixel(x, y).0);
-            y += step_y;
+    for dx in [0, 1.min(w - 1), w.saturating_sub(2), w - 1] {
+        let x = rx + dx;
+        let mut dy = 0;
+        while dy < h {
+            push_px(rgb.get_pixel(x, ry + dy).0);
+            dy += step_y;
         }
     }
     let chosen = if filter_selection_blue && !clean_buckets.is_empty() {
@@ -132,5 +147,18 @@ mod tests {
         let (bg, _, is_dark) = sample_rgb_border_color(&img, true);
         assert!(!is_dark);
         assert_eq!(bg, "#fafafa");
+    }
+
+    #[test]
+    fn subrect_border_sampler_reads_directly_from_parent_image() {
+        let mut img = image::RgbImage::from_pixel(100, 100, image::Rgb([250, 250, 250]));
+        for y in 20..60 {
+            for x in 20..70 {
+                img.put_pixel(x, y, image::Rgb([24, 28, 36]));
+            }
+        }
+        let (bg, _, is_dark) = sample_subrect_border_color(&img, 24, 24, 40, 30);
+        assert!(is_dark);
+        assert_eq!(bg, "#181c24");
     }
 }

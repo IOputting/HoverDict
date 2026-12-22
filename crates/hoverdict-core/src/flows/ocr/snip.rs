@@ -125,17 +125,15 @@ pub(super) async fn capture_via_pipewire_snip(ctx: &Arc<AppContext>) -> Option<O
     let ry = g.y + (y0.clamp(0.0, 1.0) * g.h as f64).round() as i32;
     let rw = ((x1.clamp(0.0, 1.0) - x0.clamp(0.0, 1.0)) * g.w as f64).round() as i32;
     let rh = ((y1.clamp(0.0, 1.0) - y0.clamp(0.0, 1.0)) * g.h as f64).round() as i32;
-    let out = std::env::temp_dir().join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
-    let out_c = out.clone();
-    let ok = tokio::task::spawn_blocking(move || {
-        let crop = image::imageops::crop_imm(&frame, px0, py0, px1 - px0, py1 - py0).to_image();
-        crop.save(&out_c).is_ok()
+    let crop = tokio::task::spawn_blocking(move || {
+        image::imageops::crop_imm(&frame, px0, py0, px1 - px0, py1 - py0).to_image()
     })
     .await
-    .unwrap_or(false);
-    if ok && out.exists() {
+    .ok();
+    if let Some(rgb) = crop {
         Some(Some(CapturedArea {
-            path: out,
+            path: None,
+            rgb: Some(rgb),
             rect: Some([rx, ry, rw.max(16), rh.max(16)]),
             rect_is_logical: false,
         }))

@@ -2,7 +2,10 @@
 
 mod boxes;
 
-pub use boxes::{ocr_boxes_from_gray, ocr_boxes_from_rgb, ocr_boxes_from_rgb_en, ocr_file_lines};
+pub use boxes::{
+    ocr_boxes_from_gray, ocr_boxes_from_rgb, ocr_boxes_from_rgb_en, ocr_file_lines, ocr_rgb_lines,
+    WinOcrLinesOutcome,
+};
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -185,27 +188,31 @@ fn recognize_rgba(rgba: &image::RgbaImage, try_all_langs: bool) -> Option<OcrRes
     Some(best_res)
 }
 
-pub fn ocr_file(path: &PathBuf) -> Option<String> {
-    let mut rgb = image::open(path).ok()?.to_rgb8();
-    let (w, h) = rgb.dimensions();
+pub fn ocr_rgb(rgb_in: &image::RgbImage) -> Option<String> {
+    let (w, h) = rgb_in.dimensions();
     if w == 0 || h == 0 {
         return None;
     }
     let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).min(4096);
-    if w > max_dim || h > max_dim {
+    let owned;
+    let rgb = if w > max_dim || h > max_dim {
         let ratio = (max_dim as f32 / w.max(h) as f32).min(1.0);
         let nw = ((w as f32 * ratio).round() as u32).max(1);
         let nh = ((h as f32 * ratio).round() as u32).max(1);
-        rgb = image::imageops::resize(&rgb, nw, nh, image::imageops::FilterType::Lanczos3);
+        owned = image::imageops::resize(rgb_in, nw, nh, image::imageops::FilterType::Lanczos3);
+        &owned
     } else if w * 2 <= max_dim && h * 2 <= max_dim && (w < 1400 || h < 600) {
         let scale = 2u32;
-        rgb = image::imageops::resize(
-            &rgb,
+        owned = image::imageops::resize(
+            rgb_in,
             w * scale,
             h * scale,
             image::imageops::FilterType::Lanczos3,
         );
-    }
+        &owned
+    } else {
+        rgb_in
+    };
 
     let rgba = image::DynamicImage::ImageRgb8(rgb.clone()).to_rgba8();
     let mut best_text = recognize_rgba(&rgba, true)
@@ -217,8 +224,8 @@ pub fn ocr_file(path: &PathBuf) -> Option<String> {
     // retry with white-text mask and adaptive binarization and keep the best result.
     if best_text.is_empty() || looks_garbled_latin(&best_text) {
         for candidate_gray in [
-            extract_white_text_mask(&rgb, 1),
-            binarize_crop_adaptive(&rgb, 1),
+            extract_white_text_mask(rgb, 1),
+            binarize_crop_adaptive(rgb, 1),
         ] {
             let c_rgba = image::DynamicImage::ImageLuma8(candidate_gray).to_rgba8();
             if let Some(res) = recognize_rgba(&c_rgba, true) {
@@ -237,6 +244,11 @@ pub fn ocr_file(path: &PathBuf) -> Option<String> {
     } else {
         Some(best_text)
     }
+}
+
+pub fn ocr_file(path: &PathBuf) -> Option<String> {
+    let rgb = image::open(path).ok()?.to_rgb8();
+    ocr_rgb(&rgb)
 }
 
 fn recognize_all_langs_rgba(rgba: &image::RgbaImage) -> Vec<(OcrResult, bool)> {

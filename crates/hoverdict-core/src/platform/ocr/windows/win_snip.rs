@@ -1,8 +1,7 @@
 use image::RgbImage;
-use std::path::PathBuf;
 use std::sync::Once;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, DeleteDC,
     DeleteObject, EndPaint, GetDC, GetDIBits, InvalidateRect, LineTo, MoveToEx, ReleaseDC,
@@ -82,9 +81,27 @@ unsafe extern "system" fn snip_wnd_proc(
         }
         WM_MOUSEMOVE => {
             if st.dragging {
+                let old_x0 = st.start_x.min(st.cur_x).clamp(0, st.vw);
+                let old_y0 = st.start_y.min(st.cur_y).clamp(0, st.vh);
+                let old_x1 = st.start_x.max(st.cur_x).clamp(0, st.vw);
+                let old_y1 = st.start_y.max(st.cur_y).clamp(0, st.vh);
+
                 st.cur_x = (lparam as u32 & 0xFFFF) as i16 as i32;
                 st.cur_y = ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32;
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+
+                let new_x0 = st.start_x.min(st.cur_x).clamp(0, st.vw);
+                let new_y0 = st.start_y.min(st.cur_y).clamp(0, st.vh);
+                let new_x1 = st.start_x.max(st.cur_x).clamp(0, st.vw);
+                let new_y1 = st.start_y.max(st.cur_y).clamp(0, st.vh);
+
+                let pad = 4;
+                let dirty = RECT {
+                    left: (old_x0.min(new_x0) - pad).max(0),
+                    top: (old_y0.min(new_y0) - pad).max(0),
+                    right: (old_x1.max(new_x1) + pad).min(st.vw),
+                    bottom: (old_y1.max(new_y1) + pad).min(st.vh),
+                };
+                InvalidateRect(hwnd, &dirty, 0);
             }
             0
         }
@@ -92,10 +109,14 @@ unsafe extern "system" fn snip_wnd_proc(
             if st.dragging {
                 st.dragging = false;
                 ReleaseCapture();
-                let x0 = st.start_x.min(st.cur_x).clamp(0, st.vw);
-                let y0 = st.start_y.min(st.cur_y).clamp(0, st.vh);
-                let x1 = st.start_x.max(st.cur_x).clamp(0, st.vw);
-                let y1 = st.start_y.max(st.cur_y).clamp(0, st.vh);
+                let x = (lparam as u32 & 0xFFFF) as i16 as i32;
+                let y = ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32;
+                st.cur_x = x;
+                st.cur_y = y;
+                let x0 = st.start_x.min(x).clamp(0, st.vw);
+                let y0 = st.start_y.min(y).clamp(0, st.vh);
+                let x1 = st.start_x.max(x).clamp(0, st.vw);
+                let y1 = st.start_y.max(y).clamp(0, st.vh);
                 if x1 - x0 >= 8 && y1 - y0 >= 8 {
                     st.selected = Some((x0, y0, x1, y1));
                 }
@@ -106,31 +127,53 @@ unsafe extern "system" fn snip_wnd_proc(
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
-            BitBlt(st.back_dc, 0, 0, st.vw, st.vh, st.dim_dc, 0, 0, SRCCOPY);
-            if st.dragging {
-                let x0 = st.start_x.min(st.cur_x).clamp(0, st.vw);
-                let y0 = st.start_y.min(st.cur_y).clamp(0, st.vh);
-                let x1 = st.start_x.max(st.cur_x).clamp(0, st.vw);
-                let y1 = st.start_y.max(st.cur_y).clamp(0, st.vh);
-                let w = x1 - x0;
-                let h = y1 - y0;
-                if w > 0 && h > 0 {
-                    BitBlt(st.back_dc, x0, y0, w, h, st.orig_dc, x0, y0, SRCCOPY);
-                    // Ghost gold selection border (#FFCF22 -> BGR 0x0022CFFF)
-                    let pen = CreatePen(PS_SOLID, 2, 0x0022_CFFF);
-                    if !pen.is_null() {
-                        let old_pen = SelectObject(st.back_dc, pen as _);
-                        MoveToEx(st.back_dc, x0, y0, std::ptr::null_mut());
-                        LineTo(st.back_dc, x1, y0);
-                        LineTo(st.back_dc, x1, y1);
-                        LineTo(st.back_dc, x0, y1);
-                        LineTo(st.back_dc, x0, y0);
-                        SelectObject(st.back_dc, old_pen);
-                        DeleteObject(pen as _);
+            let px = ps.rcPaint.left.clamp(0, st.vw);
+            let py = ps.rcPaint.top.clamp(0, st.vh);
+            let pw = (ps.rcPaint.right.clamp(0, st.vw) - px).max(0);
+            let ph = (ps.rcPaint.bottom.clamp(0, st.vh) - py).max(0);
+            if pw > 0 && ph > 0 {
+                BitBlt(st.back_dc, px, py, pw, ph, st.dim_dc, px, py, SRCCOPY);
+                if st.dragging {
+                    let x0 = st.start_x.min(st.cur_x).clamp(0, st.vw);
+                    let y0 = st.start_y.min(st.cur_y).clamp(0, st.vh);
+                    let x1 = st.start_x.max(st.cur_x).clamp(0, st.vw);
+                    let y1 = st.start_y.max(st.cur_y).clamp(0, st.vh);
+                    let w = x1 - x0;
+                    let h = y1 - y0;
+                    if w > 0 && h > 0 {
+                        let ix0 = x0.max(px);
+                        let iy0 = y0.max(py);
+                        let ix1 = x1.min(px + pw);
+                        let iy1 = y1.min(py + ph);
+                        if ix1 > ix0 && iy1 > iy0 {
+                            BitBlt(
+                                st.back_dc,
+                                ix0,
+                                iy0,
+                                ix1 - ix0,
+                                iy1 - iy0,
+                                st.orig_dc,
+                                ix0,
+                                iy0,
+                                SRCCOPY,
+                            );
+                        }
+                        // Ghost gold selection border (#FFCF22 -> BGR 0x0022CFFF)
+                        let pen = CreatePen(PS_SOLID, 2, 0x0022_CFFF);
+                        if !pen.is_null() {
+                            let old_pen = SelectObject(st.back_dc, pen as _);
+                            MoveToEx(st.back_dc, x0, y0, std::ptr::null_mut());
+                            LineTo(st.back_dc, x1, y0);
+                            LineTo(st.back_dc, x1, y1);
+                            LineTo(st.back_dc, x0, y1);
+                            LineTo(st.back_dc, x0, y0);
+                            SelectObject(st.back_dc, old_pen);
+                            DeleteObject(pen as _);
+                        }
                     }
                 }
+                BitBlt(hdc, px, py, pw, ph, st.back_dc, px, py, SRCCOPY);
             }
-            BitBlt(hdc, 0, 0, st.vw, st.vh, st.back_dc, 0, 0, SRCCOPY);
             EndPaint(hwnd, &ps);
             0
         }
@@ -163,7 +206,7 @@ fn wait_modifiers_released() {
     }
 }
 
-pub fn capture_area() -> Option<(PathBuf, [i32; 4])> {
+pub fn capture_area() -> Option<(RgbImage, [i32; 4])> {
     wait_modifiers_released();
 
     unsafe {
@@ -325,9 +368,6 @@ pub fn capture_area() -> Option<(PathBuf, [i32; 4])> {
             }
         }
         let img = RgbImage::from_raw(cw, ch, rgb)?;
-        let out = std::env::temp_dir()
-            .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
-        img.save(&out).ok()?;
-        Some((out, [vx + x0, vy + y0, x1 - x0, y1 - y0]))
+        Some((img, [vx + x0, vy + y0, x1 - x0, y1 - y0]))
     }
 }

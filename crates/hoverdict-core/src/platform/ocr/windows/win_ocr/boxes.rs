@@ -3,6 +3,9 @@
 use std::path::PathBuf;
 use windows::Media::Ocr::{OcrEngine, OcrResult};
 
+use super::super::super::blocks::{
+    build_line_blocks_from_spans, filter_dense_graphic_words, WordSpan,
+};
 use super::super::super::preprocess::{
     binarize_crop_adaptive, extract_white_text_mask, pad_border_rgb, pad_white,
 };
@@ -12,15 +15,20 @@ use super::super::super::word_hit::{
 use super::super::super::{looks_garbled_latin, score_ocr_text, OcrBlock};
 use super::{ocr_result_text, recognize_all_langs_rgba, recognize_en_only_rgba, recognize_rgba};
 
-fn extract_line_blocks(res: &OcrResult, scale_x: f32, scale_y: f32) -> Vec<OcrBlock> {
+pub enum WinOcrLinesOutcome {
+    Lines(Vec<OcrBlock>, u32, u32),
+    FilteredGraphicOnly,
+    Empty,
+}
+
+fn extract_line_blocks(res: &OcrResult, scale_x: f32, scale_y: f32) -> (Vec<OcrBlock>, bool) {
     let Ok(lines) = res.Lines() else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
-    let mut out = Vec::new();
+    let mut spans: Vec<WordSpan> = Vec::new();
     for i in 0..lines.Size().unwrap_or(0) {
         let Ok(line) = lines.GetAt(i) else { continue };
         let Ok(words) = line.Words() else { continue };
-        let mut spans: Vec<(String, i32, i32, i32, i32)> = Vec::new();
         for j in 0..words.Size().unwrap_or(0) {
             let Ok(w) = words.GetAt(j) else { continue };
             let Ok(r) = w.BoundingRect() else { continue };
@@ -38,68 +46,32 @@ fn extract_line_blocks(res: &OcrResult, scale_x: f32, scale_y: f32) -> Vec<OcrBl
             let y0 = (r.Y / scale_y).floor() as i32;
             let x1 = ((r.X + r.Width) / scale_x).ceil().max((x0 + 1) as f32) as i32;
             let y1 = ((r.Y + r.Height) / scale_y).ceil().max((y0 + 1) as f32) as i32;
-            spans.push((txt, x0, y0, x1, y1));
-        }
-        if spans.is_empty() {
-            continue;
-        }
-        spans.sort_by_key(|s| s.1);
-        // Split WinRT lines that span across wide horizontal gaps (multi-column / buttons)
-        let mut cur_words: Vec<String> = Vec::new();
-        let mut bx0 = 0i32;
-        let mut by0 = 0i32;
-        let mut bx1 = 0i32;
-        let mut by1 = 0i32;
-        for (txt, x0, y0, x1, y1) in spans {
-            if cur_words.is_empty() {
-                bx0 = x0;
-                by0 = y0;
-                bx1 = x1;
-                by1 = y1;
-                cur_words.push(txt);
-                continue;
-            }
-            let cur_h = (by1 - by0).max(y1 - y0).max(12);
-            let gap_x = x0 - bx1;
-            let split_thresh = ((cur_h as f32) * 2.6).round() as i32;
-            if gap_x > split_thresh.max(40) {
-                out.push(OcrBlock {
-                    text: cur_words.join(" "),
-                    x: bx0,
-                    y: by0,
-                    w: (bx1 - bx0).max(1),
-                    h: (by1 - by0).max(1),
-                    line_count: 1,
-                });
-                cur_words.clear();
-                bx0 = x0;
-                by0 = y0;
-                bx1 = x1;
-                by1 = y1;
-                cur_words.push(txt);
-            } else {
-                bx0 = bx0.min(x0);
-                by0 = by0.min(y0);
-                bx1 = bx1.max(x1);
-                by1 = by1.max(y1);
-                cur_words.push(txt);
-            }
-        }
-        if !cur_words.is_empty() {
-            out.push(OcrBlock {
-                text: cur_words.join(" "),
-                x: bx0,
-                y: by0,
-                w: (bx1 - bx0).max(1),
-                h: (by1 - by0).max(1),
-                line_count: 1,
+            spans.push(WordSpan {
+                text: txt,
+                x0,
+                y0,
+                x1,
+                y1,
+                line_id: i as usize,
             });
         }
     }
-    out
+    if spans.is_empty() {
+        return (Vec::new(), false);
+    }
+    let (kept, filtered_any) = filter_dense_graphic_words(spans);
+    let filtered_all = filtered_any && kept.is_empty();
+    let blocks = build_line_blocks_from_spans(kept);
+    (blocks, filtered_all)
 }
 
-fn recognize_tile_lines(rgb: &image::RgbImage, ox: i32, oy: i32, sx: f32, sy: f32) -> Vec<OcrBlock> {
+fn recognize_tile_lines(
+    rgb: &image::RgbImage,
+    ox: i32,
+    oy: i32,
+    sx: f32,
+    sy: f32,
+) -> (Vec<OcrBlock>, bool) {
     let rgba = image::DynamicImage::ImageRgb8(rgb.clone()).to_rgba8();
     let mut best_res = recognize_rgba(&rgba, true);
     let best_text = best_res.as_ref().map(ocr_result_text).unwrap_or_default();
@@ -122,25 +94,24 @@ fn recognize_tile_lines(rgb: &image::RgbImage, ox: i32, oy: i32, sx: f32, sy: f3
         }
     }
     let Some(res) = best_res else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
-    let mut lines = extract_line_blocks(&res, sx, sy);
+    let (mut lines, filtered_all) = extract_line_blocks(&res, sx, sy);
     for b in &mut lines {
         b.x += ox;
         b.y += oy;
     }
-    lines
+    (lines, filtered_all)
 }
 
-pub fn ocr_file_lines(path: &PathBuf) -> Option<(Vec<OcrBlock>, u32, u32)> {
-    let rgb = image::open(path).ok()?.to_rgb8();
+pub fn ocr_rgb_lines(rgb: &image::RgbImage) -> WinOcrLinesOutcome {
     let (ow, oh) = rgb.dimensions();
     if ow == 0 || oh == 0 {
-        return None;
+        return WinOcrLinesOutcome::Empty;
     }
     let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).min(4096);
 
-    let lines = if ow > max_dim || oh > max_dim {
+    let (lines, filtered_graphic_only) = if ow > max_dim || oh > max_dim {
         // Preserve 1:1 native sharpness on 2K/4K full-page captures by tiling with
         // slight overlap instead of downscaling small body text into blur.
         let step = max_dim.saturating_sub(160).max(1200);
@@ -148,14 +119,20 @@ pub fn ocr_file_lines(path: &PathBuf) -> Option<(Vec<OcrBlock>, u32, u32)> {
         let cols = ow.div_ceil(step);
         let rows = oh.div_ceil(step);
         let mut merged: Vec<OcrBlock> = Vec::new();
+        let mut any_filtered_all = false;
         for r in 0..rows {
             let ty = (r * step).saturating_sub(if r > 0 { overlap } else { 0 });
             let th = (oh - ty).min(max_dim);
             for c in 0..cols {
                 let tx = (c * step).saturating_sub(if c > 0 { overlap } else { 0 });
                 let tw = (ow - tx).min(max_dim);
-                let tile = image::imageops::crop_imm(&rgb, tx, ty, tw, th).to_image();
-                for cand in recognize_tile_lines(&tile, tx as i32, ty as i32, 1.0, 1.0) {
+                let tile = image::imageops::crop_imm(rgb, tx, ty, tw, th).to_image();
+                let (tile_lines, tile_filtered_all) =
+                    recognize_tile_lines(&tile, tx as i32, ty as i32, 1.0, 1.0);
+                if tile_filtered_all {
+                    any_filtered_all = true;
+                }
+                for cand in tile_lines {
                     let dup = merged.iter().any(|existing| {
                         let ox = (existing.x + existing.w).min(cand.x + cand.w)
                             - existing.x.max(cand.x);
@@ -175,20 +152,29 @@ pub fn ocr_file_lines(path: &PathBuf) -> Option<(Vec<OcrBlock>, u32, u32)> {
                 }
             }
         }
-        merged
+        (merged, any_filtered_all)
     } else if ow * 2 <= max_dim && oh * 2 <= max_dim && (ow < 1400 || oh < 600) {
-        let up = image::imageops::resize(&rgb, ow * 2, oh * 2, image::imageops::FilterType::Lanczos3);
+        let up = image::imageops::resize(rgb, ow * 2, oh * 2, image::imageops::FilterType::Lanczos3);
         let (rw, rh) = up.dimensions();
         recognize_tile_lines(&up, 0, 0, rw as f32 / ow as f32, rh as f32 / oh as f32)
     } else {
-        recognize_tile_lines(&rgb, 0, 0, 1.0, 1.0)
+        recognize_tile_lines(rgb, 0, 0, 1.0, 1.0)
     };
 
-    if lines.is_empty() {
-        None
+    if !lines.is_empty() {
+        WinOcrLinesOutcome::Lines(lines, ow, oh)
+    } else if filtered_graphic_only {
+        WinOcrLinesOutcome::FilteredGraphicOnly
     } else {
-        Some((lines, ow, oh))
+        WinOcrLinesOutcome::Empty
     }
+}
+
+pub fn ocr_file_lines(path: &PathBuf) -> WinOcrLinesOutcome {
+    let Ok(img) = image::open(path) else {
+        return WinOcrLinesOutcome::Empty;
+    };
+    ocr_rgb_lines(&img.to_rgb8())
 }
 
 const WIN_BOX_PAD: u32 = 16;

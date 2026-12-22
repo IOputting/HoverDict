@@ -40,8 +40,42 @@ pub(super) fn strip_ui_bullet_ocr_artifacts(s: &str) -> String {
     t.to_string()
 }
 
+/// Compute normalized `(orig_rect, padded_rect)` in pixel space first so:
+/// 1. Narrow right/bottom-edge boxes never panic from invalid `clamp(min, max)` bounds.
+/// 2. Padding scales with line height (`1..=3` px) instead of screenshot percentage,
+///    preventing 4K full-screen captures from bloating small labels.
+pub(super) fn compute_padded_block_rects(
+    b_x: i32,
+    b_y: i32,
+    b_w: i32,
+    b_h: i32,
+    est_lines: usize,
+    img_w: u32,
+    img_h: u32,
+) -> ((f64, f64, f64, f64), (f64, f64, f64, f64)) {
+    let iw = img_w.max(1) as f64;
+    let ih = img_h.max(1) as f64;
+    let ox0 = (b_x as f64).clamp(0.0, (iw - 1.0).max(0.0));
+    let oy0 = (b_y as f64).clamp(0.0, (ih - 1.0).max(0.0));
+    let ox1 = ((b_x.saturating_add(b_w.max(1))) as f64).clamp(ox0 + 1.0, iw);
+    let oy1 = ((b_y.saturating_add(b_h.max(1))) as f64).clamp(oy0 + 1.0, ih);
+
+    let line_h = ((oy1 - oy0) / est_lines.max(1) as f64).max(1.0);
+    let pad = (line_h * 0.10).round().clamp(1.0, 3.0);
+    let px0 = (ox0 - pad).clamp(0.0, (iw - 1.0).max(0.0));
+    let py0 = (oy0 - pad).clamp(0.0, (ih - 1.0).max(0.0));
+    let px1 = (ox1 + pad).clamp(px0 + 1.0, iw);
+    let py1 = (oy1 + pad).clamp(py0 + 1.0, ih);
+
+    (
+        (ox0 / iw, oy0 / ih, (ox1 - ox0) / iw, (oy1 - oy0) / ih),
+        (px0 / iw, py0 / ih, (px1 - px0) / iw, (py1 - py0) / ih),
+    )
+}
+
 /// Trim slight padding overlaps between adjacent overlay blocks without ever chopping
 /// a tall paragraph vertically when a side-column caption or nested box sits beside it.
+/// Shrinks only padding margins first before touching unpadded OCR text bounds.
 pub(super) fn clamp_overlay_rects(
     raw_rects: &mut [(f64, f64, f64, f64)],
     orig_rects: &[(f64, f64, f64, f64)],
@@ -52,7 +86,7 @@ pub(super) fn clamp_overlay_rects(
             let (bx, by, bw, bh) = raw_rects[j];
             let ox = (ax + aw).min(bx + bw) - ax.max(bx);
             let oy = (ay + ah).min(by + bh) - ay.max(by);
-            if ox <= 0.001 || oy <= 0.001 {
+            if ox <= 1e-4 || oy <= 1e-4 {
                 continue;
             }
             let min_w = aw.min(bw).max(1e-6);
@@ -61,23 +95,29 @@ pub(super) fn clamp_overlay_rects(
             let ry_ov = oy / min_h;
 
             if ry_ov < 0.45 && rx_ov >= 0.45 {
-                // Vertically adjacent blocks in the same column: split gently along their horizontal boundary
-                // without shrinking either block past 85% of its original unpadded OCR height.
+                // Vertically adjacent blocks in the same column: prefer trimming only padding
+                // before touching the unpadded OCR bounds.
                 let (_, oay, _, oah) = orig_rects[i];
                 let (_, oby, _, obh) = orig_rects[j];
                 if ay <= by {
                     let mid = (ay + ah + by) * 0.5;
-                    raw_rects[i].3 = (mid - ay).max(oah * 0.85).max(0.012);
-                    let max_new_by = oby + obh * 0.15;
-                    let new_by = mid.max(by).min(max_new_by);
-                    raw_rects[j].3 = ((by + bh) - new_by).max(obh * 0.85).max(0.012);
+                    let orig_clear = (oay + oah) <= oby + 1e-6;
+                    let floor_a = if orig_clear { oay + oah } else { ay + oah * 0.85 };
+                    let cap_b = if orig_clear { oby } else { oby + obh * 0.15 };
+                    let new_a_end = mid.max(floor_a).min(ay + ah);
+                    raw_rects[i].3 = (new_a_end - ay).max(1e-4);
+                    let new_by = mid.max(by).min(cap_b);
+                    raw_rects[j].3 = ((by + bh) - new_by).max(obh * 0.85).max(1e-4);
                     raw_rects[j].1 = new_by;
                 } else {
                     let mid = (by + bh + ay) * 0.5;
-                    raw_rects[j].3 = (mid - by).max(obh * 0.85).max(0.012);
-                    let max_new_ay = oay + oah * 0.15;
-                    let new_ay = mid.max(ay).min(max_new_ay);
-                    raw_rects[i].3 = ((ay + ah) - new_ay).max(oah * 0.85).max(0.012);
+                    let orig_clear = (oby + obh) <= oay + 1e-6;
+                    let floor_b = if orig_clear { oby + obh } else { by + obh * 0.85 };
+                    let cap_a = if orig_clear { oay } else { oay + oah * 0.15 };
+                    let new_b_end = mid.max(floor_b).min(by + bh);
+                    raw_rects[j].3 = (new_b_end - by).max(1e-4);
+                    let new_ay = mid.max(ay).min(cap_a);
+                    raw_rects[i].3 = ((ay + ah) - new_ay).max(oah * 0.85).max(1e-4);
                     raw_rects[i].1 = new_ay;
                 }
             } else if rx_ov < 0.45 {
@@ -87,17 +127,23 @@ pub(super) fn clamp_overlay_rects(
                 let (obx, _, obw, _) = orig_rects[j];
                 if ax <= bx {
                     let mid = (ax + aw + bx) * 0.5;
-                    raw_rects[i].2 = (mid - ax).max(oaw * 0.85).max(0.015);
-                    let max_new_bx = obx + obw * 0.15;
-                    let new_bx = mid.max(bx).min(max_new_bx);
-                    raw_rects[j].2 = ((bx + bw) - new_bx).max(obw * 0.85).max(0.015);
+                    let orig_clear = (oax + oaw) <= obx + 1e-6;
+                    let floor_a = if orig_clear { oax + oaw } else { ax + oaw * 0.85 };
+                    let cap_b = if orig_clear { obx } else { obx + obw * 0.15 };
+                    let new_a_end = mid.max(floor_a).min(ax + aw);
+                    raw_rects[i].2 = (new_a_end - ax).max(1e-4);
+                    let new_bx = mid.max(bx).min(cap_b);
+                    raw_rects[j].2 = ((bx + bw) - new_bx).max(obw * 0.85).max(1e-4);
                     raw_rects[j].0 = new_bx;
                 } else {
                     let mid = (bx + bw + ax) * 0.5;
-                    raw_rects[j].2 = (mid - bx).max(obw * 0.85).max(0.015);
-                    let max_new_ax = oax + oaw * 0.15;
-                    let new_ax = mid.max(ax).min(max_new_ax);
-                    raw_rects[i].2 = ((ax + aw) - new_ax).max(oaw * 0.85).max(0.015);
+                    let orig_clear = (obx + obw) <= oax + 1e-6;
+                    let floor_b = if orig_clear { obx + obw } else { bx + obw * 0.85 };
+                    let cap_a = if orig_clear { oax } else { oax + oaw * 0.15 };
+                    let new_b_end = mid.max(floor_b).min(bx + bw);
+                    raw_rects[j].2 = (new_b_end - bx).max(1e-4);
+                    let new_ax = mid.max(ax).min(cap_a);
+                    raw_rects[i].2 = ((ax + aw) - new_ax).max(oaw * 0.85).max(1e-4);
                     raw_rects[i].0 = new_ax;
                 }
             }
@@ -188,5 +234,35 @@ mod tests {
         assert!((raw[1].3 - 0.06).abs() < 1e-6);
         // Horizontal boundary trimmed cleanly instead
         assert!(raw[0].0 + raw[0].2 <= raw[1].0 + 1e-6);
+    }
+
+    #[test]
+    fn compute_padded_block_rects_never_panics_on_right_bottom_edge() {
+        for (bx, by, bw, bh) in [
+            (995, 500, 5, 16),
+            (500, 998, 20, 2),
+            (999, 999, 1, 1),
+            (1050, 1050, 10, 10),
+            (-10, -5, 12, 12),
+        ] {
+            let (orig, padded) = compute_padded_block_rects(bx, by, bw, bh, 1, 1000, 1000);
+            for r in [orig, padded] {
+                assert!(r.0 >= 0.0 && r.0 <= 1.0);
+                assert!(r.1 >= 0.0 && r.1 <= 1.0);
+                assert!(r.2 > 0.0 && r.0 + r.2 <= 1.0 + 1e-9);
+                assert!(r.3 > 0.0 && r.1 + r.3 <= 1.0 + 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn compute_padded_block_rects_no_4k_percentage_bloat() {
+        // 60x18 label on a 3840x2160 4K screenshot: padding should be 2px (10% of 18px),
+        // NOT bloated to 1.5%-2% of 3840px (~77px).
+        let (orig, padded) = compute_padded_block_rects(400, 300, 60, 18, 1, 3840, 2160);
+        let orig_w_px = orig.2 * 3840.0;
+        let pad_w_px = padded.2 * 3840.0;
+        assert!((orig_w_px - 60.0).abs() < 1e-6);
+        assert!((pad_w_px - 64.0).abs() < 1e-6);
     }
 }

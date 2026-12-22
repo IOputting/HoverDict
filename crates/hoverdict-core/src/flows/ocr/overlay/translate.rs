@@ -75,6 +75,21 @@ fn format_translation_text(source: &str, res: &crate::services::TranslationResul
     None
 }
 
+pub(super) fn response_matches_expected_lines(
+    translated: &str,
+    expected_lines: Option<usize>,
+) -> bool {
+    let Some(expected) = expected_lines else {
+        return true;
+    };
+    translated
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .count()
+        == expected
+}
+
 pub(super) async fn translate_fastest_race(
     engine: std::sync::Arc<crate::services::ServiceEngine>,
     cfg: std::sync::Arc<crate::core::config::AppConfig>,
@@ -82,6 +97,7 @@ pub(super) async fn translate_fastest_race(
     text: String,
     from_lang: String,
     target: String,
+    expected_lines: Option<usize>,
 ) -> (String, Option<String>) {
     let is_word = is_single_word_query(&text);
     let is_dict_only = |id: &str| matches!(id, "bing_dict" | "freedict");
@@ -188,10 +204,13 @@ pub(super) async fn translate_fastest_race(
     for _ in 0..total {
         match tokio::time::timeout_at(deadline, rx.recv()).await {
             Ok(Some(Ok(translated))) => {
-                for h in handles {
-                    h.abort();
+                if response_matches_expected_lines(&translated, expected_lines) {
+                    for h in handles {
+                        h.abort();
+                    }
+                    return (translated, None);
                 }
-                return (translated, None);
+                last_err = Some("批量翻译行数不匹配".into());
             }
             Ok(Some(Err(e))) => last_err = Some(e),
             _ => break,
@@ -225,5 +244,13 @@ mod tests {
         assert_eq!(extract_concise_word_meaning("adv. 容易地，轻易地"), "容易地");
         assert_eq!(extract_concise_word_meaning("v. 较高；偏高"), "较高");
         assert_eq!(extract_concise_word_meaning("（美）地铁；地下通道"), "地铁");
+    }
+
+    #[test]
+    fn batch_line_count_validation_rejects_merged_response() {
+        assert!(response_matches_expected_lines("a\nb\nc", Some(3)));
+        assert!(response_matches_expected_lines("a\n\nb\n c \n", Some(3)));
+        assert!(!response_matches_expected_lines("merged into one line", Some(3)));
+        assert!(response_matches_expected_lines("any text", None));
     }
 }

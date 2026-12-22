@@ -165,8 +165,8 @@ impl OverlayController {
             g.original = payload.original;
             g.content_x = payload.content_x;
             g.content_y = payload.content_y;
-            g.content_w = payload.content_w.max(40.0);
-            g.content_h = payload.content_h.max(24.0);
+            g.content_w = payload.content_w.max(1.0);
+            g.content_h = payload.content_h.max(1.0);
             g.tools_pos = tools_pos;
             g.pinned = false;
             g.blocks = payload.blocks.into_iter().map(|b| (b, None)).collect();
@@ -242,8 +242,8 @@ fn build_block_item(
     content_w: f64,
     content_h: f64,
 ) -> OverlayBlockItem {
-    let w_px = (b.w * content_w).max(20.0);
-    let h_px = (b.h * content_h).max(14.0);
+    let w_px = (b.w * content_w).max(1.0);
+    let h_px = (b.h * content_h).max(1.0);
     let has_error = err.is_some() && b.text.trim().is_empty();
     let display_text = if has_error {
         err.unwrap_or_default().to_string()
@@ -328,8 +328,8 @@ fn fit_block_font(text: &str, w_px: f64, h_px: f64, lines_hint: usize) -> (f32, 
         return (hi as f32, center_v);
     }
 
-    let avail_w = (w_px - 8.0).max(16.0);
-    let avail_h = (h_px - 2.0).max(12.0);
+    let avail_w = (w_px - 8.0).max(4.0);
+    let avail_h = (h_px - 2.0).max(6.0);
 
     let fits = |fs: f64| -> bool {
         let mut total_lines = 0usize;

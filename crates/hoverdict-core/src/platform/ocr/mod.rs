@@ -13,7 +13,6 @@ mod text_score;
 mod windows;
 mod word_hit;
 
-#[cfg(test)]
 use image::RgbImage;
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
@@ -35,44 +34,32 @@ use preprocess::{encode_pgm, pad_white, preprocess_crop_f32};
 use tesseract::{parse_tsv_lines, run_tesseract_region};
 use text_score::{looks_garbled_latin, score_ocr_text};
 #[cfg(target_os = "windows")]
-use windows::{run_windows_ocr, run_windows_ocr_lines, win_ocr, win_snip};
+use windows::{
+    run_windows_ocr, run_windows_ocr_lines, run_windows_ocr_rgb, run_windows_ocr_rgb_lines,
+    win_ocr, win_snip, WinOcrLinesOutcome,
+};
 #[cfg(test)]
 use word_hit::{
     clean_word_token, find_mixed_latin_reocr_rect, find_mixed_latin_reocr_rects,
     has_consensus_early_return, hit_test, hit_test_below_icon, hit_test_candidate, is_strong_hit,
     merge_tight_fragments, select_best_candidate, HitCandidate, HitTier, OcrBox,
 };
-/// Perform OCR on an image file and return `(full_text, visual_blocks, img_w, img_h)`
-/// so in-place overlay translation can replace each paragraph/option/section individually.
-pub fn ocr_image_blocks(path: &PathBuf) -> Result<(String, Vec<OcrBlock>, u32, u32), String> {
-    #[cfg(target_os = "windows")]
-    if let Some((lines, w, h)) = run_windows_ocr_lines(path) {
-        let blocks = group_lines_into_blocks(lines);
-        if !blocks.is_empty() {
-            let full = blocks
-                .iter()
-                .map(|b| b.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Ok((full, blocks, w, h));
-        }
-    }
+pub enum OcrBlocksOutcome {
+    Blocks {
+        full_text: String,
+        blocks: Vec<OcrBlock>,
+        img_w: u32,
+        img_h: u32,
+    },
+    FilteredGraphicOnly,
+    Empty,
+}
 
-    #[cfg(target_os = "macos")]
-    if let Some((lines, w, h)) = run_macos_ocr_lines(path) {
-        let blocks = group_lines_into_blocks(lines);
-        if !blocks.is_empty() {
-            let full = blocks
-                .iter()
-                .map(|b| b.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Ok((full, blocks, w, h));
-        }
-    }
-
-    let img = image::open(path).map_err(|e| e.to_string())?.to_rgb8();
+fn ocr_rgb_tesseract_blocks(img: &RgbImage) -> Result<OcrBlocksOutcome, String> {
     let (ow, oh) = img.dimensions();
+    if ow == 0 || oh == 0 {
+        return Ok(OcrBlocksOutcome::Empty);
+    }
     // Upscale 1x screen captures so small 11-13px UI/web fonts reach ~20-26px glyph height
     // that Tesseract 5 expects, using 1.5x for large captures to keep OCR fast (~1.5s).
     let scale: f32 = if ow.min(oh) < 180 && ow.max(oh) < 900 {
@@ -84,7 +71,7 @@ pub fn ocr_image_blocks(path: &PathBuf) -> Result<(String, Vec<OcrBlock>, u32, u
     } else {
         1.0
     };
-    let gray = pad_white(&preprocess_crop_f32(&img, scale), 12);
+    let gray = pad_white(&preprocess_crop_f32(img, scale), 12);
     let pgm = encode_pgm(&gray);
     // Prefer --psm 3 (automatic page segmentation) so multi-column layouts, tables, and
     // UI dialogs stay cleanly separated; fall back to --psm 6 if --psm 3 finds no lines.
@@ -97,12 +84,130 @@ pub fn ocr_image_blocks(path: &PathBuf) -> Result<(String, Vec<OcrBlock>, u32, u
         lines = parse_tsv_lines(&tsv, scale, 12);
     }
     let blocks = group_lines_into_blocks(lines);
-    let full = blocks
+    if blocks.is_empty() {
+        return Ok(OcrBlocksOutcome::Empty);
+    }
+    let full_text = blocks
         .iter()
         .map(|b| b.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    Ok((full, blocks, ow.max(1), oh.max(1)))
+    Ok(OcrBlocksOutcome::Blocks {
+        full_text,
+        blocks,
+        img_w: ow.max(1),
+        img_h: oh.max(1),
+    })
+}
+
+fn ocr_rgb_tesseract_text(img: &RgbImage) -> Result<String, String> {
+    let (ow, oh) = img.dimensions();
+    if ow == 0 || oh == 0 {
+        return Ok(String::new());
+    }
+    let scale: f32 = if ow.min(oh) < 180 && ow.max(oh) < 900 {
+        3.0
+    } else if ow.max(oh) <= 900 {
+        2.0
+    } else if ow.max(oh) <= 1900 && ow.min(oh) < 1200 {
+        1.5
+    } else {
+        1.0
+    };
+    let gray = pad_white(&preprocess_crop_f32(img, scale), 12);
+    let pgm = encode_pgm(&gray);
+    let raw = run_tesseract_region(&pgm, "3", false)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| run_tesseract_region(&pgm, "6", false))
+        .ok_or_else(|| "Tesseract OCR 失败，请确认已安装 tesseract-ocr".to_string())?;
+    Ok(clean_ocr_text(&raw))
+}
+
+/// Perform OCR directly on an in-memory `RgbImage` (zero PNG encode/decode overhead).
+pub fn ocr_rgb_blocks(rgb: &RgbImage) -> Result<OcrBlocksOutcome, String> {
+    #[cfg(target_os = "windows")]
+    match run_windows_ocr_rgb_lines(rgb) {
+        WinOcrLinesOutcome::Lines(lines, w, h) => {
+            let blocks = group_lines_into_blocks(lines);
+            if !blocks.is_empty() {
+                let full_text = blocks
+                    .iter()
+                    .map(|b| b.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Ok(OcrBlocksOutcome::Blocks {
+                    full_text,
+                    blocks,
+                    img_w: w,
+                    img_h: h,
+                });
+            }
+        }
+        WinOcrLinesOutcome::FilteredGraphicOnly => {
+            return Ok(OcrBlocksOutcome::FilteredGraphicOnly);
+        }
+        WinOcrLinesOutcome::Empty => {}
+    }
+
+    ocr_rgb_tesseract_blocks(rgb)
+}
+
+pub fn ocr_rgb_text(rgb: &RgbImage) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    if let Some(raw) = run_windows_ocr_rgb(rgb) {
+        return Ok(clean_ocr_text(&raw));
+    }
+
+    ocr_rgb_tesseract_text(rgb)
+}
+
+/// Perform OCR on an image file and return structured visual blocks so in-place
+/// overlay translation can replace each paragraph/option/section individually.
+pub fn ocr_image_blocks(path: &PathBuf) -> Result<OcrBlocksOutcome, String> {
+    #[cfg(target_os = "windows")]
+    match run_windows_ocr_lines(path) {
+        WinOcrLinesOutcome::Lines(lines, w, h) => {
+            let blocks = group_lines_into_blocks(lines);
+            if !blocks.is_empty() {
+                let full_text = blocks
+                    .iter()
+                    .map(|b| b.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Ok(OcrBlocksOutcome::Blocks {
+                    full_text,
+                    blocks,
+                    img_w: w,
+                    img_h: h,
+                });
+            }
+        }
+        WinOcrLinesOutcome::FilteredGraphicOnly => {
+            return Ok(OcrBlocksOutcome::FilteredGraphicOnly);
+        }
+        WinOcrLinesOutcome::Empty => {}
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Some((lines, w, h)) = run_macos_ocr_lines(path) {
+        let blocks = group_lines_into_blocks(lines);
+        if !blocks.is_empty() {
+            let full_text = blocks
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Ok(OcrBlocksOutcome::Blocks {
+                full_text,
+                blocks,
+                img_w: w,
+                img_h: h,
+            });
+        }
+    }
+
+    let img = image::open(path).map_err(|e| e.to_string())?.to_rgb8();
+    ocr_rgb_tesseract_blocks(&img)
 }
 
 pub fn ocr_image_file(path: &PathBuf) -> Result<String, String> {
@@ -117,23 +222,7 @@ pub fn ocr_image_file(path: &PathBuf) -> Result<String, String> {
     }
 
     let img = image::open(path).map_err(|e| e.to_string())?.to_rgb8();
-    let (ow, oh) = img.dimensions();
-    let scale: f32 = if ow.min(oh) < 180 && ow.max(oh) < 900 {
-        3.0
-    } else if ow.max(oh) <= 900 {
-        2.0
-    } else if ow.max(oh) <= 1900 && ow.min(oh) < 1200 {
-        1.5
-    } else {
-        1.0
-    };
-    let gray = pad_white(&preprocess_crop_f32(&img, scale), 12);
-    let pgm = encode_pgm(&gray);
-    let raw = run_tesseract_region(&pgm, "3", false)
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| run_tesseract_region(&pgm, "6", false))
-        .ok_or_else(|| "Tesseract OCR 失败，请确认已安装 tesseract-ocr".to_string())?;
-    Ok(clean_ocr_text(&raw))
+    ocr_rgb_tesseract_text(&img)
 }
 
 
@@ -152,7 +241,8 @@ pub fn prewarm_ocr() {
 
 
 pub struct CapturedArea {
-    pub path: PathBuf,
+    pub path: Option<PathBuf>,
+    pub rgb: Option<RgbImage>,
     pub rect: Option<[i32; 4]>,
     pub rect_is_logical: bool,
 }
@@ -179,7 +269,8 @@ pub async fn capture_interactive_area() -> Option<CapturedArea> {
         .ok()?;
         if status.success() && out.exists() {
             Some(CapturedArea {
-                path: out,
+                path: Some(out),
+                rgb: None,
                 rect: None,
                 rect_is_logical: false,
             })
@@ -194,8 +285,9 @@ pub async fn capture_interactive_area() -> Option<CapturedArea> {
             .await
             .ok()
             .flatten()
-            .map(|(path, rect)| CapturedArea {
-                path,
+            .map(|(rgb, rect)| CapturedArea {
+                path: None,
+                rgb: Some(rgb),
                 rect: Some(rect),
                 rect_is_logical: false,
             })
