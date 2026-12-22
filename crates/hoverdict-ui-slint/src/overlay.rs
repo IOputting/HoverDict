@@ -103,7 +103,7 @@ impl OverlayController {
                         } else {
                             g.blocks
                                 .iter()
-                                .map(|(b, _)| b.text.trim())
+                                .map(|(b, _, _)| b.text.trim())
                                 .filter(|s| !s.is_empty())
                                 .collect::<Vec<_>>()
                                 .join("\n")
