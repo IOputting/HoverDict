@@ -36,6 +36,20 @@ fn is_circle_like_glyph(s: &str) -> bool {
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_circle_array_run(s: &str) -> bool {
+    let t = s.trim();
+    let total = t.chars().count();
+    if total < 6 {
+        return false;
+    }
+    let circle_cnt = t
+        .chars()
+        .filter(|&ch| matches!(ch, 'O' | 'o' | '0' | '○' | '〇' | '◎' | '●' | '◯' | '◦'))
+        .count();
+    circle_cnt * 100 >= total * 85
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn is_single_axis_label(s: &str) -> bool {
     let mut chars = s.trim().chars();
     let Some(ch) = chars.next() else {
@@ -57,11 +71,47 @@ fn is_single_axis_label(s: &str) -> bool {
 /// requires a dense local neighborhood of `>= 8` similar-height circle-like glyphs.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(super) fn filter_dense_graphic_words(spans: Vec<WordSpan>) -> (Vec<WordSpan>, bool) {
-    if spans.len() < 8 {
+    if spans.len() < 3 {
         return (spans, false);
     }
 
-    // Step 1: Collect square-ish circle-like glyph candidates and deduplicate overlapping boxes.
+    // Step 0: Detect stacked multi-character circle-array runs (e.g. 12x12 BGA ball grids
+    // where WinRT 2x reads each row as "000000000000" or "oooooooooooo").
+    let run_indices: Vec<usize> = spans
+        .iter()
+        .enumerate()
+        .filter(|(_, sp)| is_circle_array_run(&sp.text))
+        .map(|(idx, _)| idx)
+        .collect();
+    let mut stacked_run_mask = vec![false; spans.len()];
+    if run_indices.len() >= 3 {
+        for &i in &run_indices {
+            let a = &spans[i];
+            let aw = (a.x1 - a.x0).max(1) as f32;
+            let ah = (a.y1 - a.y0).max(1) as f32;
+            let acy = (a.y0 + a.y1) as f32 * 0.5;
+            let aligned_rows = run_indices
+                .iter()
+                .filter(|&&j| {
+                    let b = &spans[j];
+                    let bw = (b.x1 - b.x0).max(1) as f32;
+                    let bcy = (b.y0 + b.y1) as f32 * 0.5;
+                    let min_w = aw.min(bw).max(1.0);
+                    let max_w = aw.max(bw);
+                    let x_ov = (a.x1.min(b.x1) - a.x0.max(b.x0)) as f32;
+                    max_w <= min_w * 1.45
+                        && x_ov >= min_w * 0.55
+                        && (bcy - acy).abs() <= (ah * 16.0).max(180.0)
+                })
+                .count();
+            if aligned_rows >= 3 {
+                stacked_run_mask[i] = true;
+            }
+        }
+    }
+    let has_stacked_runs = stacked_run_mask.iter().any(|&m| m);
+
+    // Step 1: Collect square-ish single-character circle-like glyph candidates and deduplicate overlapping boxes.
     let mut o_candidates: Vec<(f32, f32, f32)> = Vec::new(); // (cx, cy, h)
     for sp in &spans {
         if !is_circle_like_glyph(&sp.text) {
@@ -84,45 +134,56 @@ pub(super) fn filter_dense_graphic_words(spans: Vec<WordSpan>) -> (Vec<WordSpan>
         }
     }
 
-    if o_candidates.len() < 8 {
-        return (spans, false);
-    }
-
-    // Step 2: Find circle-like seeds that have >= 8 similar-height neighbors within ±4.8*h.
+    // Step 2: Find single-char circle-like seeds that have >= 8 similar-height neighbors within ±4.8*h.
     let mut dense_seeds: Vec<(f32, f32, f32)> = Vec::new();
-    for &(cx, cy, h) in &o_candidates {
-        let radius = (h * 4.8).max(24.0);
-        let h_lo = h * 0.75;
-        let h_hi = h * 1.25;
-        let neighbors = o_candidates
-            .iter()
-            .filter(|&&(nx, ny, nh)| {
-                nh >= h_lo
-                    && nh <= h_hi
-                    && (nx - cx).abs() <= radius
-                    && (ny - cy).abs() <= radius
-            })
-            .count();
-        if neighbors >= 8 {
-            dense_seeds.push((cx, cy, h));
+    if o_candidates.len() >= 8 {
+        for &(cx, cy, h) in &o_candidates {
+            let radius = (h * 4.8).max(24.0);
+            let h_lo = h * 0.75;
+            let h_hi = h * 1.25;
+            let neighbors = o_candidates
+                .iter()
+                .filter(|&&(nx, ny, nh)| {
+                    nh >= h_lo
+                        && nh <= h_hi
+                        && (nx - cx).abs() <= radius
+                        && (ny - cy).abs() <= radius
+                })
+                .count();
+            if neighbors >= 8 {
+                dense_seeds.push((cx, cy, h));
+            }
         }
     }
 
-    if dense_seeds.is_empty() {
+    if dense_seeds.is_empty() && !has_stacked_runs {
         return (spans, false);
     }
+
+    // Compute stacked-run bounding boxes so stray single-char O/十/axis glyphs inside
+    // a verified BGA/pinout array are also suppressed without harming external labels.
+    let stacked_boxes: Vec<(i32, i32, i32, i32, i32)> = spans
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| stacked_run_mask[*idx])
+        .map(|(_, sp)| (sp.x0, sp.y0, sp.x1, sp.y1, (sp.y1 - sp.y0).max(8)))
+        .collect();
 
     // Step 3: Identify single-char spans that belong to a real multi-character baseline word
     // (e.g. "A title" or "I am" beside a diagram) so they are never suppressed as axis labels.
     let multi_char_anchors: Vec<(usize, i32, i32, i32)> = spans
         .iter()
-        .filter(|sp| sp.text.trim().chars().count() >= 2)
-        .map(|sp| (sp.line_id, sp.x0, sp.x1, (sp.y1 - sp.y0).max(8)))
+        .enumerate()
+        .filter(|(idx, sp)| !stacked_run_mask[*idx] && sp.text.trim().chars().count() >= 2)
+        .map(|(_, sp)| (sp.line_id, sp.x0, sp.x1, (sp.y1 - sp.y0).max(8)))
         .collect();
 
     let orig_len = spans.len();
     let mut kept = Vec::with_capacity(orig_len);
-    for sp in spans {
+    for (idx, sp) in spans.into_iter().enumerate() {
+        if stacked_run_mask[idx] {
+            continue;
+        }
         let trimmed = sp.text.trim();
         if trimmed.chars().count() >= 2 {
             kept.push(sp);
@@ -151,19 +212,26 @@ pub(super) fn filter_dense_graphic_words(spans: Vec<WordSpan>) -> (Vec<WordSpan>
             continue;
         }
 
+        let near_stacked = stacked_boxes.iter().any(|&(sx0, sy0, sx1, sy1, sh)| {
+            let pad = (sh * 2).max(16);
+            sp.x0 >= sx0 - pad && sp.x1 <= sx1 + pad && sp.y0 >= sy0 - pad && sp.y1 <= sy1 + pad
+        });
+
         let suppress = if is_circle_like_glyph(trimmed) {
-            dense_seeds.iter().any(|&(sx, sy, sh)| {
-                let rad = (sh * 4.8).max(24.0);
-                h >= sh * 0.65
-                    && h <= sh * 1.45
-                    && (cx - sx).abs() <= rad
-                    && (cy - sy).abs() <= rad
-            })
+            near_stacked
+                || dense_seeds.iter().any(|&(sx, sy, sh)| {
+                    let rad = (sh * 4.8).max(24.0);
+                    h >= sh * 0.65
+                        && h <= sh * 1.45
+                        && (cx - sx).abs() <= rad
+                        && (cy - sy).abs() <= rad
+                })
         } else if trimmed == "十" {
-            dense_seeds.iter().any(|&(sx, sy, sh)| {
-                let rad = (sh * 5.5).max(28.0);
-                (cx - sx).abs() <= rad && (cy - sy).abs() <= rad
-            })
+            near_stacked
+                || dense_seeds.iter().any(|&(sx, sy, sh)| {
+                    let rad = (sh * 5.5).max(28.0);
+                    (cx - sx).abs() <= rad && (cy - sy).abs() <= rad
+                })
         } else if is_single_axis_label(trimmed) {
             dense_seeds.iter().any(|&(sx, sy, sh)| {
                 let rad = (sh * 3.5).max(20.0);
@@ -297,6 +365,12 @@ fn starts_with_list_marker(s: &str) -> bool {
     false
 }
 
+fn starts_with_unit_sentence_break(s: &str) -> bool {
+    let t = s.trim_start();
+    const UNITS: &[&str] = &["V. ", "A. ", "W. ", "N. ", "K. ", "F. ", "H. ", "C. ", "S. "];
+    UNITS.iter().any(|u| t.starts_with(u))
+}
+
 /// Group OCR text lines into visual paragraphs / UI sections / options based on
 /// vertical spacing, horizontal alignment, and font height similarity.
 pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
@@ -305,6 +379,29 @@ pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock>
         return lines;
     }
     lines.sort_by_key(|l| (l.y, l.x));
+
+    // Count distinct horizontal sibling columns on the same y-band for each line so
+    // multi-column table rows stay separated without affecting 2-column prose paragraphs.
+    let sibling_counts: Vec<usize> = (0..lines.len())
+        .map(|i| {
+            let a = &lines[i];
+            let a_bot = a.y + a.h;
+            let a_right = a.x + a.w;
+            lines
+                .iter()
+                .enumerate()
+                .filter(|&(j, b)| {
+                    if i == j {
+                        return false;
+                    }
+                    let y_ov = a_bot.min(b.y + b.h) - a.y.max(b.y);
+                    let min_h = a.h.min(b.h).max(1);
+                    let x_ov = a_right.min(b.x + b.w) - a.x.max(b.x);
+                    y_ov * 100 >= min_h * 50 && x_ov <= 0
+                })
+                .count()
+        })
+        .collect();
 
     struct AccBlock {
         text: String,
@@ -315,92 +412,126 @@ pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock>
         sum_line_h: i32,
         last_line_h: i32,
         last_line_w: i32,
+        last_line_text: String,
+        last_line_siblings: usize,
         line_count: usize,
     }
 
     let mut accs: Vec<AccBlock> = Vec::new();
-    for line in lines {
+    for (idx, line) in lines.into_iter().enumerate() {
         let line_right = line.x + line.w;
         let line_bottom = line.y + line.h;
+        let line_siblings = sibling_counts[idx];
         let line_is_list = starts_with_list_marker(&line.text);
+        let line_is_unit_cont = starts_with_unit_sentence_break(&line.text);
         let mut merged = false;
 
         // Try to attach to the most recent compatible block above
-        if !line_is_list {
-            for b in accs.iter_mut().rev() {
-                let gap_y = line.y - b.bottom;
-                let avg_h = (b.sum_line_h / (b.line_count.max(1) as i32)).max(12);
-                let ref_h = avg_h.max(line.h).max(12);
-                // Reject lines that significantly overlap vertically (same horizontal row / columns)
-                // and lines separated by more than ~85% of line height (supports 1.5-1.75x web line-height).
-                let y_close = gap_y >= -(ref_h / 3) && gap_y <= (ref_h * 85) / 100;
-                if !y_close {
-                    continue;
-                }
-                let x_overlap = line_right.min(b.right) - line.x.max(b.x);
-                if x_overlap <= 0 {
-                    continue;
-                }
-                let left_aligned = (line.x - b.x).abs() <= ((ref_h * 3) / 2).max(24);
-                // Allow up to 1.55x height variance against the running average line height so
-                // superscripts ([1], [note 1]) or inline icons don't fracture a body paragraph.
-                let similar_h =
-                    line.h * 100 <= avg_h * 155 && avg_h * 100 <= line.h * 155;
-                if !similar_h {
-                    continue;
-                }
-                // Keep short standalone vertical UI labels / menu items separate (e.g. "File" / "Edit")
-                let both_short_labels = b.line_count == 1
-                    && b.last_line_w < ref_h * 6
-                    && line.w < ref_h * 6
-                    && gap_y > (ref_h * 25) / 100;
-                if both_short_labels {
-                    continue;
-                }
-                // Respect paragraph breaks when the previous line clearly ended a sentence early
-                let prev_ended_short = b.line_count >= 2
-                    && b.last_line_w * 100 < (b.right - b.x) * 72
-                    && b.text
-                        .trim_end()
-                        .ends_with(['.', '!', '?', '。', '！', '？'])
-                    && gap_y > (ref_h * 25) / 100;
-                if prev_ended_short {
-                    continue;
-                }
-                // Require left-alignment OR substantial horizontal overlap (>= 55% of the narrower line)
-                let min_w = line.w.min(b.right - b.x).max(1);
-                let strong_overlap = x_overlap * 100 >= min_w * 55;
-                if left_aligned || strong_overlap {
-                    let is_cjk_or_punct = |c: char| {
-                        is_cjk(c)
-                            || matches!(
-                                c,
-                                '，' | '。' | '！' | '？' | '；' | '：' | '、' | '（' | '）' | '《'
-                                    | '》' | '「' | '」' | '『' | '』' | '【' | '】' | '“' | '”'
-                            )
-                    };
-                    let prev_cjk = b.text.chars().last().map(is_cjk_or_punct).unwrap_or(false);
-                    let next_cjk = line.text.chars().next().map(is_cjk_or_punct).unwrap_or(false);
-                    if !(prev_cjk && next_cjk) {
-                        b.text.push(' ');
-                    }
-                    b.text.push_str(line.text.trim());
-                    b.x = b.x.min(line.x);
-                    b.y = b.y.min(line.y);
-                    b.right = b.right.max(line_right);
-                    b.bottom = b.bottom.max(line_bottom);
-                    b.sum_line_h = b.sum_line_h.saturating_add(line.h);
-                    b.last_line_h = line.h;
-                    b.last_line_w = line.w;
-                    b.line_count += 1;
-                    merged = true;
+        for b in accs.iter_mut().rev() {
+            let prev_ends_digit = b
+                .text
+                .trim_end()
+                .chars()
+                .last()
+                .map(|c| c.is_ascii_digit())
+                .unwrap_or(false);
+            if line_is_list {
+                if !line_is_unit_cont {
                     break;
                 }
+                if !prev_ends_digit {
+                    continue;
+                }
+            }
+            let gap_y = line.y - b.bottom;
+            let avg_h = (b.sum_line_h / (b.line_count.max(1) as i32)).max(12);
+            let ref_h = avg_h.max(line.h).max(12);
+            // Reject lines that significantly overlap vertically (same horizontal row / columns)
+            // and lines separated by more than ~85% of line height (supports 1.5-1.75x web line-height).
+            let y_close = gap_y >= -(ref_h / 3) && gap_y <= (ref_h * 85) / 100;
+            if !y_close {
+                continue;
+            }
+            let x_overlap = line_right.min(b.right) - line.x.max(b.x);
+            if x_overlap <= 0 {
+                continue;
+            }
+            let left_aligned = (line.x - b.x).abs() <= ((ref_h * 3) / 2).max(24);
+            // Allow up to 1.55x height variance against the running average line height so
+            // superscripts ([1], [note 1]) or inline icons don't fracture a body paragraph.
+            let similar_h = line.h * 100 <= avg_h * 155 && avg_h * 100 <= line.h * 155;
+            if !similar_h {
+                continue;
+            }
+            // Keep identical stacked table/list labels separate (e.g. 4x "Evaluation Board")
+            if b.last_line_text.eq_ignore_ascii_case(line.text.trim()) {
+                continue;
+            }
+            // Protect multi-column table rows from collapsing vertically while preserving
+            // normal 2-column prose paragraphs (which are wide and have only 1 sibling).
+            let is_table_row_boundary = (b.last_line_siblings >= 2 && line_siblings >= 2)
+                || (b.last_line_siblings >= 1
+                    && line_siblings >= 1
+                    && b.last_line_w < ref_h * 14
+                    && line.w < ref_h * 14);
+            if is_table_row_boundary {
+                continue;
+            }
+            // Keep short standalone vertical UI labels / menu items separate (e.g. "File" / "Edit")
+            let both_short_labels = b.line_count == 1
+                && b.last_line_w < ref_h * 6
+                && line.w < ref_h * 6
+                && gap_y > (ref_h * 25) / 100;
+            if both_short_labels {
+                continue;
+            }
+            // Respect paragraph breaks when the previous line clearly ended a sentence early
+            let prev_ended_short = b.line_count >= 2
+                && b.last_line_w * 100 < (b.right - b.x) * 72
+                && b.text
+                    .trim_end()
+                    .ends_with(['.', '!', '?', '。', '！', '？'])
+                && gap_y > (ref_h * 25) / 100;
+            if prev_ended_short {
+                continue;
+            }
+            // Require left-alignment OR substantial horizontal overlap (>= 55% of the narrower line)
+            let min_w = line.w.min(b.right - b.x).max(1);
+            let strong_overlap = x_overlap * 100 >= min_w * 55;
+            if left_aligned || strong_overlap {
+                let is_cjk_or_punct = |c: char| {
+                    is_cjk(c)
+                        || matches!(
+                            c,
+                            '，' | '。' | '！' | '？' | '；' | '：' | '、' | '（' | '）' | '《'
+                                | '》' | '「' | '」' | '『' | '』' | '【' | '】' | '“' | '”'
+                        )
+                };
+                let prev_cjk = b.text.chars().last().map(is_cjk_or_punct).unwrap_or(false);
+                let next_cjk = line.text.chars().next().map(is_cjk_or_punct).unwrap_or(false);
+                if !(prev_cjk && next_cjk) {
+                    b.text.push(' ');
+                }
+                let trimmed_line = line.text.trim();
+                b.text.push_str(trimmed_line);
+                b.x = b.x.min(line.x);
+                b.y = b.y.min(line.y);
+                b.right = b.right.max(line_right);
+                b.bottom = b.bottom.max(line_bottom);
+                b.sum_line_h = b.sum_line_h.saturating_add(line.h);
+                b.last_line_h = line.h;
+                b.last_line_w = line.w;
+                b.last_line_text = trimmed_line.to_string();
+                b.last_line_siblings = line_siblings;
+                b.line_count += 1;
+                merged = true;
+                break;
             }
         }
         if !merged {
+            let trimmed_line = line.text.trim().to_string();
             accs.push(AccBlock {
-                text: line.text.trim().to_string(),
+                text: trimmed_line.clone(),
                 x: line.x,
                 y: line.y,
                 right: line_right,
@@ -408,6 +539,8 @@ pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock>
                 sum_line_h: line.h,
                 last_line_h: line.h,
                 last_line_w: line.w,
+                last_line_text: trimmed_line,
+                last_line_siblings: line_siblings,
                 line_count: 1,
             });
         }
@@ -551,5 +684,107 @@ mod tests {
         let (kept, filtered_any) = filter_dense_graphic_words(spans);
         assert!(!filtered_any);
         assert_eq!(kept.len(), 4);
+    }
+
+    #[test]
+    fn stacked_bga_zero_runs_filtered_while_preserving_top_view_and_a1() {
+        let mut spans = Vec::new();
+        for r in 0..12usize {
+            let y0 = 236 + (r as i32) * 13;
+            spans.push(WordSpan {
+                text: if r == 11 {
+                    "oooooooooooo".into()
+                } else {
+                    "000000000000".into()
+                },
+                x0: 583,
+                y0,
+                x1: 730,
+                y1: y0 + 10,
+                line_id: r,
+            });
+        }
+        spans.push(WordSpan {
+            text: "TOP".into(),
+            x0: 610,
+            y0: 210,
+            x1: 645,
+            y1: 224,
+            line_id: 20,
+        });
+        spans.push(WordSpan {
+            text: "VIEW".into(),
+            x0: 650,
+            y0: 210,
+            x1: 690,
+            y1: 224,
+            line_id: 20,
+        });
+        spans.push(WordSpan {
+            text: "A1".into(),
+            x0: 560,
+            y0: 236,
+            x1: 576,
+            y1: 248,
+            line_id: 0,
+        });
+        let (kept, filtered_any) = filter_dense_graphic_words(spans);
+        assert!(filtered_any);
+        let texts: Vec<&str> = kept.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts, vec!["TOP", "VIEW", "A1"]);
+    }
+
+    #[test]
+    fn cross_line_unit_v_merges_with_preceding_number() {
+        let lines = vec![
+            OcrBlock {
+                text: "input range of 0 V to 1.25".into(),
+                x: 546,
+                y: 390,
+                w: 380,
+                h: 14,
+                line_count: 1,
+            },
+            OcrBlock {
+                text: "V. When enabled, the ADC is free running.".into(),
+                x: 546,
+                y: 407,
+                w: 390,
+                h: 14,
+                line_count: 1,
+            },
+        ];
+        let blocks = group_lines_into_blocks(lines);
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].text.contains("1.25 V. When enabled"));
+    }
+
+    #[test]
+    fn four_evaluation_board_table_rows_stay_separate() {
+        let mut lines = Vec::new();
+        for (i, y) in [1029, 1051, 1073, 1095].into_iter().enumerate() {
+            lines.push(OcrBlock {
+                text: format!("FMCOMMS{}", i + 2),
+                x: 320,
+                y,
+                w: 110,
+                h: 12,
+                line_count: 1,
+            });
+            lines.push(OcrBlock {
+                text: "Evaluation Board".into(),
+                x: 572,
+                y,
+                w: 88,
+                h: 12,
+                line_count: 1,
+            });
+        }
+        let blocks = group_lines_into_blocks(lines);
+        let eval_blocks: Vec<&OcrBlock> = blocks
+            .iter()
+            .filter(|b| b.text == "Evaluation Board")
+            .collect();
+        assert_eq!(eval_blocks.len(), 4);
     }
 }

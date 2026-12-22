@@ -85,6 +85,7 @@ pub struct OverlayStatePayload {
     pub seq: u64,
     pub dark: bool,
     pub original: String,
+    pub status_text: String,
     pub content_x: f64,
     pub content_y: f64,
     pub content_w: f64,

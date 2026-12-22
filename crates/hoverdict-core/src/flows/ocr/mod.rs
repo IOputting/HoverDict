@@ -97,6 +97,25 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
             let seq = ctx.state.overlay.seq.fetch_add(1, Ordering::SeqCst) + 1;
             ctx.state.overlay.pinned.store(false, Ordering::SeqCst);
 
+            // Show immediate non-blocking status pill right after mouse release so the user
+            // gets instant feedback (<50ms) while the original screen remains 100% readable.
+            if let Some([rx, ry, rw, rh]) = rect_opt {
+                let dark = crate::ui_host::resolve_dark(&ctx.state.config_snapshot());
+                let layout = ctx.ui.show_overlay_rect(rx, ry, rw, rh);
+                ctx.emit_overlay_state(crate::ui_host::OverlayStatePayload {
+                    seq,
+                    dark,
+                    original: String::new(),
+                    status_text: "正在识别文字…  Esc 取消".into(),
+                    content_x: layout.content_x,
+                    content_y: layout.content_y,
+                    content_w: layout.content_w,
+                    content_h: layout.content_h,
+                    tools_pos: layout.tools_pos,
+                    blocks: Vec::new(),
+                });
+            }
+
             let parsed = tokio::task::spawn_blocking({
                 let p = path.clone();
                 move || {
@@ -159,11 +178,22 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                 }
                 Ok(OcrBlocksOutcome::FilteredGraphicOnly) => {
                     crate::core::log::info("ocr", "interactive overlay skipped pure-graphic region");
-                    send_notification("HoverDict OCR", "未检测到可翻译文字");
+                    if ctx.state.overlay.seq.load(Ordering::SeqCst) == seq {
+                        ctx.destroy_window(crate::ui_host::WindowId::Overlay);
+                    }
+                    send_notification("HoverDict OCR", "仅检测到图形，已保留原图");
                 }
-                Ok(_) => send_notification("HoverDict OCR", "未识别到文字"),
+                Ok(_) => {
+                    if ctx.state.overlay.seq.load(Ordering::SeqCst) == seq {
+                        ctx.destroy_window(crate::ui_host::WindowId::Overlay);
+                    }
+                    send_notification("HoverDict OCR", "未识别到文字");
+                }
                 Err(e) => {
                     crate::core::log::warn("ocr", &e);
+                    if ctx.state.overlay.seq.load(Ordering::SeqCst) == seq {
+                        ctx.destroy_window(crate::ui_host::WindowId::Overlay);
+                    }
                     send_notification("HoverDict OCR", &e);
                 }
             }

@@ -541,6 +541,25 @@ impl ServiceEngine {
         self.cache.lock_safe().purge_expired()
     }
 
+    pub fn evict_cache_entry(
+        &self,
+        service_id: &str,
+        cfg: &AppConfig,
+        text: &str,
+        from_lang: &str,
+        to_lang: &str,
+    ) {
+        let scfg = cfg.services.get(service_id).cloned().unwrap_or_default();
+        let key = CacheKey {
+            service_id: service_id.to_string(),
+            config_fingerprint: service_config_fingerprint(&scfg),
+            text: text.to_string(),
+            from_lang: from_lang.to_string(),
+            to_lang: to_lang.to_string(),
+        };
+        self.cache.lock_safe().remove(&key);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn translate_one<F>(
         &self,

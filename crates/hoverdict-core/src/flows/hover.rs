@@ -387,14 +387,46 @@ pub fn handle_hover_manual_lookup(ctx: Arc<AppContext>, raw_word: String) {
     });
 }
 
-fn hover_result_lacks_meaning(word: &str, res: &crate::services::TranslationResult) -> bool {
-    if res.error.is_some() {
-        return true;
+fn hover_result_lacks_meaning(
+    word: &str,
+    target_lang: &str,
+    res: &crate::services::TranslationResult,
+) -> bool {
+    !crate::core::cache::hover_result_has_valid_meaning(word, target_lang, res)
+}
+
+/// Build an ordered, deduplicated list of enabled hover services (primary + at most 1 fallback).
+/// Never falls back to hardcoded disabled services.
+fn resolve_hover_candidates(
+    cfg: &crate::core::config::AppConfig,
+) -> Result<Vec<String>, &'static str> {
+    let mut out: Vec<String> = Vec::with_capacity(2);
+    if cfg.hover_service != "auto" {
+        let enabled = cfg
+            .services
+            .get(&cfg.hover_service)
+            .map(|s| s.enabled)
+            .unwrap_or(false);
+        if !enabled {
+            return Err("指定翻译服务已禁用，请在设置中重新选择");
+        }
+        out.push(cfg.hover_service.clone());
     }
-    if res.parts.is_empty() && res.translated_text.trim().is_empty() {
-        return true;
+    for id in &cfg.service_order {
+        if out.len() >= 2 {
+            break;
+        }
+        if out.iter().any(|existing| existing == id) {
+            continue;
+        }
+        if cfg.services.get(id).map(|s| s.enabled).unwrap_or(false) {
+            out.push(id.clone());
+        }
     }
-    res.parts.is_empty() && res.translated_text.trim().eq_ignore_ascii_case(word.trim())
+    if out.is_empty() {
+        return Err("请先在设置中启用翻译服务");
+    }
+    Ok(out)
 }
 
 async fn lookup_and_emit_hover(
@@ -410,18 +442,30 @@ async fn lookup_and_emit_hover(
     let cfg = st.config_snapshot();
     let detected = detect_language(&word);
     let target = resolve_target_language(detected, "auto");
-    let svc_id = if cfg.hover_service != "auto" && cfg.services.contains_key(&cfg.hover_service) {
-        cfg.hover_service.clone()
-    } else {
-        cfg.service_order
-            .iter()
-            .find(|id| cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false))
-            .cloned()
-            .unwrap_or_else(|| "youdao".into())
+
+    let candidates = match resolve_hover_candidates(&cfg) {
+        Ok(list) => list,
+        Err(msg) => {
+            if show_now {
+                if let Some((hx, hy)) = popup_pos {
+                    ctx.ui.show_popup_at(WindowId::Hover, hx, hy);
+                }
+            }
+            let mut err_res = crate::services::empty_result("none", &word, &target);
+            err_res.query_id = gen;
+            err_res.error = Some(msg.into());
+            ctx.emit_hover_state(HoverStatePayload::Result {
+                word,
+                corrected_from: None,
+                result: Box::new(err_res),
+            });
+            return;
+        }
     };
 
-    let cached_opt = if cfg.keep_hover_cache {
-        crate::core::cache::get_hover_word_cache(&svc_id, &target, &word).map(|mut c| {
+    let primary_svc = candidates[0].clone();
+    let primary_cached = if cfg.keep_hover_cache {
+        crate::core::cache::get_hover_word_cache(&primary_svc, &target, &word).map(|mut c| {
             c.query_id = gen;
             c
         })
@@ -434,71 +478,103 @@ async fn lookup_and_emit_hover(
             ctx.ui.show_popup_at(WindowId::Hover, hx, hy);
         }
     }
-    if cached_opt.is_none() {
+    if primary_cached.is_none() {
         ctx.emit_hover_state(HoverStatePayload::Loading { word: word.clone() });
     }
 
-    let query_word_with_fallback = |q: String, tgt: String| {
+    let overall_deadline = tokio::time::Instant::now() + Duration::from_millis(8500);
+
+    let query_candidates = |q: String, tgt: String, skip_primary_cache: bool| {
         let eng = st.engine.clone();
         let cfg_c = cfg.clone();
-        let svc_c = svc_id.clone();
+        let cands = candidates.clone();
         let st_c = Arc::clone(&ctx.state);
         async move {
-            let mut res = match tokio::time::timeout(
-                Duration::from_millis(4500),
-                eng.translate_one(gen, &svc_c, &cfg_c, &q, "auto", &tgt, false, |_| {}),
-            )
-            .await
-            {
-                Ok(r) => r,
-                Err(_) => {
-                    let mut r = crate::services::empty_result(&svc_c, &q, &tgt);
-                    r.query_id = gen;
-                    r.error = Some("查询超时，请重试".into());
-                    r
-                }
-            };
+            let mut last_res: Option<crate::services::TranslationResult> = None;
+            let mut primary_fail_reason: Option<&'static str> = None;
 
-            if (res.error.is_some() || (res.translated_text.is_empty() && res.parts.is_empty()))
-                && st_c.hover.seq.load(Ordering::SeqCst) == gen
-            {
-                let fallback_id = cfg_c
-                    .service_order
-                    .iter()
-                    .find(|id| {
-                        **id != svc_c
-                            && cfg_c.services.get(*id).map(|s| s.enabled).unwrap_or(false)
-                    })
-                    .cloned()
-                    .or_else(|| {
-                        if svc_c == "youdao" {
-                            Some("bing_dict".into())
-                        } else {
-                            Some("youdao".into())
-                        }
-                    });
-                if let Some(fb_id) = fallback_id {
-                    if let Ok(fb_res) = tokio::time::timeout(
-                        Duration::from_secs(6),
-                        eng.translate_one(gen, &fb_id, &cfg_c, &q, "auto", &tgt, false, |_| {}),
-                    )
-                    .await
+            for (idx, svc_id) in cands.iter().enumerate() {
+                if st_c.hover.seq.load(Ordering::SeqCst) != gen {
+                    break;
+                }
+                // Check disk cache per candidate service
+                if cfg_c.keep_hover_cache && !(idx == 0 && skip_primary_cache) {
+                    if let Some(mut hit) =
+                        crate::core::cache::get_hover_word_cache(svc_id, &tgt, &q)
                     {
-                        if fb_res.error.is_none()
-                            && (!fb_res.translated_text.is_empty() || !fb_res.parts.is_empty())
-                        {
-                            res = fb_res;
+                        hit.query_id = gen;
+                        if idx > 0 {
+                            if let Some(reason) = primary_fail_reason {
+                                hit.service_name = format!("{} · {reason}回退", hit.service_name);
+                            }
                         }
+                        return hit;
                     }
                 }
+
+                let now = tokio::time::Instant::now();
+                let remaining = overall_deadline.saturating_duration_since(now);
+                if remaining.is_zero() {
+                    break;
+                }
+                let step_budget = remaining.min(Duration::from_millis(4500));
+
+                let res = match tokio::time::timeout(
+                    step_budget,
+                    eng.translate_one(gen, svc_id, &cfg_c, &q, "auto", &tgt, false, |_| {}),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        let mut r = crate::services::empty_result(svc_id, &q, &tgt);
+                        r.query_id = gen;
+                        r.error = Some("查询超时，请重试".into());
+                        if idx == 0 {
+                            primary_fail_reason = Some("超时");
+                        }
+                        r
+                    }
+                };
+
+                if !hover_result_lacks_meaning(&q, &tgt, &res) {
+                    let mut out = res;
+                    if idx > 0 {
+                        if let Some(reason) = primary_fail_reason {
+                            out.service_name = format!("{} · {reason}回退", out.service_name);
+                        }
+                    }
+                    return out;
+                }
+
+                // Evict echoed/meaningless response from in-memory TtlCache so hover
+                // does not keep replaying it while leaving normal translation intact.
+                if res.error.is_none() {
+                    eng.evict_cache_entry(svc_id, &cfg_c, &q, "auto", &tgt);
+                    if idx == 0 {
+                        primary_fail_reason = Some("无释义");
+                    }
+                } else if idx == 0 && primary_fail_reason.is_none() {
+                    primary_fail_reason = Some("失败");
+                }
+                last_res = Some(res);
             }
-            res
+
+            let mut fallback = last_res
+                .unwrap_or_else(|| crate::services::empty_result(&cands[0], &q, &tgt));
+            fallback.query_id = gen;
+            if fallback.error.is_none() && hover_result_lacks_meaning(&q, &tgt, &fallback) {
+                fallback.translated_text.clear();
+                fallback.parts.clear();
+                fallback.error = Some("未找到释义".into());
+            }
+            fallback
         }
     };
 
-    let mut res = match cached_opt {
+    let mut res = match primary_cached {
         Some(cached) => cached,
-        None => query_word_with_fallback(word.clone(), target.clone()).await,
+        None => query_candidates(word.clone(), target.clone(), true).await,
     };
 
     if st.hover.seq.load(Ordering::SeqCst) != gen {
@@ -509,19 +585,24 @@ async fn lookup_and_emit_hover(
     if allow_spell_retry
         && cfg.hover_spell_suggest
         && detected == "en"
-        && hover_result_lacks_meaning(&word, &res)
+        && hover_result_lacks_meaning(&word, &target, &res)
+        && tokio::time::Instant::now() < overall_deadline
     {
-        if let Some(sug) =
-            crate::services::spell::fetch_spell_suggestion(&st.engine.http_client(), &word).await
+        let rem = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Ok(Some(sug)) = tokio::time::timeout(
+            rem.min(Duration::from_millis(2000)),
+            crate::services::spell::fetch_spell_suggestion(&st.engine.http_client(), &word),
+        )
+        .await
         {
             if st.hover.seq.load(Ordering::SeqCst) != gen {
                 return;
             }
-            let sug_res = query_word_with_fallback(sug.clone(), target.clone()).await;
+            let sug_res = query_candidates(sug.clone(), target.clone(), false).await;
             if st.hover.seq.load(Ordering::SeqCst) != gen {
                 return;
             }
-            if !hover_result_lacks_meaning(&sug, &sug_res) {
+            if !hover_result_lacks_meaning(&sug, &target, &sug_res) {
                 corrected_from = Some(word);
                 word = sug;
                 res = sug_res;
@@ -529,19 +610,23 @@ async fn lookup_and_emit_hover(
         }
     }
 
-    if cfg.keep_hover_cache
-        && res.error.is_none()
-        && (!res.translated_text.is_empty() || !res.parts.is_empty())
-    {
-        let svc_save = svc_id.clone();
+    // Persist ONLY under the actual responding service_id, and ONLY when valid.
+    if cfg.keep_hover_cache && !hover_result_lacks_meaning(&word, &target, &res) {
+        let svc_save = res.service_id.clone();
         let tgt_save = target.clone();
         let word_save = word.clone();
-        let res_save = res.clone();
+        let mut res_save = res.clone();
+        // Strip transient fallback badge before persisting under the actual service's own key
+        if let Some(scfg) = cfg.services.get(&svc_save) {
+            if !scfg.name.is_empty() {
+                res_save.service_name = scfg.name.clone();
+            }
+        }
         drop(tokio::task::spawn_blocking(move || {
             crate::core::cache::put_hover_word_cache(&svc_save, &tgt_save, &word_save, &res_save);
         }));
     }
-    if cfg.hover_auto_speak {
+    if cfg.hover_auto_speak && !hover_result_lacks_meaning(&word, &target, &res) {
         let audio_url = res
             .phonetics
             .iter()
@@ -563,5 +648,45 @@ async fn lookup_and_emit_hover(
         if let (Some(orig), Some(pop)) = (origin_pos, popup_pos) {
             spawn_hover_move_watcher(Arc::clone(ctx), gen, orig, pop);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hover_candidates_respect_disabled_services_and_never_hardcode() {
+        let mut cfg = crate::core::config::AppConfig::default();
+        for s in cfg.services.values_mut() {
+            s.enabled = false;
+        }
+        cfg.hover_service = "auto".into();
+        assert!(resolve_hover_candidates(&cfg).is_err());
+
+        // Only bing_dict enabled: must return strictly ["bing_dict"] with no hardcoded youdao fallback
+        if let Some(s) = cfg.services.get_mut("bing_dict") {
+            s.enabled = true;
+        }
+        assert_eq!(
+            resolve_hover_candidates(&cfg).unwrap(),
+            vec!["bing_dict".to_string()]
+        );
+
+        // Specifying a disabled service must return Err rather than silently querying it
+        cfg.hover_service = "youdao".into();
+        assert!(resolve_hover_candidates(&cfg).is_err());
+
+        // Enabling youdao and google: specified youdao + 1 enabled fallback in order
+        if let Some(s) = cfg.services.get_mut("youdao") {
+            s.enabled = true;
+        }
+        if let Some(s) = cfg.services.get_mut("google") {
+            s.enabled = true;
+        }
+        let cands = resolve_hover_candidates(&cfg).unwrap();
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0], "youdao");
+        assert_ne!(cands[1], "youdao");
     }
 }

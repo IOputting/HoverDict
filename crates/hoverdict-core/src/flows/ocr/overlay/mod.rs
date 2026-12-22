@@ -9,12 +9,12 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::core::lang::{detect_language, resolve_target_language};
-use crate::core::text::{is_single_word_query, remove_pdf_line_breaks};
+use crate::core::text::remove_pdf_line_breaks;
 use crate::platform::clipboard::write_clipboard;
 use crate::platform::ocr::OcrBlock;
 use crate::platform::send_notification;
 use crate::ui_host::{
-    resolve_dark, AppContext, OverlayBlockData, OverlayBlockUpdate, OverlayStatePayload,
+    resolve_dark, AppContext, OverlayBlockData, OverlayBlockUpdate, OverlayStatePayload, WindowId,
 };
 
 use color::{sample_rgb_border_color, sample_subrect_border_color};
@@ -22,10 +22,7 @@ use layout::{
     clamp_overlay_rects, compute_padded_block_rects, count_cjk_and_latin,
     resolve_overlay_block_langs, strip_ui_bullet_ocr_artifacts,
 };
-use translate::{
-    extract_concise_word_meaning, has_translatable_chars, strip_leading_pos_tag,
-    translate_fastest_race,
-};
+use translate::{format_overlay_line, has_translatable_chars, translate_fastest_race};
 
 struct UniqueWorkItem {
     indices: Vec<usize>,
@@ -130,6 +127,9 @@ pub(super) async fn run_ocr_blocks_overlay(
     }
 
     if work_items.is_empty() {
+        if st.overlay.seq.load(Ordering::SeqCst) == seq {
+            ctx.destroy_window(WindowId::Overlay);
+        }
         send_notification("HoverDict OCR", "未检测到可翻译文字");
         return;
     }
@@ -165,6 +165,7 @@ pub(super) async fn run_ocr_blocks_overlay(
         seq,
         dark: overall_dark,
         original: full_original,
+        status_text: String::new(),
         content_x: layout.content_x,
         content_y: layout.content_y,
         content_w: layout.content_w,
@@ -279,12 +280,7 @@ pub(super) async fn run_ocr_blocks_overlay(
                     .collect();
                 if lines.len() == items.len() {
                     for ((indices, src), line) in items.into_iter().zip(lines) {
-                        let (_, has_pos) = strip_leading_pos_tag(line);
-                        let line_s = if is_single_word_query(&src) || has_pos {
-                            extract_concise_word_meaning(line)
-                        } else {
-                            line.to_string()
-                        };
+                        let line_s = format_overlay_line(&src, line);
                         for idx in indices {
                             ctx_c.emit_overlay_block_update(OverlayBlockUpdate {
                                 seq,
@@ -427,6 +423,7 @@ pub async fn show_selection_overlay(
         seq,
         dark,
         original: cleaned.clone(),
+        status_text: String::new(),
         content_x: layout.content_x,
         content_y: layout.content_y,
         content_w: layout.content_w,

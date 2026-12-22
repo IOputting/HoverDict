@@ -4,18 +4,27 @@ use std::time::Duration;
 
 use crate::core::text::is_single_word_query;
 
+/// Match only genuine lowercase dictionary part-of-speech tags (e.g. `n. `, `v. `, `adj. `).
+/// Never matches uppercase physical units or initials like `V. When enabled...` or `A. ...`.
 pub(super) fn strip_leading_pos_tag(s: &str) -> (&str, bool) {
     let t = s.trim();
     const POS_TAGS: &[&str] = &[
         "n.", "v.", "vt.", "vi.", "adj.", "adv.", "prep.", "conj.", "pron.", "art.", "num.",
         "int.", "aux.", "abbr.", "pl.", "det.", "a.",
     ];
-    let lower = t.to_ascii_lowercase();
     for tag in POS_TAGS {
-        if lower.starts_with(tag) {
-            let rest = t[tag.len()..].trim_start();
-            if !rest.is_empty() {
-                return (rest, true);
+        if let Some(after) = t.strip_prefix(tag) {
+            // Require whitespace or CJK immediately after the tag so words like "v.2" don't match
+            let next_ok = after
+                .chars()
+                .next()
+                .map(|c| c.is_whitespace() || !c.is_ascii_alphanumeric())
+                .unwrap_or(false);
+            if next_ok {
+                let rest = after.trim_start();
+                if !rest.is_empty() {
+                    return (rest, true);
+                }
             }
         }
     }
@@ -46,21 +55,36 @@ pub(super) fn extract_concise_word_meaning(raw: &str) -> String {
     without_pos.trim().to_string()
 }
 
+/// Shared overlay output formatter for both single-item and batch translations.
+/// Preserves multi-word sentences/paragraphs verbatim (never truncating prose at commas
+/// or mistaking physical units like `V.` for `v.`), while still condensing single-word
+/// dictionary glosses when the source is a single word.
+pub(super) fn format_overlay_line(source: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if is_single_word_query(source) {
+        let (_, has_pos) = strip_leading_pos_tag(trimmed);
+        if has_pos {
+            let concise = extract_concise_word_meaning(trimmed);
+            if !concise.is_empty() {
+                return concise;
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 fn format_translation_text(source: &str, res: &crate::services::TranslationResult) -> Option<String> {
     if res.error.is_some() {
         return None;
     }
-    let is_word = is_single_word_query(source);
     if !res.translated_text.trim().is_empty() {
-        let raw = res.translated_text.trim();
-        let (_, has_pos) = strip_leading_pos_tag(raw);
-        if is_word || has_pos {
-            let concise = extract_concise_word_meaning(raw);
-            if !concise.is_empty() {
-                return Some(concise);
-            }
+        let formatted = format_overlay_line(source, &res.translated_text);
+        if !formatted.is_empty() {
+            return Some(formatted);
         }
-        return Some(raw.to_string());
     }
     if !res.parts.is_empty() {
         for p in &res.parts {
@@ -252,5 +276,14 @@ mod tests {
         assert!(response_matches_expected_lines("a\n\nb\n c \n", Some(3)));
         assert!(!response_matches_expected_lines("merged into one line", Some(3)));
         assert!(response_matches_expected_lines("any text", None));
+    }
+
+    #[test]
+    fn overlay_formatter_preserves_auxadc_unit_prose_and_condenses_single_word() {
+        let auxadc_src = "V. When enabled, the ADC is free running. SPI reads provide the latched value.";
+        let auxadc_zh = "V. 启用后，ADC 自由运行。SPI 读取提供锁存值。";
+        assert_eq!(format_overlay_line(auxadc_src, auxadc_zh), auxadc_zh);
+        assert_eq!(format_overlay_line("offer", "n. 报价；出价"), "报价");
+        assert_eq!(format_overlay_line("A. First option, with comma", "A. 第一选项，带逗号"), "A. 第一选项，带逗号");
     }
 }

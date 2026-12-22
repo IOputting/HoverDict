@@ -15,13 +15,14 @@ use crate::{OverlayBlockItem, OverlayWindow};
 struct OverlayInner {
     seq: u64,
     original: String,
+    status_text: String,
     content_x: f64,
     content_y: f64,
     content_w: f64,
     content_h: f64,
     tools_pos: i32,
     pinned: bool,
-    blocks: Vec<(OverlayBlockData, Option<String>)>, // (block, error)
+    blocks: Vec<(OverlayBlockData, Option<String>, bool)>, // (block, error, visible_fit)
 }
 
 impl Default for OverlayInner {
@@ -29,6 +30,7 @@ impl Default for OverlayInner {
         Self {
             seq: 0,
             original: String::new(),
+            status_text: String::new(),
             content_x: 0.0,
             content_y: 0.0,
             content_w: 320.0,
@@ -66,7 +68,7 @@ impl OverlayController {
                     .map(|g| {
                         g.blocks
                             .iter()
-                            .map(|(b, _)| b.text.trim())
+                            .map(|(b, _, _)| b.text.trim())
                             .filter(|s| !s.is_empty())
                             .collect::<Vec<_>>()
                             .join("\n")
@@ -159,22 +161,31 @@ impl OverlayController {
             "inside" => 2,
             _ => 0,
         };
+        let status_text = if !payload.status_text.is_empty() {
+            payload.status_text
+        } else if !payload.blocks.is_empty() && payload.blocks.iter().any(|b| b.loading) {
+            format!("正在翻译 0/{}", payload.blocks.len())
+        } else {
+            String::new()
+        };
         {
             let Ok(mut g) = self.inner.lock() else { return };
             g.seq = payload.seq;
             g.original = payload.original;
+            g.status_text = status_text.clone();
             g.content_x = payload.content_x;
             g.content_y = payload.content_y;
             g.content_w = payload.content_w.max(1.0);
             g.content_h = payload.content_h.max(1.0);
             g.tools_pos = tools_pos;
             g.pinned = false;
-            g.blocks = payload.blocks.into_iter().map(|b| (b, None)).collect();
+            g.blocks = payload.blocks.into_iter().map(|b| (b, None, false)).collect();
         }
         win.global::<crate::Theme>().set_dark(payload.dark);
         win.set_space_peeking(false);
         win.set_eye_peeking(false);
         win.set_pinned(false);
+        win.set_status_text(status_text.into());
         win.set_content_x(payload.content_x as f32);
         win.set_content_y(payload.content_y as f32);
         win.set_content_w(payload.content_w as f32);
@@ -185,29 +196,45 @@ impl OverlayController {
         win.invoke_focus_root();
     }
 
-    pub fn apply_block_update(&self, _win: &OverlayWindow, upd: OverlayBlockUpdate) {
-        let updated_row: Option<(usize, OverlayBlockItem)> = {
+    pub fn apply_block_update(&self, win: &OverlayWindow, upd: OverlayBlockUpdate) {
+        let updated: Option<(usize, OverlayBlockItem, String)> = {
             let Ok(mut g) = self.inner.lock() else { return };
             if g.seq != upd.seq {
                 return;
             }
             let content_w = g.content_w;
             let content_h = g.content_h;
-            g.blocks
+            let found = g
+                .blocks
                 .iter_mut()
                 .enumerate()
-                .find(|(_, (b, _))| b.idx == upd.idx)
-                .map(|(row_idx, (blk, err_slot))| {
+                .find(|(_, (b, _, _))| b.idx == upd.idx)
+                .map(|(row_idx, (blk, err_slot, vis_slot))| {
                     blk.loading = false;
                     blk.text = upd.text;
                     *err_slot = upd.error;
-                    (row_idx, build_block_item(blk, err_slot.as_deref(), content_w, content_h))
-                })
+                    let item = build_block_item(blk, err_slot.as_deref(), content_w, content_h);
+                    *vis_slot = item.visible;
+                    (row_idx, item)
+                });
+            found.map(|(row_idx, item)| {
+                let total = g.blocks.len();
+                let done = g.blocks.iter().filter(|(b, _, _)| !b.loading).count();
+                let next_status = if done < total {
+                    format!("正在翻译 {done}/{total}")
+                } else {
+                    String::new()
+                };
+                g.status_text = next_status.clone();
+                (row_idx, item, next_status)
+            })
         };
-        if let Some((row_idx, item)) = updated_row {
+        if let Some((row_idx, item, next_status)) = updated {
             if row_idx < self.model.row_count() {
                 self.model.set_row_data(row_idx, item);
             }
+            win.set_status_text(next_status.into());
+            sync_overlay_region(win, &self.inner);
         }
     }
 
@@ -226,11 +253,17 @@ impl OverlayController {
     }
 
     fn sync_blocks(&self, _win: &OverlayWindow) {
-        let Ok(g) = self.inner.lock() else { return };
+        let Ok(mut g) = self.inner.lock() else { return };
+        let cw = g.content_w;
+        let ch = g.content_h;
         let items: Vec<OverlayBlockItem> = g
             .blocks
-            .iter()
-            .map(|(b, err)| build_block_item(b, err.as_deref(), g.content_w, g.content_h))
+            .iter_mut()
+            .map(|(b, err, vis)| {
+                let item = build_block_item(b, err.as_deref(), cw, ch);
+                *vis = item.visible;
+                item
+            })
             .collect();
         self.model.set_vec(items);
     }
@@ -244,13 +277,16 @@ fn build_block_item(
 ) -> OverlayBlockItem {
     let w_px = (b.w * content_w).max(1.0);
     let h_px = (b.h * content_h).max(1.0);
+    let compact = h_px < 22.0 || w_px < 48.0;
     let has_error = err.is_some() && b.text.trim().is_empty();
     let display_text = if has_error {
         err.unwrap_or_default().to_string()
     } else {
         b.text.clone()
     };
-    let (font_px, center_v) = fit_block_font(&display_text, w_px, h_px, b.lines);
+    let (font_px, center_v, fits) = fit_block_font(&display_text, w_px, h_px, b.lines, compact);
+    // Preserve original pixels when a tiny box cannot fit even the minimum readable font size
+    let visible = !b.loading && !display_text.trim().is_empty() && fits;
     let raw_bg = parse_css_color(
         &b.bg,
         if b.dark {
@@ -278,6 +314,8 @@ fn build_block_item(
         has_error,
         font_size: font_px,
         center_v,
+        visible,
+        compact,
     }
 }
 
@@ -293,7 +331,7 @@ fn sync_overlay_region(win: &OverlayWindow, inner: &Arc<Mutex<OverlayInner>>) {
     let win_h = (sz.height as f64) / sf;
 
     let Ok(g) = inner.lock() else { return };
-    let mut rects: Vec<(f64, f64, f64, f64, f64)> = Vec::with_capacity(g.blocks.len() + 1);
+    let mut rects: Vec<(f64, f64, f64, f64, f64)> = Vec::with_capacity(g.blocks.len() + 2);
 
     let tb_w = 146.0;
     let tb_h = 28.0;
@@ -305,31 +343,54 @@ fn sync_overlay_region(win: &OverlayWindow, inner: &Arc<Mutex<OverlayInner>>) {
     };
     rects.push((tb_x, tb_y, tb_w, tb_h, 7.0));
 
+    if !g.status_text.is_empty() {
+        let est_w = (g.status_text.chars().count() as f64 * 11.0 + 24.0)
+            .clamp(132.0, (win_w - tb_w - 14.0).max(132.0));
+        let sp_x = (tb_x - est_w - 6.0).max(4.0);
+        rects.push((sp_x, tb_y + 1.0, est_w, 26.0, 7.0));
+    }
+
     if !eye_only {
-        for (b, _) in &g.blocks {
+        for (b, _, visible) in &g.blocks {
+            if !*visible || b.loading {
+                continue;
+            }
             let bx = g.content_x + b.x * g.content_w;
             let by = g.content_y + b.y * g.content_h;
             let bw = b.w * g.content_w;
             let bh = b.h * g.content_h;
-            rects.push((bx, by, bw, bh, 4.0));
+            let rad = if bh < 22.0 || bw < 48.0 { 2.0 } else { 4.0 };
+            rects.push((bx, by, bw, bh, rad));
         }
     }
 
     crate::win_native::apply_overlay_region(win.window(), &rects);
 }
 
-/// Binary-search font size in 0.5px steps (8.5..=hi) matching the original overlay.js algorithm.
-fn fit_block_font(text: &str, w_px: f64, h_px: f64, lines_hint: usize) -> (f32, bool) {
+/// Binary-search font size in 0.5px steps (8.5..=hi).
+/// Returns `(font_size, center_v, fits)` where `fits == false` signals that even the
+/// minimum readable font size overflows the box so the original pixels should be preserved.
+fn fit_block_font(
+    text: &str,
+    w_px: f64,
+    h_px: f64,
+    lines_hint: usize,
+    compact: bool,
+) -> (f32, bool, bool) {
     let lines = lines_hint.max(1) as f64;
     let line_h = h_px / lines;
     let hi = ((line_h * 0.72 * 2.0).round() / 2.0).clamp(11.0, 36.0);
     let center_v = lines_hint <= 1 && h_px < 54.0;
     if text.trim().is_empty() {
-        return (hi as f32, center_v);
+        return (hi as f32, center_v, false);
     }
 
-    let avail_w = (w_px - 8.0).max(4.0);
-    let avail_h = (h_px - 2.0).max(6.0);
+    let pad_x = if compact { 4.0 } else { 8.0 };
+    let avail_w = w_px - pad_x;
+    let avail_h = h_px - 2.0;
+    if avail_w < 8.0 || avail_h < 9.5 {
+        return (8.5, center_v, false);
+    }
 
     let fits = |fs: f64| -> bool {
         let mut total_lines = 0usize;
@@ -346,9 +407,13 @@ fn fit_block_font(text: &str, w_px: f64, h_px: f64, lines_hint: usize) -> (f32, 
     };
 
     if fits(hi) {
-        return (hi as f32, center_v);
+        return (hi as f32, center_v, true);
     }
-    let mut lo = 8.5;
+    let min_fs = 8.5;
+    if !fits(min_fs) {
+        return (min_fs as f32, center_v, false);
+    }
+    let mut lo = min_fs;
     let mut best = lo;
     let mut upper = hi;
     for _ in 0..9 {
@@ -363,7 +428,7 @@ fn fit_block_font(text: &str, w_px: f64, h_px: f64, lines_hint: usize) -> (f32, 
             upper = mid;
         }
     }
-    (best as f32, center_v)
+    (best as f32, center_v, true)
 }
 
 fn parse_css_color(raw: &str, fallback: Color) -> Color {
@@ -389,4 +454,24 @@ fn parse_css_color(raw: &str, fallback: Color) -> Color {
         }
     }
     fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_block_font_rejects_unreadable_tiny_box() {
+        // 8px text box padded by 1px top/bottom -> 10px total height, 8px avail_h < 8.5 * 1.32
+        let (_, _, fits_tiny_h) = fit_block_font("电源", 40.0, 10.0, 1, true);
+        assert!(!fits_tiny_h);
+
+        // 24x14 compact box with two CJK chars (avail_w=20, avail_h=12, 8.5*2.04=17.34 <= 20, 8.5*1.32=11.22 <= 12)
+        let (_, _, fits_ok) = fit_block_font("电源", 24.0, 14.0, 1, true);
+        assert!(fits_ok);
+
+        // Normal paragraph box fits comfortably
+        let (_, _, fits_para) = fit_block_font("启用后，ADC 自由运行。", 260.0, 48.0, 2, false);
+        assert!(fits_para);
+    }
 }

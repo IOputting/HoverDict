@@ -45,6 +45,10 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
         }
     }
 
+    pub fn remove(&mut self, key: &K) -> bool {
+        self.map.remove(key).is_some()
+    }
+
     pub fn get(&mut self, key: &K) -> Option<V> {
         let now = Instant::now();
         let expired = self
@@ -163,15 +167,49 @@ pub fn purge_tts_disk_cache() {
     }
 }
 
+/// Unified hover lookup meaning check shared across live responses, fallback decisions,
+/// spell-correction retries, and disk/memory cache validation.
+pub fn hover_result_has_valid_meaning(
+    word: &str,
+    target_lang: &str,
+    res: &TranslationResult,
+) -> bool {
+    if res.error.is_some() {
+        return false;
+    }
+    let has_valid_parts = res
+        .parts
+        .iter()
+        .any(|p| p.means.iter().any(|m| !m.trim().is_empty()));
+    if has_valid_parts {
+        return true;
+    }
+    let trimmed = res.translated_text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let detected = crate::core::lang::detect_language(word);
+    let src_base = detected.split('-').next().unwrap_or(detected);
+    let tgt_base = target_lang.split('-').next().unwrap_or(target_lang);
+    let is_cross_lang = !tgt_base.eq_ignore_ascii_case("auto")
+        && !src_base.eq_ignore_ascii_case(tgt_base);
+    if is_cross_lang && trimmed.eq_ignore_ascii_case(word.trim()) {
+        return false;
+    }
+    true
+}
+
 /// Persistent disk-backed LRU cache for hover-lookup word translations (used when `keep_hover_cache` is enabled).
 struct HoverWordStore {
     entries: HashMap<String, (TranslationResult, u64)>,
     seq: u64,
-    dirty: bool,
+    write_version: u64,
+    flushed_version: u64,
 }
 
 static HOVER_WORD_CACHE: OnceLock<Mutex<HoverWordStore>> = OnceLock::new();
-static HOVER_FLUSH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HOVER_FLUSH_SCHEDULED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn hover_cache_path() -> PathBuf {
     cache_dir().join("hover_words.json")
@@ -198,7 +236,8 @@ fn hover_word_store() -> &'static Mutex<HoverWordStore> {
         Mutex::new(HoverWordStore {
             entries,
             seq,
-            dirty: false,
+            write_version: 0,
+            flushed_version: 0,
         })
     })
 }
@@ -211,41 +250,70 @@ pub fn get_hover_word_cache(
     word: &str,
 ) -> Option<TranslationResult> {
     let key = hover_cache_key(service_id, target_lang, word);
-    let mut guard = hover_word_store().lock_safe();
-    let next_seq = guard.seq.saturating_add(1);
-    if let Some((res, last_hit)) = guard.entries.get_mut(&key) {
-        *last_hit = next_seq;
-        let cloned = res.clone();
-        guard.seq = next_seq;
-        return Some(cloned);
+    let mut needs_flush = false;
+    let result = {
+        let mut guard = hover_word_store().lock_safe();
+        let invalid = guard
+            .entries
+            .get(&key)
+            .map(|(res, _)| {
+                res.service_id != service_id
+                    || !hover_result_has_valid_meaning(word, target_lang, res)
+            })
+            .unwrap_or(false);
+        if invalid {
+            guard.entries.remove(&key);
+            guard.write_version = guard.write_version.saturating_add(1);
+            needs_flush = true;
+            None
+        } else {
+            let next_seq = guard.seq.saturating_add(1);
+            if let Some((res, last_hit)) = guard.entries.get_mut(&key) {
+                *last_hit = next_seq;
+                let cloned = res.clone();
+                guard.seq = next_seq;
+                Some(cloned)
+            } else {
+                None
+            }
+        }
+    };
+    if needs_flush {
+        schedule_hover_cache_flush();
     }
-    None
+    result
 }
 
 pub fn flush_hover_word_cache() {
     let Some(store) = HOVER_WORD_CACHE.get() else {
         return;
     };
-    let snapshot: Option<HashMap<String, TranslationResult>> = {
-        let mut guard = store.lock_safe();
-        if !guard.dirty {
+    let snapshot: Option<(u64, HashMap<String, TranslationResult>)> = {
+        let guard = store.lock_safe();
+        if guard.write_version <= guard.flushed_version {
             None
         } else {
-            guard.dirty = false;
-            Some(
+            Some((
+                guard.write_version,
                 guard
                     .entries
                     .iter()
                     .map(|(k, (v, _))| (k.clone(), v.clone()))
                     .collect(),
-            )
+            ))
         }
     };
-    if let Some(map) = snapshot {
+    if let Some((snap_ver, map)) = snapshot {
         if let Ok(json) = serde_json::to_string(&map) {
             let path = hover_cache_path();
             let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
-            if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let ok = std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_ok();
+            if ok {
+                let mut guard = store.lock_safe();
+                if snap_ver > guard.flushed_version {
+                    guard.flushed_version = snap_ver;
+                }
+            } else {
                 let _ = std::fs::remove_file(&tmp);
             }
         }
@@ -254,14 +322,30 @@ pub fn flush_hover_word_cache() {
 
 fn schedule_hover_cache_flush() {
     use std::sync::atomic::Ordering;
-    let gen = HOVER_FLUSH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    if HOVER_FLUSH_SCHEDULED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
     let _ = std::thread::Builder::new()
         .name("hoverdict-cache-flush".into())
         .spawn(move || {
-            std::thread::sleep(Duration::from_secs(5));
-            if HOVER_FLUSH_GEN.load(Ordering::SeqCst) == gen {
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_secs(5));
                 flush_hover_word_cache();
+                let still_dirty = HOVER_WORD_CACHE
+                    .get()
+                    .map(|s| {
+                        let g = s.lock_safe();
+                        g.write_version > g.flushed_version
+                    })
+                    .unwrap_or(false);
+                if !still_dirty {
+                    break;
+                }
             }
+            HOVER_FLUSH_SCHEDULED.store(false, Ordering::SeqCst);
         });
 }
 
@@ -271,6 +355,9 @@ pub fn put_hover_word_cache(
     word: &str,
     res: &TranslationResult,
 ) {
+    if res.service_id != service_id || !hover_result_has_valid_meaning(word, target_lang, res) {
+        return;
+    }
     let key = hover_cache_key(service_id, target_lang, word);
     {
         let mut guard = hover_word_store().lock_safe();
@@ -291,7 +378,7 @@ pub fn put_hover_word_cache(
         guard.seq = guard.seq.saturating_add(1);
         let seq = guard.seq;
         guard.entries.insert(key, (stored, seq));
-        guard.dirty = true;
+        guard.write_version = guard.write_version.saturating_add(1);
     }
     schedule_hover_cache_flush();
 }
@@ -363,5 +450,31 @@ mod tests {
         c.insert("y".to_string(), 20);
         c.clear();
         assert_eq!(c.len(), 0);
+    }
+
+    #[test]
+    fn hover_result_validity_rejects_cross_lang_echo_and_keeps_valid_parts() {
+        let mut echo = crate::services::empty_result("youdao", "type-comptexity", "zh-CN");
+        echo.translated_text = "type-comptexity".into();
+        assert!(!hover_result_has_valid_meaning("type-comptexity", "zh-CN", &echo));
+
+        let mut with_parts = crate::services::empty_result("bing_dict", "offer", "zh-CN");
+        with_parts.translated_text = "offer".into();
+        with_parts.parts.push(crate::services::WordPart {
+            pos: "n.".into(),
+            means: vec!["报价".into()],
+        });
+        assert!(hover_result_has_valid_meaning("offer", "zh-CN", &with_parts));
+
+        let mut empty_parts = crate::services::empty_result("bing_dict", "offer", "zh-CN");
+        empty_parts.parts.push(crate::services::WordPart {
+            pos: "n.".into(),
+            means: vec!["   ".into()],
+        });
+        assert!(!hover_result_has_valid_meaning("offer", "zh-CN", &empty_parts));
+
+        let mut valid_zh = crate::services::empty_result("youdao", "offer", "zh-CN");
+        valid_zh.translated_text = "提供".into();
+        assert!(hover_result_has_valid_meaning("offer", "zh-CN", &valid_zh));
     }
 }

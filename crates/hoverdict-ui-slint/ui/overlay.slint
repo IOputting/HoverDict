@@ -13,6 +13,7 @@ export component OverlayWindow inherits Window {
     in-out property <bool> eye-peeking: false;
     in-out property <bool> pinned: false;
     in-out property <bool> copy-flashed: false;
+    in-out property <string> status-text: "";
     in-out property <length> content-x: 0px;
     in-out property <length> content-y: 0px;
     in-out property <length> content-w: 320px;
@@ -93,25 +94,14 @@ export component OverlayWindow inherits Window {
                 width: blk.w-pct * parent.width;
                 height: blk.h-pct * parent.height;
                 background: blk.bg;
-                border-radius: 4px;
+                border-radius: blk.compact ? 2px : 4px;
                 clip: true;
+                visible: blk.visible && !blk.loading;
 
-                if blk.loading: Text {
-                    x: 4px;
+                TextInput {
+                    x: blk.compact ? 2px : 4px;
                     y: 1px;
-                    width: parent.width - 8px;
-                    height: parent.height - 2px;
-                    text: "…";
-                    color: blk.fg;
-                    opacity: 0.55;
-                    font-size: 12px;
-                    vertical-alignment: center;
-                }
-
-                if !blk.loading: TextInput {
-                    x: 4px;
-                    y: 1px;
-                    width: parent.width - 8px;
+                    width: parent.width - (blk.compact ? 4px : 8px);
                     height: parent.height - 2px;
                     text: blk.text;
                     color: blk.has-error ? Theme.danger : blk.fg;
@@ -123,6 +113,30 @@ export component OverlayWindow inherits Window {
                     wrap: word-wrap;
                     vertical-alignment: blk.center-v ? center : top;
                 }
+            }
+        }
+
+        // Lightweight progress/status pill shown during OCR and translation
+        status-pill := Rectangle {
+            visible: !root.space-peeking && root.status-text != "";
+            height: 26px;
+            width: min(max(132px, status-lbl.preferred-width + 20px), max(132px, root.width - toolbar.width - 14px));
+            x: max(4px, toolbar.x - self.width - 6px);
+            y: toolbar.y + 1px;
+            border-radius: 7px;
+            border-width: 1px;
+            border-color: Theme.outline;
+            background: Theme.surface.transparentize(0.04);
+
+            status-lbl := Text {
+                x: 10px;
+                width: parent.width - 20px;
+                height: 100%;
+                text: root.status-text;
+                color: Theme.muted;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
             }
         }
 
