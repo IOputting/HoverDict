@@ -1260,12 +1260,6 @@ impl SlintUiRegistry {
                     ctrl.refresh_vocab_and_history(win);
                 }
             }
-            UiEvent::UpdatedNotice(ver) => {
-                self.ensure_settings();
-                if let Some((win, ctrl)) = &self.settings {
-                    ctrl.show_updated_notice(win, ver);
-                }
-            }
         }
     }
 }

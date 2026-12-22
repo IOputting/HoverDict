@@ -6,14 +6,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hoverdict_core::controller;
+use hoverdict_core::core::text::{is_cjk_ideograph as is_cjk, is_cjk_split_particle};
 use hoverdict_core::services::TranslationResult;
 use hoverdict_core::ui_host::{AppContext, WindowId};
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use crate::icons::load_service_icon;
 use crate::{
-    ExampleItem, ExchangeItem, LookupToken, MiniWindow, PartItem, PhoneticItem, ServiceCardItem,
-    TokenRow,
+    ExampleItem, ExchangeItem, ExchangeRow, LookupToken, MiniWindow, PartItem, PhoneticItem,
+    PhoneticRow, ServiceCardItem, TokenRow,
 };
 
 const LANG_CODES: [&str; 10] = [
@@ -106,6 +107,7 @@ pub struct MiniController {
 impl MiniController {
     pub fn attach(win: &MiniWindow, ctx: Arc<AppContext>) -> Self {
         let inner = Arc::new(Mutex::new(MiniInner::default()));
+        win.set_cards(ModelRc::from(Rc::new(VecModel::<ServiceCardItem>::default())));
 
         // Hydrate nav history from disk
         {
@@ -579,10 +581,9 @@ impl MiniController {
         ctx: &Arc<AppContext>,
         res: TranslationResult,
     ) {
-        let mut should_record_history: Option<(String, String, String)> = None;
-        let mut should_auto_copy: Option<String> = None;
-
-        {
+        let cfg = ctx.state.config_snapshot();
+        let target_sid = res.service_id.clone();
+        let (should_record_history, should_auto_copy, needs_full_sync) = {
             let Ok(mut g) = self.inner.lock() else { return };
             if res.query_id > g.current_qid {
                 g.pending.entry(res.query_id).or_default().push(res);
@@ -591,39 +592,53 @@ impl MiniController {
             if res.query_id != g.current_qid {
                 return;
             }
-            let cfg = ctx.state.config_snapshot();
-            let finished_ok = res.is_finished && !res.is_streaming && res.error.is_none();
-            let extracted = if finished_ok {
-                extract_result_text(&res)
+            let prev_order: Vec<String> = if cfg.prioritize_ready_results {
+                g.cards.iter().map(|c| c.service_id.clone()).collect()
             } else {
-                String::new()
+                Vec::new()
             };
-            let sid_for_copy = res.service_id.clone();
-            let mut matched = false;
-            if let Some(card) = g.cards.iter_mut().find(|c| c.service_id == res.service_id) {
-                card.collapsed = false;
-                card.result = Some(res);
-                matched = true;
-            }
-            if matched && finished_ok && !extracted.is_empty() {
-                let qid = g.current_qid;
-                if g.recorded_history_qid != qid {
-                    g.recorded_history_qid = qid;
-                    let summary: String = extracted.chars().take(160).collect();
-                    should_record_history =
-                        Some((g.query_text.clone(), summary, g.detected_lang.clone()));
-                }
-                if cfg.auto_copy_translation && g.auto_copied_qid != qid {
-                    g.auto_copied_qid = qid;
-                    should_auto_copy = Some(sid_for_copy);
-                }
-            }
+            let prev_hidden_cnt = if cfg.hide_failed_services {
+                let total = g.cards.len();
+                g.cards
+                    .iter()
+                    .filter(|c| is_card_hidden(c, true, total))
+                    .count()
+            } else {
+                0
+            };
+
+            let (hist, auto_copy) = apply_result_to_inner(&mut g, res, cfg.auto_copy_translation);
+
+            let mut full_sync = false;
             if cfg.prioritize_ready_results {
                 g.cards.sort_by_key(|c| (ready_rank(c), c.orig_idx));
+                if g.cards
+                    .iter()
+                    .map(|c| c.service_id.as_str())
+                    .ne(prev_order.iter().map(String::as_str))
+                {
+                    full_sync = true;
+                }
             }
-        }
+            if cfg.hide_failed_services {
+                let total = g.cards.len();
+                let new_hidden_cnt = g
+                    .cards
+                    .iter()
+                    .filter(|c| is_card_hidden(c, true, total))
+                    .count();
+                if new_hidden_cnt != prev_hidden_cnt {
+                    full_sync = true;
+                }
+            }
+            (hist, auto_copy, full_sync)
+        };
 
-        sync_cards_to_ui(win, ctx, &self.inner);
+        if needs_full_sync {
+            sync_cards_to_ui(win, ctx, &self.inner);
+        } else {
+            sync_single_card_to_ui(win, ctx, &self.inner, &target_sid);
+        }
 
         if let Some((text, summary, lang)) = should_record_history {
             let ctx_c = Arc::clone(ctx);
@@ -682,22 +697,6 @@ fn token_units(s: &str) -> f64 {
             }
         })
         .sum::<f64>()
-}
-
-fn is_cjk(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
-    )
-}
-
-fn is_cjk_split_particle(c: char) -> bool {
-    matches!(
-        c,
-        '的' | '了' | '在' | '是' | '和' | '与' | '或' | '将' | '把' | '被' | '给' | '对' | '从'
-            | '向' | '为' | '以' | '而' | '并' | '且' | '但' | '则' | '也' | '都' | '就' | '着'
-            | '过' | '于' | '之'
-    )
 }
 
 fn clean_lookup_query(raw: &str) -> String {
@@ -1015,18 +1014,37 @@ fn do_translate(
             win.set_global_error("".into());
             win.set_no_services(meta.services.is_empty());
 
+            let mut should_record_history: Option<(String, String, String)> = None;
+            let mut should_auto_copy: Option<String> = None;
             if !buffered.is_empty() {
+                let cfg = ctx.state.config_snapshot();
                 if let Ok(mut g) = inner.lock() {
                     for res in buffered {
-                        if let Some(c) = g.cards.iter_mut().find(|c| c.service_id == res.service_id)
-                        {
-                            c.collapsed = false;
-                            c.result = Some(res);
+                        let (hist, ac) =
+                            apply_result_to_inner(&mut g, res, cfg.auto_copy_translation);
+                        if should_record_history.is_none() {
+                            should_record_history = hist;
                         }
+                        if should_auto_copy.is_none() {
+                            should_auto_copy = ac;
+                        }
+                    }
+                    if cfg.prioritize_ready_results {
+                        g.cards.sort_by_key(|c| (ready_rank(c), c.orig_idx));
                     }
                 }
             }
             sync_cards_to_ui(win, ctx, inner);
+            if let Some((text, summary, lang)) = should_record_history {
+                let ctx_c = Arc::clone(ctx);
+                hoverdict_core::runtime::spawn(async move {
+                    controller::record_query_history(&ctx_c, text, summary, lang).await;
+                });
+            }
+            if let Some(sid) = should_auto_copy {
+                let weak_c = win.as_weak();
+                copy_card(&weak_c, ctx, inner, &sid);
+            }
 
             let word = meta.query_text;
             let weak = win.as_weak();
@@ -1076,7 +1094,7 @@ fn trigger_single_card(
             bypass_cache,
         );
         if let Some(w) = weak.upgrade() {
-            sync_cards_to_ui(&w, ctx, inner);
+            sync_single_card_to_ui(&w, ctx, inner, service_id);
         }
     }
 }
@@ -1099,7 +1117,7 @@ fn copy_card(
     if let Some(txt) = text {
         controller::copy_text(txt);
         if let Some(w) = weak.upgrade() {
-            sync_cards_to_ui(&w, ctx, inner);
+            sync_single_card_to_ui(&w, ctx, inner, service_id);
         }
         let inner_c = Arc::clone(inner);
         let ctx_c = Arc::clone(ctx);
@@ -1114,30 +1132,323 @@ fn copy_card(
                     }
                 }
                 if let Some(w) = weak_c.upgrade() {
-                    sync_cards_to_ui(&w, &ctx_c, &inner_c);
+                    sync_single_card_to_ui(&w, &ctx_c, &inner_c, &sid);
                 }
             });
         });
     }
 }
 
-fn sync_cards_to_ui(win: &MiniWindow, ctx: &Arc<AppContext>, inner: &Arc<Mutex<MiniInner>>) {
-    let cfg = ctx.state.config_snapshot();
-    let hide_failed = cfg.hide_failed_services;
+fn apply_result_to_inner(
+    g: &mut MiniInner,
+    res: TranslationResult,
+    auto_copy_translation: bool,
+) -> (Option<(String, String, String)>, Option<String>) {
+    let mut should_record_history = None;
+    let mut should_auto_copy = None;
+    let finished_ok = res.is_finished && !res.is_streaming && res.error.is_none();
+    let extracted = if finished_ok {
+        extract_result_text(&res)
+    } else {
+        String::new()
+    };
+    let sid_for_copy = res.service_id.clone();
+    let mut matched = false;
+    if let Some(card) = g.cards.iter_mut().find(|c| c.service_id == res.service_id) {
+        card.collapsed = false;
+        card.result = Some(res);
+        matched = true;
+    }
+    if matched && finished_ok && !extracted.is_empty() {
+        let qid = g.current_qid;
+        if g.recorded_history_qid != qid {
+            g.recorded_history_qid = qid;
+            let summary: String = extracted.chars().take(160).collect();
+            should_record_history =
+                Some((g.query_text.clone(), summary, g.detected_lang.clone()));
+        }
+        if auto_copy_translation && g.auto_copied_qid != qid {
+            g.auto_copied_qid = qid;
+            should_auto_copy = Some(sid_for_copy);
+        }
+    }
+    (should_record_history, should_auto_copy)
+}
+
+fn card_layout_metrics(win: &MiniWindow, font_size: u32) -> (f64, f64, f64, f64, f64) {
     let win_logical_w = {
         let sz = win.window().size();
         let sf = (win.window().scale_factor() as f64).max(0.5);
-        (sz.width as f64 / sf).max(320.0)
+        (sz.width as f64 / sf).max(280.0)
     };
     let card_w = if win_logical_w >= 720.0 {
         (win_logical_w * 0.54 - 78.0).max(180.0)
     } else {
         (win_logical_w - 78.0).max(180.0)
     };
-    let font_px = (cfg.font_size as f64).clamp(12.0, 20.0);
+    let font_px = (font_size as f64).clamp(12.0, 20.0);
     let max_units = (card_w / font_px).clamp(11.0, 48.0);
     let part_units = (max_units - 4.2).max(9.0);
     let ex_units = (card_w / (font_px - 2.0).max(10.0)).clamp(13.0, 56.0);
+    (card_w, font_px, max_units, part_units, ex_units)
+}
+
+fn pack_phonetics_into_rows(
+    items: Vec<PhoneticItem>,
+    card_w: f64,
+    xxs_px: f64,
+) -> ModelRc<PhoneticRow> {
+    if items.is_empty() {
+        return ModelRc::default();
+    }
+    let mut rows: Vec<PhoneticRow> = Vec::new();
+    let mut cur: Vec<PhoneticItem> = Vec::new();
+    let mut cur_w = 0.0f64;
+    for ph in items {
+        let text_w =
+            (token_units(ph.accent.as_str()) + token_units(ph.text.as_str()) + 1.0) * xxs_px;
+        let pill_w = text_w + 18.0;
+        if !cur.is_empty() && cur_w + 6.0 + pill_w > card_w {
+            rows.push(PhoneticRow {
+                items: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
+            });
+            cur_w = 0.0;
+        }
+        cur_w += if cur.is_empty() { pill_w } else { 6.0 + pill_w };
+        cur.push(ph);
+    }
+    if !cur.is_empty() {
+        rows.push(PhoneticRow {
+            items: ModelRc::from(Rc::new(VecModel::from(cur))),
+        });
+    }
+    ModelRc::from(Rc::new(VecModel::from(rows)))
+}
+
+fn pack_exchanges_into_rows(
+    items: Vec<ExchangeItem>,
+    card_w: f64,
+    xxs_px: f64,
+) -> ModelRc<ExchangeRow> {
+    if items.is_empty() {
+        return ModelRc::default();
+    }
+    let mut rows: Vec<ExchangeRow> = Vec::new();
+    let mut cur: Vec<ExchangeItem> = Vec::new();
+    let mut cur_w = 0.0f64;
+    for ex in items {
+        let text_w =
+            (token_units(ex.name.as_str()) + token_units(ex.value.as_str()) + 1.2) * xxs_px;
+        let chip_w = text_w + 16.0;
+        if !cur.is_empty() && cur_w + 6.0 + chip_w > card_w {
+            rows.push(ExchangeRow {
+                items: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
+            });
+            cur_w = 0.0;
+        }
+        cur_w += if cur.is_empty() { chip_w } else { 6.0 + chip_w };
+        cur.push(ex);
+    }
+    if !cur.is_empty() {
+        rows.push(ExchangeRow {
+            items: ModelRc::from(Rc::new(VecModel::from(cur))),
+        });
+    }
+    ModelRc::from(Rc::new(VecModel::from(rows)))
+}
+
+fn build_card_item(
+    c: &CardEntry,
+    hidden: bool,
+    card_w: f64,
+    font_px: f64,
+    max_units: f64,
+    part_units: f64,
+    ex_units: f64,
+) -> ServiceCardItem {
+    let xxs_px = (font_px - 3.0).max(11.0);
+    let (
+        meta,
+        text_rows,
+        error_text,
+        has_error,
+        phonetic_rows,
+        parts,
+        exchange_rows,
+        examples,
+    ) = if c.collapsed {
+        (
+            String::new(),
+            ModelRc::default(),
+            String::new(),
+            false,
+            ModelRc::default(),
+            Vec::new(),
+            ModelRc::default(),
+            Vec::new(),
+        )
+    } else if let Some(r) = &c.result {
+        let meta = if r.is_streaming {
+            "流式输出…".to_string()
+        } else if !r.is_finished {
+            "翻译中…".to_string()
+        } else if r.timing_ms == 0 {
+            "缓存".to_string()
+        } else {
+            format!("{} ms", r.timing_ms)
+        };
+        let err_msg = match &r.error {
+            Some(e) if !r.translated_text.trim().is_empty() => {
+                format!("流式传输中断：{e}")
+            }
+            Some(e) => e.clone(),
+            None => String::new(),
+        };
+        let phs: Vec<PhoneticItem> = r
+            .phonetics
+            .iter()
+            .map(|p| PhoneticItem {
+                accent: p.accent.clone().into(),
+                text: p.text.clone().into(),
+                audio_url: p.audio_url.clone().into(),
+            })
+            .collect();
+        let pts = r
+            .parts
+            .iter()
+            .map(|p| PartItem {
+                pos: p.pos.clone().into(),
+                means: p.means.join("；").into(),
+                token_rows: tokenize_glosses_to_rows(&p.means, part_units),
+            })
+            .collect();
+        let exs: Vec<ExchangeItem> = r
+            .exchanges
+            .iter()
+            .map(|e| ExchangeItem {
+                name: e.name.clone().into(),
+                value: e.value.clone().into(),
+            })
+            .collect();
+        let exms = r
+            .examples
+            .iter()
+            .take(3)
+            .map(|e| ExampleItem {
+                source_rows: tokenize_text_to_rows(&e.source, "•", ex_units),
+                target_rows: if e.target.trim().is_empty() {
+                    ModelRc::default()
+                } else {
+                    tokenize_text_to_rows(&e.target, "", ex_units)
+                },
+            })
+            .collect();
+        let t_rows = if r.parts.is_empty() && !r.translated_text.trim().is_empty() {
+            if r.is_streaming {
+                let stream_pairs: Vec<(String, String)> = r
+                    .translated_text
+                    .lines()
+                    .flat_map(|l| [(l.to_string(), String::new()), ("\n".into(), String::new())])
+                    .collect();
+                pack_pairs_into_rows(stream_pairs, max_units)
+            } else {
+                tokenize_text_to_rows(&r.translated_text, "", max_units)
+            }
+        } else {
+            ModelRc::default()
+        };
+        (
+            meta,
+            t_rows,
+            err_msg,
+            r.error.is_some(),
+            pack_phonetics_into_rows(phs, card_w, xxs_px),
+            pts,
+            pack_exchanges_into_rows(exs, card_w, xxs_px),
+            exms,
+        )
+    } else {
+        (
+            "翻译中…".to_string(),
+            ModelRc::default(),
+            String::new(),
+            false,
+            ModelRc::default(),
+            Vec::new(),
+            ModelRc::default(),
+            Vec::new(),
+        )
+    };
+
+    ServiceCardItem {
+        service_id: c.service_id.clone().into(),
+        service_name: c.service_name.clone().into(),
+        icon: load_service_icon(&c.icon_ref),
+        meta: meta.into(),
+        text_rows,
+        error_text: error_text.into(),
+        has_error,
+        collapsed: c.collapsed,
+        hidden,
+        copy_flashed: c.copy_flashed,
+        phonetic_rows,
+        parts: ModelRc::from(Rc::new(VecModel::from(parts))),
+        exchange_rows,
+        examples: ModelRc::from(Rc::new(VecModel::from(examples))),
+    }
+}
+
+fn sync_single_card_to_ui(
+    win: &MiniWindow,
+    ctx: &Arc<AppContext>,
+    inner: &Arc<Mutex<MiniInner>>,
+    service_id: &str,
+) {
+    let cards_model = win.get_cards();
+    let Some(vec_model) = cards_model.as_any().downcast_ref::<VecModel<ServiceCardItem>>() else {
+        sync_cards_to_ui(win, ctx, inner);
+        return;
+    };
+    let cfg = ctx.state.config_snapshot();
+    let (card_w, font_px, max_units, part_units, ex_units) =
+        card_layout_metrics(win, cfg.font_size);
+
+    let updated: Option<(usize, ServiceCardItem)> = {
+        let Ok(g) = inner.lock() else { return };
+        if vec_model.row_count() != g.cards.len() {
+            drop(g);
+            sync_cards_to_ui(win, ctx, inner);
+            return;
+        }
+        let total = g.cards.len();
+        let hidden_count = g
+            .cards
+            .iter()
+            .filter(|c| is_card_hidden(c, cfg.hide_failed_services, total))
+            .count();
+        let allow_hide = hidden_count < total;
+        g.cards.iter().enumerate().find_map(|(idx, c)| {
+            if c.service_id == service_id {
+                let hidden = allow_hide && is_card_hidden(c, cfg.hide_failed_services, total);
+                Some((
+                    idx,
+                    build_card_item(c, hidden, card_w, font_px, max_units, part_units, ex_units),
+                ))
+            } else {
+                None
+            }
+        })
+    };
+    if let Some((idx, item)) = updated {
+        vec_model.set_row_data(idx, item);
+    }
+}
+
+fn sync_cards_to_ui(win: &MiniWindow, ctx: &Arc<AppContext>, inner: &Arc<Mutex<MiniInner>>) {
+    let cfg = ctx.state.config_snapshot();
+    let hide_failed = cfg.hide_failed_services;
+    let (card_w, font_px, max_units, part_units, ex_units) =
+        card_layout_metrics(win, cfg.font_size);
 
     let items: Vec<ServiceCardItem> = {
         let Ok(g) = inner.lock() else { return };
@@ -1153,148 +1464,17 @@ fn sync_cards_to_ui(win: &MiniWindow, ctx: &Arc<AppContext>, inner: &Arc<Mutex<M
             .iter()
             .map(|c| {
                 let hidden = allow_hide && is_card_hidden(c, hide_failed, total);
-                let (
-                    meta,
-                    translated_text,
-                    text_rows,
-                    error_text,
-                    has_error,
-                    phonetics,
-                    parts,
-                    exchanges,
-                    examples,
-                ) = if c.collapsed {
-                    (
-                        String::new(),
-                        String::new(),
-                        ModelRc::default(),
-                        String::new(),
-                        false,
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                    )
-                } else if let Some(r) = &c.result {
-                    let meta = if r.is_streaming {
-                        "流式输出…".to_string()
-                    } else if !r.is_finished {
-                        "翻译中…".to_string()
-                    } else if r.timing_ms == 0 {
-                        "缓存".to_string()
-                    } else {
-                        format!("{} ms", r.timing_ms)
-                    };
-                    let err_msg = match &r.error {
-                        Some(e) if !r.translated_text.trim().is_empty() => {
-                            format!("流式传输中断：{e}")
-                        }
-                        Some(e) => e.clone(),
-                        None => String::new(),
-                    };
-                    let phs = r
-                        .phonetics
-                        .iter()
-                        .map(|p| PhoneticItem {
-                            accent: p.accent.clone().into(),
-                            text: p.text.clone().into(),
-                            audio_url: p.audio_url.clone().into(),
-                        })
-                        .collect();
-                    let pts = r
-                        .parts
-                        .iter()
-                        .map(|p| PartItem {
-                            pos: p.pos.clone().into(),
-                            means: p.means.join("；").into(),
-                            token_rows: tokenize_glosses_to_rows(&p.means, part_units),
-                        })
-                        .collect();
-                    let exs = r
-                        .exchanges
-                        .iter()
-                        .map(|e| ExchangeItem {
-                            name: e.name.clone().into(),
-                            value: e.value.clone().into(),
-                        })
-                        .collect();
-                    let exms = r
-                        .examples
-                        .iter()
-                        .take(3)
-                        .map(|e| ExampleItem {
-                            source: e.source.clone().into(),
-                            target: e.target.clone().into(),
-                            source_rows: tokenize_text_to_rows(&e.source, "•", ex_units),
-                            target_rows: if e.target.trim().is_empty() {
-                                ModelRc::default()
-                            } else {
-                                tokenize_text_to_rows(&e.target, "", ex_units)
-                            },
-                        })
-                        .collect();
-                    let t_rows = if r.parts.is_empty() && !r.translated_text.trim().is_empty() {
-                        if r.is_streaming {
-                            // Lightweight line split during AI streaming; full bilingual tokenization runs on finish
-                            let stream_pairs: Vec<(String, String)> = r
-                                .translated_text
-                                .lines()
-                                .flat_map(|l| [(l.to_string(), String::new()), ("\n".into(), String::new())])
-                                .collect();
-                            pack_pairs_into_rows(stream_pairs, max_units)
-                        } else {
-                            tokenize_text_to_rows(&r.translated_text, "", max_units)
-                        }
-                    } else {
-                        ModelRc::default()
-                    };
-                    (
-                        meta,
-                        r.translated_text.clone(),
-                        t_rows,
-                        err_msg,
-                        r.error.is_some(),
-                        phs,
-                        pts,
-                        exs,
-                        exms,
-                    )
-                } else {
-                    (
-                        "翻译中…".to_string(),
-                        String::new(),
-                        ModelRc::default(),
-                        String::new(),
-                        false,
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                    )
-                };
-
-                ServiceCardItem {
-                    service_id: c.service_id.clone().into(),
-                    service_name: c.service_name.clone().into(),
-                    icon: load_service_icon(&c.icon_ref),
-                    meta: meta.into(),
-                    translated_text: translated_text.into(),
-                    text_rows,
-                    error_text: error_text.into(),
-                    has_error,
-                    collapsed: c.collapsed,
-                    hidden,
-                    copy_flashed: c.copy_flashed,
-                    phonetics: ModelRc::from(Rc::new(VecModel::from(phonetics))),
-                    parts: ModelRc::from(Rc::new(VecModel::from(parts))),
-                    exchanges: ModelRc::from(Rc::new(VecModel::from(exchanges))),
-                    examples: ModelRc::from(Rc::new(VecModel::from(examples))),
-                }
+                build_card_item(c, hidden, card_w, font_px, max_units, part_units, ex_units)
             })
             .collect()
     };
 
-    win.set_cards(ModelRc::from(Rc::new(VecModel::from(items))));
+    let cards_model = win.get_cards();
+    if let Some(vec_model) = cards_model.as_any().downcast_ref::<VecModel<ServiceCardItem>>() {
+        vec_model.set_vec(items);
+    } else {
+        win.set_cards(ModelRc::from(Rc::new(VecModel::from(items))));
+    }
 }
 
 #[cfg(test)]

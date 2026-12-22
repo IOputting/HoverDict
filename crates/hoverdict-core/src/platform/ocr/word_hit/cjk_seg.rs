@@ -99,14 +99,7 @@ fn segment_windows_native(text: &str, char_len: usize) -> Option<Vec<(usize, usi
     }
 }
 
-fn is_cjk_particle(c: char) -> bool {
-    matches!(
-        c,
-        '的' | '了' | '在' | '是' | '和' | '与' | '或' | '将' | '把' | '被' | '给' | '对' | '从'
-            | '向' | '为' | '以' | '而' | '并' | '且' | '但' | '则' | '也' | '都' | '就' | '着'
-            | '过' | '于' | '之'
-    )
-}
+use crate::core::text::is_cjk_split_particle;
 
 /// Deterministic cross-platform CJK word segmenter fallback:
 /// splits on grammatical particles and partitions contiguous runs into natural 2-3 char words
@@ -133,7 +126,7 @@ pub(super) fn segment_cjk_fallback(text: &str) -> Vec<(usize, usize)> {
             }
             spans.push((idx, idx + 1));
             run_start = idx + 1;
-        } else if is_cjk_particle(ch) && idx.saturating_sub(run_start) >= 2 {
+        } else if is_cjk_split_particle(ch) && idx.saturating_sub(run_start) >= 2 {
             push_run(run_start, idx, &mut spans);
             spans.push((idx, idx + 1));
             run_start = idx + 1;

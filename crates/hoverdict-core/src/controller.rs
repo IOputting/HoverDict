@@ -116,6 +116,8 @@ pub async fn save_config(
     });
     let proxy_changed = prev_cfg.proxy_mode != cfg_to_persist.proxy_mode
         || prev_cfg.proxy_url != cfg_to_persist.proxy_url;
+    let theme_changed = prev_cfg.theme != cfg_to_persist.theme
+        || prev_cfg.font_size != cfg_to_persist.font_size;
     let theme_info = ThemeInfo {
         dark: resolve_dark(&cfg_to_persist),
         font_size: cfg_to_persist.font_size,
@@ -164,7 +166,9 @@ pub async fn save_config(
         ctx.destroy_window(WindowId::Pop);
     }
 
-    ctx.ui.emit(UiEvent::ThemeChanged(theme_info));
+    if theme_changed {
+        ctx.ui.emit(UiEvent::ThemeChanged(theme_info));
+    }
     Ok(SaveConfigResponse {
         ok: true,
         conflicts: Vec::new(),

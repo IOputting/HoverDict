@@ -159,8 +159,60 @@ pub mod evdev_keys {
     }
 }
 
+const MOD_CTRL: u8 = 1 << 0;
+const MOD_ALT: u8 = 1 << 1;
+const MOD_SHIFT: u8 = 1 << 2;
+const MOD_SUPER: u8 = 1 << 3;
+
+fn mod_name_bit(name: &str) -> u8 {
+    match name {
+        "ctrl" => MOD_CTRL,
+        "alt" => MOD_ALT,
+        "shift" => MOD_SHIFT,
+        "super" => MOD_SUPER,
+        _ => 0,
+    }
+}
+
+fn mods_to_mask(mods: &[&'static str]) -> u8 {
+    let mut mask = 0u8;
+    for &m in mods {
+        mask |= mod_name_bit(m);
+    }
+    mask
+}
+
+struct ParsedHotkey {
+    action: String,
+    mod_mask: u8,
+    key: String,
+}
+
+fn compile_hotkeys(hotkeys: &HashMap<String, String>) -> (Vec<ParsedHotkey>, u8) {
+    let mut parsed = Vec::with_capacity(hotkeys.len());
+    for (action, spec) in hotkeys {
+        let (hmods, hkey) = parse_hotkey(spec);
+        if !hkey.is_empty() {
+            parsed.push(ParsedHotkey {
+                action: action.clone(),
+                mod_mask: mods_to_mask(&hmods),
+                key: hkey,
+            });
+        }
+    }
+    let sel_single_mod = hotkeys
+        .get("translate_selection")
+        .and_then(|s| pure_modifier_hotkey(s))
+        .map(mod_name_bit)
+        .unwrap_or(0);
+    (parsed, sel_single_mod)
+}
+
 pub struct InputStateMachine {
     snap: ListenerConfig,
+    parsed_hotkeys: Vec<ParsedHotkey>,
+    sel_single_mod_bit: u8,
+    hover_mod_bit: u8,
     lbtn: bool,
     rbtn: bool,
     cur_pos: (i32, i32),
@@ -206,8 +258,13 @@ pub struct InputStateMachine {
 impl InputStateMachine {
     pub fn new(snap: ListenerConfig, now: Instant) -> Self {
         let past = now.checked_sub(Duration::from_secs(10)).unwrap_or(now);
+        let (parsed_hotkeys, sel_single_mod_bit) = compile_hotkeys(&snap.hotkeys);
+        let hover_mod_bit = mod_name_bit(&snap.hover_modifier);
         Self {
             snap,
+            parsed_hotkeys,
+            sel_single_mod_bit,
+            hover_mod_bit,
             lbtn: false,
             rbtn: false,
             cur_pos: (0, 0),
@@ -248,7 +305,22 @@ impl InputStateMachine {
     }
 
     pub fn update_config(&mut self, snap: ListenerConfig) {
+        let (parsed_hotkeys, sel_single_mod_bit) = compile_hotkeys(&snap.hotkeys);
+        self.hover_mod_bit = mod_name_bit(&snap.hover_modifier);
+        self.parsed_hotkeys = parsed_hotkeys;
+        self.sel_single_mod_bit = sel_single_mod_bit;
         self.snap = snap;
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
+    fn active_mod_mask<M: KeyMap>(&self) -> u8 {
+        let mut mask = 0u8;
+        for &code in &self.down_codes {
+            if let Some(name) = M::modifier_name(code) {
+                mask |= mod_name_bit(name);
+            }
+        }
+        mask
     }
 
     #[cfg(any(target_os = "windows", target_os = "linux", test))]
@@ -284,19 +356,14 @@ impl InputStateMachine {
 
     fn update_sel_mod_tracker(
         &mut self,
-        mods: &[&'static str],
+        mod_mask: u8,
         any_other: bool,
         now: Instant,
         out: &mut Vec<InputAction>,
     ) {
-        let sel_single_mod = self
-            .snap
-            .hotkeys
-            .get("translate_selection")
-            .and_then(|s| pure_modifier_hotkey(s));
-        if let Some(target_mod) = sel_single_mod {
-            let pure_sel_mod =
-                !self.lbtn && !self.rbtn && mods.len() == 1 && mods[0] == target_mod;
+        let target_bit = self.sel_single_mod_bit;
+        if target_bit != 0 {
+            let pure_sel_mod = !self.lbtn && !self.rbtn && mod_mask == target_bit;
             if pure_sel_mod {
                 if !self.sel_mod_down {
                     self.sel_mod_down = true;
@@ -306,7 +373,7 @@ impl InputStateMachine {
                     self.sel_mod_contaminated = true;
                 }
             } else if self.sel_mod_down {
-                if mods.is_empty() && !self.lbtn && !self.rbtn {
+                if mod_mask == 0 && !self.lbtn && !self.rbtn {
                     let short_tap = self
                         .sel_mod_since
                         .map(|t| now.duration_since(t).as_millis() <= 650)
@@ -342,13 +409,13 @@ impl InputStateMachine {
 
     fn update_hover_mod_tracker(
         &mut self,
-        mods: &[&'static str],
+        mod_mask: u8,
         any_other: bool,
         now: Instant,
         out: &mut Vec<InputAction>,
     ) {
         if self.snap.enable_hover_lookup && self.snap.hover_modifier == "none" {
-            if !mods.is_empty() || any_other {
+            if mod_mask != 0 || any_other {
                 self.hover_none_armed = false;
                 self.hover_none_anchor = self.cur_pos;
                 #[cfg(any(target_os = "linux", test))]
@@ -361,10 +428,10 @@ impl InputStateMachine {
             self.hover_triggered = false;
         } else {
             let pure_hover = self.snap.enable_hover_lookup
+                && self.hover_mod_bit != 0
                 && !self.lbtn
                 && !self.rbtn
-                && mods.len() == 1
-                && mods[0] == self.snap.hover_modifier;
+                && mod_mask == self.hover_mod_bit;
             if pure_hover {
                 if self.hover_since.is_none() {
                     self.hover_since = Some(now);
@@ -388,7 +455,7 @@ impl InputStateMachine {
         &mut self,
         now: Instant,
         suppressed: bool,
-        mods: &[&'static str],
+        mod_mask: u8,
         any_other: bool,
     ) -> Vec<InputAction> {
         let mut out = Vec::new();
@@ -398,7 +465,7 @@ impl InputStateMachine {
         }
 
         if self.snap.enable_hover_lookup && self.snap.hover_modifier == "none" {
-            if self.lbtn || self.rbtn || !mods.is_empty() || any_other {
+            if self.lbtn || self.rbtn || mod_mask != 0 || any_other {
                 self.hover_none_armed = false;
                 self.hover_none_anchor = self.cur_pos;
                 #[cfg(any(target_os = "linux", test))]
@@ -418,13 +485,8 @@ impl InputStateMachine {
                 out.push(InputAction::HoverTrigger);
             }
         } else if let Some(since) = self.hover_since {
-            let sel_same_mod = self
-                .snap
-                .hotkeys
-                .get("translate_selection")
-                .and_then(|s| pure_modifier_hotkey(s))
-                .map(|m| m == self.snap.hover_modifier)
-                .unwrap_or(false);
+            let sel_same_mod =
+                self.sel_single_mod_bit != 0 && self.sel_single_mod_bit == self.hover_mod_bit;
             let recent_sel =
                 sel_same_mod && now.duration_since(self.last_selection_gesture).as_millis() < 1500;
             let hold_ms = if recent_sel { 650 } else { 260 };
@@ -456,9 +518,9 @@ impl InputStateMachine {
 
     #[cfg(any(target_os = "windows", target_os = "linux", test))]
     pub fn on_timer<M: KeyMap>(&mut self, now: Instant, suppressed: bool) -> Vec<InputAction> {
-        let mods = self.active_mods::<M>();
+        let mod_mask = self.active_mod_mask::<M>();
         let any_other = self.has_non_modifier_key::<M>();
-        self.tick_hover(now, suppressed, &mods, any_other)
+        self.tick_hover(now, suppressed, mod_mask, any_other)
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -499,46 +561,46 @@ impl InputStateMachine {
             return out;
         }
 
-        let mods = mods_override.unwrap_or_else(|| self.active_mods::<M>());
+        let mod_mask = mods_override
+            .as_deref()
+            .map(mods_to_mask)
+            .unwrap_or_else(|| self.active_mod_mask::<M>());
 
         if M::is_escape(code) && is_down && !was_down {
             out.push(InputAction::Dismiss);
         }
 
         if M::is_space(code) {
-            if is_down && !was_down && mods.is_empty() {
+            if is_down && !was_down && mod_mask == 0 {
                 out.push(InputAction::OverlayPeek(true));
             } else if !is_down && was_down {
                 out.push(InputAction::OverlayPeek(false));
             }
         }
 
-        // Global multi-key hotkeys (edge-triggered)
+        // Global multi-key hotkeys (edge-triggered, zero heap allocation on hot path)
         let mut matched_hotkey = false;
-        for (action, spec) in &self.snap.hotkeys {
-            let (hmods, hkey) = parse_hotkey(spec);
-            if hkey.is_empty() {
-                continue;
-            }
-            let pressed_now = M::key_to_code(&hkey)
-                .map(|target| hmods == mods && self.down_codes.contains(&target))
-                .unwrap_or(false);
+        for hk in &self.parsed_hotkeys {
+            let pressed_now = hk.mod_mask == mod_mask
+                && M::key_to_code(&hk.key)
+                    .map(|target| self.down_codes.contains(&target))
+                    .unwrap_or(false);
             if pressed_now {
                 matched_hotkey = true;
-                if !self.active_hotkeys.contains(action) {
-                    self.active_hotkeys.insert(action.clone());
+                if !self.active_hotkeys.contains(&hk.action) {
+                    self.active_hotkeys.insert(hk.action.clone());
                     let ok = self
                         .last_fire
-                        .get(action)
+                        .get(&hk.action)
                         .map(|t| now.duration_since(*t).as_millis() > 350)
                         .unwrap_or(true);
                     if ok {
-                        self.last_fire.insert(action.clone(), now);
-                        out.push(InputAction::Hotkey(action.clone()));
+                        self.last_fire.insert(hk.action.clone(), now);
+                        out.push(InputAction::Hotkey(hk.action.clone()));
                     }
                 }
             } else {
-                self.active_hotkeys.remove(action);
+                self.active_hotkeys.remove(&hk.action);
             }
         }
 
@@ -556,8 +618,8 @@ impl InputStateMachine {
             }
         }
 
-        self.update_sel_mod_tracker(&mods, any_other, now, &mut out);
-        self.update_hover_mod_tracker(&mods, any_other, now, &mut out);
+        self.update_sel_mod_tracker(mod_mask, any_other, now, &mut out);
+        self.update_hover_mod_tracker(mod_mask, any_other, now, &mut out);
 
         out
     }
@@ -583,10 +645,11 @@ impl InputStateMachine {
             return out;
         }
 
+        let mod_mask = mods_to_mask(mods);
         if esc_down && !self.poll_prev_esc {
             out.push(InputAction::Dismiss);
         }
-        if space_down && !self.poll_prev_space && mods.is_empty() {
+        if space_down && !self.poll_prev_space && mod_mask == 0 {
             out.push(InputAction::OverlayPeek(true));
         } else if !space_down && self.poll_prev_space {
             out.push(InputAction::OverlayPeek(false));
@@ -594,27 +657,23 @@ impl InputStateMachine {
         self.poll_prev_esc = esc_down;
         self.poll_prev_space = space_down;
 
-        for (action, spec) in &self.snap.hotkeys {
-            let (hmods, hkey) = parse_hotkey(spec);
-            if hkey.is_empty() {
-                continue;
-            }
-            let pressed_now = hmods == mods && is_key_down(&hkey);
+        for hk in &self.parsed_hotkeys {
+            let pressed_now = hk.mod_mask == mod_mask && is_key_down(&hk.key);
             if pressed_now {
-                if !self.active_hotkeys.contains(action) {
-                    self.active_hotkeys.insert(action.clone());
+                if !self.active_hotkeys.contains(&hk.action) {
+                    self.active_hotkeys.insert(hk.action.clone());
                     let ok = self
                         .last_fire
-                        .get(action)
+                        .get(&hk.action)
                         .map(|t| now.duration_since(*t).as_millis() > 350)
                         .unwrap_or(true);
                     if ok {
-                        self.last_fire.insert(action.clone(), now);
-                        out.push(InputAction::Hotkey(action.clone()));
+                        self.last_fire.insert(hk.action.clone(), now);
+                        out.push(InputAction::Hotkey(hk.action.clone()));
                     }
                 }
             } else {
-                self.active_hotkeys.remove(action);
+                self.active_hotkeys.remove(&hk.action);
             }
         }
 
@@ -623,9 +682,9 @@ impl InputStateMachine {
             self.hover_contaminated = true;
         }
 
-        self.update_sel_mod_tracker(mods, any_other_key, now, &mut out);
-        self.update_hover_mod_tracker(mods, any_other_key, now, &mut out);
-        out.extend(self.tick_hover(now, false, mods, any_other_key));
+        self.update_sel_mod_tracker(mod_mask, any_other_key, now, &mut out);
+        self.update_hover_mod_tracker(mod_mask, any_other_key, now, &mut out);
+        out.extend(self.tick_hover(now, false, mod_mask, any_other_key));
         out
     }
 

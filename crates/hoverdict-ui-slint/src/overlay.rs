@@ -260,7 +260,6 @@ fn build_block_item(
         },
     );
     OverlayBlockItem {
-        idx: b.idx as i32,
         x_pct: b.x as f32,
         y_pct: b.y as f32,
         w_pct: b.w as f32,
@@ -275,7 +274,6 @@ fn build_block_item(
             },
         ),
         text: display_text.into(),
-        original: b.original.clone().into(),
         loading: b.loading,
         has_error,
         font_size: font_px,

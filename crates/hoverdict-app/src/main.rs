@@ -222,8 +222,6 @@ fn handle_post_update_launch(
         hoverdict_core::runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
             ctx_u.ui.show_managed_window(WindowId::Settings);
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            ctx_u.ui.emit(UiEvent::UpdatedNotice(ver));
         });
     } else if let Some(ver) = updated_silent_ver {
         send_notification("HoverDict 已自动更新", &format!("当前已是最新版本 v{ver}"));

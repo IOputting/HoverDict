@@ -135,7 +135,9 @@ impl SettingsController {
             let weak = win.as_weak();
             win.on_general_changed(move || {
                 let Some(w) = weak.upgrade() else { return };
-                let live_theme = inner_c.lock().ok().map(|mut g| {
+                let live_theme = inner_c.lock().ok().and_then(|mut g| {
+                    let prev_theme = g.cfg.theme.clone();
+                    let prev_font = g.cfg.font_size;
                     g.cfg.theme = match w.get_theme_idx() {
                         1 => "dark".into(),
                         2 => "light".into(),
@@ -152,9 +154,13 @@ impl SettingsController {
                     g.cfg.auto_copy_translation = w.get_auto_copy_translation();
                     g.cfg.hide_failed_services = w.get_hide_failed_services();
                     g.cfg.prioritize_ready_results = w.get_prioritize_ready_results();
-                    hoverdict_core::state::ThemeInfo {
-                        dark: hoverdict_core::ui_host::resolve_dark(&g.cfg),
-                        font_size: g.cfg.font_size,
+                    if g.cfg.theme != prev_theme || g.cfg.font_size != prev_font {
+                        Some(hoverdict_core::state::ThemeInfo {
+                            dark: hoverdict_core::ui_host::resolve_dark(&g.cfg),
+                            font_size: g.cfg.font_size,
+                        })
+                    } else {
+                        None
                     }
                 });
                 if let Some(theme) = live_theme {
@@ -778,7 +784,7 @@ impl SettingsController {
             let weak = win.as_weak();
             win.on_vocab_search_changed(move |_| {
                 if let Some(w) = weak.upgrade() {
-                    sync_vocab_and_history_ui(&w, &inner_c);
+                    sync_vocab_ui(&w, &inner_c);
                 }
             });
         }
@@ -787,7 +793,7 @@ impl SettingsController {
             let weak = win.as_weak();
             win.on_history_search_changed(move |_| {
                 if let Some(w) = weak.upgrade() {
-                    sync_vocab_and_history_ui(&w, &inner_c);
+                    sync_history_ui(&w, &inner_c);
                 }
             });
         }
@@ -1212,12 +1218,6 @@ impl SettingsController {
     pub fn refresh_vocab_and_history(&self, win: &SettingsWindow) {
         refresh_vocab_history_async(win, Arc::clone(&self.inner));
     }
-
-    pub fn show_updated_notice(&self, win: &SettingsWindow, ver: String) {
-        win.set_active_tab(5);
-        win.set_update_status(format!("✓ 已成功更新至 v{ver}").into());
-        win.set_update_status_kind(1);
-    }
 }
 
 fn hotkey_key_for_idx(idx: i32) -> &'static str {
@@ -1426,7 +1426,6 @@ fn sync_services_list_only(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner
                     icon: load_service_icon(icon_ref),
                     status,
                     selected: is_sel,
-                    builtin: svc.builtin,
                 },
             ))
         })
@@ -1525,19 +1524,26 @@ fn refresh_running_apps_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsInn
 
 fn sync_blacklist_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
     let Ok(g) = inner.lock() else { return };
-    let rows: Vec<BlacklistRow> = g
-        .cfg
-        .app_blacklist
-        .chunks(3)
-        .map(|chunk| BlacklistRow {
-            items: ModelRc::from(Rc::new(VecModel::from(
-                chunk
-                    .iter()
-                    .map(|s| SharedString::from(s.as_str()))
-                    .collect::<Vec<_>>(),
-            ))),
-        })
-        .collect();
+    let mut rows: Vec<BlacklistRow> = Vec::new();
+    let mut cur: Vec<SharedString> = Vec::new();
+    let mut cur_units = 0usize;
+    let max_units = 34usize;
+    for app in &g.cfg.app_blacklist {
+        let u = app.chars().count() + 4;
+        if !cur.is_empty() && cur_units + u > max_units {
+            rows.push(BlacklistRow {
+                items: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
+            });
+            cur_units = 0;
+        }
+        cur.push(SharedString::from(app.as_str()));
+        cur_units += u;
+    }
+    if !cur.is_empty() {
+        rows.push(BlacklistRow {
+            items: ModelRc::from(Rc::new(VecModel::from(cur))),
+        });
+    }
     win.set_app_blacklist_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
 }
 
@@ -1584,13 +1590,10 @@ fn refresh_vocab_history_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsIn
     });
 }
 
-fn sync_vocab_and_history_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
+fn sync_vocab_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
     let Ok(g) = inner.lock() else { return };
     let vq = win.get_vocab_search().to_lowercase();
-    let hq = win.get_history_search().to_lowercase();
-
     win.set_vocab_total(g.vocab.len() as i32);
-    win.set_history_total(g.history.len() as i32);
 
     let vrows: Vec<VocabRowItem> = g
         .vocab
@@ -1605,11 +1608,16 @@ fn sync_vocab_and_history_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInn
             word: v.word.clone().into(),
             phonetic: v.phonetic.clone().into(),
             meaning: v.meaning.clone().into(),
-            lang: v.lang.clone().into(),
             review_count: v.review_count as i32,
         })
         .collect();
     win.set_vocab_rows(ModelRc::from(Rc::new(VecModel::from(vrows))));
+}
+
+fn sync_history_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
+    let Ok(g) = inner.lock() else { return };
+    let hq = win.get_history_search().to_lowercase();
+    win.set_history_total(g.history.len() as i32);
 
     let hrows: Vec<HistoryRowItem> = g
         .history
@@ -1630,6 +1638,11 @@ fn sync_vocab_and_history_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInn
         })
         .collect();
     win.set_history_rows(ModelRc::from(Rc::new(VecModel::from(hrows))));
+}
+
+fn sync_vocab_and_history_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
+    sync_vocab_ui(win, inner);
+    sync_history_ui(win, inner);
 }
 
 fn rebuild_review_queue(

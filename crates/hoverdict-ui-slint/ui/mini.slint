@@ -161,27 +161,30 @@ component ServiceCard inherits Rectangle {
             }
         }
 
-        // Phonetics pills
-        if !root.card.collapsed && root.card.phonetics.length > 0: HorizontalLayout {
-            spacing: 6px;
-            alignment: start;
-            for ph in root.card.phonetics: Rectangle {
-                min-height: max(22px, Theme.font-size + 8px);
-                border-radius: 99px;
-                background: ph-ta.has-hover ? Theme.accent.transparentize(0.8) : Theme.badge-bg;
-                HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
-                    Text {
-                        text: ph.accent != "" ? (ph.accent + " " + ph.text) : ph.text;
-                        font-size: Theme.fs-xxs;
-                        color: Theme.accent;
-                        vertical-alignment: center;
+        // Phonetics pills (multi-row wrapped so narrow windows never clip pills)
+        if !root.card.collapsed && root.card.phonetic-rows.length > 0: VerticalLayout {
+            spacing: 4px;
+            for ph-row in root.card.phonetic-rows: HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                for ph in ph-row.items: Rectangle {
+                    min-height: max(22px, Theme.font-size + 8px);
+                    border-radius: 99px;
+                    background: ph-ta.has-hover ? Theme.accent.transparentize(0.8) : Theme.badge-bg;
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        Text {
+                            text: ph.accent != "" ? (ph.accent + " " + ph.text) : ph.text;
+                            font-size: Theme.fs-xxs;
+                            color: Theme.accent;
+                            vertical-alignment: center;
+                        }
                     }
-                }
-                ph-ta := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.internal-click(); root.phonetic-speak(root.query-text, ph.audio-url); }
+                    ph-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.internal-click(); root.phonetic-speak(root.query-text, ph.audio-url); }
+                    }
                 }
             }
         }
@@ -193,6 +196,8 @@ component ServiceCard inherits Rectangle {
                 spacing: 6px;
                 alignment: start;
                 if p.pos != "": Rectangle {
+                    vertical-stretch: 0;
+                    height: self.preferred-height;
                     border-radius: 4px;
                     background: Theme.badge-bg;
                     min-height: max(18px, Theme.font-size + 4px);
@@ -238,36 +243,39 @@ component ServiceCard inherits Rectangle {
             wrap: word-wrap;
         }
 
-        // Exchanges (clickable for reverse lookup)
-        if !root.card.collapsed && root.card.exchanges.length > 0: HorizontalLayout {
-            spacing: 6px;
-            alignment: start;
-            for ex in root.card.exchanges: Rectangle {
-                border-radius: 4px;
-                background: ex-ta.has-hover ? Theme.badge-bg : Theme.surface-alt;
-                HorizontalLayout {
-                    padding-left: 6px;
-                    padding-right: 6px;
-                    padding-top: 2px;
-                    padding-bottom: 2px;
-                    spacing: 3px;
-                    Text {
-                        text: ex.name + ":";
-                        font-size: Theme.fs-xxs;
-                        font-weight: 700;
-                        color: Theme.muted;
+        // Exchanges (multi-row wrapped, clickable for reverse lookup)
+        if !root.card.collapsed && root.card.exchange-rows.length > 0: VerticalLayout {
+            spacing: 4px;
+            for ex-row in root.card.exchange-rows: HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                for ex in ex-row.items: Rectangle {
+                    border-radius: 4px;
+                    background: ex-ta.has-hover ? Theme.badge-bg : Theme.surface-alt;
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        padding-top: 2px;
+                        padding-bottom: 2px;
+                        spacing: 3px;
+                        Text {
+                            text: ex.name + ":";
+                            font-size: Theme.fs-xxs;
+                            font-weight: 700;
+                            color: Theme.muted;
+                        }
+                        Text {
+                            text: ex.value;
+                            font-size: Theme.fs-xxs;
+                            color: Theme.accent;
+                        }
                     }
-                    Text {
-                        text: ex.value;
-                        font-size: Theme.fs-xxs;
-                        color: Theme.accent;
-                    }
-                }
-                ex-ta := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => {
-                        root.internal-click();
-                        root.reverse-lookup(ex.value);
+                    ex-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.internal-click();
+                            root.reverse-lookup(ex.value);
+                        }
                     }
                 }
             }
@@ -308,7 +316,6 @@ component QueryInputBox inherits Rectangle {
     in property <bool> starred;
     in property <bool> copy-source-flashed;
     in property <int> focus-seq: 0;
-    out property <bool> input-focused: src-edit.has-focus;
 
     callback query-edited(string);
     callback translate-triggered();
@@ -348,21 +355,25 @@ component QueryInputBox inherits Rectangle {
             border-width: 1px;
             border-color: Theme.border;
             background: Theme.surface-alt;
+            clip: true;
             HorizontalLayout {
-                padding-left: 6px;
-                padding-right: 6px;
-                spacing: 6px;
+                padding-left: root.width < 300px ? 4px : 6px;
+                padding-right: root.width < 300px ? 4px : 6px;
+                spacing: root.width < 300px ? 4px : 6px;
                 ComboBox {
+                    min-width: 0px;
                     horizontal-stretch: 1;
                     model: root.lang-labels;
                     current-index <=> root.from-lang-idx;
                     selected(_) => { root.from-lang-changed(self.current-index); }
                 }
                 IconBtn {
+                    btn-size: root.width < 300px ? 24px : 26px;
                     icon: @image-url("icons/ui/swap.svg");
                     clicked => { root.swap-langs(); }
                 }
                 ComboBox {
+                    min-width: 0px;
                     horizontal-stretch: 1;
                     model: root.lang-labels;
                     current-index <=> root.to-lang-idx;
@@ -592,24 +603,27 @@ export component MiniWindow inherits Window {
                 alignment: space-between;
 
                 HorizontalLayout {
+                    horizontal-stretch: 1;
                     spacing: 6px;
                     alignment: start;
 
                     Rectangle {
                         min-height: max(24px, Theme.font-size + 10px);
+                        max-width: root.width < 340px ? 124px : 180px;
                         border-radius: 7px;
                         border-width: 1px;
                         border-color: Theme.border;
                         background: lang-ta.has-hover ? Theme.surface-alt : Theme.badge-bg;
                         animate background { duration: 110ms; }
                         HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
+                            padding-left: 8px;
+                            padding-right: 8px;
                             Text {
                                 text: root.lang-badge;
                                 font-size: Theme.fs-xxs;
                                 font-weight: 600;
                                 color: Theme.accent;
+                                overflow: elide;
                                 vertical-alignment: center;
                             }
                         }
@@ -629,7 +643,7 @@ export component MiniWindow inherits Window {
 
                     if root.selected-token != "": Rectangle {
                         min-height: max(22px, Theme.font-size + 8px);
-                        max-width: 140px;
+                        max-width: root.width < 340px ? 88px : 140px;
                         border-radius: 99px;
                         background: Theme.badge-bg;
                         border-width: 1px;
@@ -682,7 +696,10 @@ export component MiniWindow inherits Window {
                 spacing: 0px;
 
                 QueryInputBox {
-                    height: root.drawer-open ? root.input-pane-height + 42px : root.input-pane-height;
+                    height: min(
+                        root.drawer-open ? root.input-pane-height + 42px : root.input-pane-height,
+                        max(96px, root.height - 96px)
+                    );
                     query-text <=> root.query-text;
                     drawer-open <=> root.drawer-open;
                     lang-labels: root.lang-labels;
@@ -735,8 +752,8 @@ export component MiniWindow inherits Window {
                                 root.manual-pane-height = true;
                                 root.input-pane-height = clamp(
                                     self.drag-start-h + (self.mouse-y - self.pressed-y),
-                                    86px,
-                                    max(120px, root.height - 170px)
+                                    max(86px, Theme.font-size * 6.0),
+                                    max(110px, root.height - 140px)
                                 );
                             }
                         }

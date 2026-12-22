@@ -114,7 +114,6 @@ pub enum UiEvent {
     OverlayPeek(bool),
     VocabUpdated,
     HistoryUpdated,
-    UpdatedNotice(String),
 }
 
 pub trait UiHost: Send + Sync + 'static {

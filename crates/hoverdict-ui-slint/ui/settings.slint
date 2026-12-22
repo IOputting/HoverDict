@@ -330,9 +330,9 @@ export component SettingsWindow inherits Window {
                 vertical-stretch: 1;
                 spacing: 12px;
 
-                // Floating rounded left sidebar card (matching original Tauri settings)
+                // Floating rounded left sidebar card
                 Rectangle {
-                    width: max(158px, Theme.font-size * 10.5);
+                    width: clamp(Theme.font-size * 10.0, 148px, 180px);
                     background: Theme.surface;
                     border-radius: 12px;
                     border-width: 1px;
@@ -463,9 +463,9 @@ export component SettingsWindow inherits Window {
                             spacing: 12px;
                             height: max(472px, right-sv.visible-height - 16px);
 
-                            // Left service list card + bottom controls (drag-and-drop reorderable, matching Tauri)
+                            // Left service list card + bottom controls (drag-and-drop reorderable)
                             VerticalLayout {
-                                width: max(214px, Theme.font-size * 14.0);
+                                width: clamp(Theme.font-size * 12.0, 180px, 230px);
                                 spacing: 8px;
 
                                 Rectangle {
@@ -638,17 +638,23 @@ export component SettingsWindow inherits Window {
                                 }
                             }
 
-                            // Right detail card
+                            // Right detail card (scrollable so tall AI configs never clip)
                             Rectangle {
                                 horizontal-stretch: 1;
                                 background: Theme.surface;
                                 border-radius: 12px;
                                 border-width: 1px;
                                 border-color: Theme.border;
-                                VerticalLayout {
-                                    padding: 16px;
-                                    spacing: 10px;
-                                    alignment: start;
+                                clip: true;
+                                svc-detail-sv := ScrollView {
+                                    width: 100%;
+                                    height: 100%;
+                                    content-width: self.visible-width;
+                                    VerticalLayout {
+                                        width: svc-detail-sv.visible-width;
+                                        padding: 16px;
+                                        spacing: 10px;
+                                        alignment: start;
 
                                     HorizontalLayout {
                                         spacing: 8px;
@@ -726,7 +732,7 @@ export component SettingsWindow inherits Window {
                                     if root.sel-svc-undecryptable: HorizontalLayout {
                                         spacing: 8px;
                                         alignment: start;
-                                        Text { text: "旧密钥无法解密，请清除后重填"; font-size: Theme.fs-xs; color: Theme.danger; vertical-alignment: center; }
+                                        Text { horizontal-stretch: 1; text: "旧密钥无法解密，请清除后重填"; font-size: Theme.fs-xs; color: Theme.danger; wrap: word-wrap; vertical-alignment: center; }
                                         PillBtn { label: "清除旧密钥"; danger: true; clicked => { root.service-clear-key-clicked(); } }
                                     }
 
@@ -734,6 +740,7 @@ export component SettingsWindow inherits Window {
                                         text: "提示：当前系统无密钥串，API Key 以 0600 权限本地保存。";
                                         font-size: Theme.fs-xxs;
                                         color: Theme.muted;
+                                        wrap: word-wrap;
                                     }
 
                                     HorizontalLayout {
@@ -758,6 +765,7 @@ export component SettingsWindow inherits Window {
                                         color: root.svc-test-kind == 1 ? Theme.success
                                             : root.svc-test-kind == 2 ? Theme.danger : Theme.muted;
                                         wrap: word-wrap;
+                                    }
                                     }
                                 }
                             }
@@ -801,12 +809,14 @@ export component SettingsWindow inherits Window {
                                                 font-weight: root.selection-mode-idx == idx ? 700 : 600;
                                                 color: root.selection-mode-idx == idx ? Theme.on-primary : Theme.text;
                                                 horizontal-alignment: center;
+                                                overflow: elide;
                                             }
                                             Text {
                                                 text: item.sub;
                                                 font-size: Theme.fs-xxs;
                                                 color: root.selection-mode-idx == idx ? Theme.on-primary : Theme.muted;
                                                 horizontal-alignment: center;
+                                                overflow: elide;
                                             }
                                         }
                                         mode-ta := TouchArea {
@@ -953,7 +963,8 @@ export component SettingsWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: 6px;
                                     ComboBox {
-                                        width: 170px;
+                                        min-width: 0px;
+                                        horizontal-stretch: 1;
                                         model: root.running-apps;
                                         current-index <=> root.running-app-idx;
                                         selected(v) => {
@@ -964,6 +975,9 @@ export component SettingsWindow inherits Window {
                                         }
                                     }
                                     PillBtn { label: "刷新"; clicked => { root.refresh-running-apps(); } }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
                                     LineEdit {
                                         horizontal-stretch: 1;
                                         placeholder-text: "输入进程名…";
@@ -1116,11 +1130,12 @@ export component SettingsWindow inherits Window {
                                 spacing: 12px;
                                 alignment: start;
 
-                                HorizontalLayout {
-                                    alignment: space-between;
-                                    Text { text: "生词本与查词历史"; font-size: Theme.fs-lg; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                                VerticalLayout {
+                                    spacing: 8px;
+                                    Text { text: "生词本与查词历史"; font-size: Theme.fs-lg; font-weight: 700; color: Theme.text; }
                                     HorizontalLayout {
                                         spacing: 6px;
+                                        alignment: start;
                                         PillBtn {
                                             label: "生词本 (" + root.vocab-total + ")";
                                             primary: root.vocab-subtab == 0;
@@ -1158,11 +1173,12 @@ export component SettingsWindow inherits Window {
                                         PillBtn { label: "CSV"; clicked => { root.vocab-export("csv"); } }
                                         PillBtn { label: "MD"; clicked => { root.vocab-export("markdown"); } }
                                     }
-                                    if root.vocab-status != "": Text { text: root.vocab-status; font-size: Theme.fs-xs; color: Theme.success; }
+                                    if root.vocab-status != "": Text { text: root.vocab-status; font-size: Theme.fs-xs; color: Theme.success; wrap: word-wrap; }
                                     if root.vocab-rows.length == 0: Text {
                                         text: root.vocab-total == 0 ? "生词本为空，点击悬停卡片或主窗口右上角 ★ 即可收藏生词。" : "没有匹配的生词。";
                                         font-size: Theme.fs-xs;
                                         color: Theme.muted;
+                                        wrap: word-wrap;
                                     }
                                     for row in root.vocab-rows: Rectangle {
                                         background: Theme.surface-alt.transparentize(0.45);
@@ -1173,9 +1189,12 @@ export component SettingsWindow inherits Window {
                                             padding: 10px;
                                             spacing: 4px;
                                             HorizontalLayout {
+                                                spacing: 8px;
                                                 alignment: space-between;
                                                 HorizontalLayout {
+                                                    horizontal-stretch: 1;
                                                     spacing: 8px;
+                                                    alignment: start;
                                                     Rectangle {
                                                         border-radius: 5px;
                                                         background: word-ta.has-hover ? Theme.badge-bg : transparent;
@@ -1185,11 +1204,11 @@ export component SettingsWindow inherits Window {
                                                             padding-right: 4px;
                                                             padding-top: 2px;
                                                             padding-bottom: 2px;
-                                                            Text { text: row.word; font-size: Theme.fs-sm; font-weight: 700; color: Theme.accent; vertical-alignment: center; }
+                                                            Text { text: row.word; font-size: Theme.fs-sm; font-weight: 700; color: Theme.accent; overflow: elide; vertical-alignment: center; }
                                                         }
                                                         word-ta := TouchArea { mouse-cursor: pointer; clicked => { root.vocab-open-word(row.word); } }
                                                     }
-                                                    if row.phonetic != "": Text { text: row.phonetic; font-size: Theme.fs-xxs; color: Theme.muted; vertical-alignment: center; }
+                                                    if row.phonetic != "": Text { horizontal-stretch: 1; text: row.phonetic; font-size: Theme.fs-xxs; color: Theme.muted; overflow: elide; vertical-alignment: center; }
                                                     Text { text: "复习 " + row.review-count; font-size: Theme.fs-xxs; color: Theme.muted; vertical-alignment: center; }
                                                 }
                                                 HorizontalLayout {
@@ -1211,32 +1230,35 @@ export component SettingsWindow inherits Window {
                                         background: Theme.surface-alt;
                                         border-width: 1px;
                                         border-color: Theme.border;
-                                        HorizontalLayout {
+                                        VerticalLayout {
                                             padding: 6px;
-                                            spacing: 6px;
-                                            ComboBox {
-                                                horizontal-stretch: 1;
-                                                min-width: 86px;
-                                                model: ["全部生词", "未掌握(<3次)"];
-                                                current-index <=> root.review-scope;
-                                                selected(_) => { root.review-option-changed(); }
-                                            }
-                                            ComboBox {
-                                                horizontal-stretch: 1;
-                                                min-width: 82px;
-                                                model: ["薄弱优先", "随机顺序"];
-                                                current-index <=> root.review-order;
-                                                selected(_) => { root.review-option-changed(); }
-                                            }
-                                            ComboBox {
-                                                horizontal-stretch: 1;
-                                                min-width: 82px;
-                                                model: ["看词想义", "看义想词"];
-                                                current-index <=> root.review-mode;
-                                                selected(_) => { root.review-display-changed(); }
+                                            spacing: 4px;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                ComboBox {
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    model: ["全部生词", "未掌握(<3次)"];
+                                                    current-index <=> root.review-scope;
+                                                    selected(_) => { root.review-option-changed(); }
+                                                }
+                                                ComboBox {
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    model: ["薄弱优先", "随机顺序"];
+                                                    current-index <=> root.review-order;
+                                                    selected(_) => { root.review-option-changed(); }
+                                                }
+                                                ComboBox {
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    model: ["看词想义", "看义想词"];
+                                                    current-index <=> root.review-mode;
+                                                    selected(_) => { root.review-display-changed(); }
+                                                }
                                             }
                                             CheckRow {
-                                                label: "揭晓朗读";
+                                                label: "揭晓答案时自动朗读";
                                                 checked <=> root.review-auto-speak;
                                                 toggled(_) => { root.review-display-changed(); }
                                             }
@@ -1251,6 +1273,7 @@ export component SettingsWindow inherits Window {
                                                 : "暂无可复习生词，请先收藏单词或切换复习范围。";
                                             font-size: Theme.fs-sm;
                                             color: Theme.muted;
+                                            wrap: word-wrap;
                                         }
                                         if root.review-scope == 1 && root.vocab-total > 0: HorizontalLayout {
                                             alignment: start;
@@ -1305,8 +1328,9 @@ export component SettingsWindow inherits Window {
                                             }
                                         }
                                         HorizontalLayout {
+                                            spacing: 8px;
                                             alignment: space-between;
-                                            Text { text: root.review-stats; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; }
+                                            Text { horizontal-stretch: 1; text: root.review-stats; font-size: Theme.fs-xs; color: Theme.muted; overflow: elide; vertical-alignment: center; }
                                             HorizontalLayout {
                                                 spacing: 4px;
                                                 IconBtn { icon: @image-url("icons/ui/volume.svg"); clicked => { settings-focus.focus(); root.review-speak(); } }
@@ -1411,11 +1435,12 @@ export component SettingsWindow inherits Window {
                                         }
                                         PillBtn { label: "清空历史"; danger: true; clicked => { root.history-clear(); } }
                                     }
-                                    if root.history-status != "": Text { text: root.history-status; font-size: Theme.fs-xs; color: Theme.success; }
+                                    if root.history-status != "": Text { text: root.history-status; font-size: Theme.fs-xs; color: Theme.success; wrap: word-wrap; }
                                     if root.history-rows.length == 0: Text {
                                         text: root.history-total == 0 ? "暂无查词历史。" : "没有匹配的历史记录。";
                                         font-size: Theme.fs-xs;
                                         color: Theme.muted;
+                                        wrap: word-wrap;
                                     }
                                     for h in root.history-rows: Rectangle {
                                         background: h-ta.has-hover ? Theme.surface-alt : Theme.surface-alt.transparentize(0.45);
@@ -1521,15 +1546,17 @@ export component SettingsWindow inherits Window {
                 }
             }
 
-            // Borderless subtle footer status (matching original Tauri screenshots)
+            // Borderless subtle footer status
             HorizontalLayout {
                 min-height: max(22px, Theme.font-size + 8px);
                 padding-left: 4px;
                 Text {
+                    horizontal-stretch: 1;
                     text: root.footer-status;
                     font-size: Theme.fs-xs;
                     color: root.footer-status-kind == 1 ? Theme.success
                         : root.footer-status-kind == 2 ? Theme.danger : Theme.muted;
+                    overflow: elide;
                     vertical-alignment: center;
                 }
             }

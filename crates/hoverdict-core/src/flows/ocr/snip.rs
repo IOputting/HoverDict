@@ -67,7 +67,7 @@ pub(super) async fn capture_via_pipewire_snip(ctx: &Arc<AppContext>) -> Option<O
     let mut geoms: Vec<SnipGeom> = frames
         .iter()
         .map(|(frame, mx, my, mw, mh)| {
-            let (px, py, pw, ph, sf) =
+            let (px, py, pw, ph, _sf) =
                 resolve_pw_monitor_phys(ctx, *mx, *my, *mw, *mh, frame.width(), frame.height());
             let has_cursor = cx >= px && cx < px + pw && cy >= py && cy < py + ph;
             SnipGeom {
@@ -75,7 +75,6 @@ pub(super) async fn capture_via_pipewire_snip(ctx: &Arc<AppContext>) -> Option<O
                 y: py,
                 w: pw,
                 h: ph,
-                scale: sf,
                 has_cursor,
             }
         })

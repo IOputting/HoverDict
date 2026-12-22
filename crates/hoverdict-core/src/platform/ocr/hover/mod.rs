@@ -92,16 +92,6 @@ pub(super) fn hover_crop_cache_put(fp: u64, val: Option<String>) {
     cache.push_back((fp, Instant::now(), val));
 }
 
-#[allow(dead_code)]
-pub fn ocr_word_at_crop_with_hints(
-    crop: &RgbImage,
-    rel_x: i32,
-    rel_y: i32,
-    hints: &HoverOcrHints,
-) -> Option<String> {
-    ocr_word_at_crop_cancellable(crop, rel_x, rel_y, hints, None)
-}
-
 pub fn ocr_word_at_crop_cancellable(
     crop: &RgbImage,
     rel_x: i32,

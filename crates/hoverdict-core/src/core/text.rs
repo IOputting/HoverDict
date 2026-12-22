@@ -23,12 +23,27 @@ pub fn sanitize_extracted_text(s: &str) -> String {
     out.trim().to_string()
 }
 
+/// True for CJK ideographs, Hiragana/Katakana, and Hangul syllables (excludes CJK punctuation).
+pub fn is_cjk_ideograph(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
+    )
+}
+
+/// Common Chinese grammatical particles used as natural segmentation split boundaries.
+pub fn is_cjk_split_particle(c: char) -> bool {
+    matches!(
+        c,
+        '的' | '了' | '在' | '是' | '和' | '与' | '或' | '将' | '把' | '被' | '给' | '对' | '从'
+            | '向' | '为' | '以' | '而' | '并' | '且' | '但' | '则' | '也' | '都' | '就' | '着'
+            | '过' | '于' | '之'
+    )
+}
+
 fn is_cjk(ch: char) -> bool {
     let cp = ch as u32;
-    (0x4E00..=0x9FFF).contains(&cp)
-        || (0x3400..=0x4DBF).contains(&cp)
-        || (0x3040..=0x30FF).contains(&cp)
-        || (0xAC00..=0xD7AF).contains(&cp)
+    is_cjk_ideograph(ch)
         || (0x3000..=0x303F).contains(&cp)
         || (0xFF00..=0xFFEF).contains(&cp)
 }

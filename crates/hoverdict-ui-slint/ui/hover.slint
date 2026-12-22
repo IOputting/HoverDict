@@ -89,7 +89,7 @@ export component HoverWindow inherits Window {
                 padding-bottom: 10px;
                 spacing: 6px;
 
-                // 0: focusing (compact pill matching original Tauri hover card)
+                // 0: focusing (compact pill)
                 if root.card-state == 0: HorizontalLayout {
                     spacing: 10px;
                     alignment: start;
@@ -151,9 +151,11 @@ export component HoverWindow inherits Window {
                         colorize: Theme.danger;
                     }
                     Text {
+                        horizontal-stretch: 1;
                         text: root.status-message;
                         font-size: Theme.fs-sm;
                         color: Theme.muted;
+                        wrap: word-wrap;
                         vertical-alignment: center;
                     }
                 }
@@ -285,13 +287,16 @@ export component HoverWindow inherits Window {
                                     text: "已纠错 ← " + root.corrected-from;
                                     font-size: Theme.fs-xxs;
                                     color: Theme.accent;
+                                    overflow: elide;
                                 }
                             }
                         }
                         if root.service-name != "": Text {
+                            horizontal-stretch: 1;
                             text: root.service-name;
                             font-size: Theme.fs-xxs;
                             color: Theme.muted;
+                            overflow: elide;
                             vertical-alignment: center;
                         }
                     }
@@ -319,6 +324,8 @@ export component HoverWindow inherits Window {
                                 spacing: 6px;
                                 alignment: start;
                                 if p.pos != "": Rectangle {
+                                    vertical-stretch: 0;
+                                    height: self.preferred-height;
                                     border-radius: 4px;
                                     background: Theme.badge-bg;
                                     min-height: max(18px, Theme.font-size + 4px);

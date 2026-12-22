@@ -50,6 +50,10 @@ export struct PhoneticItem {
     audio-url: string,
 }
 
+export struct PhoneticRow {
+    items: [PhoneticItem],
+}
+
 export struct PartItem {
     pos: string,
     means: string,
@@ -61,9 +65,11 @@ export struct ExchangeItem {
     value: string,
 }
 
+export struct ExchangeRow {
+    items: [ExchangeItem],
+}
+
 export struct ExampleItem {
-    source: string,
-    target: string,
     source-rows: [TokenRow],
     target-rows: [TokenRow],
 }
@@ -73,21 +79,19 @@ export struct ServiceCardItem {
     service-name: string,
     icon: image,
     meta: string,
-    translated-text: string,
     text-rows: [TokenRow],
     error-text: string,
     has-error: bool,
     collapsed: bool,
     hidden: bool,
     copy-flashed: bool,
-    phonetics: [PhoneticItem],
+    phonetic-rows: [PhoneticRow],
     parts: [PartItem],
-    exchanges: [ExchangeItem],
+    exchange-rows: [ExchangeRow],
     examples: [ExampleItem],
 }
 
 export struct OverlayBlockItem {
-    idx: int,
     x-pct: float,
     y-pct: float,
     w-pct: float,
@@ -95,7 +99,6 @@ export struct OverlayBlockItem {
     bg: color,
     fg: color,
     text: string,
-    original: string,
     loading: bool,
     has-error: bool,
     font-size: length,
@@ -108,14 +111,12 @@ export struct SettingsServiceItem {
     icon: image,
     status: int, // 0=off, 1=manual, 2=on
     selected: bool,
-    builtin: bool,
 }
 
 export struct VocabRowItem {
     word: string,
     phonetic: string,
     meaning: string,
-    lang: string,
     review-count: int,
 }
 

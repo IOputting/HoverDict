@@ -21,8 +21,6 @@ use std::process::Command;
 
 pub use blocks::OcrBlock;
 pub use hover::ocr_word_at_crop_cancellable;
-#[allow(unused_imports)]
-pub use hover::ocr_word_at_crop_with_hints;
 pub use text_score::clean_ocr_text;
 pub use word_hit::HoverOcrHints;
 

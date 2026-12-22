@@ -52,7 +52,6 @@ pub struct SnipGeom {
     pub y: i32,
     pub w: i32,
     pub h: i32,
-    pub scale: f64,
     pub has_cursor: bool,
 }
 
