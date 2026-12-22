@@ -58,6 +58,71 @@ fn deduplicate_work_items(
     out
 }
 
+struct BatchGroup {
+    from_lang: String,
+    target: String,
+    appendable_short: bool,
+    items: Vec<(Vec<usize>, String)>,
+}
+
+fn build_translation_batches(unique_items: Vec<UniqueWorkItem>) -> Vec<BatchGroup> {
+    let mut batches: Vec<BatchGroup> = Vec::new();
+    for item in unique_items {
+        let is_short_single = item.est_lines <= 1 && item.text.chars().count() <= 100;
+        let need_new = if !is_short_single {
+            true
+        } else {
+            match batches.last() {
+                None => true,
+                Some(last) => {
+                    !last.appendable_short
+                        || last.from_lang != item.from_lang
+                        || last.target != item.target
+                        || last.items.len() >= 8
+                        || last
+                            .items
+                            .iter()
+                            .map(|(_, s)| s.chars().count() + 1)
+                            .sum::<usize>()
+                            + item.text.chars().count()
+                            > 900
+                }
+            }
+        };
+        if need_new {
+            batches.push(BatchGroup {
+                from_lang: item.from_lang,
+                target: item.target,
+                appendable_short: is_short_single,
+                items: vec![(item.indices, item.text)],
+            });
+        } else if let Some(last) = batches.last_mut() {
+            last.items.push((item.indices, item.text));
+        }
+    }
+    batches
+}
+
+/// Detect when a batch translation silently echoed back a multi-word natural-language
+/// English heading/phrase verbatim (e.g. `ORDERING GUIDE`, `Evaluation Board`) while
+/// exempting single-token part numbers/codes like `AD9361BBCZ-REEL` or `BC-144-7`.
+fn is_suspicious_batch_echo(src: &str, translated: &str, from_lang: &str, target: &str) -> bool {
+    if !from_lang.eq_ignore_ascii_case("en")
+        || !target.to_ascii_lowercase().starts_with("zh")
+    {
+        return false;
+    }
+    let s = src.trim();
+    let t = translated.trim();
+    if !s.eq_ignore_ascii_case(t) {
+        return false;
+    }
+    let alpha_words = s
+        .split_whitespace()
+        .filter(|w| w.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2)
+        .count();
+    alpha_words >= 2
+}
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_ocr_blocks_overlay(
     ctx: &Arc<AppContext>,
@@ -177,43 +242,14 @@ pub(super) async fn run_ocr_blocks_overlay(
     // Deduplicate identical (text, from_lang, target) blocks within the same overlay page
     // so repeated labels/headers are translated once and fanned out to every matching block.
     let unique_items = deduplicate_work_items(work_items);
-
-    type BatchGroup = (String, String, Vec<(Vec<usize>, String)>);
-    let mut batches: Vec<BatchGroup> = Vec::new();
-    for item in unique_items {
-        let is_short_single = item.est_lines <= 1 && item.text.chars().count() <= 100;
-        let need_new = if !is_short_single {
-            true
-        } else {
-            match batches.last() {
-                None => true,
-                Some((last_from, last_tgt, items)) => {
-                    *last_from != item.from_lang
-                        || *last_tgt != item.target
-                        || items.len() >= 8
-                        || items
-                            .first()
-                            .map(|(_, s)| s.chars().count() > 100)
-                            .unwrap_or(false)
-                        || items
-                            .iter()
-                            .map(|(_, s)| s.chars().count() + 1)
-                            .sum::<usize>()
-                            + item.text.chars().count()
-                            > 900
-                }
-            }
-        };
-        if need_new {
-            batches.push((item.from_lang, item.target, vec![(item.indices, item.text)]));
-        } else if let Some((_, _, items)) = batches.last_mut() {
-            items.push((item.indices, item.text));
-        }
-    }
+    let batches = build_translation_batches(unique_items);
 
     let sem = Arc::new(tokio::sync::Semaphore::new(4));
     let mut futs = Vec::with_capacity(batches.len());
-    for (from_lang, target, items) in batches {
+    for batch in batches {
+        let from_lang = batch.from_lang;
+        let target = batch.target;
+        let items = batch.items;
         let ctx_c = Arc::clone(ctx);
         let eng = st.engine.clone();
         let c = cfg.clone();
@@ -279,8 +315,13 @@ pub(super) async fn run_ocr_blocks_overlay(
                     .filter(|l| !l.is_empty())
                     .collect();
                 if lines.len() == items.len() {
+                    let mut retry_items: Vec<(Vec<usize>, String)> = Vec::new();
                     for ((indices, src), line) in items.into_iter().zip(lines) {
                         let line_s = format_overlay_line(&src, line);
+                        if is_suspicious_batch_echo(&src, &line_s, &from_lang, &target) {
+                            retry_items.push((indices, src));
+                            continue;
+                        }
                         for idx in indices {
                             ctx_c.emit_overlay_block_update(OverlayBlockUpdate {
                                 seq,
@@ -290,6 +331,47 @@ pub(super) async fn run_ocr_blocks_overlay(
                             });
                             results.push((idx, line_s.clone()));
                         }
+                    }
+                    if !retry_items.is_empty() {
+                        let retry_futs = retry_items.into_iter().map(|(indices, text)| {
+                            let ctx_i = Arc::clone(&ctx_c);
+                            let eng_i = eng.clone();
+                            let c_i = c.clone();
+                            let sem_i = sem_c.clone();
+                            let fl = from_lang.clone();
+                            let tg = target.clone();
+                            async move {
+                                let mut item_res = Vec::new();
+                                let _permit = sem_i.acquire().await.ok();
+                                if ctx_i.state.overlay.seq.load(Ordering::SeqCst) != seq {
+                                    return item_res;
+                                }
+                                let (translated, err) =
+                                    translate_fastest_race(eng_i, c_i, seq, text, fl, tg, None)
+                                        .await;
+                                if ctx_i.state.overlay.seq.load(Ordering::SeqCst) != seq {
+                                    return item_res;
+                                }
+                                for idx in indices {
+                                    ctx_i.emit_overlay_block_update(OverlayBlockUpdate {
+                                        seq,
+                                        idx,
+                                        text: translated.clone(),
+                                        error: err.clone(),
+                                    });
+                                    if err.is_none() {
+                                        item_res.push((idx, translated.clone()));
+                                    }
+                                }
+                                item_res
+                            }
+                        });
+                        results.extend(
+                            futures_util::future::join_all(retry_futs)
+                                .await
+                                .into_iter()
+                                .flatten(),
+                        );
                     }
                     return results;
                 }
@@ -490,5 +572,45 @@ mod tests {
         assert_eq!(deduped[0].indices, vec![0, 2, 3]);
         assert_eq!(deduped[1].text, "Save");
         assert_eq!(deduped[1].indices, vec![1]);
+    }
+
+    #[test]
+    fn multiline_short_caption_not_merged_with_following_ui_buttons() {
+        let items = vec![
+            UniqueWorkItem {
+                indices: vec![0],
+                text: "Figure 1: Short two-line caption.".into(),
+                from_lang: "en".into(),
+                target: "zh-CN".into(),
+                est_lines: 2,
+            },
+            UniqueWorkItem {
+                indices: vec![1],
+                text: "Save".into(),
+                from_lang: "en".into(),
+                target: "zh-CN".into(),
+                est_lines: 1,
+            },
+            UniqueWorkItem {
+                indices: vec![2],
+                text: "Cancel".into(),
+                from_lang: "en".into(),
+                target: "zh-CN".into(),
+                est_lines: 1,
+            },
+        ];
+        let batches = build_translation_batches(items);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].items.len(), 1);
+        assert_eq!(batches[1].items.len(), 2);
+    }
+
+    #[test]
+    fn suspicious_batch_echo_flags_english_titles_and_exempts_part_numbers() {
+        assert!(is_suspicious_batch_echo("ORDERING GUIDE", "ORDERING GUIDE", "en", "zh-CN"));
+        assert!(is_suspicious_batch_echo("Evaluation Board", "Evaluation Board", "en", "zh-CN"));
+        assert!(!is_suspicious_batch_echo("AD9361BBCZ-REEL", "AD9361BBCZ-REEL", "en", "zh-CN"));
+        assert!(!is_suspicious_batch_echo("BC-144-7", "BC-144-7", "en", "zh-CN"));
+        assert!(!is_suspicious_batch_echo("Evaluation Board", "评估板", "en", "zh-CN"));
     }
 }

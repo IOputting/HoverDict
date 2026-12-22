@@ -220,8 +220,11 @@ impl OverlayController {
             found.map(|(row_idx, item)| {
                 let total = g.blocks.len();
                 let done = g.blocks.iter().filter(|(b, _, _)| !b.loading).count();
+                let hidden = g.blocks.iter().filter(|(b, _, vis)| !b.loading && !*vis).count();
                 let next_status = if done < total {
                     format!("正在翻译 {done}/{total}")
+                } else if hidden > 0 {
+                    format!("另有 {hidden} 处保留原图")
                 } else {
                     String::new()
                 };
@@ -386,12 +389,14 @@ fn fit_block_font(
     }
 
     let pad_x = if compact { 4.0 } else { 8.0 };
+    let pad_y = if compact { 0.0 } else { 2.0 };
     let avail_w = w_px - pad_x;
-    let avail_h = h_px - 2.0;
-    if avail_w < 8.0 || avail_h < 9.5 {
+    let avail_h = h_px - pad_y;
+    if avail_w < 8.0 || avail_h < 10.0 {
         return (8.5, center_v, false);
     }
 
+    let line_height_factor = if compact && lines_hint <= 1 { 1.18 } else { 1.32 };
     let fits = |fs: f64| -> bool {
         let mut total_lines = 0usize;
         for para in text.split('\n') {
@@ -403,7 +408,7 @@ fn fit_block_font(
             let wrapped = (line_w / avail_w).ceil().max(1.0) as usize;
             total_lines += wrapped;
         }
-        (total_lines as f64) * fs * 1.32 <= avail_h
+        (total_lines as f64) * fs * line_height_factor <= avail_h
     };
 
     if fits(hi) {
@@ -462,11 +467,15 @@ mod tests {
 
     #[test]
     fn fit_block_font_rejects_unreadable_tiny_box() {
-        // 8px text box padded by 1px top/bottom -> 10px total height, 8px avail_h < 8.5 * 1.32
+        // 8px text box padded by 1px top/bottom -> 10px total height < 8.5 * 1.18 = 10.03
         let (_, _, fits_tiny_h) = fit_block_font("电源", 40.0, 10.0, 1, true);
         assert!(!fits_tiny_h);
 
-        // 24x14 compact box with two CJK chars (avail_w=20, avail_h=12, 8.5*2.04=17.34 <= 20, 8.5*1.32=11.22 <= 12)
+        // 12px Evaluation Board borrowed to 20px physical -> 13.33 logical px at 150% DPI
+        let (_, _, fits_eval_150) = fit_block_font("评估板", 58.0, 13.33, 1, true);
+        assert!(fits_eval_150);
+
+        // 24x14 compact box with two CJK chars (avail_w=20, avail_h=14, 8.5*2.04=17.34 <= 20)
         let (_, _, fits_ok) = fit_block_font("电源", 24.0, 14.0, 1, true);
         assert!(fits_ok);
 

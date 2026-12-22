@@ -63,11 +63,19 @@ pub(super) fn compute_padded_block_rects(
     let oy1 = ((b_y.saturating_add(b_h.max(1))) as f64).clamp(oy0 + 1.0, ih);
 
     let line_h = ((oy1 - oy0) / est_lines.max(1) as f64).max(1.0);
-    let pad = (line_h * 0.10).round().clamp(1.0, 3.0);
-    let px0 = (ox0 - pad).clamp(0.0, (iw - 1.0).max(0.0));
-    let py0 = (oy0 - pad).clamp(0.0, (ih - 1.0).max(0.0));
-    let px1 = (ox1 + pad).clamp(px0 + 1.0, iw);
-    let py1 = (oy1 + pad).clamp(py0 + 1.0, ih);
+    let pad_x = (line_h * 0.10).round().clamp(1.0, 3.0);
+    // For readable single-line labels/table cells (10..20px tall, e.g. 12px Evaluation Board
+    // or 15px headings on 150% DPI), borrow up to 4px vertical padding to reach ~20px height.
+    // `clamp_overlay_rects` trims any padding collision with neighboring lines afterwards.
+    let pad_y = if est_lines <= 1 && (10.0..20.0).contains(&line_h) {
+        ((20.0 - line_h) * 0.5).ceil().clamp(pad_x, 4.0)
+    } else {
+        pad_x
+    };
+    let px0 = (ox0 - pad_x).clamp(0.0, (iw - 1.0).max(0.0));
+    let py0 = (oy0 - pad_y).clamp(0.0, (ih - 1.0).max(0.0));
+    let px1 = (ox1 + pad_x).clamp(px0 + 1.0, iw);
+    let py1 = (oy1 + pad_y).clamp(py0 + 1.0, ih);
 
     (
         (ox0 / iw, oy0 / ih, (ox1 - ox0) / iw, (oy1 - oy0) / ih),
@@ -266,5 +274,18 @@ mod tests {
         let pad_w_px = padded.2 * 3840.0;
         assert!((orig_w_px - 60.0).abs() < 1e-6);
         assert!((pad_w_px - 64.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn compute_padded_block_rects_borrows_safe_vertical_space_for_small_labels() {
+        // 12px tall Evaluation Board rows at 22px pitch: should borrow to 20px tall
+        // (13.33 logical px at 150% DPI) while staying strictly non-overlapping.
+        let (orig1, pad1) = compute_padded_block_rects(572, 1029, 88, 12, 1, 1081, 1348);
+        let (orig2, pad2) = compute_padded_block_rects(572, 1051, 88, 12, 1, 1081, 1348);
+        let h1_px = pad1.3 * 1348.0;
+        assert!((h1_px - 20.0).abs() < 1e-6);
+        let mut raw = vec![pad1, pad2];
+        clamp_overlay_rects(&mut raw, &[orig1, orig2]);
+        assert!(raw[0].1 + raw[0].3 < raw[1].1);
     }
 }

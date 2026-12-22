@@ -371,17 +371,98 @@ fn starts_with_unit_sentence_break(s: &str) -> bool {
     UNITS.iter().any(|u| t.starts_with(u))
 }
 
+fn is_standalone_radio_glyph(s: &str) -> bool {
+    let mut chars = s.trim().chars();
+    let Some(ch) = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() {
+        return false;
+    }
+    matches!(
+        ch,
+        'O' | 'o' | '0' | '○' | '●' | '◎' | '◉' | '◯' | '☐' | '☑' | '□' | '■'
+    )
+}
+
+/// Remove vertically stacked left-aligned UI radio-button / checkbox circle OCR artifacts
+/// (e.g. sidebar `O` beside `Small`/`Standard`/`Large` or `Light`/`Dark`) when they were
+/// split into separate `OcrBlock`s from their right-hand labels.
+/// Requires `>= 2` left-aligned radio glyphs each paired with a same-baseline right label so
+/// standalone `O`, `O-ring`, or prose is never touched.
+fn strip_aligned_radio_bullet_lines(lines: &mut Vec<OcrBlock>) {
+    if lines.len() < 4 {
+        return;
+    }
+    let mut radio_candidates: Vec<usize> = Vec::new();
+    for (i, a) in lines.iter().enumerate() {
+        if !is_standalone_radio_glyph(&a.text) {
+            continue;
+        }
+        let max_gap = ((a.h as f32) * 3.5).round().max(36.0) as i32;
+        let a_right = a.x + a.w;
+        let a_bot = a.y + a.h;
+        let has_right_label = lines.iter().enumerate().any(|(j, b)| {
+            if i == j || is_standalone_radio_glyph(&b.text) {
+                return false;
+            }
+            let gap_x = b.x - a_right;
+            if gap_x < -2 || gap_x > max_gap {
+                return false;
+            }
+            let y_ov = a_bot.min(b.y + b.h) - a.y.max(b.y);
+            let min_h = a.h.min(b.h).max(1);
+            y_ov * 100 >= min_h * 45 && b.text.trim().chars().count() >= 2
+        });
+        if has_right_label {
+            radio_candidates.push(i);
+        }
+    }
+    if radio_candidates.len() < 2 {
+        return;
+    }
+    let mut to_remove = vec![false; lines.len()];
+    for &i in &radio_candidates {
+        let a = &lines[i];
+        let x_tol = a.h.max(12);
+        let max_dy = (a.h * 12).max(160);
+        let aligned_peers = radio_candidates
+            .iter()
+            .filter(|&&j| {
+                if i == j {
+                    return false;
+                }
+                let b = &lines[j];
+                (a.x - b.x).abs() <= x_tol && (a.y - b.y).abs() <= max_dy
+            })
+            .count();
+        if aligned_peers >= 1 {
+            to_remove[i] = true;
+        }
+    }
+    if to_remove.iter().any(|&r| r) {
+        let mut idx = 0usize;
+        lines.retain(|_| {
+            let keep = !to_remove[idx];
+            idx += 1;
+            keep
+        });
+    }
+}
+
 /// Group OCR text lines into visual paragraphs / UI sections / options based on
 /// vertical spacing, horizontal alignment, and font height similarity.
 pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
     lines.retain(|l| !l.text.trim().is_empty() && l.w > 0 && l.h > 0);
+    strip_aligned_radio_bullet_lines(&mut lines);
     if lines.len() <= 1 {
         return lines;
     }
     lines.sort_by_key(|l| (l.y, l.x));
 
-    // Count distinct horizontal sibling columns on the same y-band for each line so
-    // multi-column table rows stay separated without affecting 2-column prose paragraphs.
+    // Count nearby horizontal sibling columns on the same y-band for each line so
+    // real multi-column table rows stay separated while far-away sidebars (e.g. 680px
+    // across a Wiki page) never interfere with body paragraphs.
     let sibling_counts: Vec<usize> = (0..lines.len())
         .map(|i| {
             let a = &lines[i];
@@ -396,8 +477,16 @@ pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock>
                     }
                     let y_ov = a_bot.min(b.y + b.h) - a.y.max(b.y);
                     let min_h = a.h.min(b.h).max(1);
+                    if y_ov * 100 < min_h * 50 {
+                        return false;
+                    }
                     let x_ov = a_right.min(b.x + b.w) - a.x.max(b.x);
-                    y_ov * 100 >= min_h * 50 && x_ov <= 0
+                    if x_ov > 0 {
+                        return false;
+                    }
+                    let gap_x = (-x_ov).max(0);
+                    let max_table_gap = (min_h * 18).max(260);
+                    gap_x <= max_table_gap
                 })
                 .count()
         })
@@ -410,6 +499,8 @@ pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock>
         right: i32,
         bottom: i32,
         sum_line_h: i32,
+        last_line_y: i32,
+        sum_y_step: i32,
         last_line_h: i32,
         last_line_w: i32,
         last_line_text: String,
@@ -446,9 +537,17 @@ pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock>
             let gap_y = line.y - b.bottom;
             let avg_h = (b.sum_line_h / (b.line_count.max(1) as i32)).max(12);
             let ref_h = avg_h.max(line.h).max(12);
+            let y_step = line.y - b.last_line_y;
+            let rhythm_ok = b.line_count >= 2
+                && b.sum_y_step > 0
+                && y_step > 0
+                && {
+                    let avg_step = b.sum_y_step / ((b.line_count - 1) as i32);
+                    y_step * 100 <= avg_step * 125 && gap_y <= (ref_h * 120) / 100
+                };
             // Reject lines that significantly overlap vertically (same horizontal row / columns)
-            // and lines separated by more than ~85% of line height (supports 1.5-1.75x web line-height).
-            let y_close = gap_y >= -(ref_h / 3) && gap_y <= (ref_h * 85) / 100;
+            // and lines separated by more than ~85% of line height (or consistent paragraph rhythm).
+            let y_close = gap_y >= -(ref_h / 3) && (gap_y <= (ref_h * 85) / 100 || rhythm_ok);
             if !y_close {
                 continue;
             }
@@ -463,17 +562,28 @@ pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock>
             if !similar_h {
                 continue;
             }
+            // Split wrap-around prose bands when right margin expands abruptly past a floating
+            // illustration (e.g. x=824 beside image -> x=993 below image) so the upper band
+            // never paints over the image and the lower band never clips right-side tails.
+            let right_jump_thresh = (ref_h * 5).max(100);
+            if b.line_count >= 2 && line_right > b.right + right_jump_thresh {
+                continue;
+            }
             // Keep identical stacked table/list labels separate (e.g. 4x "Evaluation Board")
             if b.last_line_text.eq_ignore_ascii_case(line.text.trim()) {
                 continue;
             }
-            // Protect multi-column table rows from collapsing vertically while preserving
-            // normal 2-column prose paragraphs (which are wide and have only 1 sibling).
-            let is_table_row_boundary = (b.last_line_siblings >= 2 && line_siblings >= 2)
-                || (b.last_line_siblings >= 1
-                    && line_siblings >= 1
-                    && b.last_line_w < ref_h * 14
-                    && line.w < ref_h * 14);
+            // Protect multi-column table rows from collapsing vertically while allowing
+            // wide left-aligned prose lines (>= 14 * ref_h) to merge even if sidebars exist.
+            let both_wide_prose = (line.x - b.x).abs() <= ref_h
+                && b.last_line_w >= ref_h * 14
+                && line.w >= ref_h * 14;
+            let is_table_row_boundary = !both_wide_prose
+                && ((b.last_line_siblings >= 2 && line_siblings >= 2)
+                    || (b.last_line_siblings >= 1
+                        && line_siblings >= 1
+                        && b.last_line_w < ref_h * 14
+                        && line.w < ref_h * 14));
             if is_table_row_boundary {
                 continue;
             }
@@ -507,18 +617,35 @@ pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock>
                                 | '》' | '「' | '」' | '『' | '』' | '【' | '】' | '“' | '”'
                         )
                 };
+                let trimmed_line = line.text.trim();
                 let prev_cjk = b.text.chars().last().map(is_cjk_or_punct).unwrap_or(false);
-                let next_cjk = line.text.chars().next().map(is_cjk_or_punct).unwrap_or(false);
-                if !(prev_cjk && next_cjk) {
+                let next_cjk = trimmed_line.chars().next().map(is_cjk_or_punct).unwrap_or(false);
+                // Rejoin hyphenated line wraps like "web-" + "based" -> "web-based" without space
+                let hyphen_wrap = b.text.ends_with('-')
+                    && b.text
+                        .chars()
+                        .rev()
+                        .nth(1)
+                        .map(|c| c.is_ascii_alphabetic())
+                        .unwrap_or(false)
+                    && trimmed_line
+                        .chars()
+                        .next()
+                        .map(|c| c.is_ascii_lowercase())
+                        .unwrap_or(false);
+                if !(prev_cjk && next_cjk) && !hyphen_wrap {
                     b.text.push(' ');
                 }
-                let trimmed_line = line.text.trim();
                 b.text.push_str(trimmed_line);
                 b.x = b.x.min(line.x);
                 b.y = b.y.min(line.y);
                 b.right = b.right.max(line_right);
                 b.bottom = b.bottom.max(line_bottom);
                 b.sum_line_h = b.sum_line_h.saturating_add(line.h);
+                if y_step > 0 {
+                    b.sum_y_step = b.sum_y_step.saturating_add(y_step);
+                }
+                b.last_line_y = line.y;
                 b.last_line_h = line.h;
                 b.last_line_w = line.w;
                 b.last_line_text = trimmed_line.to_string();
@@ -537,6 +664,8 @@ pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock>
                 right: line_right,
                 bottom: line_bottom,
                 sum_line_h: line.h,
+                last_line_y: line.y,
+                sum_y_step: 0,
                 last_line_h: line.h,
                 last_line_w: line.w,
                 last_line_text: trimmed_line,
@@ -786,5 +915,45 @@ mod tests {
             .filter(|b| b.text == "Evaluation Board")
             .collect();
         assert_eq!(eval_blocks.len(), 4);
+    }
+
+    #[test]
+    fn wiki_prose_not_split_by_far_sidebar_radio_buttons_and_rejoins_hyphen() {
+        let lines = vec![
+            OcrBlock { text: "Wikis are powered by wiki software. Being".into(), x: 57, y: 557, w: 750, h: 22, line_count: 1 },
+            OcrBlock { text: "a form of content management, other web-".into(), x: 58, y: 596, w: 715, h: 22, line_count: 1 },
+            OcrBlock { text: "based systems differ in that the".into(), x: 58, y: 635, w: 766, h: 22, line_count: 1 },
+            OcrBlock { text: "content is created with very little".into(), x: 58, y: 674, w: 752, h: 22, line_count: 1 },
+            // Far-away right sidebar radio buttons (680px away from prose right edge)
+            OcrBlock { text: "O".into(), x: 1504, y: 596, w: 18, h: 18, line_count: 1 },
+            OcrBlock { text: "Light".into(), x: 1541, y: 596, w: 46, h: 18, line_count: 1 },
+            OcrBlock { text: "O".into(), x: 1504, y: 635, w: 18, h: 18, line_count: 1 },
+            OcrBlock { text: "Dark".into(), x: 1541, y: 635, w: 42, h: 18, line_count: 1 },
+        ];
+        let blocks = group_lines_into_blocks(lines);
+        // Radio circles "O" stripped so no stray "氧" block is emitted
+        assert!(!blocks.iter().any(|b| b.text == "O"));
+        // Body prose stays intact as 1 merged paragraph with "web-based" rejoined
+        let prose: Vec<&OcrBlock> = blocks.iter().filter(|b| b.x < 100).collect();
+        assert_eq!(prose.len(), 1);
+        assert!(prose[0].text.contains("other web-based systems"));
+        assert!(blocks.iter().any(|b| b.text == "Light"));
+        assert!(blocks.iter().any(|b| b.text == "Dark"));
+    }
+
+    #[test]
+    fn wrap_around_prose_splits_cleanly_below_floating_image() {
+        let lines = vec![
+            OcrBlock { text: "First narrow line beside illustration".into(), x: 58, y: 557, w: 760, h: 22, line_count: 1 },
+            OcrBlock { text: "Second narrow line beside illustration".into(), x: 58, y: 596, w: 766, h: 22, line_count: 1 },
+            // Below the floating image (which starts at x=861), prose expands to x=993
+            OcrBlock { text: "Wider line extending beneath the floating illustration to the right margin".into(), x: 58, y: 635, w: 935, h: 22, line_count: 1 },
+        ];
+        let blocks = group_lines_into_blocks(lines);
+        assert_eq!(blocks.len(), 2);
+        // Upper band stays strictly left of the image at x=861
+        assert!(blocks[0].x + blocks[0].w <= 830);
+        // Lower band covers full width
+        assert!(blocks[1].x + blocks[1].w >= 990);
     }
 }

@@ -100,9 +100,9 @@ export component OverlayWindow inherits Window {
 
                 TextInput {
                     x: blk.compact ? 2px : 4px;
-                    y: 1px;
+                    y: blk.compact ? 0px : 1px;
                     width: parent.width - (blk.compact ? 4px : 8px);
-                    height: parent.height - 2px;
+                    height: parent.height - (blk.compact ? 0px : 2px);
                     text: blk.text;
                     color: blk.has-error ? Theme.danger : blk.fg;
                     selection-background-color: Theme.primary;
