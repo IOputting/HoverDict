@@ -193,10 +193,7 @@ pub fn hover_result_has_valid_meaning(
     let tgt_base = target_lang.split('-').next().unwrap_or(target_lang);
     let is_cross_lang = !tgt_base.eq_ignore_ascii_case("auto")
         && !src_base.eq_ignore_ascii_case(tgt_base);
-    if is_cross_lang && trimmed.eq_ignore_ascii_case(word.trim()) {
-        return false;
-    }
-    true
+    !(is_cross_lang && trimmed.eq_ignore_ascii_case(word.trim()))
 }
 
 /// Persistent disk-backed LRU cache for hover-lookup word translations (used when `keep_hover_cache` is enabled).
