@@ -1257,11 +1257,9 @@ fn format_captured_hotkey(
             let ch = s.chars().next()?;
             if ch.is_ascii_alphanumeric() {
                 (ch.to_ascii_uppercase().to_string(), false)
-            } else if ctrl && ('\x01'..='\x1a').contains(&ch) {
-                // On Windows, Ctrl+A..Z can occasionally arrive as ASCII control codes 0x01..0x1A.
-                let letter = ((ch as u8) - 1 + b'A') as char;
-                (letter.to_string(), false)
             } else {
+                // Note: Slint encodes modifier keys themselves as control chars 0x10..=0x19
+                // (e.g. Key.Control == "\u{0011}"); never map control chars to letters!
                 return None;
             }
         }
@@ -1742,7 +1740,17 @@ mod tests {
     use super::format_captured_hotkey;
 
     #[test]
-    fn format_captured_hotkey_supports_single_keys_fn_keys_and_ctrl_control_chars() {
+    fn format_captured_hotkey_ignores_slint_modifier_codes_and_supports_single_keys() {
+        // Slint encodes Key.Shift=0x10, Key.Control=0x11, Key.Alt=0x12, Key.Meta=0x13:
+        // pressing bare Ctrl must NEVER produce "Ctrl+Q"!
+        assert_eq!(
+            format_captured_hotkey(1, "\u{0011}", true, false, false, false),
+            None
+        );
+        assert_eq!(
+            format_captured_hotkey(1, "\u{0012}", false, true, false, false),
+            None
+        );
         // Single alphanumeric key allowed for translate_selection (idx=1), rejected for others
         assert_eq!(
             format_captured_hotkey(1, "q", false, false, false, false),
@@ -1757,9 +1765,9 @@ mod tests {
             format_captured_hotkey(0, "\u{f705}", false, false, false, false),
             Some("F2".into())
         );
-        // Ctrl + control-char normalized back to Ctrl+letter
+        // Regular combo works normally
         assert_eq!(
-            format_captured_hotkey(0, "\x0e", true, true, false, false),
+            format_captured_hotkey(0, "n", true, true, false, false),
             Some("Ctrl+Alt+N".into())
         );
     }

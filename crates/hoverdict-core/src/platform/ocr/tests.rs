@@ -890,3 +890,72 @@ fn filter_en_boxes_keeps_clean_word_with_tiny_edge_overlap() {
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].text, "Download");
 }
+
+#[test]
+fn mixed_latin_reocr_rect_excludes_flanking_cjk_for_16px_download() {
+    let boxes = vec![
+        OcrBox { text: "读".into(), x: 13, y: 20, w: 16, h: 16 },
+        OcrBox { text: "取".into(), x: 29, y: 20, w: 16, h: 16 },
+        OcrBox { text: "Down".into(), x: 47, y: 20, w: 45, h: 16 },
+        OcrBox { text: "ad".into(), x: 107, y: 20, w: 19, h: 16 },
+        OcrBox { text: "文".into(), x: 126, y: 20, w: 16, h: 16 },
+        OcrBox { text: "件".into(), x: 142, y: 20, w: 16, h: 16 },
+    ];
+    let sets = vec![boxes];
+    // Cursor on "Down" (x=80) -> tight crop excludes flanking CJK ("取" ends at 45, "文" starts at 126)
+    let rect_on_down = find_mixed_latin_reocr_rect(&sets, 80, 28, 200, 60).unwrap();
+    assert_eq!((rect_on_down.0, rect_on_down.2), (45, 126));
+
+    // Cursor in the 15px gap between "Down" and "ad" (x=98) -> also triggers exact same crop
+    let rect_in_gap = find_mixed_latin_reocr_rect(&sets, 98, 28, 200, 60).unwrap();
+    assert_eq!((rect_in_gap.0, rect_in_gap.2), (45, 126));
+}
+
+#[test]
+fn mixed_latin_reocr_rect_triggers_on_vertical_bar_glitch_l() {
+    let boxes = vec![
+        OcrBox { text: "取".into(), x: 29, y: 20, w: 16, h: 14 },
+        OcrBox { text: "Down".into(), x: 47, y: 20, w: 36, h: 14 },
+        OcrBox { text: "丨".into(), x: 84, y: 20, w: 6, h: 14 },
+        OcrBox { text: "oad".into(), x: 91, y: 20, w: 28, h: 14 },
+        OcrBox { text: "文".into(), x: 122, y: 20, w: 16, h: 14 },
+    ];
+    let sets = vec![boxes];
+    // Cursor resting directly on '丨' (misread lowercase 'l') still triggers local EN re-OCR
+    let rect = find_mixed_latin_reocr_rect(&sets, 87, 27, 200, 60).unwrap();
+    assert_eq!((rect.0, rect.2), (45, 122));
+}
+
+#[test]
+fn vote_coverage_lets_single_pass_download_beat_two_pass_down_fragment() {
+    let candidates = vec![
+        HitCandidate {
+            word: "Down".into(),
+            direct: true,
+            tier: HitTier::Inside,
+            x_range: Some((47, 92)),
+            weight: 18,
+            pass_id: 1,
+        },
+        HitCandidate {
+            word: "Down".into(),
+            direct: true,
+            tier: HitTier::Inside,
+            x_range: Some((47, 92)),
+            weight: 18,
+            pass_id: 2,
+        },
+        HitCandidate {
+            word: "Download".into(),
+            direct: true,
+            tier: HitTier::Inside,
+            x_range: Some((47, 126)),
+            weight: 28,
+            pass_id: 11,
+        },
+    ];
+    assert_eq!(
+        select_best_candidate(&candidates, &HoverOcrHints::default()),
+        Some("Download".into())
+    );
+}

@@ -9,10 +9,40 @@ use super::super::windows::{
     run_windows_ocr_boxes_gray, run_windows_ocr_boxes_rgb, run_windows_ocr_boxes_rgb_en,
 };
 use super::super::word_hit::{
-    has_consensus_early_return, hit_test_below_icon, hit_test_candidate, is_cjk, is_strong_hit,
-    select_best_candidate, HitCandidate, HitTier, HoverOcrHints, OcrBox,
+    find_mixed_latin_reocr_rect, has_consensus_early_return, hit_test_below_icon,
+    hit_test_candidate, is_strong_hit, select_best_candidate, HitCandidate, HitTier,
+    HoverOcrHints, OcrBox,
 };
 use super::HoverOcrTuning;
+fn collect_win_hits_and_boxes(
+    sets: Vec<Vec<OcrBox>>,
+    rx: i32,
+    ry: i32,
+    tol: i32,
+    weight: i32,
+    pass_id: u8,
+) -> (Vec<HitCandidate>, Vec<Vec<OcrBox>>) {
+    let mut hits = Vec::new();
+    for b in &sets {
+        if let Some(mut c) = hit_test_candidate(b, rx, ry, tol, weight) {
+            c.pass_id = pass_id;
+            hits.push(c);
+        }
+    }
+    (hits, sets)
+}
+
+fn shift_box_sets_y(sets: Vec<Vec<OcrBox>>, dy: i32) -> Vec<Vec<OcrBox>> {
+    sets.into_iter()
+        .map(|mut boxes| {
+            for b in &mut boxes {
+                b.y += dy;
+            }
+            boxes
+        })
+        .collect()
+}
+
 fn collect_win_hits(
     sets: Vec<Vec<OcrBox>>,
     rx: i32,
@@ -21,14 +51,7 @@ fn collect_win_hits(
     weight: i32,
     pass_id: u8,
 ) -> Vec<HitCandidate> {
-    sets.into_iter()
-        .filter_map(|b| {
-            hit_test_candidate(&b, rx, ry, tol, weight).map(|mut c| {
-                c.pass_id = pass_id;
-                c
-            })
-        })
-        .collect()
+    collect_win_hits_and_boxes(sets, rx, ry, tol, weight, pass_id).0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -141,16 +164,18 @@ fn run_windows_normal_phase2(
     win_p1_scale: u32,
     win_p2_scale: u32,
     candidates: &mut Vec<HitCandidate>,
+    strip_box_sets: &mut Vec<Vec<OcrBox>>,
+    reocr_done: &mut bool,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<String> {
     // Phase 2A (high-yield tier): local-polarity prep + color contrast + high-scale RGB
     std::thread::scope(|s| {
         let h_prep = s.spawn(|| {
             if is_cancelled() {
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             }
             let prep = preprocess_crop_around(strip, win_p2_scale, rel_x, sry);
-            collect_win_hits(
+            collect_win_hits_and_boxes(
                 run_windows_ocr_boxes_gray(&prep, win_p2_scale as i32),
                 rel_x,
                 sry,
@@ -161,10 +186,10 @@ fn run_windows_normal_phase2(
         });
         let h_cc = s.spawn(|| {
             if is_cancelled() {
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             }
             let cc = extract_color_contrast_crop(strip, win_p2_scale, rel_x, sry);
-            collect_win_hits(
+            collect_win_hits_and_boxes(
                 run_windows_ocr_boxes_gray(&cc, win_p2_scale as i32),
                 rel_x,
                 sry,
@@ -175,9 +200,9 @@ fn run_windows_normal_phase2(
         });
         let h_rgb3 = s.spawn(|| {
             if is_cancelled() {
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             }
-            collect_win_hits(
+            collect_win_hits_and_boxes(
                 run_windows_ocr_boxes_rgb(strip, win_p2_scale),
                 rel_x,
                 sry,
@@ -188,8 +213,9 @@ fn run_windows_normal_phase2(
         });
 
         for h in [h_prep, h_cc, h_rgb3] {
-            if let Ok(mut list) = h.join() {
+            if let Ok((mut list, mut bsets)) = h.join() {
                 candidates.append(&mut list);
+                strip_box_sets.append(&mut bsets);
             }
         }
     });
@@ -197,7 +223,21 @@ fn run_windows_normal_phase2(
     if is_cancelled() {
         return None;
     }
-    if let Some(early) = has_consensus_early_return(candidates) {
+    let suspicious_rect = if !*reocr_done {
+        find_mixed_latin_reocr_rect(
+            strip_box_sets,
+            rel_x,
+            sry,
+            strip.width() as i32,
+            strip.height() as i32,
+        )
+    } else {
+        None
+    };
+    if let Some(rect) = suspicious_rect {
+        *reocr_done = true;
+        try_local_en_reocr_rect(strip, rect, rel_x, sry, tuning.strip_hit_tol, win_p2_scale, candidates);
+    } else if let Some(early) = has_consensus_early_return(candidates) {
         return select_best_candidate(candidates, hints).or(Some(early));
     }
 
@@ -284,52 +324,23 @@ fn run_windows_normal_phase2(
     None
 }
 
-/// Targeted single-pass English re-OCR on a tight window around the cursor when mixed-script
-/// passes produced fragmented or conflicting ASCII hits (e.g. "Down" + "ad" in "读取Download文件").
-fn try_local_en_reocr(
+/// Targeted single-pass English re-OCR on the exact CJK-excluded bounding rectangle
+/// `(x0, y0, x1, y1)` in `strip` coordinates (e.g. `45..126` for `读取Download文件`).
+fn try_local_en_reocr_rect(
     strip: &RgbImage,
+    rect: (i32, i32, i32, i32),
     rel_x: i32,
     sry: i32,
     tol: i32,
     scale: u32,
     candidates: &mut Vec<HitCandidate>,
 ) {
-    let inside_cjk = candidates
-        .iter()
-        .filter(|c| c.tier == HitTier::Inside && c.word.chars().any(is_cjk))
-        .count();
-    let inside_ascii: Vec<&HitCandidate> = candidates
-        .iter()
-        .filter(|c| {
-            c.tier == HitTier::Inside
-                && !c.word.chars().any(is_cjk)
-                && c.word.chars().any(|ch| ch.is_ascii_alphabetic())
-        })
-        .collect();
-    if inside_ascii.is_empty() || inside_cjk > inside_ascii.len() {
-        return;
-    }
-
-    let max_clean_len = inside_ascii
-        .iter()
-        .filter(|c| !looks_garbled_latin(&c.word))
-        .map(|c| c.word.len())
-        .max()
-        .unwrap_or(0);
-    let first_lower = inside_ascii[0].word.to_ascii_lowercase();
-    let has_conflict = inside_ascii
-        .iter()
-        .any(|c| !c.word.eq_ignore_ascii_case(&first_lower));
-    if max_clean_len > 5 && !has_conflict {
-        return;
-    }
-
     let (sw, sh) = (strip.width() as i32, strip.height() as i32);
-    let x0 = (rel_x - 84).clamp(0, sw);
-    let x1 = (rel_x + 84).clamp(0, sw);
-    let y0 = (sry - 20).clamp(0, sh);
-    let y1 = (sry + 20).clamp(0, sh);
-    if x1 - x0 < 16 || y1 - y0 < 10 {
+    let x0 = rect.0.clamp(0, sw);
+    let y0 = rect.1.clamp(0, sh);
+    let x1 = rect.2.clamp(0, sw);
+    let y1 = rect.3.clamp(0, sh);
+    if x1 - x0 < 12 || y1 - y0 < 8 {
         return;
     }
 
@@ -340,7 +351,7 @@ fn try_local_en_reocr(
         b.x += x0;
         b.y += y0;
     }
-    if let Some(mut hit) = hit_test_candidate(&boxes, rel_x, sry, tol, 24) {
+    if let Some(mut hit) = hit_test_candidate(&boxes, rel_x, sry, tol, 28) {
         let ascii_letters = hit.word.chars().filter(|c| c.is_ascii_alphabetic()).count();
         if hit.tier == HitTier::Inside
             && ascii_letters >= 3
@@ -379,10 +390,12 @@ pub(super) fn run_windows_hover_passes(
             candidates,
         );
     } else {
-        // Phase 1: full RGB + strip RGB in parallel across installed languages.
+        // Phase 1: full RGB + strip RGB in parallel across installed languages, preserving
+        // full box sets so mixed-script Latin fragmentation is detected BEFORE early return.
+        let mut strip_box_sets: Vec<Vec<OcrBox>> = Vec::new();
         std::thread::scope(|s| {
             let h_full = s.spawn(|| {
-                collect_win_hits(
+                collect_win_hits_and_boxes(
                     run_windows_ocr_boxes_rgb(crop, win_p1_scale),
                     rel_x,
                     rel_y,
@@ -392,7 +405,7 @@ pub(super) fn run_windows_hover_passes(
                 )
             });
             let h_strip = s.spawn(|| match strip_opt {
-                Some((strip, sry)) => collect_win_hits(
+                Some((strip, sry)) => collect_win_hits_and_boxes(
                     run_windows_ocr_boxes_rgb(strip, win_p1_scale),
                     rel_x,
                     *sry,
@@ -400,20 +413,51 @@ pub(super) fn run_windows_hover_passes(
                     18,
                     2,
                 ),
-                None => Vec::new(),
+                None => (Vec::new(), Vec::new()),
             });
-            for h in [h_full, h_strip] {
-                if let Ok(mut list) = h.join() {
-                    candidates.append(&mut list);
+            if let Ok((mut list, bsets)) = h_full.join() {
+                candidates.append(&mut list);
+                if let Some((_, sry)) = strip_opt {
+                    strip_box_sets.extend(shift_box_sets_y(bsets, *sry - rel_y));
                 }
+            }
+            if let Ok((mut list, mut bsets)) = h_strip.join() {
+                candidates.append(&mut list);
+                strip_box_sets.append(&mut bsets);
             }
         });
 
         if is_cancelled() {
             return None;
         }
-        if let Some(early) = has_consensus_early_return(candidates) {
-            return select_best_candidate(candidates, hints).or(Some(early));
+
+        let mut reocr_done = false;
+        if let Some((strip, sry)) = strip_opt {
+            if let Some(rect) = find_mixed_latin_reocr_rect(
+                &strip_box_sets,
+                rel_x,
+                *sry,
+                strip.width() as i32,
+                strip.height() as i32,
+            ) {
+                reocr_done = true;
+                try_local_en_reocr_rect(
+                    strip,
+                    rect,
+                    rel_x,
+                    *sry,
+                    tuning.strip_hit_tol,
+                    win_p2_scale,
+                    candidates,
+                );
+            }
+        }
+
+        // Only allow Phase 1 early return when no suspicious mixed-script fragmentation was detected.
+        if !reocr_done {
+            if let Some(early) = has_consensus_early_return(candidates) {
+                return select_best_candidate(candidates, hints).or(Some(early));
+            }
         }
 
         if let Some((strip, sry)) = strip_opt {
@@ -428,6 +472,8 @@ pub(super) fn run_windows_hover_passes(
                 win_p1_scale,
                 win_p2_scale,
                 candidates,
+                &mut strip_box_sets,
+                &mut reocr_done,
                 is_cancelled,
             ) {
                 return Some(early);
@@ -437,12 +483,6 @@ pub(super) fn run_windows_hover_passes(
 
     if is_cancelled() {
         return None;
-    }
-
-    if !hints.is_desktop {
-        if let Some((strip, sry)) = strip_opt {
-            try_local_en_reocr(strip, rel_x, *sry, tuning.strip_hit_tol, win_p2_scale, candidates);
-        }
     }
 
     // If cursor is resting on a desktop icon graphic (no direct hit yet), scan further below rel_y.

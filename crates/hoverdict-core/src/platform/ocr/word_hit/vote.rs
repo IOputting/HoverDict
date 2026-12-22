@@ -130,6 +130,15 @@ fn ranges_overlap(a: Option<(i32, i32)>, b: Option<(i32, i32)>) -> bool {
     }
 }
 
+fn range_covers(outer: Option<(i32, i32)>, inner: Option<(i32, i32)>) -> bool {
+    match (outer, inner) {
+        (Some((ox0, ox1)), Some((ix0, ix1))) => {
+            ox0 <= ix0 + 4 && ox1 >= ix1 - 4 && (ox1 - ox0) >= (ix1 - ix0) + 6
+        }
+        _ => false,
+    }
+}
+
 fn build_vote_groups(candidates: &[HitCandidate]) -> Vec<VoteGroup> {
     let mut groups: Vec<VoteGroup> = Vec::new();
     let mut next_anon_pass: u8 = 32;
@@ -285,7 +294,9 @@ pub fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOcrHints)
         // suppress a clean pure-alphabetic word ("Forbric", "modloader").
         let g_pure_alpha = g.rep.chars().all(|c| c.is_ascii_alphabetic());
         let mut is_fragment = false;
+        let mut is_spatially_covered_fragment = false;
         let mut absorbs_fragment = false;
+        let mut absorbed_passes = g.distinct_passes;
         for (j, other) in groups.iter().enumerate() {
             if i == j || !ranges_overlap(g.x_range, other.x_range) {
                 continue;
@@ -298,6 +309,12 @@ pub fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOcrHints)
                 && (!g_pure_alpha || other_pure_alpha)
             {
                 is_fragment = true;
+                if other.best_tier == HitTier::Inside
+                    && other_pure_alpha
+                    && range_covers(other.x_range, g.x_range)
+                {
+                    is_spatially_covered_fragment = true;
+                }
             }
             if other.key.len() < g.key.len()
                 && other.key.len() >= 2
@@ -306,13 +323,27 @@ pub fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOcrHints)
                 && (!other_pure_alpha || g_pure_alpha)
             {
                 absorbs_fragment = true;
+                if g.best_tier == HitTier::Inside
+                    && g_pure_alpha
+                    && range_covers(g.x_range, other.x_range)
+                {
+                    absorbed_passes |= other.distinct_passes;
+                }
             }
         }
-        if is_fragment {
+        if is_spatially_covered_fragment {
+            sc -= 60;
+        } else if is_fragment {
             sc -= 35;
         }
         if absorbs_fragment {
-            sc += 30;
+            let extra_covered_dp =
+                (absorbed_passes.count_ones() as i32 - dp).max(0);
+            sc += if extra_covered_dp > 0 {
+                55 + extra_covered_dp * 85
+            } else {
+                30
+            };
         }
 
         // Optional UIA accessible-name alignment (fixes 1-2 char errors like "Internee" -> "Internet")

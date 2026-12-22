@@ -1024,8 +1024,18 @@ impl SlintUiRegistry {
     fn show_popup_at_now(&mut self, id: WindowId, px: i32, py: i32) {
         match id {
             WindowId::Pop => {
+                let is_first = self.pop.is_none();
                 self.ensure_pop();
                 if let Some((win, _)) = &self.pop {
+                    // Seed position BEFORE `win.show()` so Windows creates the first HWND
+                    // directly at `(px, py)` on the target monitor instead of CW_USEDEFAULT.
+                    #[cfg(target_os = "macos")]
+                    win.window()
+                        .set_position(slint::LogicalPosition::new(px as f32, py as f32));
+                    #[cfg(not(target_os = "macos"))]
+                    win.window()
+                        .set_position(slint::PhysicalPosition::new(px, py));
+
                     let _ = win.show();
                     configure_popup_window(win.window(), false);
                     #[cfg(target_os = "macos")]
@@ -1040,11 +1050,46 @@ impl SlintUiRegistry {
                     self.cache.set_visible(WindowId::Pop, true);
                     self.cache
                         .set_outer_rect(WindowId::Pop, read_window_outer_rect(win.window()));
+                    if is_first {
+                        // Guard against first-show WM_DPICHANGED / initial layout repositioning.
+                        let _ = slint::invoke_from_event_loop(move || {
+                            UI_REG.with(|cell| {
+                                if let Some(reg) = cell.borrow().as_ref() {
+                                    if reg.cache.is_visible(WindowId::Pop) {
+                                        if let Some((w, _)) = &reg.pop {
+                                            position_popup_window(
+                                                w.window(),
+                                                px,
+                                                py,
+                                                pw,
+                                                ph,
+                                                false,
+                                                false,
+                                            );
+                                            apply_rounded_region_phys(w.window(), pw, ph, 9.0, 2.0);
+                                            reg.cache.set_outer_rect(
+                                                WindowId::Pop,
+                                                read_window_outer_rect(w.window()),
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    }
                 }
             }
             WindowId::Hover => {
+                let is_first = self.hover.is_none();
                 self.ensure_hover();
                 if let Some((win, _)) = &self.hover {
+                    #[cfg(target_os = "macos")]
+                    win.window()
+                        .set_position(slint::LogicalPosition::new(px as f32, py as f32));
+                    #[cfg(not(target_os = "macos"))]
+                    win.window()
+                        .set_position(slint::PhysicalPosition::new(px, py));
+
                     let _ = win.show();
                     configure_popup_window(win.window(), false);
                     #[cfg(target_os = "macos")]
@@ -1059,6 +1104,38 @@ impl SlintUiRegistry {
                     self.cache.set_visible(WindowId::Hover, true);
                     self.cache
                         .set_outer_rect(WindowId::Hover, read_window_outer_rect(win.window()));
+                    if is_first {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            UI_REG.with(|cell| {
+                                if let Some(reg) = cell.borrow().as_ref() {
+                                    if reg.cache.is_visible(WindowId::Hover) {
+                                        if let Some((w, _)) = &reg.hover {
+                                            position_popup_window(
+                                                w.window(),
+                                                px,
+                                                py,
+                                                pw,
+                                                ph,
+                                                false,
+                                                false,
+                                            );
+                                            apply_rounded_region_phys(
+                                                w.window(),
+                                                pw,
+                                                ph,
+                                                12.0,
+                                                2.0,
+                                            );
+                                            reg.cache.set_outer_rect(
+                                                WindowId::Hover,
+                                                read_window_outer_rect(w.window()),
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    }
                 }
             }
             _ => {}

@@ -7,7 +7,7 @@ mod vote;
 #[cfg(test)]
 pub(super) use hit::{hit_test, merge_tight_fragments};
 #[cfg(any(target_os = "windows", test))]
-pub(super) use hit::hit_test_below_icon;
+pub(super) use hit::{find_mixed_latin_reocr_rect, hit_test_below_icon};
 pub(super) use hit::hit_test_candidate;
 pub(super) use vote::{has_consensus_early_return, select_best_candidate, HitCandidate};
 #[cfg(any(target_os = "windows", test))]
