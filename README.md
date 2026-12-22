@@ -23,27 +23,27 @@
 - **本地离线悬浮 OCR 取词**：鼠标停在单词上（可配 `Ctrl` / `Alt` / `Shift` 或免修饰键）即可本地取词并弹出卡片；支持中英混排拆分、桌面图标识别、点击词头就地修改重查，以及可选多源拼写纠错。
 - **多引擎对照 & 自定义 AI**：内置 Bing / 有道词典、Google / Bing 翻译、Free Dictionary、MyMemory、DeepL / DeepLX，并支持接入任意 OpenAI 兼容模型（DeepSeek、OpenAI、Gemini、Ollama 等）流式输出。
 - **生词本、查词历史与刷词复习**：悬停卡片与主窗一键 `★` 收藏生词，跨窗口实时同步；内置卡片刷词模式（揭晓自动朗读、正反向记忆、短间隔巩固不熟词），支持一键导出 **Anki (`.tsv`) / CSV / Markdown**。
-- **轻量原生界面、无账号、无遥测**：采用纯 Rust + Slint 原生界面，Windows 11 单文件约 **13.2 MB**，后台待机工作集约 **2–5 MB**、活跃使用约 **20–26 MB**、待机接近 0% CPU；所有配置、生词本与查词历史仅存本地；API Key 在 Windows 端使用 Win32 DPAPI 加密落盘，在 Linux / macOS 端优先存入系统钥匙串（Secret Service / Keychain，无可用钥匙串时自动回退为 `0600` 权限未加密存储并在设置页标明）。
+- **轻量原生界面、无账号、无遥测**：采用纯 Rust + Slint 原生界面，Windows 11 单文件约 **13.6 MB**，后台待机工作集约 **2–5 MB**、活跃使用约 **20–24 MB**、待机接近 0% CPU；所有配置、生词本与查词历史仅存本地；API Key 在 Windows 端使用 Win32 DPAPI 加密落盘，在 Linux / macOS 端优先存入系统钥匙串（Secret Service / Keychain，无可用钥匙串时自动回退为 `0600` 权限未加密存储并在设置页标明）。
 
 ---
 
 ## 体积与资源占用（Windows 11 实测）
 
-<sub>以下为 Windows 11 下的本地实测截图（正式版单文件进一步精简至约 13.2 MB），具体占用会随系统环境、启用服务数量与使用场景有所波动。</sub>
+<sub>以下为 Windows 11 下的本地实测截图，具体占用会随系统环境、启用服务数量与使用场景有所波动。</sub>
 
 <table>
   <tr>
     <td width="34%" align="center">
-      <b>单文件体积（14.9 MB）</b><br/><br/>
-      <img src="docs/perf-binary-size.png" alt="Windows 单文件体积 14.9 MB" width="100%" />
+      <b>单文件体积（13.6 MB）</b><br/><br/>
+      <img src="docs/perf-binary-size.png" alt="Windows 单文件体积 13.6 MB" width="100%" />
     </td>
     <td width="33%" align="center">
-      <b>后台待机（4.7 MB · 0% CPU）</b><br/><br/>
-      <img src="docs/perf-idle-ram.png" alt="后台待机内存 4.7 MB" width="100%" />
+      <b>后台待机（3.7 MB · 0% CPU）</b><br/><br/>
+      <img src="docs/perf-idle-ram.png" alt="后台待机内存 3.7 MB" width="100%" />
     </td>
     <td width="33%" align="center">
-      <b>打开窗口活跃查词（26.3 MB）</b><br/><br/>
-      <img src="docs/perf-active-ram.png" alt="活跃查词内存 26.3 MB" width="100%" />
+      <b>打开窗口活跃查词（22.9 MB）</b><br/><br/>
+      <img src="docs/perf-active-ram.png" alt="活跃查词内存 22.9 MB" width="100%" />
     </td>
   </tr>
 </table>
@@ -52,11 +52,20 @@
 
 ## 功能演示
 
-<div align="center">
-  <b>框选 / 整页 OCR 原地覆盖翻译</b><br/>
-  <sub>支持浏览器网页、PDF、英文软件设置面板、电子书、图片等任意屏幕画面；按段落、分栏与列表切块并发翻译，采样局部背景色覆盖原文，按住 <code>Space</code> 或眼睛按钮可临时透视原文</sub><br/><br/>
-  <img src="docs/demo-ocr.gif" alt="OCR 原地覆盖翻译演示" width="94%" />
-</div>
+<table>
+  <tr>
+    <td width="56%" align="center">
+      <b>网页整页 OCR 原地覆盖翻译</b><br/>
+      <sub>按段落、侧栏与横幅自动分块，采样局部底色在原文位置覆盖译文</sub><br/><br/>
+      <img src="docs/demo-ocr.gif" alt="网页 OCR 原地覆盖翻译演示" width="100%" />
+    </td>
+    <td width="44%" align="center">
+      <b>PDF 技术文档双栏原地覆盖</b><br/>
+      <sub>保留双栏排版与电路图原貌，按住 <code>Space</code> 随时透视对照原文</sub><br/><br/>
+      <img src="docs/demo-ocr-pdf.gif" alt="PDF 技术文档 OCR 原地覆盖演示" width="100%" />
+    </td>
+  </tr>
+</table>
 
 <br/>
 
@@ -100,32 +109,6 @@
     <td width="50%" align="center">
       <b>深色主题</b><br/><br/>
       <img src="docs/theme-dark.png" alt="深色模式预览" width="100%" />
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <b>常规与文本处理</b><br/><br/>
-      <img src="docs/settings-appearance.png" alt="常规设置" width="100%" />
-    </td>
-    <td width="50%" align="center">
-      <b>翻译服务与自定义 AI</b><br/><br/>
-      <img src="docs/settings-services.png" alt="翻译服务设置" width="100%" />
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <b>划词与悬浮取词设置</b><br/><br/>
-      <img src="docs/settings-lookup.png" alt="取词设置" width="100%" />
-    </td>
-    <td width="50%" align="center">
-      <b>生词本与查词历史</b><br/><br/>
-      <img src="docs/settings-vocab.png" alt="生词本与查词历史" width="100%" />
-    </td>
-  </tr>
-  <tr>
-    <td colspan="2" align="center">
-      <b>全局快捷键设置</b><br/><br/>
-      <img src="docs/settings-hotkeys.png" alt="快捷键设置" width="60%" />
     </td>
   </tr>
 </table>
