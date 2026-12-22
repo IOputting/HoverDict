@@ -40,6 +40,8 @@ pub(super) fn strip_ui_bullet_ocr_artifacts(s: &str) -> String {
     t.to_string()
 }
 
+pub(super) type NormRect = (f64, f64, f64, f64);
+
 /// Compute normalized `(orig_rect, padded_rect)` in pixel space first so:
 /// 1. Narrow right/bottom-edge boxes never panic from invalid `clamp(min, max)` bounds.
 /// 2. Padding scales with line height (`1..=3` px) instead of screenshot percentage,
@@ -52,7 +54,7 @@ pub(super) fn compute_padded_block_rects(
     est_lines: usize,
     img_w: u32,
     img_h: u32,
-) -> ((f64, f64, f64, f64), (f64, f64, f64, f64)) {
+) -> (NormRect, NormRect) {
     let iw = img_w.max(1) as f64;
     let ih = img_h.max(1) as f64;
     let ox0 = (b_x as f64).clamp(0.0, (iw - 1.0).max(0.0));

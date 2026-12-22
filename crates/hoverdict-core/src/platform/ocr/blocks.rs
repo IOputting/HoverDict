@@ -438,17 +438,17 @@ mod tests {
         let mut spans = Vec::new();
         // 4x4 dense circle array misread as O/o/0/○ (20x20 boxes spaced 36px apart)
         let glyphs = ["O", "o", "0", "○"];
-        for r in 0..4 {
-            for c in 0..4 {
-                let x0 = 100 + c * 36;
-                let y0 = 100 + r * 36;
+        for r in 0..4usize {
+            for c in 0..4usize {
+                let x0 = 100 + (c as i32) * 36;
+                let y0 = 100 + (r as i32) * 36;
                 spans.push(WordSpan {
                     text: glyphs[(r + c) % glyphs.len()].to_string(),
                     x0,
                     y0,
                     x1: x0 + 20,
                     y1: y0 + 20,
-                    line_id: r as usize,
+                    line_id: r,
                 });
             }
         }
