@@ -495,8 +495,12 @@ pub fn find_mixed_latin_reocr_rects(
     img_w: i32,
     img_h: i32,
 ) -> Vec<(i32, i32, i32, i32)> {
-    // (rect, base_stability_score, is_continuous_outer)
-    let mut proposals: Vec<((i32, i32, i32, i32), i32, bool)> = Vec::new();
+    type Rect4 = (i32, i32, i32, i32);
+    struct Proposal {
+        rect: Rect4,
+        base_score: i32,
+    }
+    let mut proposals: Vec<Proposal> = Vec::new();
 
     for raw_boxes in box_sets {
         let split = split_mixed_script_boxes(raw_boxes);
@@ -713,7 +717,10 @@ pub fn find_mixed_latin_reocr_rects(
             if skip_pseudo && has_both_cjk {
                 score += 6;
             }
-            proposals.push(((x0, y0, x1, y1), score, skip_pseudo));
+            proposals.push(Proposal {
+                rect: (x0, y0, x1, y1),
+                base_score: score,
+            });
         }
     }
 
@@ -722,15 +729,15 @@ pub fn find_mixed_latin_reocr_rects(
     }
 
     // Aggregate cross-view support for matching horizontal bounds (within 4px).
-    let mut ranked: Vec<((i32, i32, i32, i32), i32)> = Vec::new();
-    for &(rect, base_sc, _) in &proposals {
+    let mut ranked: Vec<(Rect4, i32)> = Vec::new();
+    for p in &proposals {
         let support = proposals
             .iter()
-            .filter(|&&(other, _, _)| (other.0 - rect.0).abs() <= 4 && (other.2 - rect.2).abs() <= 4)
+            .filter(|o| (o.rect.0 - p.rect.0).abs() <= 4 && (o.rect.2 - p.rect.2).abs() <= 4)
             .count() as i32;
-        ranked.push((rect, base_sc + support * 10));
+        ranked.push((p.rect, p.base_score + support * 10));
     }
-    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.1));
 
     let mut out: Vec<(i32, i32, i32, i32)> = Vec::new();
     for (rect, _) in ranked {
