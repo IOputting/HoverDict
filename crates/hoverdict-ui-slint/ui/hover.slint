@@ -325,10 +325,9 @@ export component HoverWindow inherits Window {
                                 alignment: start;
                                 if p.pos != "": Rectangle {
                                     vertical-stretch: 0;
-                                    height: self.preferred-height;
+                                    height: max(18px, Theme.font-size + 4px);
                                     border-radius: 4px;
                                     background: Theme.badge-bg;
-                                    min-height: max(18px, Theme.font-size + 4px);
                                     HorizontalLayout {
                                         padding-left: 5px;
                                         padding-right: 5px;
