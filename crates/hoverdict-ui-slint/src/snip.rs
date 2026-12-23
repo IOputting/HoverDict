@@ -61,27 +61,51 @@ pub fn create_snip_windows(
             });
         }
 
+        win.window()
+            .set_position(slint::PhysicalPosition::new(geom.x, geom.y));
         if win.show().is_err() {
             let _ = win.hide();
             continue;
         }
-        let _ = win.window().with_winit_window(|ww| {
-            ww.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
-            ww.set_decorations(false);
-            ww.set_outer_position(winit::dpi::PhysicalPosition::new(geom.x, geom.y));
-            let _ = ww.request_inner_size(winit::dpi::PhysicalSize::new(
-                geom.w.max(320) as u32,
-                geom.h.max(200) as u32,
-            ));
-            let cx = geom.x + geom.w / 2;
-            let cy = geom.y + geom.h / 2;
-            let target_mon = ww.available_monitors().find(|m| {
-                let p = m.position();
-                let s = m.size();
-                cx >= p.x && cx < p.x + s.width as i32 && cy >= p.y && cy < p.y + s.height as i32
+        let is_x11 = matches!(
+            crate::win_native::describe_window_backend(win.window()),
+            "xlib" | "xcb"
+        );
+        if is_x11 {
+            // On X11/XWayland, SnipWindow is created with `override_redirect = true`, so
+            // exact physical positioning covers 100% of the target monitor (including
+            // secondary monitors above/beside primary) with zero GNOME top-bar / Dock offset.
+            crate::win_native::position_popup_window(
+                win.window(),
+                geom.x,
+                geom.y,
+                geom.w.max(320),
+                geom.h.max(200),
+                geom.has_cursor,
+                true,
+            );
+        } else {
+            let _ = win.window().with_winit_window(|ww| {
+                ww.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
+                ww.set_decorations(false);
+                ww.set_outer_position(winit::dpi::PhysicalPosition::new(geom.x, geom.y));
+                let _ = ww.request_inner_size(winit::dpi::PhysicalSize::new(
+                    geom.w.max(320) as u32,
+                    geom.h.max(200) as u32,
+                ));
+                let cx = geom.x + geom.w / 2;
+                let cy = geom.y + geom.h / 2;
+                let target_mon = ww.available_monitors().find(|m| {
+                    let p = m.position();
+                    let s = m.size();
+                    cx >= p.x
+                        && cx < p.x + s.width as i32
+                        && cy >= p.y
+                        && cy < p.y + s.height as i32
+                });
+                ww.set_fullscreen(Some(winit::window::Fullscreen::Borderless(target_mon)));
             });
-            ww.set_fullscreen(Some(winit::window::Fullscreen::Borderless(target_mon)));
-        });
+        }
         if geom.has_cursor {
             crate::win_native::safe_focus_window(win.window());
             win.invoke_focus_root();

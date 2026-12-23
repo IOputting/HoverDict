@@ -136,15 +136,25 @@ impl HoverController {
         {
             let weak = win.as_weak();
             let tg = Arc::clone(&timer_gen);
+            let ctx_c = Arc::clone(&ctx);
             win.on_activate_for_edit(move || {
                 tg.fetch_add(1, Ordering::SeqCst);
+                controller::mark_internal_click(&ctx_c, "hover");
+                controller::set_hover_editing(&ctx_c, true);
                 if let Some(w) = weak.upgrade() {
-                    // Use `is_overlay = true` so `WS_EX_NOACTIVATE` is omitted while inline editing.
+                    // Use `is_overlay = true` so `WS_EX_NOACTIVATE` / X11 `TOOLTIP` is cleared while inline editing.
                     crate::win_native::configure_popup_window(w.window(), true);
                     crate::win_native::force_activate_overlay(w.window());
                     crate::win_native::apply_rounded_region(w.window(), 12.0, 2.0);
                     w.window().request_redraw();
                 }
+            });
+        }
+        {
+            let ctx_c = Arc::clone(&ctx);
+            win.on_editing_ended(move || {
+                controller::mark_internal_click(&ctx_c, "hover");
+                controller::set_hover_editing(&ctx_c, false);
             });
         }
 
@@ -345,7 +355,9 @@ impl HoverController {
             if state_kind != 3 {
                 self.timer_gen.fetch_add(1, Ordering::SeqCst);
             }
-        } else if !matches!(state_kind, 0 | 1 | 3) {
+        } else if !matches!(state_kind, 0 | 1 | 3)
+            && !ctx.state.hover.editing.load(Ordering::SeqCst)
+        {
             let ms = ctx
                 .state
                 .config_snapshot()
@@ -373,7 +385,7 @@ impl HoverController {
     }
 
     pub fn on_hover_release(&self, ctx: &Arc<AppContext>) {
-        if self.hovered.load(Ordering::SeqCst) {
+        if self.hovered.load(Ordering::SeqCst) || ctx.state.hover.editing.load(Ordering::SeqCst) {
             return;
         }
         let state_kind = self.meta.lock().map(|g| g.state_kind).unwrap_or(0);
@@ -408,7 +420,9 @@ fn schedule_hide(ctx: Arc<AppContext>, timer_gen: Arc<AtomicU64>, ms: u64) {
     let gen = timer_gen.fetch_add(1, Ordering::SeqCst) + 1;
     hoverdict_core::runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(ms)).await;
-        if timer_gen.load(Ordering::SeqCst) == gen {
+        if timer_gen.load(Ordering::SeqCst) == gen
+            && !ctx.state.hover.editing.load(Ordering::SeqCst)
+        {
             controller::hide_window(&ctx, WindowId::Hover);
         }
     });

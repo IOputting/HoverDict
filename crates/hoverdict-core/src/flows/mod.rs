@@ -218,6 +218,20 @@ pub fn handle_outside_click(ctx: Arc<AppContext>) {
             if id == WindowId::Overlay && st.overlay.pinned.load(Ordering::SeqCst) {
                 continue;
             }
+            if id == WindowId::Hover {
+                // Cross-check pointer against HoverWindow's real rect so clicking inside
+                // the card (e.g. clicking the word to edit or touchpad BTN_TOUCH) never
+                // falsely triggers an outside-click close.
+                let inside_hover = match (ctx.ui.window_outer_rect(WindowId::Hover), ptr_pos) {
+                    (Some((wx, wy, ww, wh, _)), Some((cx, cy))) => {
+                        cx >= wx - 8 && cx <= wx + ww + 8 && cy >= wy - 8 && cy <= wy + wh + 8
+                    }
+                    _ => false,
+                };
+                if inside_hover {
+                    continue;
+                }
+            }
             if !recent && ctx.ui.is_window_visible(id) {
                 if id == WindowId::Overlay {
                     st.overlay.reset();
@@ -225,7 +239,7 @@ pub fn handle_outside_click(ctx: Arc<AppContext>) {
                 } else {
                     if id == WindowId::Hover {
                         st.hover.seq.fetch_add(1, Ordering::SeqCst);
-                        st.hover.card_hovered.store(false, Ordering::SeqCst);
+                        st.hover.reset();
                         ctx.maybe_stop_tts();
                     }
                     ctx.ui.hide_window(id);
@@ -263,8 +277,14 @@ pub fn handle_overlay_peek(ctx: Arc<AppContext>, peeking: bool) {
         return;
     }
     if peeking {
-        ctx.state.hover.card_hovered.store(false, Ordering::SeqCst);
+        let hover_editing = ctx.state.hover.editing.load(Ordering::SeqCst);
+        if !hover_editing {
+            ctx.state.hover.card_hovered.store(false, Ordering::SeqCst);
+        }
         for id in [WindowId::Pop, WindowId::Hover] {
+            if id == WindowId::Hover && hover_editing {
+                continue;
+            }
             if ctx.ui.is_window_visible(id) {
                 ctx.ui.hide_window(id);
             }
@@ -274,10 +294,16 @@ pub fn handle_overlay_peek(ctx: Arc<AppContext>, peeking: bool) {
 
 pub fn handle_dismiss(ctx: Arc<AppContext>) {
     let st = &ctx.state;
-    st.hover.seq.fetch_add(1, Ordering::SeqCst);
-    st.hover.card_hovered.store(false, Ordering::SeqCst);
+    let hover_editing = st.hover.editing.load(Ordering::SeqCst);
+    if !hover_editing {
+        st.hover.seq.fetch_add(1, Ordering::SeqCst);
+        st.hover.card_hovered.store(false, Ordering::SeqCst);
+    }
     for id in [WindowId::Pop, WindowId::Hover, WindowId::Overlay] {
         if id == WindowId::Overlay && st.overlay.pinned.load(Ordering::SeqCst) {
+            continue;
+        }
+        if id == WindowId::Hover && hover_editing {
             continue;
         }
         if ctx.ui.is_window_visible(id) {

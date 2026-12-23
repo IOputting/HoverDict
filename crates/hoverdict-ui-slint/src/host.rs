@@ -971,6 +971,7 @@ impl SlintUiRegistry {
             }
             WindowId::Hover => {
                 self.hover_show_gen = self.hover_show_gen.saturating_add(1);
+                self.ctx.state.hover.editing.store(false, Ordering::SeqCst);
                 if let Some((win, _)) = &self.hover {
                     let _ = win.hide();
                 }
@@ -1000,6 +1001,7 @@ impl SlintUiRegistry {
             WindowId::Hover => {
                 self.hover_show_gen = self.hover_show_gen.saturating_add(1);
                 self.hover_target_pos = None;
+                self.ctx.state.hover.editing.store(false, Ordering::SeqCst);
                 if let Some((win, _)) = self.hover.take() {
                     let _ = win.hide();
                 }

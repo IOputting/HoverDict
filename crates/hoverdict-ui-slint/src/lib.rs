@@ -30,12 +30,27 @@ pub fn init_slint_backend() -> Result<(), slint::PlatformError> {
             .map(|v| !v.is_empty() && v != "0")
             .unwrap_or(false);
         if !force_wayland && std::env::var_os("DISPLAY").is_some() {
-            use slint::winit_030::winit::platform::x11::EventLoopBuilderExtX11;
+            use slint::winit_030::winit::platform::x11::{
+                EventLoopBuilderExtX11, WindowAttributesExtX11,
+            };
             let mut builder = slint::winit_030::winit::event_loop::EventLoop::with_user_event();
             builder.with_x11();
             if slint::BackendSelector::new()
                 .with_winit_event_loop_builder(builder)
-                .with_winit_window_attributes_hook(|attrs| attrs.with_transparent(true))
+                .with_winit_window_attributes_hook(|attrs| {
+                    let is_frameless = !attrs.decorations;
+                    let attrs = attrs.with_transparent(true);
+                    // Frameless popups/overlays/snip windows (`no-frame: true`) must use
+                    // X11 override_redirect so GNOME Mutter/XWayland never hijacks their
+                    // multi-monitor coordinates, adds Dock/top-bar offsets, or shifts them
+                    // back to the primary display. Titled windows (Mini/Settings) remain
+                    // normal WM-managed windows.
+                    if is_frameless {
+                        attrs.with_override_redirect(true)
+                    } else {
+                        attrs
+                    }
+                })
                 .select()
                 .is_ok()
             {

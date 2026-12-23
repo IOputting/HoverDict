@@ -238,6 +238,8 @@ where
             let mut sm = InputStateMachine::new(snap, Instant::now());
             let mut last_abs_x: Option<i32> = None;
             let mut last_abs_y: Option<i32> = None;
+            let mut drag_start_evdev: Option<(i64, i64)> = None;
+            let mut drag_start_x11: Option<(i32, i32)> = None;
             let mut last_dev_scan = Instant::now();
             let mut was_recording = false;
 
@@ -375,9 +377,57 @@ where
                             if ev.value == KEY_PRESS {
                                 last_abs_x = None;
                                 last_abs_y = None;
+                                crate::platform::cursor::clear_evdev_drag_delta();
+                                drag_start_evdev =
+                                    Some(crate::platform::cursor::evdev_motion_snapshot());
+                                drag_start_x11 = crate::platform::cursor::query_pointer_fast();
                                 emit_all(sm.on_evdev_lbutton_down(now, recording));
                             } else if ev.value == KEY_RELEASE {
-                                emit_all(sm.on_evdev_lbutton_up(now, recording));
+                                let x11_span = match (
+                                    drag_start_x11.take(),
+                                    crate::platform::cursor::query_pointer_fast(),
+                                ) {
+                                    (Some((x0, y0)), Some((x1, y1)))
+                                        if (x1 - x0).abs() + (y1 - y0).abs() >= 6 =>
+                                    {
+                                        Some([x0, y0, x1, y1])
+                                    }
+                                    _ => None,
+                                };
+                                let evdev_delta = drag_start_evdev.take().and_then(|(sx, sy)| {
+                                    let (ex, ey) =
+                                        crate::platform::cursor::evdev_motion_snapshot();
+                                    let dx = (ex - sx).clamp(-8000, 8000) as i32;
+                                    let dy = (ey - sy).clamp(-8000, 8000) as i32;
+                                    (dx.abs() + dy.abs() >= 6).then_some((dx, dy))
+                                });
+                                let mut acts = sm.on_evdev_lbutton_up(now, recording);
+                                let mut needs_evdev_delta = false;
+                                for act in &mut acts {
+                                    if let InputAction::SelectionGesture {
+                                        is_multi_click,
+                                        drag_span,
+                                        ..
+                                    } = act
+                                    {
+                                        if !*is_multi_click && drag_span.is_none() {
+                                            if let Some(span) = x11_span {
+                                                *drag_span = Some(span);
+                                            } else {
+                                                needs_evdev_delta = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                // Only record evdev drag delta for an actual drag gesture that
+                                // had no X11 span; prevents stale deltas from leaking into a
+                                // subsequent double-click.
+                                if needs_evdev_delta {
+                                    if let Some((dx, dy)) = evdev_delta {
+                                        crate::platform::cursor::record_evdev_drag_delta(dx, dy);
+                                    }
+                                }
+                                emit_all(acts);
                             }
                             continue;
                         }

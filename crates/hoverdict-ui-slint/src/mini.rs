@@ -1335,7 +1335,7 @@ fn build_card_item(
             .iter()
             .take(3)
             .map(|e| ExampleItem {
-                source_rows: tokenize_text_to_rows(&e.source, "•", ex_units),
+                source_rows: tokenize_text_to_rows(&e.source, "", ex_units),
                 target_rows: if e.target.trim().is_empty() {
                     ModelRc::default()
                 } else {

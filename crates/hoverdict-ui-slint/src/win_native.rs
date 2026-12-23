@@ -987,20 +987,22 @@ fn configure_popup_x11(w: &winit::window::Window, is_overlay: bool) {
             states.len() as c_int,
         );
 
-        if !is_overlay {
-            let wt_atom = intern(dpy, c"_NET_WM_WINDOW_TYPE".as_ptr(), 0);
-            let tooltip = intern(dpy, c"_NET_WM_WINDOW_TYPE_TOOLTIP".as_ptr(), 0);
-            change(
-                dpy,
-                xid as c_ulong,
-                wt_atom,
-                XA_ATOM,
-                32,
-                PROP_MODE_REPLACE,
-                &tooltip as *const c_ulong as *const u8,
-                1,
-            );
-        }
+        let wt_atom = intern(dpy, c"_NET_WM_WINDOW_TYPE".as_ptr(), 0);
+        let wt_val = if !is_overlay {
+            intern(dpy, c"_NET_WM_WINDOW_TYPE_TOOLTIP".as_ptr(), 0)
+        } else {
+            intern(dpy, c"_NET_WM_WINDOW_TYPE_NORMAL".as_ptr(), 0)
+        };
+        change(
+            dpy,
+            xid as c_ulong,
+            wt_atom,
+            XA_ATOM,
+            32,
+            PROP_MODE_REPLACE,
+            &wt_val as *const c_ulong as *const u8,
+            1,
+        );
 
         flush(dpy);
         close(dpy);
@@ -1348,9 +1350,21 @@ fn load_xshape_fns() -> Option<&'static XShapeFns> {
 
 #[cfg(target_os = "linux")]
 fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) {
+    use std::sync::{Mutex, OnceLock};
     let Some(xid) = x11_window_id(w) else {
         return;
     };
+    type LastShapeCache = Mutex<Option<(u64, Vec<XRectangle>)>>;
+    static LAST_SHAPE: OnceLock<LastShapeCache> = OnceLock::new();
+    let cache = LAST_SHAPE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = cache.lock() {
+        if let Some((prev_id, prev_rects)) = g.as_ref() {
+            if *prev_id == xid && prev_rects.as_slice() == rects {
+                return;
+            }
+        }
+        *g = Some((xid, rects.to_vec()));
+    }
     let Some(fns) = load_xshape_fns() else {
         return;
     };

@@ -11,17 +11,99 @@ use crate::platform::selection::TargetCtx;
 use crate::state::MAX_SELECTION_CHARS;
 use crate::ui_host::{AppContext, UiEvent, WindowId};
 
+fn text_visual_units(text: &str) -> f64 {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii_whitespace() {
+                0.35
+            } else if c.is_ascii() {
+                0.56
+            } else {
+                1.02
+            }
+        })
+        .sum()
+}
+
 pub fn estimate_selection_rect(cx: i32, cy: i32, text: &str) -> [i32; 4] {
-    let chars = text.chars().count() as i32;
-    let (est_w, est_h) = if !text.contains('\n') && chars <= 24 {
-        ((chars * 9 + 24).clamp(56, 260), 28)
-    } else if !text.contains('\n') && chars <= 60 {
-        ((chars * 9 + 28).clamp(120, 440), 36)
+    let units = text_visual_units(text);
+    let has_nl = text.contains('\n');
+    let (est_w, est_h) = if !has_nl && units <= 16.0 {
+        (((units * 13.5 + 20.0).round() as i32).clamp(56, 260), 28)
+    } else if !has_nl && units <= 38.0 {
+        (((units * 13.5 + 24.0).round() as i32).clamp(120, 460), 34)
     } else {
-        let lines = text.lines().count().max(((chars + 41) / 42) as usize) as i32;
-        ((chars * 9 + 36).clamp(220, 520), (lines * 24 + 14).clamp(52, 220))
+        let max_line_units = text
+            .lines()
+            .map(text_visual_units)
+            .fold(0.0f64, f64::max)
+            .max(units.min(34.0));
+        let est_w = ((max_line_units * 13.0 + 28.0).round() as i32).clamp(240, 560);
+        let chars_per_line = ((est_w - 24) as f64 / 13.0).max(16.0);
+        let est_lines = text
+            .lines()
+            .map(|l| (text_visual_units(l) / chars_per_line).ceil().max(1.0) as i32)
+            .sum::<i32>()
+            .max(1);
+        (est_w, (est_lines * 23 + 14).clamp(44, 280))
     };
     [cx - est_w / 2, cy - est_h / 2, est_w, est_h]
+}
+
+/// Reconstruct a selection rectangle anchored to the mouse-up cursor `(x1, y1)` using
+/// the Linux evdev drag delta `(dx, dy)` (which gives the exact drag direction & approximate
+/// span on Wayland even when X11 pointer doesn't track over native Wayland windows).
+#[cfg(any(target_os = "linux", test))]
+fn compute_selection_rect_with_drag_delta(
+    cursor: (i32, i32),
+    evdev_delta: (i32, i32),
+    text: &str,
+) -> [i32; 4] {
+    let (x1, y1) = cursor;
+    let (dx_raw, dy_raw) = evdev_delta;
+    let [_, _, est_w, est_h] = estimate_selection_rect(x1, y1, text);
+    // Evdev mouse deltas are roughly 1.5x..2.5x screen pixels depending on DPI/accel;
+    // clamp against the text's visual size so the overlay is neither tiny nor bloated.
+    let approx_dx = (dx_raw as f64 * 0.55).round() as i32;
+    let approx_dy = (dy_raw as f64 * 0.55).round() as i32;
+
+    let is_multiline = approx_dy.abs() >= 20 || text.contains('\n') || est_h >= 46;
+    if is_multiline {
+        let w = approx_dx
+            .abs()
+            .max(est_w)
+            .clamp((est_w as f64 * 0.75) as i32, (est_w as f64 * 1.45).max(620.0) as i32)
+            .clamp(160, 860);
+        let h = approx_dy
+            .abs()
+            .max(est_h)
+            .clamp(est_h.min(48), (est_h as f64 * 1.45).max(320.0) as i32)
+            .clamp(40, 620);
+        let rx = if dx_raw >= 0 {
+            x1 - w + 12
+        } else {
+            x1 - 12
+        };
+        let ry = if dy_raw >= 0 {
+            y1 - h + 10
+        } else {
+            y1 - 10
+        };
+        [rx, ry, w, h]
+    } else {
+        let w = approx_dx
+            .abs()
+            .clamp((est_w as f64 * 0.7) as i32, (est_w as f64 * 1.35) as i32)
+            .clamp(52, 760);
+        let h = est_h.clamp(24, 42);
+        let rx = if dx_raw >= 0 {
+            x1 - w + 6
+        } else {
+            x1 - 6
+        };
+        let ry = y1 - h / 2;
+        [rx, ry, w, h]
+    }
 }
 
 fn compute_selection_rect(
@@ -78,6 +160,9 @@ pub fn handle_selection_gesture(
             }
         }
         let st = &ctx.state;
+        if st.hover.editing.load(Ordering::SeqCst) {
+            return;
+        }
         if st.snip.ocr_capturing.load(Ordering::SeqCst) {
             return;
         }
@@ -133,7 +218,22 @@ pub fn handle_selection_gesture(
                 return;
             }
             let cur_xy = pos_res.as_ref().ok().and_then(|o| o.map(|(x, y, _, _)| (x, y)));
-            let sel_rect = compute_selection_rect(drag_span, cur_xy, None, &text);
+            let sel_rect = if drag_span.is_some() {
+                crate::platform::cursor::clear_evdev_drag_delta();
+                compute_selection_rect(drag_span, cur_xy, None, &text)
+            } else if !is_multi_click {
+                if let (Some(xy), Some(delta)) = (
+                    cur_xy,
+                    crate::platform::cursor::take_evdev_drag_delta(Duration::from_secs(2)),
+                ) {
+                    Some(compute_selection_rect_with_drag_delta(xy, delta, &text))
+                } else {
+                    compute_selection_rect(None, cur_xy, None, &text)
+                }
+            } else {
+                crate::platform::cursor::clear_evdev_drag_delta();
+                compute_selection_rect(None, cur_xy, None, &text)
+            };
             st.selection.set_pending(text, sel_rect);
             if st.config_snapshot().selection_popup_enabled() {
                 if let Ok(Some((x, y, sw, sh))) = pos_res {

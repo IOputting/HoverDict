@@ -23,7 +23,26 @@ pub(super) fn strip_ui_bullet_ocr_artifacts(s: &str) -> String {
         let word_count = 2 + parts.count();
         let is_radio_glyph = matches!(
             first,
-            "O" | "o" | "0" | "○" | "●" | "◎" | "◉" | "◯" | "☐" | "☑" | "□" | "■" | "©" | "®"
+            "O" | "o"
+                | "0"
+                | "○"
+                | "●"
+                | "◎"
+                | "◉"
+                | "◯"
+                | "☐"
+                | "☑"
+                | "□"
+                | "■"
+                | "©"
+                | "®"
+                | "@"
+                | "✓"
+                | "✔"
+                | "✗"
+                | "×"
+                | "•"
+                | "·"
         );
         let second_is_cap_label = second
             .chars()

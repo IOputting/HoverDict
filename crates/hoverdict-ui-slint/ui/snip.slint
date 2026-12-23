@@ -92,41 +92,45 @@ export component SnipWindow inherits Window {
             background: transparent;
         }
 
-        // Size label badge
-        if root.dragging && root.size-label != "": Rectangle {
-            x: clamp(root.sel-x, 8px, parent.width - self.width - 8px);
-            y: root.sel-y >= 28px ? root.sel-y - 26px : root.sel-y + 6px;
+        // Compact size label badge (explicit natural width so it never stretches full-width)
+        if root.dragging && root.size-label != "" && parent.width > 40px: Rectangle {
+            width: min(size-lbl.preferred-width + 14px, max(0px, parent.width - 16px));
             height: 22px;
+            x: clamp(root.sel-x, 8px, max(8px, parent.width - self.width - 8px));
+            y: root.sel-y >= 34px ? root.sel-y - 26px
+                : (root.sel-y + root.sel-h + 30px <= parent.height ? root.sel-y + root.sel-h + 6px
+                    : clamp(root.sel-y + 6px, 8px, max(8px, parent.height - self.height - 8px)));
             border-radius: 5px;
             background: #1c1c1ed9;
-            HorizontalLayout {
-                padding-left: 7px;
-                padding-right: 7px;
-                Text {
-                    text: root.size-label;
-                    color: #ffffff;
-                    font-size: 11px;
-                    vertical-alignment: center;
-                }
+            size-lbl := Text {
+                x: 7px;
+                width: parent.width - 14px;
+                height: 100%;
+                text: root.size-label;
+                color: #ffffff;
+                font-size: 11px;
+                vertical-alignment: center;
+                horizontal-alignment: center;
             }
         }
 
-        // Top-center hint pill
-        if !root.dragging: Rectangle {
-            y: 20px;
-            x: (parent.width - self.width) / 2;
+        // Top-center hint pill (explicit natural width)
+        if !root.dragging && parent.width > 60px: Rectangle {
+            width: min(hint-lbl.preferred-width + 28px, max(0px, parent.width - 16px));
             height: 32px;
+            y: 20px;
+            x: max(8px, (parent.width - self.width) / 2);
             border-radius: 99px;
             background: #1c1c1ec8;
-            HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-                Text {
-                    text: "拖拽框选区域，松开即识别 · 右键 / Esc 取消";
-                    color: #ffffff;
-                    font-size: 13px;
-                    vertical-alignment: center;
-                }
+            hint-lbl := Text {
+                x: 14px;
+                width: parent.width - 28px;
+                height: 100%;
+                text: "拖拽框选区域，松开即识别 · 右键 / Esc 取消";
+                color: #ffffff;
+                font-size: 13px;
+                vertical-alignment: center;
+                horizontal-alignment: center;
             }
         }
 

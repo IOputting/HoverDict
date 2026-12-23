@@ -4,53 +4,74 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::geometry::MonitorRect;
 use crate::platform::cursor::probe_exact_cursor;
 use crate::platform::ocr::CapturedArea;
+use crate::platform::send_notification;
 use crate::state::SnipGeom;
 use crate::ui_host::AppContext;
 
-fn resolve_pw_monitor_phys(
-    ctx: &Arc<AppContext>,
+fn monitor_stream_score(
+    m: &MonitorRect,
     mx: i32,
     my: i32,
     mw: i32,
     mh: i32,
     frame_w: u32,
     frame_h: u32,
-) -> (i32, i32, i32, i32, f64) {
-    let monitors = ctx.ui.available_monitors();
+) -> i64 {
+    let sf = m.scale.max(0.5);
+    let d_phys = (m.x - mx).abs() as i64
+        + (m.y - my).abs() as i64
+        + (m.w - mw).abs() as i64
+        + (m.h - mh).abs() as i64;
+    let lx = (m.x as f64 / sf).round() as i32;
+    let ly = (m.y as f64 / sf).round() as i32;
+    let lw = (m.w as f64 / sf).round() as i32;
+    let lh = (m.h as f64 / sf).round() as i32;
+    let d_log = (lx - mx).abs() as i64
+        + (ly - my).abs() as i64
+        + (lw - mw).abs() as i64
+        + (lh - mh).abs() as i64;
+    let d_frame = (m.w - frame_w as i32).abs() as i64 + (m.h - frame_h as i32).abs() as i64;
+    d_phys.min(d_log) * 4 + d_frame
+}
+
+/// Assign each PipeWire stream to a unique physical monitor (1-to-1 greedy best-score match)
+/// so two monitors never collide onto the same display rect.
+fn assign_pw_monitors_phys(
+    monitors: &[MonitorRect],
+    streams: &[(i32, i32, i32, i32, u32, u32)],
+) -> Vec<(i32, i32, i32, i32)> {
+    let mut out: Vec<Option<(i32, i32, i32, i32)>> = vec![None; streams.len()];
     if !monitors.is_empty() {
-        let mut best: Option<(i64, i32, i32, i32, i32, f64)> = None;
-        for m in &monitors {
-            let sf = m.scale.max(0.5);
-            let px = m.x;
-            let py = m.y;
-            let pw = m.w;
-            let ph = m.h;
-            let d_phys = (px - mx).abs() as i64
-                + (py - my).abs() as i64
-                + (pw - mw).abs() as i64
-                + (ph - mh).abs() as i64;
-            let lx = (px as f64 / sf).round() as i32;
-            let ly = (py as f64 / sf).round() as i32;
-            let lw = (pw as f64 / sf).round() as i32;
-            let lh = (ph as f64 / sf).round() as i32;
-            let d_log = (lx - mx).abs() as i64
-                + (ly - my).abs() as i64
-                + (lw - mw).abs() as i64
-                + (lh - mh).abs() as i64;
-            let d_frame =
-                (pw - frame_w as i32).abs() as i64 + (ph - frame_h as i32).abs() as i64;
-            let score = d_phys.min(d_log) * 4 + d_frame;
-            if best.map(|b| score < b.0).unwrap_or(true) {
-                best = Some((score, px, py, pw, ph, sf));
+        let mut pairs: Vec<(i64, usize, usize)> = Vec::with_capacity(streams.len() * monitors.len());
+        for (si, &(mx, my, mw, mh, fw, fh)) in streams.iter().enumerate() {
+            for (mi, m) in monitors.iter().enumerate() {
+                pairs.push((monitor_stream_score(m, mx, my, mw, mh, fw, fh), si, mi));
             }
         }
-        if let Some((_, px, py, pw, ph, sf)) = best {
-            return (px, py, pw, ph, sf);
+        pairs.sort_by_key(|&(score, _, _)| score);
+        let mut used_s = vec![false; streams.len()];
+        let mut used_m = vec![false; monitors.len()];
+        for (_, si, mi) in pairs {
+            if !used_s[si] && !used_m[mi] {
+                used_s[si] = true;
+                used_m[mi] = true;
+                let m = &monitors[mi];
+                out[si] = Some((m.x, m.y, m.w, m.h));
+            }
         }
     }
-    (mx, my, mw.max(1), mh.max(1), 1.0)
+    out.into_iter()
+        .enumerate()
+        .map(|(si, matched)| {
+            matched.unwrap_or_else(|| {
+                let (mx, my, mw, mh, fw, fh) = streams[si];
+                (mx, my, mw.max(fw as i32).max(1), mh.max(fh as i32).max(1))
+            })
+        })
+        .collect()
 }
 
 pub(super) async fn capture_via_pipewire_snip(ctx: &Arc<AppContext>) -> Option<Option<CapturedArea>> {
@@ -64,11 +85,16 @@ pub(super) async fn capture_via_pipewire_snip(ctx: &Arc<AppContext>) -> Option<O
         return None;
     }
 
-    let mut geoms: Vec<SnipGeom> = frames
+    let monitors = ctx.ui.available_monitors();
+    let stream_specs: Vec<(i32, i32, i32, i32, u32, u32)> = frames
         .iter()
-        .map(|(frame, mx, my, mw, mh)| {
-            let (px, py, pw, ph, _sf) =
-                resolve_pw_monitor_phys(ctx, *mx, *my, *mw, *mh, frame.width(), frame.height());
+        .map(|(frame, mx, my, mw, mh)| (*mx, *my, *mw, *mh, frame.width(), frame.height()))
+        .collect();
+    let resolved = assign_pw_monitors_phys(&monitors, &stream_specs);
+
+    let mut geoms: Vec<SnipGeom> = resolved
+        .into_iter()
+        .map(|(px, py, pw, ph)| {
             let has_cursor = cx >= px && cx < px + pw && cy >= py && cy < py + ph;
             SnipGeom {
                 x: px,
@@ -80,6 +106,15 @@ pub(super) async fn capture_via_pipewire_snip(ctx: &Arc<AppContext>) -> Option<O
         })
         .collect();
     if !geoms.iter().any(|g| g.has_cursor) {
+        if monitors.len() > geoms.len() {
+            // Cursor is on a monitor that was NOT authorized in the ScreenCast portal
+            // (e.g. user authorized only the primary monitor before connecting a 2nd screen).
+            send_notification(
+                "HoverDict 截屏提示",
+                "当前屏幕未授权静默截屏：请在托盘菜单点击「重新授权截屏」并同时勾选所有显示器",
+            );
+            return Some(None);
+        }
         if let Some(first) = geoms.first_mut() {
             first.has_cursor = true;
         }

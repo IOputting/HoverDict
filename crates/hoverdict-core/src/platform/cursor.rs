@@ -5,13 +5,14 @@ mod imp {
     use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
     use std::ptr;
     use std::sync::atomic::{AtomicI64, Ordering};
-    use std::sync::OnceLock;
-    use std::time::Duration;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
     use crate::platform::is_wayland;
 
     static EVDEV_MOTION_X: AtomicI64 = AtomicI64::new(0);
     static EVDEV_MOTION_Y: AtomicI64 = AtomicI64::new(0);
+    static LAST_DRAG_DELTA: OnceLock<Mutex<Option<(i32, i32, Instant)>>> = OnceLock::new();
 
     pub fn record_evdev_motion(dx: i64, dy: i64) {
         if dx != 0 {
@@ -27,6 +28,31 @@ mod imp {
             EVDEV_MOTION_X.load(Ordering::Relaxed),
             EVDEV_MOTION_Y.load(Ordering::Relaxed),
         )
+    }
+
+    pub fn record_evdev_drag_delta(dx: i32, dy: i32) {
+        let m = LAST_DRAG_DELTA.get_or_init(|| Mutex::new(None));
+        if let Ok(mut g) = m.lock() {
+            *g = Some((dx, dy, Instant::now()));
+        }
+    }
+
+    pub fn clear_evdev_drag_delta() {
+        let m = LAST_DRAG_DELTA.get_or_init(|| Mutex::new(None));
+        if let Ok(mut g) = m.lock() {
+            *g = None;
+        }
+    }
+
+    pub fn take_evdev_drag_delta(max_age: Duration) -> Option<(i32, i32)> {
+        let m = LAST_DRAG_DELTA.get_or_init(|| Mutex::new(None));
+        let mut g = m.lock().ok()?;
+        let (dx, dy, at) = g.take()?;
+        if at.elapsed() <= max_age {
+            Some((dx, dy))
+        } else {
+            None
+        }
     }
 
 #[repr(C)]
@@ -501,5 +527,8 @@ mod imp {
 }
 
 #[cfg(target_os = "linux")]
-pub use imp::{evdev_motion_snapshot, record_evdev_motion};
+pub use imp::{
+    clear_evdev_drag_delta, evdev_motion_snapshot, record_evdev_drag_delta, record_evdev_motion,
+    take_evdev_drag_delta,
+};
 pub use imp::{probe_exact_cursor, query_pointer_fast};

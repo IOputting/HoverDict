@@ -10,7 +10,7 @@ component TokenFlow inherits VerticalLayout {
     callback lookup-token(string);
     callback internal-click();
 
-    spacing: 2px;
+    spacing: 0px;
 
     for row in root.rows: HorizontalLayout {
         spacing: 0px;
@@ -19,7 +19,7 @@ component TokenFlow inherits VerticalLayout {
         for tok in row.tokens: chip := Rectangle {
             property <bool> selectable: tok.query != "";
             property <bool> is-selected: self.selectable && root.selected-token == tok.query;
-            border-radius: 4px;
+            border-radius: 3px;
             background: self.is-selected ? Theme.badge-bg
                 : (self.selectable && tok-ta.has-hover) ? Theme.surface-alt
                 : transparent;
@@ -28,8 +28,8 @@ component TokenFlow inherits VerticalLayout {
             HorizontalLayout {
                 padding-left: 0px;
                 padding-right: 0px;
-                padding-top: 1px;
-                padding-bottom: 1px;
+                padding-top: 0px;
+                padding-bottom: 0px;
                 Text {
                     text: tok.display;
                     font-size: root.font-size;
@@ -78,8 +78,11 @@ component ServiceCard inherits Rectangle {
     clip: true;
 
     VerticalLayout {
-        padding: 12px;
-        spacing: 8px;
+        padding-left: 11px;
+        padding-right: 11px;
+        padding-top: 8px;
+        padding-bottom: 9px;
+        spacing: 5px;
 
         // Card header
         HorizontalLayout {
@@ -163,17 +166,17 @@ component ServiceCard inherits Rectangle {
 
         // Phonetics pills (multi-row wrapped so narrow windows never clip pills)
         if !root.card.collapsed && root.card.phonetic-rows.length > 0: VerticalLayout {
-            spacing: 4px;
+            spacing: 3px;
             for ph-row in root.card.phonetic-rows: HorizontalLayout {
-                spacing: 6px;
+                spacing: 5px;
                 alignment: start;
                 for ph in ph-row.items: Rectangle {
-                    min-height: max(22px, Theme.font-size + 8px);
+                    min-height: max(19px, Theme.font-size + 5px);
                     border-radius: 99px;
                     background: ph-ta.has-hover ? Theme.accent.transparentize(0.8) : Theme.badge-bg;
                     HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
+                        padding-left: 7px;
+                        padding-right: 7px;
                         Text {
                             text: ph.accent != "" ? (ph.accent + " " + ph.text) : ph.text;
                             font-size: Theme.fs-xxs;
@@ -191,18 +194,18 @@ component ServiceCard inherits Rectangle {
 
         // Parts
         if !root.card.collapsed && root.card.parts.length > 0: VerticalLayout {
-            spacing: 4px;
+            spacing: 2px;
             for p in root.card.parts: HorizontalLayout {
-                spacing: 6px;
+                spacing: 5px;
                 alignment: start;
                 if p.pos != "": Rectangle {
                     vertical-stretch: 0;
-                    height: max(18px, Theme.font-size + 4px);
+                    height: max(16px, Theme.font-size + 2px);
                     border-radius: 4px;
                     background: Theme.badge-bg;
                     HorizontalLayout {
-                        padding-left: 5px;
-                        padding-right: 5px;
+                        padding-left: 4px;
+                        padding-right: 4px;
                         Text {
                             text: p.pos;
                             font-size: Theme.fs-xxs;
@@ -244,18 +247,18 @@ component ServiceCard inherits Rectangle {
 
         // Exchanges (multi-row wrapped, clickable for reverse lookup)
         if !root.card.collapsed && root.card.exchange-rows.length > 0: VerticalLayout {
-            spacing: 4px;
+            spacing: 3px;
             for ex-row in root.card.exchange-rows: HorizontalLayout {
-                spacing: 6px;
+                spacing: 5px;
                 alignment: start;
                 for ex in ex-row.items: Rectangle {
                     border-radius: 4px;
                     background: ex-ta.has-hover ? Theme.badge-bg : Theme.surface-alt;
                     HorizontalLayout {
-                        padding-left: 6px;
-                        padding-right: 6px;
-                        padding-top: 2px;
-                        padding-bottom: 2px;
+                        padding-left: 5px;
+                        padding-right: 5px;
+                        padding-top: 1px;
+                        padding-bottom: 1px;
                         spacing: 3px;
                         Text {
                             text: ex.name + ":";
@@ -280,26 +283,35 @@ component ServiceCard inherits Rectangle {
             }
         }
 
-        // Examples (click to select word, click again to reverse lookup)
+        // Examples (compact left accent bar, click to select word, click again to reverse lookup)
         if !root.card.collapsed && root.card.examples.length > 0: VerticalLayout {
-            spacing: 5px;
-            for exm in root.card.examples: VerticalLayout {
-                spacing: 2px;
-                TokenFlow {
-                    rows: exm.source-rows;
-                    selected-token <=> root.selected-token;
-                    font-size: Theme.fs-xs;
-                    text-color: Theme.text;
-                    internal-click => { root.internal-click(); }
-                    lookup-token(q) => { root.reverse-lookup(q); }
+            spacing: 4px;
+            for exm in root.card.examples: HorizontalLayout {
+                spacing: 7px;
+                Rectangle {
+                    width: 2px;
+                    border-radius: 1px;
+                    background: Theme.primary;
                 }
-                if exm.target-rows.length > 0: TokenFlow {
-                    rows: exm.target-rows;
-                    selected-token <=> root.selected-token;
-                    font-size: Theme.fs-xs;
-                    text-color: Theme.muted;
-                    internal-click => { root.internal-click(); }
-                    lookup-token(q) => { root.reverse-lookup(q); }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 1px;
+                    TokenFlow {
+                        rows: exm.source-rows;
+                        selected-token <=> root.selected-token;
+                        font-size: Theme.fs-xs;
+                        text-color: Theme.text;
+                        internal-click => { root.internal-click(); }
+                        lookup-token(q) => { root.reverse-lookup(q); }
+                    }
+                    if exm.target-rows.length > 0: TokenFlow {
+                        rows: exm.target-rows;
+                        selected-token <=> root.selected-token;
+                        font-size: Theme.fs-xs;
+                        text-color: Theme.muted;
+                        internal-click => { root.internal-click(); }
+                        lookup-token(q) => { root.reverse-lookup(q); }
+                    }
                 }
             }
         }
@@ -344,12 +356,12 @@ component QueryInputBox inherits Rectangle {
     VerticalLayout {
         padding-left: 10px;
         padding-right: 10px;
-        padding-top: 8px;
-        padding-bottom: 8px;
-        spacing: 6px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 4px;
 
         if root.drawer-open: Rectangle {
-            min-height: max(34px, Theme.font-size + 20px);
+            min-height: max(30px, Theme.font-size + 16px);
             border-radius: 8px;
             border-width: 1px;
             border-color: Theme.border;
@@ -592,8 +604,8 @@ export component MiniWindow inherits Window {
             padding-left: 10px;
             padding-right: 10px;
             padding-top: 4px;
-            padding-bottom: 10px;
-            spacing: 8px;
+            padding-bottom: 8px;
+            spacing: 5px;
 
             // Topbar (native titlebar already renders the Ghost icon + title seamlessly above)
             HorizontalLayout {
@@ -725,7 +737,7 @@ export component MiniWindow inherits Window {
 
                 // Splitter bar
                 Rectangle {
-                    height: 12px;
+                    height: 9px;
                     Rectangle {
                         width: split-ta.has-hover || split-ta.pressed ? 52px : 34px;
                         height: 3px;
@@ -766,7 +778,7 @@ export component MiniWindow inherits Window {
                     VerticalLayout {
                         width: res-sv-v.visible-width;
                         padding-right: 4px;
-                        spacing: 8px;
+                        spacing: 6px;
                         padding-bottom: 6px;
 
                         if root.no-services: Rectangle {

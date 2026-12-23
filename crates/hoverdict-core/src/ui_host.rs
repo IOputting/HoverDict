@@ -257,7 +257,7 @@ pub fn compute_overlay_layout(
     let gutter_h = (32.0 * coord_scale).round() as i32;
     let min_win_w = (156.0 * coord_scale).round() as i32;
     let top_safe = if cfg!(target_os = "linux") && is_primary {
-        mon_y.max((36.0 * coord_scale).round() as i32)
+        mon_y + (36.0 * coord_scale).round() as i32
     } else {
         mon_y
     };

@@ -504,6 +504,13 @@ pub async fn show_selection_overlay(
         text.trim().to_string()
     };
 
+    let dpi_scale = crate::geometry::monitor_scale_at(ctx.ui.as_ref(), rx + rw / 2, ry + rh / 2)
+        .max(0.5);
+    let est_lines = text
+        .lines()
+        .count()
+        .max(((rh as f64) / (22.0 * dpi_scale)).round() as usize)
+        .max(1);
     let layout = ctx.ui.show_overlay_rect(rx, ry, rw, rh);
     ctx.emit_overlay_state(OverlayStatePayload {
         seq,
@@ -521,7 +528,7 @@ pub async fn show_selection_overlay(
             y: 0.0,
             w: 1.0,
             h: 1.0,
-            lines: cleaned.lines().count().max(1),
+            lines: est_lines,
             bg,
             fg,
             dark,

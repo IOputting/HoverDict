@@ -262,12 +262,17 @@ pub(super) fn parse_tsv_lines(tsv: &str, scale: f32, pad: i32) -> Vec<OcrBlock> 
         if words.len() == 1 && joined.chars().count() <= 2 && avg_conf < 58.0 {
             return;
         }
+        let bw = (bx1 - bx0).max(1);
+        let bh = (by1 - by0).max(1);
+        if is_vertical_icon_column_artifact(&joined, bw, bh) {
+            return;
+        }
         out.push(OcrBlock {
             text: joined,
             x: bx0,
             y: by0,
-            w: (bx1 - bx0).max(1),
-            h: (by1 - by0).max(1),
+            w: bw,
+            h: bh,
             line_count: 1,
         });
     };
@@ -317,6 +322,45 @@ pub(super) fn parse_tsv_lines(tsv: &str, scale: f32, pad: i32) -> Vec<OcrBlock> 
         push_if_valid(&mut out, &cur_words, conf_sum, bx0, by0, bx1, by1);
     }
     out
+}
+
+/// Detect tall narrow pseudo-text boxes emitted by Tesseract PSM 3 over vertical columns of
+/// repeated UI icons/checkmarks (e.g. `(10, 9, 25, 406)` `"OO CO <<) << << <<"` in task lists).
+/// Preserves vertical CJK text and normal words/code.
+fn is_vertical_icon_column_artifact(text: &str, w: i32, h: i32) -> bool {
+    if !(h >= 60 && w <= 48 && h > w * 3) {
+        return false;
+    }
+    let has_cjk = text.chars().any(|c| {
+        let cp = c as u32;
+        (0x4E00..=0x9FFF).contains(&cp)
+            || (0x3400..=0x4DBF).contains(&cp)
+            || (0x3040..=0x30FF).contains(&cp)
+    });
+    if has_cjk {
+        return false;
+    }
+    let has_real_word = text
+        .split_whitespace()
+        .any(|tok| tok.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 3);
+    !has_real_word
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vertical_icon_column_artifact_drops_checkmark_column_and_keeps_real_text() {
+        assert!(is_vertical_icon_column_artifact("OO CO <<) << << <<", 25, 406));
+        assert!(is_vertical_icon_column_artifact("O O O O", 20, 180));
+        // Preserves vertical CJK text
+        assert!(!is_vertical_icon_column_artifact("纵排中文标题", 24, 200));
+        // Preserves normal horizontal text
+        assert!(!is_vertical_icon_column_artifact("OO CO", 120, 22));
+        // Preserves real English words
+        assert!(!is_vertical_icon_column_artifact("Set up job", 25, 180));
+    }
 }
 
 

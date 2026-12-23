@@ -122,6 +122,7 @@ impl Default for MiniState {
 pub struct HoverState {
     pub seq: AtomicU64,
     pub card_hovered: AtomicBool,
+    pub editing: AtomicBool,
 }
 
 impl HoverState {
@@ -129,11 +130,13 @@ impl HoverState {
         Self {
             seq: AtomicU64::new(0),
             card_hovered: AtomicBool::new(false),
+            editing: AtomicBool::new(false),
         }
     }
 
     pub fn reset(&self) {
         self.card_hovered.store(false, Ordering::SeqCst);
+        self.editing.store(false, Ordering::SeqCst);
     }
 }
 
@@ -436,9 +439,9 @@ impl AppState {
     }
 
     pub fn mark_internal_click(&self, label: impl Into<String>) {
-        if let Ok(mut map) = self.internal_clicks.try_lock() {
-            map.insert(label.into(), Instant::now());
-        }
+        self.internal_clicks
+            .lock_safe()
+            .insert(label.into(), Instant::now());
     }
 
     pub fn mark_internal_clicks(&self, labels: &[&str]) {
@@ -451,22 +454,18 @@ impl AppState {
 
     pub fn recent_popup_clicks(&self) -> (bool, bool, bool, bool) {
         let now = Instant::now();
-        self.internal_clicks
-            .try_lock()
-            .map(|m| {
-                let check = |k: &str, ms: u64| {
-                    m.get(k)
-                        .map(|t| now.duration_since(*t) < Duration::from_millis(ms))
-                        .unwrap_or(false)
-                };
-                (
-                    check("pop", 220),
-                    check("hover", 220),
-                    check("overlay", 220),
-                    check("mini", 260),
-                )
-            })
-            .unwrap_or((false, false, false, false))
+        let m = self.internal_clicks.lock_safe();
+        let check = |k: &str, ms: u64| {
+            m.get(k)
+                .map(|t| now.duration_since(*t) < Duration::from_millis(ms))
+                .unwrap_or(false)
+        };
+        (
+            check("pop", 220),
+            check("hover", 220),
+            check("overlay", 220),
+            check("mini", 260),
+        )
     }
 
     pub fn purge_expired_internal_clicks(&self, ttl: Duration) {

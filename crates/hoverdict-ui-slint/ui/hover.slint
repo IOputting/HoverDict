@@ -43,6 +43,7 @@ export component HoverWindow inherits Window {
     callback lookup-word-submitted(string);
     callback height-changed(length);
     callback activate-for-edit();
+    callback editing-ended();
 
     changed desired-height => {
         root.height-changed(root.desired-height);
@@ -83,11 +84,11 @@ export component HoverWindow inherits Window {
             }
 
             VerticalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                padding-top: 10px;
-                padding-bottom: 10px;
-                spacing: 6px;
+                padding-left: 11px;
+                padding-right: 11px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 4px;
 
                 // 0: focusing (compact pill)
                 if root.card-state == 0: HorizontalLayout {
@@ -212,6 +213,7 @@ export component HoverWindow inherits Window {
                                         root.activate-for-edit();
                                     } else {
                                         root.edit-word = root.word;
+                                        root.editing-ended();
                                     }
                                 }
                                 accepted => {
@@ -319,18 +321,18 @@ export component HoverWindow inherits Window {
                             wrap: word-wrap;
                         }
                         if root.error-text == "" && root.parts.length > 0: VerticalLayout {
-                            spacing: 4px;
+                            spacing: 2px;
                             for p in root.parts: HorizontalLayout {
-                                spacing: 6px;
+                                spacing: 5px;
                                 alignment: start;
                                 if p.pos != "": Rectangle {
                                     vertical-stretch: 0;
-                                    height: max(18px, Theme.font-size + 4px);
+                                    height: max(16px, Theme.font-size + 2px);
                                     border-radius: 4px;
                                     background: Theme.badge-bg;
                                     HorizontalLayout {
-                                        padding-left: 5px;
-                                        padding-right: 5px;
+                                        padding-left: 4px;
+                                        padding-right: 4px;
                                         Text {
                                             text: p.pos;
                                             font-size: Theme.fs-xxs;

@@ -406,6 +406,10 @@ pub fn set_hover_card_hovered(ctx: &AppContext, hovered: bool) {
     ctx.state.hover.card_hovered.store(hovered, Ordering::SeqCst);
 }
 
+pub fn set_hover_editing(ctx: &AppContext, editing: bool) {
+    ctx.state.hover.editing.store(editing, Ordering::SeqCst);
+}
+
 pub fn set_hotkey_recording(recording: bool) {
     set_hk_rec(recording);
 }

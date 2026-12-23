@@ -93,6 +93,12 @@ fn spawn_hover_move_watcher(
                         .flatten()
                 }
             };
+            if ctx.state.hover.editing.load(Ordering::SeqCst) {
+                stale_hover_ticks = 0;
+                min_dist = Some(0.0);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
             if ctx.state.hover.card_hovered.load(Ordering::SeqCst) {
                 let far_away = cur
                     .map(|(cx, cy)| {
