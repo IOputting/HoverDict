@@ -15,6 +15,7 @@ use crate::SnipWindow;
 
 pub fn create_snip_windows(
     ctx: &Arc<AppContext>,
+    session_id: u64,
     frames: Vec<image::RgbImage>,
     geoms: Vec<SnipGeom>,
 ) -> Vec<SnipWindow> {
@@ -37,8 +38,12 @@ pub fn create_snip_windows(
             let fin = Arc::clone(&finished);
             win.on_selection_finished(move |mon_idx, x0, y0, x1, y1| {
                 if !fin.swap(true, Ordering::SeqCst) {
+                    // Synchronously hide and drop all SnipWindows on the UI thread BEFORE
+                    // waking the OCR task so no fullscreen dimmer/hint lingers over the overlay.
+                    crate::host::hide_all_snip_windows_now();
                     controller::finish_snip(
                         &ctx_c,
+                        session_id,
                         mon_idx.max(0) as usize,
                         Some([x0 as f64, y0 as f64, x1 as f64, y1 as f64]),
                     );
@@ -50,12 +55,16 @@ pub fn create_snip_windows(
             let fin = Arc::clone(&finished);
             win.on_cancelled(move |mon_idx| {
                 if !fin.swap(true, Ordering::SeqCst) {
-                    controller::finish_snip(&ctx_c, mon_idx.max(0) as usize, None);
+                    crate::host::hide_all_snip_windows_now();
+                    controller::finish_snip(&ctx_c, session_id, mon_idx.max(0) as usize, None);
                 }
             });
         }
 
-        let _ = win.show();
+        if win.show().is_err() {
+            let _ = win.hide();
+            continue;
+        }
         let _ = win.window().with_winit_window(|ww| {
             ww.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
             ww.set_decorations(false);
@@ -72,15 +81,17 @@ pub fn create_snip_windows(
                 cx >= p.x && cx < p.x + s.width as i32 && cy >= p.y && cy < p.y + s.height as i32
             });
             ww.set_fullscreen(Some(winit::window::Fullscreen::Borderless(target_mon)));
-            if geom.has_cursor {
-                ww.focus_window();
-            }
         });
         if geom.has_cursor {
+            crate::win_native::safe_focus_window(win.window());
             win.invoke_focus_root();
         }
 
         windows.push(win);
+    }
+
+    if windows.is_empty() && !finished.swap(true, Ordering::SeqCst) {
+        controller::finish_snip(ctx, session_id, 0, None);
     }
 
     windows

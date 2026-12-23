@@ -131,7 +131,12 @@ pub trait UiHost: Send + Sync + 'static {
     fn show_overlay_rect(&self, rx: i32, ry: i32, rw: i32, rh: i32) -> OverlayLayout;
     fn resize_hover_height(&self, logical_h: u32);
     #[cfg(target_os = "linux")]
-    fn open_snip_windows(&self, frames: Vec<image::RgbImage>, geoms: Vec<SnipGeom>) -> usize;
+    fn open_snip_windows(
+        &self,
+        session_id: u64,
+        frames: Vec<image::RgbImage>,
+        geoms: Vec<SnipGeom>,
+    ) -> usize;
     #[cfg(target_os = "linux")]
     fn destroy_snip_windows(&self);
     fn available_monitors(&self) -> Vec<MonitorRect>;

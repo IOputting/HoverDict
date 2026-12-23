@@ -289,6 +289,9 @@ impl Default for SelectionState {
 }
 
 struct SnipInner {
+    #[cfg(target_os = "linux")]
+    next_session_id: u64,
+    active_session_id: u64,
     tx: Option<SnipReplyTx>,
 }
 
@@ -301,17 +304,40 @@ impl SnipState {
     pub fn new() -> Self {
         Self {
             ocr_capturing: AtomicBool::new(false),
-            inner: Mutex::new(SnipInner { tx: None }),
+            inner: Mutex::new(SnipInner {
+                #[cfg(target_os = "linux")]
+                next_session_id: 0,
+                active_session_id: 0,
+                tx: None,
+            }),
         }
     }
 
     #[cfg(target_os = "linux")]
-    pub fn set_tx(&self, tx: SnipReplyTx) {
-        self.inner.lock_safe().tx = Some(tx);
+    pub fn begin_session(&self, tx: SnipReplyTx) -> u64 {
+        let mut g = self.inner.lock_safe();
+        g.next_session_id = g.next_session_id.saturating_add(1);
+        let id = g.next_session_id;
+        g.active_session_id = id;
+        g.tx = Some(tx);
+        id
     }
 
-    pub fn take_tx(&self) -> Option<SnipReplyTx> {
-        self.inner.lock_safe().tx.take()
+    pub fn take_tx_for(&self, session_id: u64) -> Option<SnipReplyTx> {
+        let mut g = self.inner.lock_safe();
+        if g.active_session_id == session_id {
+            g.tx.take()
+        } else {
+            None
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn cancel_session(&self, session_id: u64) {
+        let mut g = self.inner.lock_safe();
+        if g.active_session_id == session_id {
+            g.tx = None;
+        }
     }
 }
 

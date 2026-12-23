@@ -11,6 +11,7 @@ export component OverlayWindow inherits Window {
 
     in-out property <bool> space-peeking: false;
     in-out property <bool> eye-peeking: false;
+    in-out property <bool> external-space-peek: false;
     in-out property <bool> pinned: false;
     in-out property <bool> copy-flashed: false;
     in-out property <string> status-text: "";
@@ -45,9 +46,11 @@ export component OverlayWindow inherits Window {
                 root.close-clicked();
                 return accept;
             }
-            if (ev.text == " " && !ev.repeat) {
-                root.space-peeking = true;
-                root.peek-changed(true);
+            if (ev.text == " ") {
+                if (!root.external-space-peek && !root.space-peeking) {
+                    root.space-peeking = true;
+                    root.peek-changed(true);
+                }
                 return accept;
             }
             return reject;
@@ -55,8 +58,10 @@ export component OverlayWindow inherits Window {
 
         key-released(ev) => {
             if (ev.text == " ") {
-                root.space-peeking = false;
-                root.peek-changed(false);
+                if (!root.external-space-peek && root.space-peeking) {
+                    root.space-peeking = false;
+                    root.peek-changed(false);
+                }
                 return accept;
             }
             return reject;

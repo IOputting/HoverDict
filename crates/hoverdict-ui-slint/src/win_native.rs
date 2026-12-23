@@ -238,8 +238,10 @@ pub fn trim_process_working_set() {
     }
 }
 
-/// Apply a rounded-rectangle clip region on Windows using explicit physical dimensions `(pw, ph)`
-/// so `SetWindowRgn` never reads a stale/0x0 `outer_size()` while `WM_SIZE` is coalescing.
+/// Apply a rounded-rectangle clip region using explicit physical dimensions `(pw, ph)`
+/// so OS shape APIs never read a stale/0x0 `outer_size()` while resize events are coalescing.
+/// - Windows: `CreateRoundRectRgn` + `SetWindowRgn`
+/// - Linux X11 / XWayland: `XShapeCombineRectangles` (`ShapeBounding` + `ShapeInput`)
 pub fn apply_rounded_region_phys(
     win: &slint::Window,
     pw: i32,
@@ -247,11 +249,11 @@ pub fn apply_rounded_region_phys(
     radius_logical: f64,
     inset_logical: f64,
 ) {
+    if pw <= 4 || ph <= 4 {
+        return;
+    }
     #[cfg(target_os = "windows")]
     {
-        if pw <= 4 || ph <= 4 {
-            return;
-        }
         let _ = win.with_winit_window(|w| {
             if let Some(raw) = win32_hwnd(w) {
                 use windows_sys::Win32::Graphics::Gdi::{
@@ -274,13 +276,25 @@ pub fn apply_rounded_region_phys(
             }
         });
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = win.with_winit_window(|w| {
+            let sf = w.scale_factor().max(0.5);
+            let inset = (inset_logical * sf).round() as i32;
+            let rad = (radius_logical * sf).round() as i32;
+            let right = (pw - inset).max(inset + 4);
+            let bottom = (ph - inset).max(inset + 4);
+            let rects = rounded_rect_scanlines(inset, inset, right, bottom, rad);
+            apply_x11_shape_rects(w, &rects);
+        });
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let _ = (win, pw, ph, radius_logical, inset_logical);
 }
 
-/// Apply a rounded-rectangle clip region on Windows using current outer window size.
+/// Apply a rounded-rectangle clip region using current outer window size.
 pub fn apply_rounded_region(win: &slint::Window, radius_logical: f64, inset_logical: f64) {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         let mut sz_pair = None;
         let _ = win.with_winit_window(|w| {
@@ -291,13 +305,16 @@ pub fn apply_rounded_region(win: &slint::Window, radius_logical: f64, inset_logi
             apply_rounded_region_phys(win, pw, ph, radius_logical, inset_logical);
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let _ = (win, radius_logical, inset_logical);
 }
 
-/// Apply a multi-rectangle rounded clip region on Windows `OverlayWindow` via `CombineRgn(RGN_OR)`.
+/// Apply a multi-rectangle rounded clip region on `OverlayWindow`.
+/// - Windows: `CombineRgn(RGN_OR)` + `SetWindowRgn`
+/// - Linux X11 / XWayland: `XShapeCombineRectangles` (`ShapeBounding` + `ShapeInput`)
+///
 /// Only the actual translated block rects and floating toolbar pill are painted/opaque;
-/// every pixel outside those rects is 100% native OS transparent with zero black borders and zero GPU RAM.
+/// every pixel outside those rects is 100% native OS transparent & click-through.
 /// Passing an empty slice hides the entire overlay visually (e.g. during `Space` peek) while keeping focus.
 pub fn apply_overlay_region(win: &slint::Window, rects_logical: &[(f64, f64, f64, f64, f64)]) {
     #[cfg(target_os = "windows")]
@@ -343,7 +360,27 @@ pub fn apply_overlay_region(win: &slint::Window, rects_logical: &[(f64, f64, f64
         });
         win.request_redraw();
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = win.with_winit_window(|w| {
+            let sf = w.scale_factor().max(0.5);
+            let mut xrects: Vec<XRectangle> = Vec::with_capacity(rects_logical.len() * 8);
+            for &(lx, ly, lw, lh, lr) in rects_logical {
+                if lw <= 0.5 || lh <= 0.5 {
+                    continue;
+                }
+                let x0 = (lx * sf).floor() as i32;
+                let y0 = (ly * sf).floor() as i32;
+                let x1 = ((lx + lw) * sf).ceil() as i32;
+                let y1 = ((ly + lh) * sf).ceil() as i32;
+                let rad = (lr * sf).round().max(0.0) as i32;
+                xrects.extend(rounded_rect_scanlines(x0, y0, x1, y1, rad));
+            }
+            apply_x11_shape_rects(w, &xrects);
+        });
+        win.request_redraw();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let _ = (win, rects_logical);
 }
 
@@ -415,9 +452,28 @@ pub fn position_popup_window(
         {
             let _ = (activate, show);
             ww.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+            // Do NOT call `win.set_size(...)` alongside `ww.request_inner_size(...)`:
+            // winit delivers `WindowEvent::Resized` to update softbuffer and Slint's
+            // SoftwareRenderer atomically; double-setting size can desync buffer dimensions
+            // and cause vertical stretching.
             let _ = ww.request_inner_size(winit::dpi::PhysicalSize::new(tw as u32, th as u32));
-            win.set_size(slint::PhysicalSize::new(tw as u32, th as u32));
+            #[cfg(target_os = "linux")]
+            x11_move_resize_window(ww, x, y, tw as u32, th as u32);
             win.request_redraw();
+        }
+    });
+}
+
+/// Focus a window safely on Linux X11/XWayland without calling winit's raw `focus_window()`
+/// (which calls `XSetInputFocus` on winit's display connection and panics with `BadMatch` if
+/// the window is still mapping).
+#[cfg(target_os = "linux")]
+pub fn safe_focus_window(win: &slint::Window) {
+    let _ = win.with_winit_window(|w| {
+        if x11_window_id(w).is_some() {
+            force_activate_x11(w);
+        } else {
+            w.focus_window();
         }
     });
 }
@@ -440,12 +496,20 @@ pub fn force_activate_overlay(win: &slint::Window) {
                     let _ = SetForegroundWindow(raw);
                 }
             }
+            w.focus_window();
         }
         #[cfg(target_os = "linux")]
         {
-            force_activate_x11(w);
+            if x11_window_id(w).is_some() {
+                force_activate_x11(w);
+            } else {
+                w.focus_window();
+            }
         }
-        w.focus_window();
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            w.focus_window();
+        }
     });
 }
 
@@ -667,7 +731,125 @@ pub fn enumerate_monitors_os() -> Vec<MonitorRect> {
     ctx.list
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+pub fn enumerate_monitors_os() -> Vec<MonitorRect> {
+    use std::ffi::{c_char, c_int, c_ulong, c_void};
+
+    #[repr(C)]
+    struct XRRMonitorInfo {
+        name: c_ulong,
+        primary: c_int,
+        automatic: c_int,
+        noutput: c_int,
+        x: c_int,
+        y: c_int,
+        width: c_int,
+        height: c_int,
+        mwidth: c_int,
+        mheight: c_int,
+        outputs: *mut c_ulong,
+    }
+
+    unsafe {
+        let x11 = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_LAZY);
+        if x11.is_null() {
+            return Vec::new();
+        }
+        type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+        type XCloseDisplayFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+        type XDefaultScreenFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+        type XDefaultRootFn = unsafe extern "C" fn(*mut c_void) -> c_ulong;
+        type XDisplayWidthFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+        type XDisplayHeightFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+
+        let p_open = libc::dlsym(x11, c"XOpenDisplay".as_ptr());
+        let p_close = libc::dlsym(x11, c"XCloseDisplay".as_ptr());
+        let p_scr = libc::dlsym(x11, c"XDefaultScreen".as_ptr());
+        let p_root = libc::dlsym(x11, c"XDefaultRootWindow".as_ptr());
+        let p_dw = libc::dlsym(x11, c"XDisplayWidth".as_ptr());
+        let p_dh = libc::dlsym(x11, c"XDisplayHeight".as_ptr());
+        if p_open.is_null()
+            || p_close.is_null()
+            || p_scr.is_null()
+            || p_root.is_null()
+            || p_dw.is_null()
+            || p_dh.is_null()
+        {
+            return Vec::new();
+        }
+        let open = std::mem::transmute::<*mut c_void, XOpenDisplayFn>(p_open);
+        let close = std::mem::transmute::<*mut c_void, XCloseDisplayFn>(p_close);
+        let def_scr = std::mem::transmute::<*mut c_void, XDefaultScreenFn>(p_scr);
+        let def_root = std::mem::transmute::<*mut c_void, XDefaultRootFn>(p_root);
+        let disp_w = std::mem::transmute::<*mut c_void, XDisplayWidthFn>(p_dw);
+        let disp_h = std::mem::transmute::<*mut c_void, XDisplayHeightFn>(p_dh);
+
+        let dpy = open(std::ptr::null());
+        if dpy.is_null() {
+            return Vec::new();
+        }
+        let scr = def_scr(dpy);
+        let root = def_root(dpy);
+
+        let mut out = Vec::new();
+        let xrr = libc::dlopen(c"libXrandr.so.2".as_ptr(), libc::RTLD_LAZY);
+        if !xrr.is_null() {
+            type XRRGetMonitorsFn =
+                unsafe extern "C" fn(*mut c_void, c_ulong, c_int, *mut c_int) -> *mut XRRMonitorInfo;
+            type XRRFreeMonitorsFn = unsafe extern "C" fn(*mut XRRMonitorInfo);
+            let p_get = libc::dlsym(xrr, c"XRRGetMonitors".as_ptr());
+            let p_free = libc::dlsym(xrr, c"XRRFreeMonitors".as_ptr());
+            if !p_get.is_null() && !p_free.is_null() {
+                let get_mons = std::mem::transmute::<*mut c_void, XRRGetMonitorsFn>(p_get);
+                let free_mons = std::mem::transmute::<*mut c_void, XRRFreeMonitorsFn>(p_free);
+                let mut count: c_int = 0;
+                let ptr = get_mons(dpy, root, 1, &mut count);
+                if !ptr.is_null() && count > 0 {
+                    let slice = std::slice::from_raw_parts(ptr, count as usize);
+                    for m in slice {
+                        if m.width > 0 && m.height > 0 {
+                            out.push(MonitorRect {
+                                x: m.x,
+                                y: m.y,
+                                w: m.width,
+                                h: m.height,
+                                work_x: m.x,
+                                work_y: m.y,
+                                work_w: m.width,
+                                work_h: m.height,
+                                scale: 1.0,
+                                is_primary: m.primary != 0,
+                            });
+                        }
+                    }
+                    free_mons(ptr);
+                }
+            }
+        }
+        if out.is_empty() {
+            let sw = disp_w(dpy, scr);
+            let sh = disp_h(dpy, scr);
+            if sw > 0 && sh > 0 {
+                out.push(MonitorRect {
+                    x: 0,
+                    y: 0,
+                    w: sw,
+                    h: sh,
+                    work_x: 0,
+                    work_y: 0,
+                    work_w: sw,
+                    work_h: sh,
+                    scale: 1.0,
+                    is_primary: true,
+                });
+            }
+        }
+        close(dpy);
+        out
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub fn enumerate_monitors_os() -> Vec<MonitorRect> {
     Vec::new()
 }
@@ -879,6 +1061,37 @@ fn force_activate_x11(w: &winit::window::Window) {
         let set_focus = std::mem::transmute::<*mut c_void, XSetInputFocusFn>(p_focus);
         let flush = std::mem::transmute::<*mut c_void, XFlushFn>(p_flush);
 
+        #[repr(C)]
+        struct XWindowAttributes {
+            x: c_int,
+            y: c_int,
+            width: c_int,
+            height: c_int,
+            border_width: c_int,
+            depth: c_int,
+            visual: *mut c_void,
+            root: c_ulong,
+            class: c_int,
+            bit_gravity: c_int,
+            win_gravity: c_int,
+            backing_store: c_int,
+            backing_planes: c_ulong,
+            backing_pixel: c_ulong,
+            save_under: c_int,
+            colormap: c_ulong,
+            map_installed: c_int,
+            map_state: c_int,
+            all_event_masks: c_long,
+            your_event_mask: c_long,
+            do_not_propagate_mask: c_long,
+            override_redirect: c_int,
+            screen: *mut c_void,
+        }
+        type XGetWindowAttributesFn =
+            unsafe extern "C" fn(*mut c_void, c_ulong, *mut XWindowAttributes) -> c_int;
+        let get_attrs = sym(c"XGetWindowAttributes")
+            .map(|p| std::mem::transmute::<*mut c_void, XGetWindowAttributesFn>(p));
+
         let dpy = open(std::ptr::null());
         if dpy.is_null() {
             return;
@@ -903,8 +1116,309 @@ fn force_activate_x11(w: &winit::window::Window) {
             MASK,
             &mut ev as *mut XClientMessageEvent as *mut c_void,
         );
-        set_focus(dpy, xid as c_ulong, 2, 0);
+        // Only call XSetInputFocus when the window is already IsViewable (2) so X11 never
+        // emits a BadMatch error (opcode 42) while the window is still mapping.
+        if let Some(get_attrs_fn) = get_attrs {
+            let mut attr: XWindowAttributes = std::mem::zeroed();
+            if get_attrs_fn(dpy, xid as c_ulong, &mut attr) != 0 && attr.map_state == 2 {
+                set_focus(dpy, xid as c_ulong, 2, 0);
+            }
+        }
         flush(dpy);
         close(dpy);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn x11_move_resize_window(w: &winit::window::Window, x: i32, y: i32, width: u32, height: u32) {
+    use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
+    let Some(xid) = x11_window_id(w) else {
+        return;
+    };
+    #[repr(C)]
+    struct XSizeHints {
+        flags: c_long,
+        x: c_int,
+        y: c_int,
+        width: c_int,
+        height: c_int,
+        min_width: c_int,
+        min_height: c_int,
+        max_width: c_int,
+        max_height: c_int,
+        width_inc: c_int,
+        height_inc: c_int,
+        min_aspect_x: c_int,
+        min_aspect_y: c_int,
+        max_aspect_x: c_int,
+        max_aspect_y: c_int,
+        base_width: c_int,
+        base_height: c_int,
+        win_gravity: c_int,
+    }
+    unsafe {
+        let lib = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_LAZY);
+        if lib.is_null() {
+            return;
+        }
+        type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+        type XCloseDisplayFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+        type XMoveResizeWindowFn =
+            unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_int, c_uint, c_uint) -> c_int;
+        type XSetWMNormalHintsFn =
+            unsafe extern "C" fn(*mut c_void, c_ulong, *mut XSizeHints);
+        type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+        let p_open = libc::dlsym(lib, c"XOpenDisplay".as_ptr());
+        let p_close = libc::dlsym(lib, c"XCloseDisplay".as_ptr());
+        let p_move = libc::dlsym(lib, c"XMoveResizeWindow".as_ptr());
+        let p_hints = libc::dlsym(lib, c"XSetWMNormalHints".as_ptr());
+        let p_flush = libc::dlsym(lib, c"XFlush".as_ptr());
+        if p_open.is_null() || p_close.is_null() || p_move.is_null() || p_flush.is_null() {
+            return;
+        }
+        let open = std::mem::transmute::<*mut c_void, XOpenDisplayFn>(p_open);
+        let close = std::mem::transmute::<*mut c_void, XCloseDisplayFn>(p_close);
+        let move_resize = std::mem::transmute::<*mut c_void, XMoveResizeWindowFn>(p_move);
+        let flush = std::mem::transmute::<*mut c_void, XFlushFn>(p_flush);
+
+        let dpy = open(std::ptr::null());
+        if dpy.is_null() {
+            return;
+        }
+        if !p_hints.is_null() {
+            let set_hints = std::mem::transmute::<*mut c_void, XSetWMNormalHintsFn>(p_hints);
+            let mut hints: XSizeHints = std::mem::zeroed();
+            // USPosition (1<<0) | PPosition (1<<2) tells Mutter to honor exact (x, y).
+            hints.flags = (1 << 0) | (1 << 2);
+            hints.x = x;
+            hints.y = y;
+            set_hints(dpy, xid as c_ulong, &mut hints);
+        }
+        move_resize(dpy, xid as c_ulong, x, y, width.max(1), height.max(1));
+        flush(dpy);
+        close(dpy);
+    }
+}
+
+/// Return a short label for the active raw window handle backend (for diagnostics).
+pub fn describe_window_backend(win: &slint::Window) -> &'static str {
+    let mut label = "unknown";
+    let _ = win.with_winit_window(|w| {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(wh) = w.window_handle() {
+            label = match wh.as_raw() {
+                RawWindowHandle::Xlib(_) => "xlib",
+                RawWindowHandle::Xcb(_) => "xcb",
+                RawWindowHandle::Wayland(_) => "wayland",
+                RawWindowHandle::Win32(_) => "win32",
+                RawWindowHandle::AppKit(_) => "appkit",
+                _ => "other",
+            };
+        }
+    });
+    label
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct XRectangle {
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+}
+
+#[cfg(target_os = "linux")]
+fn rounded_rect_scanlines(x0: i32, y0: i32, x1: i32, y1: i32, radius: i32) -> Vec<XRectangle> {
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w <= 0 || h <= 0 {
+        return Vec::new();
+    }
+    let clamp_i16 = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    let clamp_u16 = |v: i32| v.clamp(0, u16::MAX as i32) as u16;
+    let r = radius.max(0).min(w / 2).min(h / 2);
+    if r <= 1 {
+        return vec![XRectangle {
+            x: clamp_i16(x0),
+            y: clamp_i16(y0),
+            width: clamp_u16(w),
+            height: clamp_u16(h),
+        }];
+    }
+    let mut out = Vec::with_capacity((r as usize) * 2 + 1);
+    let rf = r as f64;
+    // Top rounded corner scanlines
+    for dy in 0..r {
+        let cy = rf - (dy as f64 + 0.5);
+        let dx = (rf - (rf * rf - cy * cy).max(0.0).sqrt()).floor() as i32;
+        let rw = w - dx * 2;
+        if rw > 0 {
+            out.push(XRectangle {
+                x: clamp_i16(x0 + dx),
+                y: clamp_i16(y0 + dy),
+                width: clamp_u16(rw),
+                height: 1,
+            });
+        }
+    }
+    // Middle body
+    let mid_h = h - r * 2;
+    if mid_h > 0 {
+        out.push(XRectangle {
+            x: clamp_i16(x0),
+            y: clamp_i16(y0 + r),
+            width: clamp_u16(w),
+            height: clamp_u16(mid_h),
+        });
+    }
+    // Bottom rounded corner scanlines
+    for dy in 0..r {
+        let cy = rf - (dy as f64 + 0.5);
+        let dx = (rf - (rf * rf - cy * cy).max(0.0).sqrt()).floor() as i32;
+        let rw = w - dx * 2;
+        if rw > 0 {
+            out.push(XRectangle {
+                x: clamp_i16(x0 + dx),
+                y: clamp_i16(y1 - 1 - dy),
+                width: clamp_u16(rw),
+                height: 1,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+type XShapeOpenDisplayFn = unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_void;
+#[cfg(target_os = "linux")]
+type XShapeCloseDisplayFn = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
+#[cfg(target_os = "linux")]
+type XShapeFlushFn = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
+#[cfg(target_os = "linux")]
+type XShapeCombineRectsFn = unsafe extern "C" fn(
+    *mut std::ffi::c_void,
+    std::ffi::c_ulong,
+    std::ffi::c_int,
+    std::ffi::c_int,
+    std::ffi::c_int,
+    *const XRectangle,
+    std::ffi::c_int,
+    std::ffi::c_int,
+    std::ffi::c_int,
+);
+
+#[cfg(target_os = "linux")]
+struct XShapeFns {
+    open: XShapeOpenDisplayFn,
+    close: XShapeCloseDisplayFn,
+    flush: XShapeFlushFn,
+    combine_rects: XShapeCombineRectsFn,
+}
+
+#[cfg(target_os = "linux")]
+fn load_xshape_fns() -> Option<&'static XShapeFns> {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    static FNS: OnceLock<Option<XShapeFns>> = OnceLock::new();
+    FNS.get_or_init(|| unsafe {
+        let x11 = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_LAZY);
+        let xext = libc::dlopen(c"libXext.so.6".as_ptr(), libc::RTLD_LAZY);
+        if x11.is_null() || xext.is_null() {
+            return None;
+        }
+        let p_open = libc::dlsym(x11, c"XOpenDisplay".as_ptr());
+        let p_close = libc::dlsym(x11, c"XCloseDisplay".as_ptr());
+        let p_flush = libc::dlsym(x11, c"XFlush".as_ptr());
+        let p_shape = libc::dlsym(xext, c"XShapeCombineRectangles".as_ptr());
+        if p_open.is_null() || p_close.is_null() || p_flush.is_null() || p_shape.is_null() {
+            return None;
+        }
+        Some(XShapeFns {
+            open: std::mem::transmute::<*mut c_void, XShapeOpenDisplayFn>(p_open),
+            close: std::mem::transmute::<*mut c_void, XShapeCloseDisplayFn>(p_close),
+            flush: std::mem::transmute::<*mut c_void, XShapeFlushFn>(p_flush),
+            combine_rects: std::mem::transmute::<*mut c_void, XShapeCombineRectsFn>(p_shape),
+        })
+    })
+    .as_ref()
+}
+
+#[cfg(target_os = "linux")]
+fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) {
+    let Some(xid) = x11_window_id(w) else {
+        return;
+    };
+    let Some(fns) = load_xshape_fns() else {
+        return;
+    };
+    const SHAPE_BOUNDING: std::ffi::c_int = 0;
+    const SHAPE_INPUT: std::ffi::c_int = 2;
+    const SHAPE_SET: std::ffi::c_int = 0;
+    const UNSORTED: std::ffi::c_int = 0;
+    unsafe {
+        let dpy = (fns.open)(std::ptr::null());
+        if dpy.is_null() {
+            return;
+        }
+        let ptr = if rects.is_empty() {
+            std::ptr::null()
+        } else {
+            rects.as_ptr()
+        };
+        let len = rects.len().min(i32::MAX as usize) as std::ffi::c_int;
+        (fns.combine_rects)(
+            dpy,
+            xid as std::ffi::c_ulong,
+            SHAPE_BOUNDING,
+            0,
+            0,
+            ptr,
+            len,
+            SHAPE_SET,
+            UNSORTED,
+        );
+        (fns.combine_rects)(
+            dpy,
+            xid as std::ffi::c_ulong,
+            SHAPE_INPUT,
+            0,
+            0,
+            ptr,
+            len,
+            SHAPE_SET,
+            UNSORTED,
+        );
+        (fns.flush)(dpy);
+        (fns.close)(dpy);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_shape_tests {
+    use super::*;
+
+    #[test]
+    fn rounded_rect_scanlines_covers_full_height_and_tapers_corners() {
+        let rects = rounded_rect_scanlines(2, 2, 318, 102, 12);
+        assert_eq!(rects.len(), 25); // 12 top + 1 middle + 12 bottom
+        // Top-most scanline should be narrower than middle body
+        assert!(rects[0].width < rects[12].width);
+        assert_eq!(rects[12].x, 2);
+        assert_eq!(rects[12].y, 14);
+        assert_eq!(rects[12].width, 316);
+        assert_eq!(rects[12].height, 76);
+        // Bottom scanline mirrors top scanline width
+        assert_eq!(rects[0].width, rects[13].width);
+    }
+
+    #[test]
+    fn rounded_rect_scanlines_handles_zero_and_degenerate() {
+        assert!(rounded_rect_scanlines(10, 10, 10, 50, 8).is_empty());
+        let plain = rounded_rect_scanlines(0, 0, 100, 40, 0);
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0], XRectangle { x: 0, y: 0, width: 100, height: 40 });
     }
 }

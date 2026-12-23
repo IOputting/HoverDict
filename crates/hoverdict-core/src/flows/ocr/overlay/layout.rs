@@ -156,6 +156,30 @@ pub(super) fn clamp_overlay_rects(
                     raw_rects[i].2 = ((ax + aw) - new_ax).max(oaw * 0.85).max(1e-4);
                     raw_rects[i].0 = new_ax;
                 }
+            } else {
+                // High overlap on BOTH axes (rx_ov >= 0.45 && ry_ov >= 0.45):
+                // First revert both to their unpadded OCR bounds; if they still overlap
+                // heavily (e.g. duplicate detection or heading/body collision), suppress the
+                // smaller block so translated text never paints over another block.
+                raw_rects[i] = orig_rects[i];
+                raw_rects[j] = orig_rects[j];
+                let (ax2, ay2, aw2, ah2) = raw_rects[i];
+                let (bx2, by2, bw2, bh2) = raw_rects[j];
+                let ox2 = (ax2 + aw2).min(bx2 + bw2) - ax2.max(bx2);
+                let oy2 = (ay2 + ah2).min(by2 + bh2) - ay2.max(by2);
+                if ox2 > 1e-4 && oy2 > 1e-4 {
+                    let rx2 = ox2 / aw2.min(bw2).max(1e-6);
+                    let ry2 = oy2 / ah2.min(bh2).max(1e-6);
+                    if rx2 >= 0.45 && ry2 >= 0.45 {
+                        if aw2 * ah2 >= bw2 * bh2 {
+                            raw_rects[j].2 = 0.0;
+                            raw_rects[j].3 = 0.0;
+                        } else {
+                            raw_rects[i].2 = 0.0;
+                            raw_rects[i].3 = 0.0;
+                        }
+                    }
+                }
             }
         }
     }
@@ -287,5 +311,16 @@ mod tests {
         let mut raw = vec![pad1, pad2];
         clamp_overlay_rects(&mut raw, &[orig1, orig2]);
         assert!(raw[0].1 + raw[0].3 < raw[1].1);
+    }
+
+    #[test]
+    fn clamp_overlay_rects_resolves_high_overlap_collision() {
+        let orig = vec![(0.1, 0.1, 0.5, 0.3), (0.2, 0.2, 0.4, 0.25)];
+        let mut raw = orig.clone();
+        clamp_overlay_rects(&mut raw, &orig);
+        // Larger block preserved, colliding smaller block suppressed (zero size)
+        assert!((raw[0].2 - 0.5).abs() < 1e-6 && (raw[0].3 - 0.3).abs() < 1e-6);
+        assert_eq!(raw[1].2, 0.0);
+        assert_eq!(raw[1].3, 0.0);
     }
 }

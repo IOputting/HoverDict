@@ -118,6 +118,9 @@ struct SlintUiRegistry {
     hover: Option<(HoverWindow, HoverController)>,
     overlay: Option<(OverlayWindow, OverlayController)>,
     settings: Option<(SettingsWindow, SettingsController)>,
+    hover_target_pos: Option<(i32, i32)>,
+    hover_show_gen: u64,
+    overlay_target_rect: Option<(i32, i32, i32, i32)>,
     #[cfg(target_os = "linux")]
     snips: Vec<SnipWindow>,
 }
@@ -151,6 +154,9 @@ impl SlintHost {
                 hover: None,
                 overlay: None,
                 settings: None,
+                hover_target_pos: None,
+                hover_show_gen: 0,
+                overlay_target_rect: None,
                 #[cfg(target_os = "linux")]
                 snips: Vec::new(),
             };
@@ -177,7 +183,7 @@ fn apply_dpi_inner_size<W: ComponentHandle>(weak_w: &slint::Weak<W>, tw: u32, th
         // On Windows, let winit's `WM_SIZE` synchronize softbuffer & Slint's SoftwareRenderer
         // atomically instead of calling `win.set_size(...)` ahead of the OS resize, which can
         // cause a temporary stride mismatch (visual scanline distortion).
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         w.window().set_size(slint::PhysicalSize::new(tw, th));
         w.window().request_redraw();
     }
@@ -910,7 +916,6 @@ impl SlintUiRegistry {
                     }
                     let _ = win.window().with_winit_window(|ww| {
                         ww.set_minimized(false);
-                        ww.focus_window();
                     });
                     force_activate_overlay(win.window());
                     win.window().request_redraw();
@@ -930,7 +935,6 @@ impl SlintUiRegistry {
                     apply_window_titlebar_theme(win.window(), dark);
                     let _ = win.window().with_winit_window(|ww| {
                         ww.set_minimized(false);
-                        ww.focus_window();
                     });
                     force_activate_overlay(win.window());
                     win.window().request_redraw();
@@ -966,6 +970,7 @@ impl SlintUiRegistry {
                 self.cache.set_visible(WindowId::Pop, false);
             }
             WindowId::Hover => {
+                self.hover_show_gen = self.hover_show_gen.saturating_add(1);
                 if let Some((win, _)) = &self.hover {
                     let _ = win.hide();
                 }
@@ -979,7 +984,7 @@ impl SlintUiRegistry {
             }
             WindowId::Snip(_) => {
                 #[cfg(target_os = "linux")]
-                self.snips.clear();
+                self.close_snip_windows();
             }
         }
     }
@@ -993,12 +998,15 @@ impl SlintUiRegistry {
                 self.cache.set_visible(WindowId::Pop, false);
             }
             WindowId::Hover => {
+                self.hover_show_gen = self.hover_show_gen.saturating_add(1);
+                self.hover_target_pos = None;
                 if let Some((win, _)) = self.hover.take() {
                     let _ = win.hide();
                 }
                 self.cache.set_visible(WindowId::Hover, false);
             }
             WindowId::Overlay => {
+                self.overlay_target_rect = None;
                 self.ctx.state.overlay.seq.fetch_add(1, Ordering::SeqCst);
                 if let Some((win, _)) = self.overlay.take() {
                     let _ = win.hide();
@@ -1015,9 +1023,16 @@ impl SlintUiRegistry {
             }
             WindowId::Snip(_) => {
                 #[cfg(target_os = "linux")]
-                self.snips.clear();
+                self.close_snip_windows();
             }
             WindowId::Mini => self.hide_mini_now(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn close_snip_windows(&mut self) {
+        for win in self.snips.drain(..) {
+            let _ = win.hide();
         }
     }
 
@@ -1080,8 +1095,10 @@ impl SlintUiRegistry {
                 }
             }
             WindowId::Hover => {
-                let is_first = self.hover.is_none();
                 self.ensure_hover();
+                self.hover_target_pos = Some((px, py));
+                self.hover_show_gen = self.hover_show_gen.saturating_add(1);
+                let show_gen = self.hover_show_gen;
                 if let Some((win, _)) = &self.hover {
                     #[cfg(target_os = "macos")]
                     win.window()
@@ -1091,48 +1108,103 @@ impl SlintUiRegistry {
                         .set_position(slint::PhysicalPosition::new(px, py));
 
                     let _ = win.show();
+                    if self.cache.monitors.lock().map(|g| g.is_empty()).unwrap_or(true) {
+                        let mons = read_available_monitors(win.window());
+                        if !mons.is_empty() {
+                            self.cache.set_monitors(mons);
+                        }
+                    }
                     configure_popup_window(win.window(), false);
+                    let init_h_log = (win.get_desired_height().round() as i32).clamp(44, 380);
                     #[cfg(target_os = "macos")]
-                    let (pw, ph) = (320, 48);
+                    let (pw, ph) = (320, init_h_log);
                     #[cfg(not(target_os = "macos"))]
                     let (pw, ph) = {
                         let sf = monitor_scale_at(self.ctx.ui.as_ref(), px, py);
-                        ((320.0 * sf).round() as i32, (48.0 * sf).round() as i32)
+                        (
+                            (320.0 * sf).round() as i32,
+                            (init_h_log as f64 * sf).round() as i32,
+                        )
                     };
                     position_popup_window(win.window(), px, py, pw, ph, false, true);
                     apply_rounded_region_phys(win.window(), pw, ph, 12.0, 2.0);
+                    let actual = read_window_outer_rect(win.window());
+                    hoverdict_core::core::log::info(
+                        "ui",
+                        &format!(
+                            "hover show backend={} target=({px},{py},{pw},{ph}) actual={actual:?}",
+                            crate::win_native::describe_window_backend(win.window())
+                        ),
+                    );
                     self.cache.set_visible(WindowId::Hover, true);
-                    self.cache
-                        .set_outer_rect(WindowId::Hover, read_window_outer_rect(win.window()));
-                    if is_first {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            UI_REG.with(|cell| {
-                                if let Some(reg) = cell.borrow().as_ref() {
-                                    if reg.cache.is_visible(WindowId::Hover) {
+                    self.cache.set_outer_rect(WindowId::Hover, actual);
+
+                    // Guard against WM placement overrides (e.g. GNOME Mutter placing newly
+                    // mapped XWayland windows at top-left ~15-35ms after XMapWindow) and
+                    // mixed-DPI WM_DPICHANGED repositioning.
+                    for delay_ms in [35u64, 90u64] {
+                        hoverdict_core::runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            let _ = slint::invoke_from_event_loop(move || {
+                                UI_REG.with(|cell| {
+                                    if let Some(reg) = cell.borrow().as_ref() {
+                                        if reg.hover_show_gen != show_gen
+                                            || !reg.cache.is_visible(WindowId::Hover)
+                                        {
+                                            return;
+                                        }
+                                        let (tx, ty) = reg.hover_target_pos.unwrap_or((px, py));
                                         if let Some((w, _)) = &reg.hover {
-                                            position_popup_window(
-                                                w.window(),
-                                                px,
-                                                py,
-                                                pw,
-                                                ph,
-                                                false,
-                                                false,
-                                            );
-                                            apply_rounded_region_phys(
-                                                w.window(),
-                                                pw,
-                                                ph,
-                                                12.0,
-                                                2.0,
-                                            );
-                                            reg.cache.set_outer_rect(
-                                                WindowId::Hover,
-                                                read_window_outer_rect(w.window()),
-                                            );
+                                            let cur_h_log =
+                                                (w.get_desired_height().round() as i32)
+                                                    .clamp(44, 380);
+                                            #[cfg(target_os = "macos")]
+                                            let (rw, rh) = (320, cur_h_log);
+                                            #[cfg(not(target_os = "macos"))]
+                                            let (rw, rh) = {
+                                                let sf = monitor_scale_at(
+                                                    reg.ctx.ui.as_ref(),
+                                                    tx,
+                                                    ty,
+                                                );
+                                                (
+                                                    (320.0 * sf).round() as i32,
+                                                    (cur_h_log as f64 * sf).round() as i32,
+                                                )
+                                            };
+                                            let drifted = read_window_outer_rect(w.window())
+                                                .map(|(ax, ay, aw, ah, _)| {
+                                                    (ax - tx).abs() > 2
+                                                        || (ay - ty).abs() > 2
+                                                        || (aw - rw).abs() > 2
+                                                        || (ah - rh).abs() > 2
+                                                })
+                                                .unwrap_or(true);
+                                            if drifted {
+                                                position_popup_window(
+                                                    w.window(),
+                                                    tx,
+                                                    ty,
+                                                    rw,
+                                                    rh,
+                                                    false,
+                                                    false,
+                                                );
+                                                apply_rounded_region_phys(
+                                                    w.window(),
+                                                    rw,
+                                                    rh,
+                                                    12.0,
+                                                    2.0,
+                                                );
+                                                reg.cache.set_outer_rect(
+                                                    WindowId::Hover,
+                                                    read_window_outer_rect(w.window()),
+                                                );
+                                            }
                                         }
                                     }
-                                }
+                                });
                             });
                         });
                     }
@@ -1144,18 +1216,48 @@ impl SlintUiRegistry {
 
     fn show_overlay_now(&mut self, win_x: i32, win_y: i32, win_w: i32, win_h: i32) {
         self.ensure_overlay();
+        self.overlay_target_rect = Some((win_x, win_y, win_w, win_h));
         let ov_seq = self.ctx.state.overlay.seq.load(Ordering::SeqCst);
         if let Some((win, ctrl)) = &self.overlay {
+            // Seed target position & size before show() so the window maps directly at the
+            // requested rect instead of flashing at default 320x120 / (0,0).
+            #[cfg(target_os = "macos")]
+            {
+                win.window()
+                    .set_position(slint::LogicalPosition::new(win_x as f32, win_y as f32));
+                win.window().set_size(slint::LogicalSize::new(
+                    win_w.max(16) as f32,
+                    win_h.max(16) as f32,
+                ));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                win.window()
+                    .set_position(slint::PhysicalPosition::new(win_x, win_y));
+            }
             let _ = win.show();
+            if self.cache.monitors.lock().map(|g| g.is_empty()).unwrap_or(true) {
+                let mons = read_available_monitors(win.window());
+                if !mons.is_empty() {
+                    self.cache.set_monitors(mons);
+                }
+            }
             configure_popup_window(win.window(), true);
             position_popup_window(win.window(), win_x, win_y, win_w, win_h, true, true);
             ctrl.sync_region(win);
             force_activate_overlay(win.window());
             win.invoke_focus_root();
+            let actual = read_window_outer_rect(win.window());
+            hoverdict_core::core::log::info(
+                "ui",
+                &format!(
+                    "overlay show backend={} target=({win_x},{win_y},{win_w},{win_h}) actual={actual:?}",
+                    crate::win_native::describe_window_backend(win.window())
+                ),
+            );
             self.cache.set_visible(WindowId::Overlay, true);
             self.cache.set_focused(WindowId::Overlay, true);
-            self.cache
-                .set_outer_rect(WindowId::Overlay, read_window_outer_rect(win.window()));
+            self.cache.set_outer_rect(WindowId::Overlay, actual);
 
             // Re-assert exact geometry after 30ms to guard against delayed WM_DPICHANGED
             // on mixed-DPI multi-monitor setups (Windows) or WM placement overrides (Linux).
@@ -1229,6 +1331,9 @@ impl SlintUiRegistry {
                 }
             }
             UiEvent::OverlayState(payload) => {
+                if payload.seq != self.ctx.state.overlay.seq.load(Ordering::SeqCst) {
+                    return;
+                }
                 self.ensure_overlay();
                 if let Some((win, ctrl)) = &self.overlay {
                     ctrl.apply_state(win, payload);
@@ -1241,7 +1346,7 @@ impl SlintUiRegistry {
             }
             UiEvent::OverlayPeek(peeking) => {
                 if let Some((win, ctrl)) = &self.overlay {
-                    ctrl.set_peeking(win, peeking);
+                    ctrl.set_peeking(win, peeking, self.overlay_target_rect);
                 }
             }
             UiEvent::VocabUpdated => {
@@ -1402,8 +1507,13 @@ impl UiHost for SlintHost {
                     if !reg.cache.is_visible(WindowId::Hover) {
                         return;
                     }
+                    let anchor = reg.hover_target_pos;
                     if let Some((win, _)) = &reg.hover {
-                        if let Some((wx, wy, ww, _, sf)) = read_window_outer_rect(win.window()) {
+                        let outer = read_window_outer_rect(win.window());
+                        let anchor_xy = anchor.or_else(|| outer.map(|(x, y, _, _, _)| (x, y)));
+                        if let Some((wx, wy)) = anchor_xy {
+                            let ww = outer.map(|(_, _, w, _, _)| w).unwrap_or(320);
+                            let sf_fallback = outer.map(|(_, _, _, _, s)| s).unwrap_or(1.0);
                             let mons = reg.ctx.ui.available_monitors();
                             let (cs, target_y) = if let Some(m) =
                                 hoverdict_core::geometry::pick_monitor_rect(&mons, wx + ww / 2, wy)
@@ -1415,10 +1525,14 @@ impl UiHost for SlintHost {
                                     .max(m.work_y + margin);
                                 (cs, wy.min(max_y))
                             } else {
-                                (hoverdict_core::geometry::platform_coord_scale(sf), wy)
+                                (
+                                    hoverdict_core::geometry::platform_coord_scale(sf_fallback),
+                                    wy,
+                                )
                             };
                             let target_w = (320.0 * cs).round() as i32;
                             let target_h = (clamped as f64 * cs).round() as i32;
+                            reg.hover_target_pos = Some((wx, target_y));
                             position_popup_window(
                                 win.window(),
                                 wx,
@@ -1444,6 +1558,7 @@ impl UiHost for SlintHost {
     #[cfg(target_os = "linux")]
     fn open_snip_windows(
         &self,
+        session_id: u64,
         frames: Vec<image::RgbImage>,
         geoms: Vec<hoverdict_core::state::SnipGeom>,
     ) -> usize {
@@ -1451,8 +1566,9 @@ impl UiHost for SlintHost {
         let _ = slint::invoke_from_event_loop(move || {
             UI_REG.with(|cell| {
                 if let Some(reg) = cell.borrow_mut().as_mut() {
-                    reg.snips.clear();
-                    reg.snips = crate::snip::create_snip_windows(&reg.ctx, frames, geoms);
+                    reg.close_snip_windows();
+                    reg.snips =
+                        crate::snip::create_snip_windows(&reg.ctx, session_id, frames, geoms);
                 }
             });
         });
@@ -1462,11 +1578,7 @@ impl UiHost for SlintHost {
     #[cfg(target_os = "linux")]
     fn destroy_snip_windows(&self) {
         let _ = slint::invoke_from_event_loop(|| {
-            UI_REG.with(|cell| {
-                if let Some(reg) = cell.borrow_mut().as_mut() {
-                    reg.snips.clear();
-                }
-            });
+            hide_all_snip_windows_now();
         });
     }
 
@@ -1497,4 +1609,15 @@ impl UiHost for SlintHost {
             let _ = slint::quit_event_loop();
         });
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn hide_all_snip_windows_now() {
+    UI_REG.with(|cell| {
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            if let Some(reg) = borrow.as_mut() {
+                reg.close_snip_windows();
+            }
+        }
+    });
 }

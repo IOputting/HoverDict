@@ -230,8 +230,8 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                 );
                 if silent {
                     write_clipboard(&text);
-                    let preview: String = text.chars().take(60).collect();
-                    send_notification("HoverDict OCR", &format!("已复制识别文字\n{preview}"));
+                    let chars = text.chars().count();
+                    send_notification("HoverDict OCR", &format!("已复制识别文字（{chars} 字）"));
                 } else {
                     ctx.query_in_mini(&text);
                 }

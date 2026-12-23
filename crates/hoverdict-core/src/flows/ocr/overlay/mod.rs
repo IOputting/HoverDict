@@ -494,6 +494,10 @@ pub async fn show_selection_overlay(
         fallback_colors()
     };
 
+    if st.overlay.seq.load(Ordering::SeqCst) != seq {
+        return;
+    }
+
     let cleaned = if cfg.auto_remove_line_breaks && text.contains('\n') {
         remove_pdf_line_breaks(&text)
     } else {

@@ -82,6 +82,7 @@ pub(super) fn run_tesseract_lang_timeout(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
+    let deadline = Instant::now() + timeout;
     let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take();
     let reader = std::thread::spawn(move || {
@@ -91,10 +92,13 @@ pub(super) fn run_tesseract_lang_timeout(
         }
         buf
     });
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(png_bytes);
-    }
-    let deadline = Instant::now() + timeout;
+    let stdin = child.stdin.take();
+    let payload = png_bytes.to_vec();
+    let writer = std::thread::spawn(move || {
+        if let Some(mut s) = stdin {
+            let _ = s.write_all(&payload);
+        }
+    });
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
@@ -113,6 +117,7 @@ pub(super) fn run_tesseract_lang_timeout(
             }
         }
     };
+    let _ = writer.join();
     let buf = reader.join().unwrap_or_default();
     if status.map(|s| s.success()).unwrap_or(false) {
         Some(String::from_utf8_lossy(&buf).to_string())

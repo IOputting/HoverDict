@@ -52,6 +52,8 @@ impl OverlayController {
         let inner = Arc::new(Mutex::new(OverlayInner::default()));
         let model = Rc::new(VecModel::<OverlayBlockItem>::default());
         win.set_blocks(ModelRc::from(model.clone()));
+        #[cfg(target_os = "linux")]
+        win.set_external_space_peek(hoverdict_core::platform::hotkeys::has_evdev_access());
 
         {
             let ctx_c = Arc::clone(&ctx);
@@ -241,8 +243,64 @@ impl OverlayController {
         }
     }
 
-    pub fn set_peeking(&self, win: &OverlayWindow, peeking: bool) {
+    pub fn set_peeking(
+        &self,
+        win: &OverlayWindow,
+        peeking: bool,
+        target_rect: Option<(i32, i32, i32, i32)>,
+    ) {
         win.set_space_peeking(peeking);
+        #[cfg(target_os = "linux")]
+        {
+            if win.get_external_space_peek() {
+                use slint::winit_030::WinitWindowAccessor;
+                let _ = win.window().with_winit_window(|w| {
+                    w.set_visible(!peeking);
+                });
+                if !peeking {
+                    if let Some((wx, wy, ww, wh)) = target_rect {
+                        crate::win_native::position_popup_window(
+                            win.window(),
+                            wx,
+                            wy,
+                            ww,
+                            wh,
+                            true,
+                            true,
+                        );
+                        // Guard against GNOME Mutter overriding position ~20-35ms after remap.
+                        let weak = win.as_weak();
+                        let inner_c = Arc::clone(&self.inner);
+                        hoverdict_core::runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(35)).await;
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(w) = weak.upgrade() {
+                                    if !w.get_space_peeking() {
+                                        crate::win_native::position_popup_window(
+                                            w.window(),
+                                            wx,
+                                            wy,
+                                            ww,
+                                            wh,
+                                            true,
+                                            false,
+                                        );
+                                        sync_overlay_region(&w, &inner_c);
+                                        crate::win_native::safe_focus_window(w.window());
+                                        w.invoke_focus_root();
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    sync_overlay_region(win, &self.inner);
+                    crate::win_native::safe_focus_window(win.window());
+                    win.invoke_focus_root();
+                }
+                return;
+            }
+        }
+        let _ = target_rect;
         sync_overlay_region(win, &self.inner);
     }
 
@@ -278,6 +336,7 @@ fn build_block_item(
     content_w: f64,
     content_h: f64,
 ) -> OverlayBlockItem {
+    let suppressed = b.w <= 1e-4 || b.h <= 1e-4;
     let w_px = (b.w * content_w).max(1.0);
     let h_px = (b.h * content_h).max(1.0);
     let compact = h_px < 22.0 || w_px < 48.0;
@@ -288,8 +347,9 @@ fn build_block_item(
         b.text.clone()
     };
     let (font_px, center_v, fits) = fit_block_font(&display_text, w_px, h_px, b.lines, compact);
-    // Preserve original pixels when a tiny box cannot fit even the minimum readable font size
-    let visible = !b.loading && !display_text.trim().is_empty() && fits;
+    // Preserve original pixels when a block was suppressed due to overlap, failed to translate,
+    // or cannot fit even the minimum readable font size.
+    let visible = !suppressed && !has_error && !b.loading && !display_text.trim().is_empty() && fits;
     let raw_bg = parse_css_color(
         &b.bg,
         if b.dark {

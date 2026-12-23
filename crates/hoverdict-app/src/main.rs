@@ -265,14 +265,6 @@ fn main() {
         return;
     }
 
-    #[cfg(target_os = "linux")]
-    {
-        if std::env::var_os("WINIT_UNIX_BACKEND").is_none() && std::env::var_os("DISPLAY").is_some()
-        {
-            std::env::set_var("WINIT_UNIX_BACKEND", "x11");
-        }
-    }
-
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(8)

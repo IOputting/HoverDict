@@ -416,12 +416,12 @@ pub async fn list_running_apps() -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub fn finish_snip(ctx: &AppContext, index: usize, rect: Option<[f64; 4]>) {
-    if let Some(tx) = ctx.state.snip.take_tx() {
-        let _ = tx.send(rect.map(|r| (index, r)));
-    }
+pub fn finish_snip(ctx: &AppContext, session_id: u64, index: usize, rect: Option<[f64; 4]>) {
     #[cfg(target_os = "linux")]
     ctx.ui.destroy_snip_windows();
+    if let Some(tx) = ctx.state.snip.take_tx_for(session_id) {
+        let _ = tx.send(rect.map(|r| (index, r)));
+    }
 }
 
 pub fn can_reauth_screencast() -> bool {

@@ -87,17 +87,18 @@ pub(super) async fn capture_via_pipewire_snip(ctx: &Arc<AppContext>) -> Option<O
 
     let rgb_frames: Vec<image::RgbImage> = frames.iter().map(|(f, _, _, _, _)| f.clone()).collect();
     let (tx, rx) = tokio::sync::oneshot::channel();
-    ctx.state.snip.set_tx(tx);
+    let session_id = ctx.state.snip.begin_session(tx);
 
-    let built = ctx.ui.open_snip_windows(rgb_frames, geoms.clone());
+    let built = ctx.ui.open_snip_windows(session_id, rgb_frames, geoms.clone());
     if built == 0 {
-        ctx.state.snip.take_tx();
+        ctx.state.snip.cancel_session(session_id);
         return None;
     }
 
     let selection = match tokio::time::timeout(Duration::from_secs(60), rx).await {
         Ok(Ok(r)) => r,
         _ => {
+            ctx.state.snip.cancel_session(session_id);
             ctx.ui.destroy_snip_windows();
             None
         }
@@ -114,17 +115,20 @@ pub(super) async fn capture_via_pipewire_snip(ctx: &Arc<AppContext>) -> Option<O
     };
     let fw = frame.width();
     let fh = frame.height();
-    let px0 = ((x0.clamp(0.0, 1.0) * fw as f64).round() as u32).min(fw.saturating_sub(1));
-    let py0 = ((y0.clamp(0.0, 1.0) * fh as f64).round() as u32).min(fh.saturating_sub(1));
-    let px1 = ((x1.clamp(0.0, 1.0) * fw as f64).round() as u32).min(fw);
-    let py1 = ((y1.clamp(0.0, 1.0) * fh as f64).round() as u32).min(fh);
-    if px1 <= px0 + 6 || py1 <= py0 + 6 {
+    let px0 = ((x0.clamp(0.0, 1.0) * fw as f64).floor() as u32).min(fw.saturating_sub(1));
+    let py0 = ((y0.clamp(0.0, 1.0) * fh as f64).floor() as u32).min(fh.saturating_sub(1));
+    let px1 = ((x1.clamp(0.0, 1.0) * fw as f64).ceil() as u32).min(fw);
+    let py1 = ((y1.clamp(0.0, 1.0) * fh as f64).ceil() as u32).min(fh);
+    if px1 <= px0 + 8 || py1 <= py0 + 8 {
         return Some(None);
     }
     let rx = g.x + (x0.clamp(0.0, 1.0) * g.w as f64).round() as i32;
     let ry = g.y + (y0.clamp(0.0, 1.0) * g.h as f64).round() as i32;
     let rw = ((x1.clamp(0.0, 1.0) - x0.clamp(0.0, 1.0)) * g.w as f64).round() as i32;
     let rh = ((y1.clamp(0.0, 1.0) - y0.clamp(0.0, 1.0)) * g.h as f64).round() as i32;
+    if rw < 8 || rh < 8 {
+        return Some(None);
+    }
     let crop = tokio::task::spawn_blocking(move || {
         image::imageops::crop_imm(&frame, px0, py0, px1 - px0, py1 - py0).to_image()
     })
@@ -134,7 +138,7 @@ pub(super) async fn capture_via_pipewire_snip(ctx: &Arc<AppContext>) -> Option<O
         Some(Some(CapturedArea {
             path: None,
             rgb: Some(rgb),
-            rect: Some([rx, ry, rw.max(16), rh.max(16)]),
+            rect: Some([rx, ry, rw, rh]),
             rect_is_logical: false,
         }))
     } else {
