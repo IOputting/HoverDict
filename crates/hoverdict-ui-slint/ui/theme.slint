@@ -38,6 +38,9 @@ export global Theme {
 export struct LookupToken {
     display: string,
     query: string,
+    idx: int,
+    is-pos: bool,
+    is-word: bool,
 }
 
 export struct TokenRow {
@@ -57,6 +60,7 @@ export struct PhoneticRow {
 export struct PartItem {
     pos: string,
     means: string,
+    flow-id: int,
     token-rows: [TokenRow],
 }
 
@@ -70,7 +74,9 @@ export struct ExchangeRow {
 }
 
 export struct ExampleItem {
+    source-flow-id: int,
     source-rows: [TokenRow],
+    target-flow-id: int,
     target-rows: [TokenRow],
 }
 
@@ -79,6 +85,7 @@ export struct ServiceCardItem {
     service-name: string,
     icon: image,
     meta: string,
+    text-flow-id: int,
     text-rows: [TokenRow],
     error-text: string,
     has-error: bool,

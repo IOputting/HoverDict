@@ -1,56 +1,101 @@
 import { Palette, ComboBox, ScrollView, TextEdit } from "std-widgets.slint";
 import { Theme, TokenRow, ServiceCardItem, IconBtn, PillBtn } from "theme.slint";
 
-component TokenFlow inherits VerticalLayout {
+component TokenFlow inherits Rectangle {
+    in property <int> flow-id: -1;
     in property <[TokenRow]> rows;
-    in-out property <string> selected-token;
-    in property <length> font-size: Theme.font-size;
+    in property <int> selected-flow-id: -1;
+    in property <int> selection-start: -1;
+    in property <int> selection-end: -1;
+    in property <length> font-size: Theme.fs-sm;
     in property <color> text-color: Theme.text;
 
-    callback lookup-token(string);
-    callback internal-click();
+    callback pointer-down(int, float, float, float);
+    callback pointer-move(int, float, float, float);
+    callback pointer-up(int, float, float, float);
+    callback pointer-cancel();
 
-    spacing: 0px;
+    preferred-height: col.preferred-height;
+    min-height: col.min-height;
 
-    for row in root.rows: HorizontalLayout {
-        spacing: 0px;
-        alignment: start;
+    property <int> sel-lo: root.selected-flow-id == root.flow-id && root.selection-start >= 0
+        ? min(root.selection-start, root.selection-end) : -1;
+    property <int> sel-hi: root.selected-flow-id == root.flow-id && root.selection-start >= 0
+        ? max(root.selection-start, root.selection-end) : -1;
 
-        for tok in row.tokens: chip := Rectangle {
-            property <bool> selectable: tok.query != "";
-            property <bool> is-selected: self.selectable && root.selected-token == tok.query;
-            border-radius: 3px;
-            background: self.is-selected ? Theme.badge-bg
-                : (self.selectable && tok-ta.has-hover) ? Theme.surface-alt
-                : transparent;
-            animate background { duration: 80ms; }
+    col := VerticalLayout {
+        width: 100%;
+        spacing: 1px;
 
+        for row in root.rows: row-el := Rectangle {
+            height: self.preferred-height;
             HorizontalLayout {
-                padding-left: 0px;
-                padding-right: 0px;
-                padding-top: 0px;
-                padding-bottom: 0px;
-                Text {
-                    text: tok.display;
-                    font-size: root.font-size;
-                    font-weight: chip.is-selected ? 600 : 400;
-                    color: chip.is-selected ? Theme.accent : root.text-color;
-                    vertical-alignment: center;
-                }
-            }
+                spacing: 0px;
+                alignment: start;
 
-            tok-ta := TouchArea {
-                enabled: chip.selectable;
-                mouse-cursor: chip.selectable ? pointer : default;
-                clicked => {
-                    root.internal-click();
-                    if (root.selected-token == tok.query) {
-                        root.selected-token = "";
-                        root.lookup-token(tok.query);
-                    } else {
-                        root.selected-token = tok.query;
+                for tok in row.tokens: chip := Rectangle {
+                    property <bool> is-selected: !tok.is-pos && root.sel-lo >= 0
+                        && tok.idx >= root.sel-lo && tok.idx <= root.sel-hi;
+                    property <bool> is-hovered: !tok.is-pos && tok.is-word
+                        && ta.has-hover && !ta.pressed
+                        && ta.mouse-y >= row-el.y && ta.mouse-y < row-el.y + row-el.height
+                        && ta.mouse-x >= chip.x && ta.mouse-x < chip.x + chip.width;
+                    border-radius: 3px;
+                    background: self.is-selected ? Theme.badge-bg
+                        : self.is-hovered ? Theme.surface-alt
+                        : transparent;
+
+                    HorizontalLayout {
+                        padding-left: 0px;
+                        padding-right: 0px;
+                        padding-top: 0px;
+                        padding-bottom: 0px;
+                        Text {
+                            text: tok.display;
+                            font-size: root.font-size;
+                            font-italic: tok.is-pos;
+                            font-weight: tok.is-pos ? 700 : (chip.is-selected ? 600 : 400);
+                            color: tok.is-pos ? Theme.accent
+                                : (chip.is-selected ? Theme.accent : root.text-color);
+                            vertical-alignment: center;
+                        }
                     }
                 }
+            }
+        }
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: root.sel-lo >= 0 ? pointer : text;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                root.pointer-down(
+                    root.flow-id,
+                    self.mouse-x / 1px,
+                    self.mouse-y / 1px,
+                    max(1px, root.height) / 1px
+                );
+            } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) {
+                root.pointer-up(
+                    root.flow-id,
+                    self.mouse-x / 1px,
+                    self.mouse-y / 1px,
+                    max(1px, root.height) / 1px
+                );
+            } else if (ev.kind == PointerEventKind.cancel) {
+                root.pointer-cancel();
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.pointer-move(
+                    root.flow-id,
+                    self.mouse-x / 1px,
+                    self.mouse-y / 1px,
+                    max(1px, root.height) / 1px
+                );
             }
         }
     }
@@ -59,7 +104,9 @@ component TokenFlow inherits VerticalLayout {
 component ServiceCard inherits Rectangle {
     in property <ServiceCardItem> card;
     in property <string> query-text;
-    in-out property <string> selected-token;
+    in property <int> selected-flow-id: -1;
+    in property <int> selection-start: -1;
+    in property <int> selection-end: -1;
 
     callback card-expand(string);
     callback card-retry(string);
@@ -67,34 +114,38 @@ component ServiceCard inherits Rectangle {
     callback card-speak(string);
     callback phonetic-speak(string, string);
     callback reverse-lookup(string);
+    callback flow-pointer-down(int, float, float, float);
+    callback flow-pointer-move(int, float, float, float);
+    callback flow-pointer-up(int, float, float, float);
+    callback flow-pointer-cancel();
     callback internal-click();
 
     visible: !root.card.hidden;
     height: root.card.hidden ? 0px : self.preferred-height;
     background: Theme.surface;
-    border-radius: 12px;
+    border-radius: 10px;
     border-width: 1px;
     border-color: Theme.border;
     clip: true;
 
     VerticalLayout {
-        padding-left: 11px;
-        padding-right: 11px;
-        padding-top: 8px;
-        padding-bottom: 9px;
-        spacing: 5px;
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 7px;
+        padding-bottom: 8px;
+        spacing: 4px;
 
         // Card header
         HorizontalLayout {
-            spacing: 6px;
+            spacing: 5px;
             alignment: space-between;
             HorizontalLayout {
                 horizontal-stretch: 1;
-                spacing: 6px;
+                spacing: 5px;
                 Image {
                     source: root.card.icon;
-                    width: 16px;
-                    height: 16px;
+                    width: 15px;
+                    height: 15px;
                     y: (parent.height - self.height) / 2;
                 }
                 Text {
@@ -118,33 +169,29 @@ component ServiceCard inherits Rectangle {
                 spacing: 2px;
                 IconBtn {
                     icon: @image-url("icons/ui/volume.svg");
-                    btn-size: 22px;
-                    icon-size: 13px;
+                    btn-size: 20px;
+                    icon-size: 12px;
                     clicked => { root.internal-click(); root.card-speak(root.card.service-id); }
                 }
                 IconBtn {
                     icon: @image-url("icons/ui/copy.svg");
-                    btn-size: 22px;
-                    icon-size: 13px;
+                    btn-size: 20px;
+                    icon-size: 12px;
                     flashed: root.card.copy-flashed;
                     clicked => { root.internal-click(); root.card-copy(root.card.service-id); }
                 }
                 IconBtn {
                     icon: @image-url("icons/ui/retry.svg");
-                    btn-size: 22px;
-                    icon-size: 13px;
+                    btn-size: 20px;
+                    icon-size: 12px;
                     clicked => { root.internal-click(); root.card-retry(root.card.service-id); }
                 }
             }
         }
 
         // Collapsed manual trigger
-        if !root.card.collapsed: Rectangle {
-            height: 1px;
-            background: Theme.border;
-        }
         if root.card.collapsed: Rectangle {
-            min-height: max(28px, Theme.font-size + 14px);
+            min-height: max(26px, Theme.font-size + 12px);
             border-radius: 6px;
             background: exp-ta.has-hover ? Theme.surface-alt : transparent;
             animate background { duration: 100ms; }
@@ -164,23 +211,23 @@ component ServiceCard inherits Rectangle {
             }
         }
 
-        // Phonetics pills (multi-row wrapped so narrow windows never clip pills)
+        // Phonetics pills (compact side-by-side row, wraps only if needed)
         if !root.card.collapsed && root.card.phonetic-rows.length > 0: VerticalLayout {
             spacing: 3px;
             for ph-row in root.card.phonetic-rows: HorizontalLayout {
                 spacing: 5px;
                 alignment: start;
                 for ph in ph-row.items: Rectangle {
-                    min-height: max(19px, Theme.font-size + 5px);
-                    border-radius: 99px;
-                    background: ph-ta.has-hover ? Theme.accent.transparentize(0.8) : Theme.badge-bg;
+                    min-height: max(18px, Theme.font-size + 3px);
+                    border-radius: 5px;
+                    background: ph-ta.has-hover ? Theme.badge-bg : Theme.surface-alt;
                     HorizontalLayout {
-                        padding-left: 7px;
-                        padding-right: 7px;
+                        padding-left: 6px;
+                        padding-right: 6px;
                         Text {
                             text: ph.accent != "" ? (ph.accent + " " + ph.text) : ph.text;
                             font-size: Theme.fs-xxs;
-                            color: Theme.accent;
+                            color: ph-ta.has-hover ? Theme.accent : Theme.muted;
                             vertical-alignment: center;
                         }
                     }
@@ -192,49 +239,37 @@ component ServiceCard inherits Rectangle {
             }
         }
 
-        // Parts
+        // Parts (compact inline italic POS + flowing definitions)
         if !root.card.collapsed && root.card.parts.length > 0: VerticalLayout {
             spacing: 2px;
-            for p in root.card.parts: HorizontalLayout {
-                spacing: 5px;
-                alignment: start;
-                if p.pos != "": Rectangle {
-                    vertical-stretch: 0;
-                    height: max(16px, Theme.font-size + 2px);
-                    border-radius: 4px;
-                    background: Theme.badge-bg;
-                    HorizontalLayout {
-                        padding-left: 4px;
-                        padding-right: 4px;
-                        Text {
-                            text: p.pos;
-                            font-size: Theme.fs-xxs;
-                            font-weight: 600;
-                            color: Theme.accent;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-                TokenFlow {
-                    horizontal-stretch: 1;
-                    rows: p.token-rows;
-                    selected-token <=> root.selected-token;
-                    font-size: Theme.font-size;
-                    text-color: Theme.text;
-                    internal-click => { root.internal-click(); }
-                    lookup-token(q) => { root.reverse-lookup(q); }
-                }
+            for p in root.card.parts: TokenFlow {
+                flow-id: p.flow-id;
+                rows: p.token-rows;
+                selected-flow-id: root.selected-flow-id;
+                selection-start: root.selection-start;
+                selection-end: root.selection-end;
+                font-size: Theme.fs-sm;
+                text-color: Theme.text;
+                pointer-down(fid, x, y, h) => { root.flow-pointer-down(fid, x, y, h); }
+                pointer-move(fid, x, y, h) => { root.flow-pointer-move(fid, x, y, h); }
+                pointer-up(fid, x, y, h) => { root.flow-pointer-up(fid, x, y, h); }
+                pointer-cancel => { root.flow-pointer-cancel(); }
             }
         }
 
-        // Plain translated text (shown when no parts; click to select word, click again to lookup)
+        // Plain translated text (shown when no parts; click EN word or drag-select CJK, click again to lookup)
         if !root.card.collapsed && root.card.parts.length == 0 && root.card.text-rows.length > 0: TokenFlow {
+            flow-id: root.card.text-flow-id;
             rows: root.card.text-rows;
-            selected-token <=> root.selected-token;
-            font-size: Theme.font-size;
+            selected-flow-id: root.selected-flow-id;
+            selection-start: root.selection-start;
+            selection-end: root.selection-end;
+            font-size: Theme.fs-sm;
             text-color: Theme.text;
-            internal-click => { root.internal-click(); }
-            lookup-token(q) => { root.reverse-lookup(q); }
+            pointer-down(fid, x, y, h) => { root.flow-pointer-down(fid, x, y, h); }
+            pointer-move(fid, x, y, h) => { root.flow-pointer-move(fid, x, y, h); }
+            pointer-up(fid, x, y, h) => { root.flow-pointer-up(fid, x, y, h); }
+            pointer-cancel => { root.flow-pointer-cancel(); }
         }
 
         // Error text
@@ -245,11 +280,11 @@ component ServiceCard inherits Rectangle {
             wrap: word-wrap;
         }
 
-        // Exchanges (multi-row wrapped, clickable for reverse lookup)
+        // Exchanges (compact multi-row wrapped chips, clickable for reverse lookup)
         if !root.card.collapsed && root.card.exchange-rows.length > 0: VerticalLayout {
             spacing: 3px;
             for ex-row in root.card.exchange-rows: HorizontalLayout {
-                spacing: 5px;
+                spacing: 4px;
                 alignment: start;
                 for ex in ex-row.items: Rectangle {
                     border-radius: 4px;
@@ -261,15 +296,15 @@ component ServiceCard inherits Rectangle {
                         padding-bottom: 1px;
                         spacing: 3px;
                         Text {
-                            text: ex.name + ":";
+                            text: ex.name;
                             font-size: Theme.fs-xxs;
                             font-weight: 700;
-                            color: Theme.muted;
+                            color: Theme.text;
                         }
                         Text {
                             text: ex.value;
                             font-size: Theme.fs-xxs;
-                            color: Theme.accent;
+                            color: ex-ta.has-hover ? Theme.accent : Theme.muted;
                         }
                     }
                     ex-ta := TouchArea {
@@ -283,11 +318,11 @@ component ServiceCard inherits Rectangle {
             }
         }
 
-        // Examples (compact left accent bar, click to select word, click again to reverse lookup)
+        // Examples (compact left accent bar, click EN word or drag-select CJK, click again to reverse lookup)
         if !root.card.collapsed && root.card.examples.length > 0: VerticalLayout {
             spacing: 4px;
             for exm in root.card.examples: HorizontalLayout {
-                spacing: 7px;
+                spacing: 6px;
                 Rectangle {
                     width: 2px;
                     border-radius: 1px;
@@ -297,20 +332,30 @@ component ServiceCard inherits Rectangle {
                     horizontal-stretch: 1;
                     spacing: 1px;
                     TokenFlow {
+                        flow-id: exm.source-flow-id;
                         rows: exm.source-rows;
-                        selected-token <=> root.selected-token;
+                        selected-flow-id: root.selected-flow-id;
+                        selection-start: root.selection-start;
+                        selection-end: root.selection-end;
                         font-size: Theme.fs-xs;
                         text-color: Theme.text;
-                        internal-click => { root.internal-click(); }
-                        lookup-token(q) => { root.reverse-lookup(q); }
+                        pointer-down(fid, x, y, h) => { root.flow-pointer-down(fid, x, y, h); }
+                        pointer-move(fid, x, y, h) => { root.flow-pointer-move(fid, x, y, h); }
+                        pointer-up(fid, x, y, h) => { root.flow-pointer-up(fid, x, y, h); }
+                        pointer-cancel => { root.flow-pointer-cancel(); }
                     }
                     if exm.target-rows.length > 0: TokenFlow {
+                        flow-id: exm.target-flow-id;
                         rows: exm.target-rows;
-                        selected-token <=> root.selected-token;
-                        font-size: Theme.fs-xs;
+                        selected-flow-id: root.selected-flow-id;
+                        selection-start: root.selection-start;
+                        selection-end: root.selection-end;
+                        font-size: Theme.fs-xxs;
                         text-color: Theme.muted;
-                        internal-click => { root.internal-click(); }
-                        lookup-token(q) => { root.reverse-lookup(q); }
+                        pointer-down(fid, x, y, h) => { root.flow-pointer-down(fid, x, y, h); }
+                        pointer-move(fid, x, y, h) => { root.flow-pointer-move(fid, x, y, h); }
+                        pointer-up(fid, x, y, h) => { root.flow-pointer-up(fid, x, y, h); }
+                        pointer-cancel => { root.flow-pointer-cancel(); }
                     }
                 }
             }
@@ -506,14 +551,22 @@ export component MiniWindow inherits Window {
     in-out property <bool> no-services: false;
     in-out property <string> global-error: "";
     in-out property <[ServiceCardItem]> cards: [];
-    in-out property <length> input-pane-height: 112px;
+    in-out property <length> input-pane-height: 96px;
     in-out property <bool> manual-pane-height: false;
     in-out property <string> selected-token: "";
+    in-out property <int> selected-flow-id: -1;
+    in-out property <int> selection-start: -1;
+    in-out property <int> selection-end: -1;
 
     property <bool> wide-mode: root.width >= 720px;
     property <int> input-focus-seq: 0;
 
     callback internal-click();
+    callback clear-selection();
+    callback flow-pointer-down(int, float, float, float);
+    callback flow-pointer-move(int, float, float, float);
+    callback flow-pointer-up(int, float, float, float);
+    callback flow-pointer-cancel();
     callback translate-triggered();
     callback query-edited(string);
     callback from-lang-changed(int);
@@ -590,7 +643,7 @@ export component MiniWindow inherits Window {
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down) {
                     root.internal-click();
-                    root.selected-token = "";
+                    root.clear-selection();
                     root-focus.focus();
                 }
             }
@@ -826,7 +879,9 @@ export component MiniWindow inherits Window {
                         for card in root.cards: ServiceCard {
                             card: card;
                             query-text: root.query-text;
-                            selected-token <=> root.selected-token;
+                            selected-flow-id: root.selected-flow-id;
+                            selection-start: root.selection-start;
+                            selection-end: root.selection-end;
                             internal-click => { root.internal-click(); }
                             card-expand(sid) => { root.card-expand(sid); }
                             card-retry(sid) => { root.card-retry(sid); }
@@ -834,6 +889,10 @@ export component MiniWindow inherits Window {
                             card-speak(sid) => { root.card-speak(sid); }
                             phonetic-speak(w, u) => { root.phonetic-speak(w, u); }
                             reverse-lookup(t) => { root.reverse-lookup(t); }
+                            flow-pointer-down(fid, x, y, h) => { root.flow-pointer-down(fid, x, y, h); }
+                            flow-pointer-move(fid, x, y, h) => { root.flow-pointer-move(fid, x, y, h); }
+                            flow-pointer-up(fid, x, y, h) => { root.flow-pointer-up(fid, x, y, h); }
+                            flow-pointer-cancel => { root.flow-pointer-cancel(); }
                         }
                     }
                 }
@@ -923,7 +982,9 @@ export component MiniWindow inherits Window {
                         for card in root.cards: ServiceCard {
                             card: card;
                             query-text: root.query-text;
-                            selected-token <=> root.selected-token;
+                            selected-flow-id: root.selected-flow-id;
+                            selection-start: root.selection-start;
+                            selection-end: root.selection-end;
                             internal-click => { root.internal-click(); }
                             card-expand(sid) => { root.card-expand(sid); }
                             card-retry(sid) => { root.card-retry(sid); }
@@ -931,6 +992,10 @@ export component MiniWindow inherits Window {
                             card-speak(sid) => { root.card-speak(sid); }
                             phonetic-speak(w, u) => { root.phonetic-speak(w, u); }
                             reverse-lookup(t) => { root.reverse-lookup(t); }
+                            flow-pointer-down(fid, x, y, h) => { root.flow-pointer-down(fid, x, y, h); }
+                            flow-pointer-move(fid, x, y, h) => { root.flow-pointer-move(fid, x, y, h); }
+                            flow-pointer-up(fid, x, y, h) => { root.flow-pointer-up(fid, x, y, h); }
+                            flow-pointer-cancel => { root.flow-pointer-cancel(); }
                         }
                     }
                 }

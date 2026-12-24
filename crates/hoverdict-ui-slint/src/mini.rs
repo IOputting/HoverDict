@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hoverdict_core::controller;
-use hoverdict_core::core::text::{is_cjk_ideograph as is_cjk, is_cjk_split_particle};
+use hoverdict_core::core::text::is_cjk_ideograph as is_cjk;
 use hoverdict_core::services::TranslationResult;
 use hoverdict_core::ui_host::{AppContext, WindowId};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -64,6 +64,50 @@ struct CardEntry {
     result: Option<TranslationResult>,
 }
 
+#[derive(Clone)]
+struct FlowTokenMeta {
+    idx: i32,
+    display: String,
+    query: String,
+    is_pos: bool,
+    is_word: bool,
+    x_start: f64,
+    x_end: f64,
+}
+
+#[derive(Clone, Default)]
+struct FlowMeta {
+    rows: Vec<Vec<FlowTokenMeta>>,
+    tokens_by_idx: Vec<FlowTokenMeta>,
+}
+
+#[derive(Default)]
+struct SelectionState {
+    active_flow_id: Option<i32>,
+    active_range: Option<(i32, i32)>,
+    active_text: String,
+    dragging_flow_id: Option<i32>,
+    drag_anchor_idx: Option<i32>,
+    drag_current_idx: Option<i32>,
+    drag_start_xy: (f64, f64),
+    drag_moved: bool,
+    down_in_active: bool,
+}
+
+impl SelectionState {
+    fn clear_all(&mut self) {
+        *self = Self::default();
+    }
+
+    fn clear_drag(&mut self) {
+        self.dragging_flow_id = None;
+        self.drag_anchor_idx = None;
+        self.drag_current_idx = None;
+        self.drag_moved = false;
+        self.down_in_active = false;
+    }
+}
+
 struct MiniInner {
     current_qid: u64,
     query_text: String,
@@ -72,6 +116,8 @@ struct MiniInner {
     detected_lang: String,
     target_lang: String,
     cards: Vec<CardEntry>,
+    flows: HashMap<i32, FlowMeta>,
+    sel: SelectionState,
     pending: HashMap<u64, Vec<TranslationResult>>,
     history: Vec<String>,
     history_idx: Option<usize>,
@@ -90,6 +136,8 @@ impl Default for MiniInner {
             detected_lang: "en".into(),
             target_lang: "zh-CN".into(),
             cards: Vec::new(),
+            flows: HashMap::new(),
+            sel: SelectionState::default(),
             pending: HashMap::new(),
             history: Vec::new(),
             history_idx: None,
@@ -144,6 +192,217 @@ impl MiniController {
             let ctx_c = Arc::clone(&ctx);
             win.on_internal_click(move || {
                 controller::mark_internal_click(&ctx_c, "mini");
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let weak = win.as_weak();
+            win.on_clear_selection(move || {
+                if let Ok(mut g) = inner_c.lock() {
+                    g.sel.clear_all();
+                }
+                if let Some(w) = weak.upgrade() {
+                    clear_selection_ui(&w);
+                }
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let weak = win.as_weak();
+            win.on_flow_pointer_down(move |flow_id, x, y, flow_h| {
+                controller::mark_internal_click(&ctx_c, "mini");
+                let cleared = {
+                    let Ok(mut g) = inner_c.lock() else { return };
+                    let hit = g
+                        .flows
+                        .get(&flow_id)
+                        .and_then(|f| hit_test_flow(f, x as f64, y as f64, flow_h as f64, true));
+                    match hit {
+                        Some(idx) => {
+                            let down_in_active = g.sel.active_flow_id == Some(flow_id)
+                                && g.sel
+                                    .active_range
+                                    .map(|(lo, hi)| (lo..=hi).contains(&idx))
+                                    .unwrap_or(false);
+                            g.sel.dragging_flow_id = Some(flow_id);
+                            g.sel.drag_anchor_idx = Some(idx);
+                            g.sel.drag_current_idx = Some(idx);
+                            g.sel.drag_start_xy = (x as f64, y as f64);
+                            g.sel.drag_moved = false;
+                            g.sel.down_in_active = down_in_active;
+                            false
+                        }
+                        None => {
+                            g.sel.clear_all();
+                            true
+                        }
+                    }
+                };
+                if cleared {
+                    if let Some(w) = weak.upgrade() {
+                        clear_selection_ui(&w);
+                    }
+                }
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let weak = win.as_weak();
+            win.on_flow_pointer_move(move |flow_id, x, y, flow_h| {
+                let ui_update: Option<(i32, i32, i32, String)> = {
+                    let Ok(mut g) = inner_c.lock() else { return };
+                    if g.sel.dragging_flow_id != Some(flow_id) {
+                        return;
+                    }
+                    let Some(anchor) = g.sel.drag_anchor_idx else { return };
+                    let dx = x as f64 - g.sel.drag_start_xy.0;
+                    let dy = y as f64 - g.sel.drag_start_xy.1;
+                    if !g.sel.drag_moved && (dx * dx + dy * dy) >= 16.0 {
+                        g.sel.drag_moved = true;
+                    }
+                    let hit = g
+                        .flows
+                        .get(&flow_id)
+                        .and_then(|f| hit_test_flow(f, x as f64, y as f64, flow_h as f64, false));
+                    let Some(cur_idx) = hit else { return };
+                    if cur_idx != anchor {
+                        g.sel.drag_moved = true;
+                    }
+                    if !g.sel.drag_moved {
+                        return;
+                    }
+                    if g.sel.drag_current_idx == Some(cur_idx) {
+                        return;
+                    }
+                    g.sel.drag_current_idx = Some(cur_idx);
+                    let (lo, hi) = (anchor.min(cur_idx), anchor.max(cur_idx));
+                    let preview = g
+                        .flows
+                        .get(&flow_id)
+                        .map(|f| extract_flow_range_text(f, lo, hi))
+                        .unwrap_or_default();
+                    Some((flow_id, lo, hi, preview))
+                };
+                if let (Some((fid, lo, hi, preview)), Some(w)) = (ui_update, weak.upgrade()) {
+                    sync_selection_ui(&w, fid, lo, hi, &preview);
+                }
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let weak = win.as_weak();
+            win.on_flow_pointer_up(move |flow_id, x, y, flow_h| {
+                enum UpOutcome {
+                    None,
+                    Clear,
+                    Select(i32, i32, i32, String),
+                    Lookup(String),
+                }
+                let outcome = {
+                    let Ok(mut g) = inner_c.lock() else { return };
+                    if g.sel.dragging_flow_id != Some(flow_id) {
+                        UpOutcome::None
+                    } else {
+                        let anchor = g.sel.drag_anchor_idx.unwrap_or(0);
+                        let drag_moved = g.sel.drag_moved;
+                        let down_in_active = g.sel.down_in_active;
+                        let last_cur = g.sel.drag_current_idx.unwrap_or(anchor);
+                        g.sel.clear_drag();
+
+                        if drag_moved {
+                            let end_idx = g
+                                .flows
+                                .get(&flow_id)
+                                .and_then(|f| {
+                                    hit_test_flow(f, x as f64, y as f64, flow_h as f64, false)
+                                })
+                                .unwrap_or(last_cur);
+                            let (lo, hi) = (anchor.min(end_idx), anchor.max(end_idx));
+                            let text = g
+                                .flows
+                                .get(&flow_id)
+                                .map(|f| extract_flow_range_text(f, lo, hi))
+                                .unwrap_or_default();
+                            if !text.is_empty() && text.chars().count() <= 48 {
+                                g.sel.active_flow_id = Some(flow_id);
+                                g.sel.active_range = Some((lo, hi));
+                                g.sel.active_text = text.clone();
+                                UpOutcome::Select(flow_id, lo, hi, text)
+                            } else {
+                                g.sel.clear_all();
+                                UpOutcome::Clear
+                            }
+                        } else if down_in_active {
+                            let query = g.sel.active_text.clone();
+                            g.sel.clear_all();
+                            if query.is_empty() || query.chars().count() > 48 {
+                                UpOutcome::Clear
+                            } else {
+                                UpOutcome::Lookup(query)
+                            }
+                        } else {
+                            let word_query = g
+                                .flows
+                                .get(&flow_id)
+                                .and_then(|f| f.tokens_by_idx.get(anchor as usize))
+                                .and_then(|tok| {
+                                    if tok.is_word && !tok.query.is_empty() {
+                                        Some(tok.query.clone())
+                                    } else {
+                                        None
+                                    }
+                                });
+                            if let Some(q) = word_query {
+                                g.sel.active_flow_id = Some(flow_id);
+                                g.sel.active_range = Some((anchor, anchor));
+                                g.sel.active_text = q.clone();
+                                UpOutcome::Select(flow_id, anchor, anchor, q)
+                            } else {
+                                g.sel.clear_all();
+                                UpOutcome::Clear
+                            }
+                        }
+                    }
+                };
+                if let Some(w) = weak.upgrade() {
+                    match outcome {
+                        UpOutcome::None => {}
+                        UpOutcome::Clear => clear_selection_ui(&w),
+                        UpOutcome::Select(fid, lo, hi, text) => {
+                            sync_selection_ui(&w, fid, lo, hi, &text);
+                        }
+                        UpOutcome::Lookup(candidate) => {
+                            clear_selection_ui(&w);
+                            if !w.get_query_text().trim().eq_ignore_ascii_case(&candidate) {
+                                w.set_query_text(candidate.clone().into());
+                                do_translate(&w, &ctx_c, &inner_c, candidate, false, true);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let weak = win.as_weak();
+            win.on_flow_pointer_cancel(move || {
+                let restore = {
+                    let Ok(mut g) = inner_c.lock() else { return };
+                    g.sel.clear_drag();
+                    match (g.sel.active_flow_id, g.sel.active_range) {
+                        (Some(fid), Some((lo, hi))) => Some((fid, lo, hi, g.sel.active_text.clone())),
+                        _ => None,
+                    }
+                };
+                if let Some(w) = weak.upgrade() {
+                    if let Some((fid, lo, hi, text)) = restore {
+                        sync_selection_ui(&w, fid, lo, hi, &text);
+                    } else {
+                        clear_selection_ui(&w);
+                    }
+                }
             });
         }
         {
@@ -421,6 +680,8 @@ impl MiniController {
                     g.current_qid += 1;
                     g.query_text.clear();
                     g.cards.clear();
+                    g.flows.clear();
+                    g.sel.clear_all();
                     g.pending.clear();
                 }
                 if let Some(w) = weak.upgrade() {
@@ -429,9 +690,9 @@ impl MiniController {
                     w.set_global_error("".into());
                     w.set_no_services(false);
                     w.set_starred(false);
-                    w.set_selected_token("".into());
+                    clear_selection_ui(&w);
                     w.set_manual_pane_height(false);
-                    w.set_input_pane_height(112.0);
+                    w.set_input_pane_height(96.0);
                     w.set_cards(ModelRc::from(Rc::new(VecModel::<ServiceCardItem>::default())));
                 }
             });
@@ -555,8 +816,11 @@ impl MiniController {
                 if candidate.is_empty() || candidate.chars().count() > 48 {
                     return;
                 }
+                if let Ok(mut g) = inner_c.lock() {
+                    g.sel.clear_all();
+                }
                 if let Some(w) = weak.upgrade() {
-                    w.set_selected_token("".into());
+                    clear_selection_ui(&w);
                     if !w.get_query_text().trim().eq_ignore_ascii_case(&candidate) {
                         w.set_query_text(candidate.clone().into());
                         do_translate(&w, &ctx_c, &inner_c, candidate, false, true);
@@ -656,8 +920,12 @@ impl MiniController {
         let has_cards = self
             .inner
             .lock()
-            .map(|g| !g.cards.is_empty())
+            .map(|mut g| {
+                g.sel.clear_all();
+                !g.cards.is_empty()
+            })
             .unwrap_or(false);
+        clear_selection_ui(win);
         if has_cards {
             sync_cards_to_ui(win, ctx, &self.inner);
         }
@@ -681,22 +949,110 @@ impl MiniController {
     }
 }
 
+fn clear_selection_ui(win: &MiniWindow) {
+    win.set_selected_token("".into());
+    win.set_selected_flow_id(-1);
+    win.set_selection_start(-1);
+    win.set_selection_end(-1);
+}
+
+fn sync_selection_ui(win: &MiniWindow, flow_id: i32, start: i32, end: i32, text: &str) {
+    win.set_selected_flow_id(flow_id);
+    win.set_selection_start(start);
+    win.set_selection_end(end);
+    win.set_selected_token(text.into());
+}
+
+fn char_advance_units(c: char) -> f64 {
+    if is_cjk(c)
+        || matches!(
+            c,
+            '\u{3000}'..='\u{303F}'
+                | '\u{FF00}'..='\u{FFEF}'
+                | '—'
+                | '…'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+        )
+    {
+        1.0
+    } else if c == ' ' {
+        0.30
+    } else if matches!(c, 'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`') {
+        0.28
+    } else if matches!(
+        c,
+        'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '{' | '}' | '/' | '\\' | '-'
+    ) {
+        0.36
+    } else if matches!(c, 'm' | 'w') {
+        0.83
+    } else if matches!(c, 'M' | 'W') {
+        0.90
+    } else if c.is_ascii_uppercase() {
+        0.66
+    } else if c.is_ascii() {
+        0.55
+    } else if matches!(c, 'ˈ' | 'ˌ' | 'ː') {
+        0.26
+    } else {
+        0.56
+    }
+}
+
 fn token_units(s: &str) -> f64 {
-    s.chars()
-        .map(|c| {
-            if c == ' ' {
-                0.32
-            } else if matches!(c, 'W' | 'M' | 'w' | 'm' | '•' | '—') {
-                0.86
-            } else if c.is_ascii_uppercase() {
-                0.72
-            } else if c.is_ascii() {
-                0.58
-            } else {
-                1.06
-            }
-        })
-        .sum::<f64>()
+    s.chars().map(char_advance_units).sum::<f64>()
+}
+
+fn hit_test_flow(flow: &FlowMeta, x: f64, y: f64, flow_h: f64, strict: bool) -> Option<i32> {
+    if flow.rows.is_empty() {
+        return None;
+    }
+    let row_h = (flow_h / flow.rows.len() as f64).max(1.0);
+    let raw_row = (y / row_h).floor() as isize;
+    if strict && (raw_row < 0 || raw_row >= flow.rows.len() as isize) {
+        return None;
+    }
+    let row_idx = raw_row.clamp(0, flow.rows.len() as isize - 1) as usize;
+    let row = &flow.rows[row_idx];
+    let first_selectable = row.iter().find(|t| !t.is_pos)?;
+    let last_selectable = row.iter().rev().find(|t| !t.is_pos)?;
+
+    if strict && (x < first_selectable.x_start - 2.0 || x > last_selectable.x_end + 4.0) {
+        return None;
+    }
+    if x < first_selectable.x_start {
+        return Some(first_selectable.idx);
+    }
+    for tok in row {
+        if tok.is_pos {
+            continue;
+        }
+        if x < tok.x_end {
+            return Some(tok.idx);
+        }
+    }
+    Some(last_selectable.idx)
+}
+
+fn extract_flow_range_text(flow: &FlowMeta, lo: i32, hi: i32) -> String {
+    if lo < 0 || hi < lo {
+        return String::new();
+    }
+    let start = lo as usize;
+    let end = (hi as usize).min(flow.tokens_by_idx.len().saturating_sub(1));
+    if start > end || start >= flow.tokens_by_idx.len() {
+        return String::new();
+    }
+    let mut raw = String::new();
+    for tok in &flow.tokens_by_idx[start..=end] {
+        if !tok.is_pos {
+            raw.push_str(&tok.display);
+        }
+    }
+    clean_lookup_query(&raw)
 }
 
 fn clean_lookup_query(raw: &str) -> String {
@@ -740,183 +1096,209 @@ fn clean_lookup_query(raw: &str) -> String {
         .to_string()
 }
 
-/// Segment a CJK run into natural 2-4 char selectable terms instead of one giant sentence.
-fn segment_cjk_run(run: &str, out: &mut Vec<(String, String)>) {
-    let chars: Vec<char> = run.chars().collect();
-    if chars.len() <= 4 {
-        let s: String = chars.into_iter().collect();
-        out.push((s.clone(), s));
-        return;
-    }
-    // Split on grammatical particles when the run is long
-    let mut cur = String::new();
-    for ch in chars {
-        if is_cjk_split_particle(ch) && cur.chars().count() >= 2 {
-            push_cjk_chunk(&cur, out);
-            cur.clear();
-            let p = ch.to_string();
-            out.push((p, String::new())); // particle stays visible as non-lookup glue
-        } else {
-            cur.push(ch);
-        }
-    }
-    if !cur.is_empty() {
-        push_cjk_chunk(&cur, out);
-    }
+struct RawToken {
+    display: String,
+    query: String,
+    is_pos: bool,
+    is_word: bool,
 }
 
-fn push_cjk_chunk(chunk: &str, out: &mut Vec<(String, String)>) {
-    let chars: Vec<char> = chunk.chars().collect();
-    if chars.len() <= 4 {
-        let s: String = chars.into_iter().collect();
-        let q = if s.chars().count() >= 1 {
-            s.clone()
-        } else {
-            String::new()
-        };
-        out.push((s, q));
-        return;
-    }
-    // Chunk remaining long CJK runs into clean 2-3 char selectable words
-    let mut i = 0;
-    while i < chars.len() {
-        let rem = chars.len() - i;
-        let step = if rem <= 4 { rem } else if rem == 5 { 2 } else { 3 };
-        let s: String = chars[i..i + step].iter().collect();
-        out.push((s.clone(), s));
-        i += step;
-    }
-}
+/// Tokenize a sentence (English, Chinese, or mixed):
+/// - English/Latin words stay whole (`is_word = true`) for instant click/double-click lookup.
+/// - CJK ideographs are NOT auto-segmented; each character is emitted individually so the user
+///   can drag-select any exact Chinese substring and click again to look it up.
+fn tokenize_sentence_raw(text: &str) -> Vec<RawToken> {
+    let mut out: Vec<RawToken> = Vec::new();
+    let mut latin_buf = String::new();
 
-/// Tokenize a sentence (English, Chinese, or mixed) into `(display, query)` pairs.
-fn tokenize_sentence_pairs(text: &str) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    let mut buf = String::new();
-    let mut mode: u8 = 0; // 0=none, 1=latin/digit, 2=cjk
-
-    let flush = |buf: &mut String, mode: &mut u8, out: &mut Vec<(String, String)>| {
+    let flush_latin = |buf: &mut String, out: &mut Vec<RawToken>| {
         if buf.is_empty() {
             return;
         }
-        match *mode {
-            1 => {
-                let q = clean_lookup_query(buf);
-                out.push((buf.clone(), q));
-            }
-            2 => segment_cjk_run(buf, out),
-            _ => {}
-        }
-        buf.clear();
-        *mode = 0;
+        let q = clean_lookup_query(buf);
+        let is_word = !q.is_empty();
+        out.push(RawToken {
+            display: std::mem::take(buf),
+            query: q,
+            is_pos: false,
+            is_word,
+        });
     };
 
     for ch in text.chars() {
         if ch == '\n' {
-            flush(&mut buf, &mut mode, &mut out);
-            out.push(("\n".into(), String::new()));
+            flush_latin(&mut latin_buf, &mut out);
+            out.push(RawToken {
+                display: "\n".into(),
+                query: String::new(),
+                is_pos: false,
+                is_word: false,
+            });
         } else if ch.is_whitespace() {
-            flush(&mut buf, &mut mode, &mut out);
-            // Preserve a single natural space between words (never between CJK tokens)
+            flush_latin(&mut latin_buf, &mut out);
             if !out
                 .last()
-                .map(|(d, _)| d == " " || d == "\n")
+                .map(|t| t.display == " " || t.display == "\n")
                 .unwrap_or(true)
             {
-                out.push((" ".into(), String::new()));
+                out.push(RawToken {
+                    display: " ".into(),
+                    query: String::new(),
+                    is_pos: false,
+                    is_word: false,
+                });
             }
         } else if is_cjk(ch) {
-            if mode != 2 {
-                flush(&mut buf, &mut mode, &mut out);
-                mode = 2;
-            }
-            buf.push(ch);
+            flush_latin(&mut latin_buf, &mut out);
+            out.push(RawToken {
+                display: ch.to_string(),
+                query: String::new(),
+                is_pos: false,
+                is_word: false,
+            });
         } else if ch.is_alphanumeric() || ch == '\'' || ch == '-' {
-            if mode != 1 {
-                flush(&mut buf, &mut mode, &mut out);
-                mode = 1;
-            }
-            buf.push(ch);
+            latin_buf.push(ch);
         } else {
-            flush(&mut buf, &mut mode, &mut out);
-            out.push((ch.to_string(), String::new()));
+            flush_latin(&mut latin_buf, &mut out);
+            out.push(RawToken {
+                display: ch.to_string(),
+                query: String::new(),
+                is_pos: false,
+                is_word: false,
+            });
         }
     }
-    flush(&mut buf, &mut mode, &mut out);
-    while out.last().map(|(d, _)| d == " ").unwrap_or(false) {
+    flush_latin(&mut latin_buf, &mut out);
+    while out.last().map(|t| t.display == " ").unwrap_or(false) {
         out.pop();
     }
     out
 }
 
-fn pack_pairs_into_rows(pairs: Vec<(String, String)>, max_units: f64) -> ModelRc<TokenRow> {
+fn pack_raw_into_rows(
+    raw_tokens: Vec<RawToken>,
+    max_units: f64,
+    font_px: f64,
+) -> (ModelRc<TokenRow>, FlowMeta) {
     let mut rows: Vec<TokenRow> = Vec::new();
+    let mut meta_rows: Vec<Vec<FlowTokenMeta>> = Vec::new();
+    let mut tokens_by_idx: Vec<FlowTokenMeta> = Vec::new();
+
     let mut cur: Vec<LookupToken> = Vec::new();
+    let mut cur_meta: Vec<FlowTokenMeta> = Vec::new();
     let mut cur_u = 0.0f64;
 
-    for (disp, q) in pairs {
-        if disp == "\n" {
+    for tok in raw_tokens {
+        if tok.display == "\n" {
             if !cur.is_empty() {
                 rows.push(TokenRow {
                     tokens: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
                 });
+                meta_rows.push(std::mem::take(&mut cur_meta));
                 cur_u = 0.0;
             }
             continue;
         }
-        if disp == " " && cur.is_empty() {
+        if tok.display == " " && cur.is_empty() {
             continue;
         }
-        let u = token_units(&disp);
+        let u = token_units(&tok.display);
         if !cur.is_empty() && cur_u + u > max_units {
             rows.push(TokenRow {
                 tokens: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
             });
+            meta_rows.push(std::mem::take(&mut cur_meta));
             cur_u = 0.0;
-            if disp == " " {
+            if tok.display == " " {
                 continue;
             }
         }
+        let idx = tokens_by_idx.len() as i32;
+        let x_start = cur_u * font_px;
+        let x_end = (cur_u + u) * font_px;
+        let meta = FlowTokenMeta {
+            idx,
+            display: tok.display.clone(),
+            query: tok.query.clone(),
+            is_pos: tok.is_pos,
+            is_word: tok.is_word,
+            x_start,
+            x_end,
+        };
         cur.push(LookupToken {
-            display: disp.into(),
-            query: q.into(),
+            display: tok.display.into(),
+            query: tok.query.into(),
+            idx,
+            is_pos: tok.is_pos,
+            is_word: tok.is_word,
         });
+        cur_meta.push(meta.clone());
+        tokens_by_idx.push(meta);
         cur_u += u;
     }
     if !cur.is_empty() {
         rows.push(TokenRow {
             tokens: ModelRc::from(Rc::new(VecModel::from(cur))),
         });
+        meta_rows.push(cur_meta);
     }
-    ModelRc::from(Rc::new(VecModel::from(rows)))
+    (
+        ModelRc::from(Rc::new(VecModel::from(rows))),
+        FlowMeta {
+            rows: meta_rows,
+            tokens_by_idx,
+        },
+    )
 }
 
-fn tokenize_glosses_to_rows(means: &[String], max_units: f64) -> ModelRc<TokenRow> {
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    for (idx, m) in means.iter().enumerate() {
+fn tokenize_glosses_to_rows(
+    pos: &str,
+    means: &[String],
+    max_units: f64,
+    font_px: f64,
+) -> (ModelRc<TokenRow>, FlowMeta) {
+    let mut raw: Vec<RawToken> = Vec::new();
+    let pos_trim = pos.trim();
+    if !pos_trim.is_empty() {
+        raw.push(RawToken {
+            display: pos_trim.to_string(),
+            query: String::new(),
+            is_pos: true,
+            is_word: false,
+        });
+        raw.push(RawToken {
+            display: " ".into(),
+            query: String::new(),
+            is_pos: true,
+            is_word: false,
+        });
+    }
+    let mut added_gloss = false;
+    for m in means {
         let t = m.trim();
         if t.is_empty() {
             continue;
         }
-        if idx > 0 && !pairs.is_empty() {
-            pairs.push(("；".into(), String::new()));
+        if added_gloss {
+            raw.push(RawToken {
+                display: "；".into(),
+                query: String::new(),
+                is_pos: false,
+                is_word: false,
+            });
         }
-        let q = clean_lookup_query(t);
-        if q.chars().count() > 10 && !q.contains(' ') {
-            pairs.extend(tokenize_sentence_pairs(t));
-        } else {
-            pairs.push((t.to_string(), q));
-        }
+        raw.extend(tokenize_sentence_raw(t));
+        added_gloss = true;
     }
-    pack_pairs_into_rows(pairs, max_units)
+    pack_raw_into_rows(raw, max_units, font_px)
 }
 
-fn tokenize_text_to_rows(text: &str, prefix: &str, max_units: f64) -> ModelRc<TokenRow> {
-    let mut pairs = Vec::new();
-    if !prefix.is_empty() {
-        pairs.push((format!("{prefix} "), String::new()));
-    }
-    pairs.extend(tokenize_sentence_pairs(text));
-    pack_pairs_into_rows(pairs, max_units)
+fn tokenize_text_to_rows(
+    text: &str,
+    max_units: f64,
+    font_px: f64,
+) -> (ModelRc<TokenRow>, FlowMeta) {
+    pack_raw_into_rows(tokenize_sentence_raw(text), max_units, font_px)
 }
 
 fn nav_flags(g: &MiniInner) -> (bool, bool, bool) {
@@ -986,6 +1368,8 @@ fn do_translate(
                 g.query_text = meta.query_text.clone();
                 g.detected_lang = meta.detected_lang.clone();
                 g.target_lang = meta.target_lang.clone();
+                g.flows.clear();
+                g.sel.clear_all();
                 g.cards = meta
                     .services
                     .iter()
@@ -1007,7 +1391,7 @@ fn do_translate(
             };
 
             win.set_lang_badge(format!("{} → {}", meta.detected_label, meta.target_label).into());
-            win.set_selected_token("".into());
+            clear_selection_ui(win);
             win.set_has_history(has_h);
             win.set_can_go_back(can_b);
             win.set_can_go_forward(can_f);
@@ -1175,22 +1559,47 @@ fn apply_result_to_inner(
     (should_record_history, should_auto_copy)
 }
 
-fn card_layout_metrics(win: &MiniWindow, font_size: u32) -> (f64, f64, f64, f64, f64) {
+#[derive(Clone, Copy)]
+struct CardMetrics {
+    card_w: f64,
+    def_px: f64,
+    ex_src_px: f64,
+    ex_tgt_px: f64,
+    xxs_px: f64,
+    def_units: f64,
+    ex_src_units: f64,
+    ex_tgt_units: f64,
+}
+
+fn card_layout_metrics(win: &MiniWindow, font_size: u32) -> CardMetrics {
     let win_logical_w = {
         let sz = win.window().size();
         let sf = (win.window().scale_factor() as f64).max(0.5);
         (sz.width as f64 / sf).max(280.0)
     };
     let card_w = if win_logical_w >= 720.0 {
-        (win_logical_w * 0.54 - 78.0).max(180.0)
+        (win_logical_w * 0.54 - 58.0).max(180.0)
     } else {
-        (win_logical_w - 78.0).max(180.0)
+        (win_logical_w - 58.0).max(180.0)
     };
     let font_px = (font_size as f64).clamp(12.0, 20.0);
-    let max_units = (card_w / font_px).clamp(11.0, 48.0);
-    let part_units = (max_units - 4.2).max(9.0);
-    let ex_units = (card_w / (font_px - 2.0).max(10.0)).clamp(13.0, 56.0);
-    (card_w, font_px, max_units, part_units, ex_units)
+    let def_px = (font_px - 1.0).max(11.0);
+    let ex_src_px = (font_px - 2.0).max(10.0);
+    let ex_tgt_px = (font_px - 3.0).max(11.0);
+    let xxs_px = (font_px - 3.0).max(11.0);
+    let def_units = (card_w * 0.95 / def_px).clamp(12.0, 64.0);
+    let ex_src_units = ((card_w - 8.0) * 0.95 / ex_src_px).clamp(13.0, 72.0);
+    let ex_tgt_units = ((card_w - 8.0) * 0.95 / ex_tgt_px).clamp(14.0, 76.0);
+    CardMetrics {
+        card_w,
+        def_px,
+        ex_src_px,
+        ex_tgt_px,
+        xxs_px,
+        def_units,
+        ex_src_units,
+        ex_tgt_units,
+    }
 }
 
 fn pack_phonetics_into_rows(
@@ -1205,16 +1614,17 @@ fn pack_phonetics_into_rows(
     let mut cur: Vec<PhoneticItem> = Vec::new();
     let mut cur_w = 0.0f64;
     for ph in items {
+        let sep_u = if ph.accent.is_empty() { 0.0 } else { 0.35 };
         let text_w =
-            (token_units(ph.accent.as_str()) + token_units(ph.text.as_str()) + 1.0) * xxs_px;
-        let pill_w = text_w + 18.0;
-        if !cur.is_empty() && cur_w + 6.0 + pill_w > card_w {
+            (token_units(ph.accent.as_str()) + sep_u + token_units(ph.text.as_str())) * xxs_px;
+        let pill_w = text_w + 14.0;
+        if !cur.is_empty() && cur_w + 5.0 + pill_w > card_w {
             rows.push(PhoneticRow {
                 items: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
             });
             cur_w = 0.0;
         }
-        cur_w += if cur.is_empty() { pill_w } else { 6.0 + pill_w };
+        cur_w += if cur.is_empty() { pill_w } else { 5.0 + pill_w };
         cur.push(ph);
     }
     if !cur.is_empty() {
@@ -1238,15 +1648,15 @@ fn pack_exchanges_into_rows(
     let mut cur_w = 0.0f64;
     for ex in items {
         let text_w =
-            (token_units(ex.name.as_str()) + token_units(ex.value.as_str()) + 1.2) * xxs_px;
-        let chip_w = text_w + 16.0;
-        if !cur.is_empty() && cur_w + 6.0 + chip_w > card_w {
+            (token_units(ex.name.as_str()) + token_units(ex.value.as_str()) + 0.5) * xxs_px;
+        let chip_w = text_w + 14.0;
+        if !cur.is_empty() && cur_w + 4.0 + chip_w > card_w {
             rows.push(ExchangeRow {
                 items: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
             });
             cur_w = 0.0;
         }
-        cur_w += if cur.is_empty() { chip_w } else { 6.0 + chip_w };
+        cur_w += if cur.is_empty() { chip_w } else { 4.0 + chip_w };
         cur.push(ex);
     }
     if !cur.is_empty() {
@@ -1260,15 +1670,15 @@ fn pack_exchanges_into_rows(
 fn build_card_item(
     c: &CardEntry,
     hidden: bool,
-    card_w: f64,
-    font_px: f64,
-    max_units: f64,
-    part_units: f64,
-    ex_units: f64,
+    m: CardMetrics,
+    flows: &mut HashMap<i32, FlowMeta>,
 ) -> ServiceCardItem {
-    let xxs_px = (font_px - 3.0).max(11.0);
+    let base_flow_id = (c.orig_idx as i32) * 1000;
+    flows.retain(|&fid, _| !(base_flow_id..base_flow_id + 1000).contains(&fid));
+
     let (
         meta,
+        text_flow_id,
         text_rows,
         error_text,
         has_error,
@@ -1279,6 +1689,7 @@ fn build_card_item(
     ) = if c.collapsed {
         (
             String::new(),
+            -1,
             ModelRc::default(),
             String::new(),
             false,
@@ -1316,10 +1727,18 @@ fn build_card_item(
         let pts = r
             .parts
             .iter()
-            .map(|p| PartItem {
-                pos: p.pos.clone().into(),
-                means: p.means.join("；").into(),
-                token_rows: tokenize_glosses_to_rows(&p.means, part_units),
+            .enumerate()
+            .map(|(p_idx, p)| {
+                let fid = base_flow_id + 10 + p_idx as i32;
+                let (rows, fmeta) =
+                    tokenize_glosses_to_rows(&p.pos, &p.means, m.def_units, m.def_px);
+                flows.insert(fid, fmeta);
+                PartItem {
+                    pos: p.pos.clone().into(),
+                    means: p.means.join("；").into(),
+                    flow_id: fid,
+                    token_rows: rows,
+                }
             })
             .collect();
         let exs: Vec<ExchangeItem> = r
@@ -1334,42 +1753,78 @@ fn build_card_item(
             .examples
             .iter()
             .take(3)
-            .map(|e| ExampleItem {
-                source_rows: tokenize_text_to_rows(&e.source, "", ex_units),
-                target_rows: if e.target.trim().is_empty() {
-                    ModelRc::default()
+            .enumerate()
+            .map(|(e_idx, e)| {
+                let src_fid = base_flow_id + 500 + (e_idx as i32) * 2;
+                let (src_rows, src_meta) =
+                    tokenize_text_to_rows(&e.source, m.ex_src_units, m.ex_src_px);
+                flows.insert(src_fid, src_meta);
+
+                let (tgt_fid, tgt_rows) = if e.target.trim().is_empty() {
+                    (-1, ModelRc::default())
                 } else {
-                    tokenize_text_to_rows(&e.target, "", ex_units)
-                },
+                    let tfid = src_fid + 1;
+                    let (trows, tmeta) =
+                        tokenize_text_to_rows(&e.target, m.ex_tgt_units, m.ex_tgt_px);
+                    flows.insert(tfid, tmeta);
+                    (tfid, trows)
+                };
+                ExampleItem {
+                    source_flow_id: src_fid,
+                    source_rows: src_rows,
+                    target_flow_id: tgt_fid,
+                    target_rows: tgt_rows,
+                }
             })
             .collect();
-        let t_rows = if r.parts.is_empty() && !r.translated_text.trim().is_empty() {
+        let (t_fid, t_rows) = if r.parts.is_empty() && !r.translated_text.trim().is_empty() {
             if r.is_streaming {
-                let stream_pairs: Vec<(String, String)> = r
+                let stream_raw: Vec<RawToken> = r
                     .translated_text
                     .lines()
-                    .flat_map(|l| [(l.to_string(), String::new()), ("\n".into(), String::new())])
+                    .flat_map(|l| {
+                        [
+                            RawToken {
+                                display: l.to_string(),
+                                query: String::new(),
+                                is_pos: false,
+                                is_word: false,
+                            },
+                            RawToken {
+                                display: "\n".into(),
+                                query: String::new(),
+                                is_pos: false,
+                                is_word: false,
+                            },
+                        ]
+                    })
                     .collect();
-                pack_pairs_into_rows(stream_pairs, max_units)
+                let (rows, _) = pack_raw_into_rows(stream_raw, m.def_units, m.def_px);
+                (-1, rows)
             } else {
-                tokenize_text_to_rows(&r.translated_text, "", max_units)
+                let (rows, fmeta) =
+                    tokenize_text_to_rows(&r.translated_text, m.def_units, m.def_px);
+                flows.insert(base_flow_id, fmeta);
+                (base_flow_id, rows)
             }
         } else {
-            ModelRc::default()
+            (-1, ModelRc::default())
         };
         (
             meta,
+            t_fid,
             t_rows,
             err_msg,
             r.error.is_some(),
-            pack_phonetics_into_rows(phs, card_w, xxs_px),
+            pack_phonetics_into_rows(phs, m.card_w, m.xxs_px),
             pts,
-            pack_exchanges_into_rows(exs, card_w, xxs_px),
+            pack_exchanges_into_rows(exs, m.card_w, m.xxs_px),
             exms,
         )
     } else {
         (
             "翻译中…".to_string(),
+            -1,
             ModelRc::default(),
             String::new(),
             false,
@@ -1385,6 +1840,7 @@ fn build_card_item(
         service_name: c.service_name.clone().into(),
         icon: load_service_icon(&c.icon_ref),
         meta: meta.into(),
+        text_flow_id,
         text_rows,
         error_text: error_text.into(),
         has_error,
@@ -1410,11 +1866,10 @@ fn sync_single_card_to_ui(
         return;
     };
     let cfg = ctx.state.config_snapshot();
-    let (card_w, font_px, max_units, part_units, ex_units) =
-        card_layout_metrics(win, cfg.font_size);
+    let m = card_layout_metrics(win, cfg.font_size);
 
     let updated: Option<(usize, ServiceCardItem)> = {
-        let Ok(g) = inner.lock() else { return };
+        let Ok(mut g) = inner.lock() else { return };
         if vec_model.row_count() != g.cards.len() {
             drop(g);
             sync_cards_to_ui(win, ctx, inner);
@@ -1427,16 +1882,12 @@ fn sync_single_card_to_ui(
             .filter(|c| is_card_hidden(c, cfg.hide_failed_services, total))
             .count();
         let allow_hide = hidden_count < total;
-        g.cards.iter().enumerate().find_map(|(idx, c)| {
-            if c.service_id == service_id {
-                let hidden = allow_hide && is_card_hidden(c, cfg.hide_failed_services, total);
-                Some((
-                    idx,
-                    build_card_item(c, hidden, card_w, font_px, max_units, part_units, ex_units),
-                ))
-            } else {
-                None
-            }
+        let target_idx = g.cards.iter().position(|c| c.service_id == service_id);
+        target_idx.map(|idx| {
+            let card = g.cards[idx].clone();
+            let hidden = allow_hide && is_card_hidden(&card, cfg.hide_failed_services, total);
+            let item = build_card_item(&card, hidden, m, &mut g.flows);
+            (idx, item)
         })
     };
     if let Some((idx, item)) = updated {
@@ -1447,11 +1898,10 @@ fn sync_single_card_to_ui(
 fn sync_cards_to_ui(win: &MiniWindow, ctx: &Arc<AppContext>, inner: &Arc<Mutex<MiniInner>>) {
     let cfg = ctx.state.config_snapshot();
     let hide_failed = cfg.hide_failed_services;
-    let (card_w, font_px, max_units, part_units, ex_units) =
-        card_layout_metrics(win, cfg.font_size);
+    let m = card_layout_metrics(win, cfg.font_size);
 
     let items: Vec<ServiceCardItem> = {
-        let Ok(g) = inner.lock() else { return };
+        let Ok(mut g) = inner.lock() else { return };
         let total = g.cards.len();
         let hidden_count = g
             .cards
@@ -1459,12 +1909,13 @@ fn sync_cards_to_ui(win: &MiniWindow, ctx: &Arc<AppContext>, inner: &Arc<Mutex<M
             .filter(|c| is_card_hidden(c, hide_failed, total))
             .count();
         let allow_hide = hidden_count < total;
-
-        g.cards
+        g.flows.clear();
+        let cards_snap = g.cards.clone();
+        cards_snap
             .iter()
             .map(|c| {
                 let hidden = allow_hide && is_card_hidden(c, hide_failed, total);
-                build_card_item(c, hidden, card_w, font_px, max_units, part_units, ex_units)
+                build_card_item(c, hidden, m, &mut g.flows)
             })
             .collect()
     };
@@ -1482,29 +1933,83 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tokenize_chinese_sentence_splits_into_short_terms() {
-        let pairs = tokenize_sentence_pairs("wiki 用户通常可以创建指向尚不存在的页面的链接");
-        let queries: Vec<&str> = pairs
+    fn tokenize_chinese_sentence_keeps_single_chars_without_auto_segmentation() {
+        let raw = tokenize_sentence_raw("wiki 用户通常可以创建指向尚不存在的页面的链接");
+        let words: Vec<&str> = raw
             .iter()
-            .filter(|(_, q)| !q.is_empty())
-            .map(|(_, q)| q.as_str())
+            .filter(|t| t.is_word)
+            .map(|t| t.query.as_str())
             .collect();
-        assert!(queries.contains(&"wiki"));
-        assert!(queries.len() >= 4, "expected multiple terms, got {queries:?}");
+        assert_eq!(words, vec!["wiki"]);
+
+        let cjk_tokens: Vec<&str> = raw
+            .iter()
+            .filter(|t| t.display.chars().any(is_cjk))
+            .map(|t| t.display.as_str())
+            .collect();
+        assert_eq!(cjk_tokens.len(), 19);
         assert!(
-            queries.iter().all(|q| q.chars().count() <= 4),
-            "no CJK token should be a whole sentence: {queries:?}"
+            cjk_tokens.iter().all(|s| s.chars().count() == 1),
+            "CJK should not be auto-segmented: {cjk_tokens:?}"
         );
     }
 
     #[test]
     fn tokenize_english_sentence_splits_per_word() {
-        let pairs = tokenize_sentence_pairs("Wiki users can create links.");
-        let queries: Vec<&str> = pairs
+        let raw = tokenize_sentence_raw("Wiki users can create links.");
+        let words: Vec<&str> = raw
             .iter()
-            .filter(|(_, q)| !q.is_empty())
-            .map(|(_, q)| q.as_str())
+            .filter(|t| t.is_word)
+            .map(|t| t.query.as_str())
             .collect();
-        assert_eq!(queries, vec!["Wiki", "users", "can", "create", "links"]);
+        assert_eq!(words, vec!["Wiki", "users", "can", "create", "links"]);
+    }
+
+    #[test]
+    fn drag_select_chinese_range_and_extract_exact_substring() {
+        let (_, flow) = tokenize_text_to_rows("受名称空间困扰的XML文档", 20.0, 12.0);
+        // "受"(0) "名"(1) "称"(2) "空"(3) "间"(4)
+        let start = hit_test_flow(&flow, 14.0, 6.0, 16.0, true).expect("hit 名");
+        let end = hit_test_flow(&flow, 52.0, 6.0, 16.0, false).expect("hit 间");
+        assert_eq!(start, 1);
+        assert_eq!(end, 4);
+        assert_eq!(extract_flow_range_text(&flow, start, end), "名称空间");
+    }
+
+    #[test]
+    fn inline_pos_is_excluded_from_selection() {
+        let (_, flow) = tokenize_glosses_to_rows(
+            "adj.",
+            &["可读性强的".into(), "通俗易懂的".into()],
+            22.0,
+            13.0,
+        );
+        assert!(flow.tokens_by_idx[0].is_pos);
+        assert_eq!(flow.tokens_by_idx[0].display, "adj.");
+        // Clamped hit at x=0 skips the POS token and lands on the first gloss char
+        let first_idx = hit_test_flow(&flow, 0.0, 6.0, 16.0, false).expect("first non-pos");
+        assert_eq!(flow.tokens_by_idx[first_idx as usize].display, "可");
+        assert_eq!(
+            extract_flow_range_text(&flow, 0, first_idx + 4),
+            "可读性强的"
+        );
+    }
+
+    #[test]
+    fn phonetics_us_uk_fit_on_single_row_in_narrow_window() {
+        let items = vec![
+            PhoneticItem {
+                accent: "US".into(),
+                text: "['ridəb(ə)l]".into(),
+                audio_url: "".into(),
+            },
+            PhoneticItem {
+                accent: "UK".into(),
+                text: "['riːdəb(ə)l]".into(),
+                audio_url: "".into(),
+            },
+        ];
+        let rows = pack_phonetics_into_rows(items, 262.0, 11.0);
+        assert_eq!(rows.row_count(), 1, "US and UK phonetics should fit on 1 row");
     }
 }
