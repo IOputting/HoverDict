@@ -544,6 +544,175 @@ fn extract_lines_with_marker_evidence(lines: Vec<OcrBlock>) -> Vec<LineEntry> {
         .collect()
 }
 
+fn median_i32(vals: &[i32]) -> i32 {
+    if vals.is_empty() {
+        return 0;
+    }
+    let mut sorted = vals.to_vec();
+    sorted.sort_unstable();
+    sorted[sorted.len() / 2]
+}
+
+fn is_prose_continuation_pair(prev_text: &str, next_text: &str) -> bool {
+    let prev = prev_text.trim_end();
+    let next = next_text.trim_start();
+    let hyphen_wrap = prev.ends_with('-')
+        && prev
+            .chars()
+            .rev()
+            .nth(1)
+            .map(|c| c.is_ascii_alphabetic())
+            .unwrap_or(false)
+        && next
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_lowercase())
+            .unwrap_or(false);
+    let unit_cont = starts_with_unit_sentence_break(next)
+        && prev
+            .chars()
+            .last()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false);
+    hyphen_wrap || unit_cont
+}
+
+/// Detect unmarked vertical UI/task lists (e.g. text-only crops without checkbox circles)
+/// using local same-column geometry: >= 4 consecutive left-aligned rows with uniform
+/// top-to-top rhythm, generous vertical gaps (>= 0.70H), and ragged/alternating right edges
+/// (>= 4H span and >= 2 adjacent right-edge jumps >= 3H).
+fn mark_unmarked_vertical_lists(entries: &mut [LineEntry]) {
+    if entries.len() < 4 {
+        return;
+    }
+    let mut visited = vec![false; entries.len()];
+    let mut mark_list = vec![false; entries.len()];
+
+    for start in 0..entries.len() {
+        if visited[start] {
+            continue;
+        }
+        let anchor_x = entries[start].block.x;
+        let anchor_h = entries[start].block.h.max(12);
+        let x_tol = (anchor_h / 2).max(10);
+        let mut chain = vec![start];
+        visited[start] = true;
+
+        let mut last_y = entries[start].block.y;
+        let mut last_h = anchor_h;
+        for (j, entry) in entries.iter().enumerate().skip(start + 1) {
+            if visited[j] {
+                continue;
+            }
+            let b = &entry.block;
+            if b.y <= last_y {
+                continue;
+            }
+            if (b.x - anchor_x).abs() > x_tol {
+                continue;
+            }
+            let max_step = (last_h.max(b.h) * 5).max(120);
+            if b.y - last_y > max_step {
+                break;
+            }
+            visited[j] = true;
+            chain.push(j);
+            last_y = b.y;
+            last_h = b.h.max(12);
+        }
+
+        if chain.len() < 4 {
+            continue;
+        }
+
+        let max_win = chain.len().min(6);
+        for w_len in (4..=max_win).rev() {
+            for win in chain.windows(w_len) {
+                let hs: Vec<i32> = win.iter().map(|&i| entries[i].block.h.max(1)).collect();
+                let med_h = median_i32(&hs).max(12);
+                if hs
+                    .iter()
+                    .any(|&h| h * 100 < med_h * 80 || h * 100 > med_h * 125)
+                {
+                    continue;
+                }
+
+                let xs: Vec<i32> = win.iter().map(|&i| entries[i].block.x).collect();
+                let x_min = *xs.iter().min().unwrap_or(&0);
+                let x_max = *xs.iter().max().unwrap_or(&0);
+                if x_max - x_min > (med_h / 2).max(8) {
+                    continue;
+                }
+
+                let mut steps = Vec::with_capacity(w_len - 1);
+                let mut gaps = Vec::with_capacity(w_len - 1);
+                let mut has_prose_cont = false;
+                let mut valid_steps = true;
+                for pair in win.windows(2) {
+                    let a = &entries[pair[0]].block;
+                    let b = &entries[pair[1]].block;
+                    let step = b.y - a.y;
+                    if step <= 0 {
+                        valid_steps = false;
+                        break;
+                    }
+                    if is_prose_continuation_pair(&a.text, &b.text) {
+                        has_prose_cont = true;
+                        break;
+                    }
+                    steps.push(step);
+                    gaps.push(b.y - (a.y + a.h));
+                }
+                if !valid_steps || has_prose_cont {
+                    continue;
+                }
+
+                let med_step = median_i32(&steps);
+                if med_step <= 0 {
+                    continue;
+                }
+                if steps
+                    .iter()
+                    .any(|&s| (s - med_step).abs() * 100 > med_step * 15)
+                {
+                    continue;
+                }
+                let med_gap = median_i32(&gaps);
+                if med_gap * 100 < med_h * 70 {
+                    continue;
+                }
+
+                let rights: Vec<i32> = win
+                    .iter()
+                    .map(|&i| entries[i].block.x + entries[i].block.w)
+                    .collect();
+                let r_min = *rights.iter().min().unwrap_or(&0);
+                let r_max = *rights.iter().max().unwrap_or(&0);
+                if r_max - r_min < med_h * 4 {
+                    continue;
+                }
+                let adj_jumps = rights
+                    .windows(2)
+                    .filter(|p| (p[1] - p[0]).abs() >= med_h * 3)
+                    .count();
+                if adj_jumps < 2 {
+                    continue;
+                }
+
+                for &idx in win {
+                    mark_list[idx] = true;
+                }
+            }
+        }
+    }
+
+    for (entry, is_list) in entries.iter_mut().zip(mark_list) {
+        if is_list {
+            entry.is_list_start = true;
+        }
+    }
+}
+
 /// Group OCR text lines into visual paragraphs / UI sections / options based on
 /// vertical spacing, horizontal alignment, and font height similarity.
 pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
@@ -553,6 +722,7 @@ pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock>
         return entries.into_iter().map(|e| e.block).collect();
     }
     entries.sort_by_key(|e| (e.block.y, e.block.x));
+    mark_unmarked_vertical_lists(&mut entries);
 
     // Count nearby horizontal sibling columns on the same y-band for each line so
     // real multi-column table rows stay separated while far-away sidebars (e.g. 680px
@@ -1082,5 +1252,98 @@ mod tests {
         assert!(blocks[0].x + blocks[0].w <= 830);
         // Lower band covers full width
         assert!(blocks[1].x + blocks[1].w >= 990);
+    }
+
+    #[test]
+    fn task_rows_stay_independent_across_crop_changes() {
+        let labels = [
+            "Fix mini UI selection, layout, and remove badge",
+            "Run CI for Part 1 UI changes",
+            "Fix core privacy and storage safety (B1-B5)",
+            "Run CI for Part 2 core changes",
+            "Replace local hoverdict.exe for testing",
+        ];
+        let ys = [26, 68, 109, 152, 194];
+        let ws = [444, 260, 399, 287, 361];
+        for hs in [
+            [22, 22, 23, 22, 21],
+            [21, 22, 22, 22, 21],
+            [22, 22, 22, 22, 21],
+            [22, 22, 23, 21, 21],
+            [22, 21, 23, 21, 21],
+            [22, 22, 23, 22, 22],
+        ] {
+            for markers in [false, true] {
+                let mut lines: Vec<OcrBlock> = (0..5)
+                    .map(|i| OcrBlock {
+                        text: labels[i].into(),
+                        x: 119,
+                        y: ys[i],
+                        w: ws[i],
+                        h: hs[i],
+                        line_count: 1,
+                    })
+                    .collect();
+                if markers {
+                    for y in [67, 109, 151, 193] {
+                        lines.push(OcrBlock {
+                            text: "O".into(),
+                            x: 78,
+                            y,
+                            w: 20,
+                            h: 20,
+                            line_count: 1,
+                        });
+                    }
+                }
+                let result = group_lines_into_blocks(lines);
+                assert_eq!(result.len(), 5, "markers={markers}, heights={hs:?}");
+                for (i, b) in result.iter().enumerate() {
+                    assert_eq!(b.text, labels[i]);
+                    assert_eq!(
+                        (b.x, b.y, b.w, b.h, b.line_count),
+                        (119, ys[i], ws[i], hs[i], 1)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn same_line_radio_glyph_splits_and_marks_list_items() {
+        let spans = vec![
+            WordSpan { text: "O".into(), x0: 78, y0: 67, x1: 98, y1: 87, line_id: 1 },
+            WordSpan { text: "Run".into(), x0: 119, y0: 68, x1: 155, y1: 90, line_id: 1 },
+            WordSpan { text: "CI".into(), x0: 162, y0: 68, x1: 185, y1: 90, line_id: 1 },
+            WordSpan { text: "O".into(), x0: 78, y0: 109, x1: 98, y1: 129, line_id: 2 },
+            WordSpan { text: "Fix".into(), x0: 119, y0: 109, x1: 150, y1: 132, line_id: 2 },
+            WordSpan { text: "core".into(), x0: 157, y0: 109, x1: 200, y1: 132, line_id: 2 },
+        ];
+        let lines = build_line_blocks_from_spans(spans);
+        let blocks = group_lines_into_blocks(lines);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].text, "Run CI");
+        assert_eq!(blocks[1].text, "Fix core");
+        assert_eq!(blocks[0].x, 119);
+        assert_eq!(blocks[1].x, 119);
+    }
+
+    #[test]
+    fn multiline_task_continuation_stays_with_own_item() {
+        let lines = vec![
+            OcrBlock { text: "First task item".into(), x: 119, y: 26, w: 300, h: 22, line_count: 1 },
+            OcrBlock { text: "O".into(), x: 78, y: 67, w: 20, h: 20, line_count: 1 },
+            OcrBlock { text: "Second task with a wrapped".into(), x: 119, y: 68, w: 380, h: 22, line_count: 1 },
+            // Tightly-spaced continuation line belonging to item #2
+            OcrBlock { text: "continuation line here".into(), x: 119, y: 94, w: 240, h: 22, line_count: 1 },
+            OcrBlock { text: "O".into(), x: 78, y: 136, w: 20, h: 20, line_count: 1 },
+            OcrBlock { text: "Third task item".into(), x: 119, y: 137, w: 260, h: 22, line_count: 1 },
+        ];
+        let blocks = group_lines_into_blocks(lines);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].text, "First task item");
+        assert_eq!(blocks[1].text, "Second task with a wrapped continuation line here");
+        assert_eq!(blocks[1].line_count, 2);
+        assert_eq!(blocks[2].text, "Third task item");
     }
 }
