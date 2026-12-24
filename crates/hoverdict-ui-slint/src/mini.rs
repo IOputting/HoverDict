@@ -1947,7 +1947,7 @@ mod tests {
             .filter(|t| t.display.chars().any(is_cjk))
             .map(|t| t.display.as_str())
             .collect();
-        assert_eq!(cjk_tokens.len(), 19);
+        assert_eq!(cjk_tokens.len(), 20);
         assert!(
             cjk_tokens.iter().all(|s| s.chars().count() == 1),
             "CJK should not be auto-segmented: {cjk_tokens:?}"
