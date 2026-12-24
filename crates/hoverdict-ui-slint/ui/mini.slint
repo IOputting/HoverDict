@@ -25,7 +25,7 @@ component TokenFlow inherits Rectangle {
 
     col := VerticalLayout {
         width: 100%;
-        spacing: 1px;
+        spacing: 0px;
 
         for row in root.rows: row-el := Rectangle {
             height: self.preferred-height;
@@ -54,7 +54,7 @@ component TokenFlow inherits Rectangle {
                             text: tok.display;
                             font-size: root.font-size;
                             font-italic: tok.is-pos;
-                            font-weight: tok.is-pos ? 700 : (chip.is-selected ? 600 : 400);
+                            font-weight: tok.is-pos ? 700 : 400;
                             color: tok.is-pos ? Theme.accent
                                 : (chip.is-selected ? Theme.accent : root.text-color);
                             vertical-alignment: center;
@@ -553,7 +553,6 @@ export component MiniWindow inherits Window {
     in-out property <[ServiceCardItem]> cards: [];
     in-out property <length> input-pane-height: 96px;
     in-out property <bool> manual-pane-height: false;
-    in-out property <string> selected-token: "";
     in-out property <int> selected-flow-id: -1;
     in-out property <int> selection-start: -1;
     in-out property <int> selection-end: -1;
@@ -704,33 +703,6 @@ export component MiniWindow inherits Window {
                 HorizontalLayout {
                     spacing: 2px;
                     alignment: end;
-
-                    if root.selected-token != "": Rectangle {
-                        min-height: max(22px, Theme.font-size + 8px);
-                        max-width: root.width < 340px ? 88px : 140px;
-                        border-radius: 99px;
-                        background: Theme.badge-bg;
-                        border-width: 1px;
-                        border-color: Theme.accent.transparentize(0.5);
-                        HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            Text {
-                                text: "再点查「" + root.selected-token + "」";
-                                font-size: Theme.fs-xxs;
-                                color: Theme.accent;
-                                overflow: elide;
-                                vertical-alignment: center;
-                            }
-                        }
-                        TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                root.internal-click();
-                                root.reverse-lookup(root.selected-token);
-                            }
-                        }
-                    }
 
                     if root.has-history: IconBtn {
                         icon: @image-url("icons/ui/arrow-left.svg");

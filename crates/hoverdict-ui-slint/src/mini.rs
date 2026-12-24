@@ -67,16 +67,18 @@ struct CardEntry {
 #[derive(Clone)]
 struct FlowTokenMeta {
     idx: i32,
-    display: String,
     query: String,
     is_pos: bool,
     is_word: bool,
+    byte_start: usize,
+    byte_end: usize,
     x_start: f64,
     x_end: f64,
 }
 
 #[derive(Clone, Default)]
 struct FlowMeta {
+    source_text: String,
     rows: Vec<Vec<FlowTokenMeta>>,
     tokens_by_idx: Vec<FlowTokenMeta>,
 }
@@ -250,7 +252,7 @@ impl MiniController {
             let inner_c = Arc::clone(&inner);
             let weak = win.as_weak();
             win.on_flow_pointer_move(move |flow_id, x, y, flow_h| {
-                let ui_update: Option<(i32, i32, i32, String)> = {
+                let ui_update: Option<(i32, i32, i32)> = {
                     let Ok(mut g) = inner_c.lock() else { return };
                     if g.sel.dragging_flow_id != Some(flow_id) {
                         return;
@@ -277,15 +279,10 @@ impl MiniController {
                     }
                     g.sel.drag_current_idx = Some(cur_idx);
                     let (lo, hi) = (anchor.min(cur_idx), anchor.max(cur_idx));
-                    let preview = g
-                        .flows
-                        .get(&flow_id)
-                        .map(|f| extract_flow_range_text(f, lo, hi))
-                        .unwrap_or_default();
-                    Some((flow_id, lo, hi, preview))
+                    Some((flow_id, lo, hi))
                 };
-                if let (Some((fid, lo, hi, preview)), Some(w)) = (ui_update, weak.upgrade()) {
-                    sync_selection_ui(&w, fid, lo, hi, &preview);
+                if let (Some((fid, lo, hi)), Some(w)) = (ui_update, weak.upgrade()) {
+                    sync_selection_ui(&w, fid, lo, hi);
                 }
             });
         }
@@ -297,7 +294,7 @@ impl MiniController {
                 enum UpOutcome {
                     None,
                     Clear,
-                    Select(i32, i32, i32, String),
+                    Select(i32, i32, i32),
                     Lookup(String),
                 }
                 let outcome = {
@@ -328,8 +325,8 @@ impl MiniController {
                             if !text.is_empty() && text.chars().count() <= 48 {
                                 g.sel.active_flow_id = Some(flow_id);
                                 g.sel.active_range = Some((lo, hi));
-                                g.sel.active_text = text.clone();
-                                UpOutcome::Select(flow_id, lo, hi, text)
+                                g.sel.active_text = text;
+                                UpOutcome::Select(flow_id, lo, hi)
                             } else {
                                 g.sel.clear_all();
                                 UpOutcome::Clear
@@ -357,8 +354,8 @@ impl MiniController {
                             if let Some(q) = word_query {
                                 g.sel.active_flow_id = Some(flow_id);
                                 g.sel.active_range = Some((anchor, anchor));
-                                g.sel.active_text = q.clone();
-                                UpOutcome::Select(flow_id, anchor, anchor, q)
+                                g.sel.active_text = q;
+                                UpOutcome::Select(flow_id, anchor, anchor)
                             } else {
                                 g.sel.clear_all();
                                 UpOutcome::Clear
@@ -370,8 +367,8 @@ impl MiniController {
                     match outcome {
                         UpOutcome::None => {}
                         UpOutcome::Clear => clear_selection_ui(&w),
-                        UpOutcome::Select(fid, lo, hi, text) => {
-                            sync_selection_ui(&w, fid, lo, hi, &text);
+                        UpOutcome::Select(fid, lo, hi) => {
+                            sync_selection_ui(&w, fid, lo, hi);
                         }
                         UpOutcome::Lookup(candidate) => {
                             clear_selection_ui(&w);
@@ -392,13 +389,13 @@ impl MiniController {
                     let Ok(mut g) = inner_c.lock() else { return };
                     g.sel.clear_drag();
                     match (g.sel.active_flow_id, g.sel.active_range) {
-                        (Some(fid), Some((lo, hi))) => Some((fid, lo, hi, g.sel.active_text.clone())),
+                        (Some(fid), Some((lo, hi))) => Some((fid, lo, hi)),
                         _ => None,
                     }
                 };
                 if let Some(w) = weak.upgrade() {
-                    if let Some((fid, lo, hi, text)) = restore {
-                        sync_selection_ui(&w, fid, lo, hi, &text);
+                    if let Some((fid, lo, hi)) = restore {
+                        sync_selection_ui(&w, fid, lo, hi);
                     } else {
                         clear_selection_ui(&w);
                     }
@@ -938,11 +935,13 @@ impl MiniController {
             let saved = if word.is_empty() {
                 false
             } else {
-                controller::is_vocab_saved(word).await
+                controller::is_vocab_saved(word.clone()).await
             };
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(w) = weak.upgrade() {
-                    w.set_starred(saved);
+                    if w.get_query_text().trim() == word {
+                        w.set_starred(saved);
+                    }
                 }
             });
         });
@@ -950,17 +949,15 @@ impl MiniController {
 }
 
 fn clear_selection_ui(win: &MiniWindow) {
-    win.set_selected_token("".into());
     win.set_selected_flow_id(-1);
     win.set_selection_start(-1);
     win.set_selection_end(-1);
 }
 
-fn sync_selection_ui(win: &MiniWindow, flow_id: i32, start: i32, end: i32, text: &str) {
+fn sync_selection_ui(win: &MiniWindow, flow_id: i32, start: i32, end: i32) {
     win.set_selected_flow_id(flow_id);
     win.set_selection_start(start);
     win.set_selection_end(end);
-    win.set_selected_token(text.into());
 }
 
 fn char_advance_units(c: char) -> f64 {
@@ -1037,6 +1034,23 @@ fn hit_test_flow(flow: &FlowMeta, x: f64, y: f64, flow_h: f64, strict: bool) -> 
     Some(last_selectable.idx)
 }
 
+fn collapse_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out
+}
+
 fn extract_flow_range_text(flow: &FlowMeta, lo: i32, hi: i32) -> String {
     if lo < 0 || hi < lo {
         return String::new();
@@ -1046,13 +1060,22 @@ fn extract_flow_range_text(flow: &FlowMeta, lo: i32, hi: i32) -> String {
     if start > end || start >= flow.tokens_by_idx.len() {
         return String::new();
     }
-    let mut raw = String::new();
+    let mut b_lo = usize::MAX;
+    let mut b_hi = 0usize;
     for tok in &flow.tokens_by_idx[start..=end] {
-        if !tok.is_pos {
-            raw.push_str(&tok.display);
+        if tok.is_pos || tok.byte_start >= tok.byte_end {
+            continue;
         }
+        b_lo = b_lo.min(tok.byte_start);
+        b_hi = b_hi.max(tok.byte_end);
     }
-    clean_lookup_query(&raw)
+    if b_lo >= b_hi {
+        return String::new();
+    }
+    let Some(slice) = flow.source_text.get(b_lo..b_hi) else {
+        return String::new();
+    };
+    clean_lookup_query(&collapse_whitespace(slice))
 }
 
 fn clean_lookup_query(raw: &str) -> String {
@@ -1101,41 +1124,53 @@ struct RawToken {
     query: String,
     is_pos: bool,
     is_word: bool,
+    byte_start: usize,
+    byte_end: usize,
 }
 
 /// Tokenize a sentence (English, Chinese, or mixed):
 /// - English/Latin words stay whole (`is_word = true`) for instant click/double-click lookup.
 /// - CJK ideographs are NOT auto-segmented; each character is emitted individually so the user
 ///   can drag-select any exact Chinese substring and click again to look it up.
+/// - Every content token records its exact UTF-8 byte range in `text` so cross-line drag
+///   selections preserve original spaces/newlines without inventing spaces between CJK chars.
 fn tokenize_sentence_raw(text: &str) -> Vec<RawToken> {
     let mut out: Vec<RawToken> = Vec::new();
-    let mut latin_buf = String::new();
+    let mut latin_start: Option<usize> = None;
+    let mut latin_end: usize = 0;
 
-    let flush_latin = |buf: &mut String, out: &mut Vec<RawToken>| {
-        if buf.is_empty() {
+    let flush_latin = |start: &mut Option<usize>, end: usize, out: &mut Vec<RawToken>| {
+        let Some(s) = start.take() else { return };
+        if s >= end {
             return;
         }
-        let q = clean_lookup_query(buf);
+        let slice = &text[s..end];
+        let q = clean_lookup_query(slice);
         let is_word = !q.is_empty();
         out.push(RawToken {
-            display: std::mem::take(buf),
+            display: slice.to_string(),
             query: q,
             is_pos: false,
             is_word,
+            byte_start: s,
+            byte_end: end,
         });
     };
 
-    for ch in text.chars() {
+    for (byte_idx, ch) in text.char_indices() {
+        let next_idx = byte_idx + ch.len_utf8();
         if ch == '\n' {
-            flush_latin(&mut latin_buf, &mut out);
+            flush_latin(&mut latin_start, latin_end, &mut out);
             out.push(RawToken {
                 display: "\n".into(),
                 query: String::new(),
                 is_pos: false,
                 is_word: false,
+                byte_start: byte_idx,
+                byte_end: next_idx,
             });
         } else if ch.is_whitespace() {
-            flush_latin(&mut latin_buf, &mut out);
+            flush_latin(&mut latin_start, latin_end, &mut out);
             if !out
                 .last()
                 .map(|t| t.display == " " || t.display == "\n")
@@ -1146,36 +1181,82 @@ fn tokenize_sentence_raw(text: &str) -> Vec<RawToken> {
                     query: String::new(),
                     is_pos: false,
                     is_word: false,
+                    byte_start: byte_idx,
+                    byte_end: next_idx,
                 });
             }
         } else if is_cjk(ch) {
-            flush_latin(&mut latin_buf, &mut out);
+            flush_latin(&mut latin_start, latin_end, &mut out);
             out.push(RawToken {
                 display: ch.to_string(),
                 query: String::new(),
                 is_pos: false,
                 is_word: false,
+                byte_start: byte_idx,
+                byte_end: next_idx,
             });
         } else if ch.is_alphanumeric() || ch == '\'' || ch == '-' {
-            latin_buf.push(ch);
+            if latin_start.is_none() {
+                latin_start = Some(byte_idx);
+            }
+            latin_end = next_idx;
         } else {
-            flush_latin(&mut latin_buf, &mut out);
+            flush_latin(&mut latin_start, latin_end, &mut out);
             out.push(RawToken {
                 display: ch.to_string(),
                 query: String::new(),
                 is_pos: false,
                 is_word: false,
+                byte_start: byte_idx,
+                byte_end: next_idx,
             });
         }
     }
-    flush_latin(&mut latin_buf, &mut out);
+    flush_latin(&mut latin_start, latin_end, &mut out);
     while out.last().map(|t| t.display == " ").unwrap_or(false) {
         out.pop();
     }
     out
 }
 
+fn split_overwide_token(tok: RawToken, max_units: f64) -> Vec<RawToken> {
+    if token_units(&tok.display) <= max_units || tok.display.chars().count() <= 1 {
+        return vec![tok];
+    }
+    let mut chunks = Vec::new();
+    let mut chunk_start = 0usize;
+    let mut chunk_u = 0.0f64;
+    for (rel_idx, ch) in tok.display.char_indices() {
+        let cu = char_advance_units(ch);
+        if rel_idx > chunk_start && chunk_u + cu > max_units {
+            chunks.push(RawToken {
+                display: tok.display[chunk_start..rel_idx].to_string(),
+                query: tok.query.clone(),
+                is_pos: tok.is_pos,
+                is_word: tok.is_word,
+                byte_start: if tok.is_pos { 0 } else { tok.byte_start + chunk_start },
+                byte_end: if tok.is_pos { 0 } else { tok.byte_start + rel_idx },
+            });
+            chunk_start = rel_idx;
+            chunk_u = 0.0;
+        }
+        chunk_u += cu;
+    }
+    if chunk_start < tok.display.len() {
+        chunks.push(RawToken {
+            display: tok.display[chunk_start..].to_string(),
+            query: tok.query,
+            is_pos: tok.is_pos,
+            is_word: tok.is_word,
+            byte_start: if tok.is_pos { 0 } else { tok.byte_start + chunk_start },
+            byte_end: if tok.is_pos { 0 } else { tok.byte_end },
+        });
+    }
+    chunks
+}
+
 fn pack_raw_into_rows(
+    source_text: String,
     raw_tokens: Vec<RawToken>,
     max_units: f64,
     font_px: f64,
@@ -1188,8 +1269,8 @@ fn pack_raw_into_rows(
     let mut cur_meta: Vec<FlowTokenMeta> = Vec::new();
     let mut cur_u = 0.0f64;
 
-    for tok in raw_tokens {
-        if tok.display == "\n" {
+    for raw_tok in raw_tokens {
+        if raw_tok.display == "\n" {
             if !cur.is_empty() {
                 rows.push(TokenRow {
                     tokens: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
@@ -1199,42 +1280,45 @@ fn pack_raw_into_rows(
             }
             continue;
         }
-        if tok.display == " " && cur.is_empty() {
-            continue;
-        }
-        let u = token_units(&tok.display);
-        if !cur.is_empty() && cur_u + u > max_units {
-            rows.push(TokenRow {
-                tokens: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
-            });
-            meta_rows.push(std::mem::take(&mut cur_meta));
-            cur_u = 0.0;
-            if tok.display == " " {
+        for tok in split_overwide_token(raw_tok, max_units) {
+            if tok.display == " " && cur.is_empty() {
                 continue;
             }
+            let u = token_units(&tok.display);
+            if !cur.is_empty() && cur_u + u > max_units {
+                rows.push(TokenRow {
+                    tokens: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
+                });
+                meta_rows.push(std::mem::take(&mut cur_meta));
+                cur_u = 0.0;
+                if tok.display == " " {
+                    continue;
+                }
+            }
+            let idx = tokens_by_idx.len() as i32;
+            let x_start = cur_u * font_px;
+            let x_end = (cur_u + u) * font_px;
+            let meta = FlowTokenMeta {
+                idx,
+                query: tok.query.clone(),
+                is_pos: tok.is_pos,
+                is_word: tok.is_word,
+                byte_start: tok.byte_start,
+                byte_end: tok.byte_end,
+                x_start,
+                x_end,
+            };
+            cur.push(LookupToken {
+                display: tok.display.into(),
+                query: tok.query.into(),
+                idx,
+                is_pos: tok.is_pos,
+                is_word: tok.is_word,
+            });
+            cur_meta.push(meta.clone());
+            tokens_by_idx.push(meta);
+            cur_u += u;
         }
-        let idx = tokens_by_idx.len() as i32;
-        let x_start = cur_u * font_px;
-        let x_end = (cur_u + u) * font_px;
-        let meta = FlowTokenMeta {
-            idx,
-            display: tok.display.clone(),
-            query: tok.query.clone(),
-            is_pos: tok.is_pos,
-            is_word: tok.is_word,
-            x_start,
-            x_end,
-        };
-        cur.push(LookupToken {
-            display: tok.display.into(),
-            query: tok.query.into(),
-            idx,
-            is_pos: tok.is_pos,
-            is_word: tok.is_word,
-        });
-        cur_meta.push(meta.clone());
-        tokens_by_idx.push(meta);
-        cur_u += u;
     }
     if !cur.is_empty() {
         rows.push(TokenRow {
@@ -1245,6 +1329,7 @@ fn pack_raw_into_rows(
     (
         ModelRc::from(Rc::new(VecModel::from(rows))),
         FlowMeta {
+            source_text,
             rows: meta_rows,
             tokens_by_idx,
         },
@@ -1265,32 +1350,26 @@ fn tokenize_glosses_to_rows(
             query: String::new(),
             is_pos: true,
             is_word: false,
+            byte_start: 0,
+            byte_end: 0,
         });
         raw.push(RawToken {
             display: " ".into(),
             query: String::new(),
             is_pos: true,
             is_word: false,
+            byte_start: 0,
+            byte_end: 0,
         });
     }
-    let mut added_gloss = false;
-    for m in means {
-        let t = m.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if added_gloss {
-            raw.push(RawToken {
-                display: "；".into(),
-                query: String::new(),
-                is_pos: false,
-                is_word: false,
-            });
-        }
-        raw.extend(tokenize_sentence_raw(t));
-        added_gloss = true;
-    }
-    pack_raw_into_rows(raw, max_units, font_px)
+    let joined: String = means
+        .iter()
+        .map(|m| m.trim())
+        .filter(|m| !m.is_empty())
+        .collect::<Vec<_>>()
+        .join("；");
+    raw.extend(tokenize_sentence_raw(&joined));
+    pack_raw_into_rows(joined, raw, max_units, font_px)
 }
 
 fn tokenize_text_to_rows(
@@ -1298,7 +1377,7 @@ fn tokenize_text_to_rows(
     max_units: f64,
     font_px: f64,
 ) -> (ModelRc<TokenRow>, FlowMeta) {
-    pack_raw_into_rows(tokenize_sentence_raw(text), max_units, font_px)
+    pack_raw_into_rows(text.to_string(), tokenize_sentence_raw(text), max_units, font_px)
 }
 
 fn nav_flags(g: &MiniInner) -> (bool, bool, bool) {
@@ -1433,10 +1512,12 @@ fn do_translate(
             let word = meta.query_text;
             let weak = win.as_weak();
             hoverdict_core::runtime::spawn(async move {
-                let saved = controller::is_vocab_saved(word).await;
+                let saved = controller::is_vocab_saved(word.clone()).await;
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(w) = weak.upgrade() {
-                        w.set_starred(saved);
+                        if w.get_query_text().trim() == word {
+                            w.set_starred(saved);
+                        }
                     }
                 });
             });
@@ -1789,17 +1870,22 @@ fn build_card_item(
                                 query: String::new(),
                                 is_pos: false,
                                 is_word: false,
+                                byte_start: 0,
+                                byte_end: 0,
                             },
                             RawToken {
                                 display: "\n".into(),
                                 query: String::new(),
                                 is_pos: false,
                                 is_word: false,
+                                byte_start: 0,
+                                byte_end: 0,
                             },
                         ]
                     })
                     .collect();
-                let (rows, _) = pack_raw_into_rows(stream_raw, m.def_units, m.def_px);
+                let (rows, _) =
+                    pack_raw_into_rows(String::new(), stream_raw, m.def_units, m.def_px);
                 (-1, rows)
             } else {
                 let (rows, fmeta) =
@@ -1985,14 +2071,42 @@ mod tests {
             13.0,
         );
         assert!(flow.tokens_by_idx[0].is_pos);
-        assert_eq!(flow.tokens_by_idx[0].display, "adj.");
         // Clamped hit at x=0 skips the POS token and lands on the first gloss char
         let first_idx = hit_test_flow(&flow, 0.0, 6.0, 16.0, false).expect("first non-pos");
-        assert_eq!(flow.tokens_by_idx[first_idx as usize].display, "可");
+        assert_eq!(extract_flow_range_text(&flow, first_idx, first_idx), "可");
         assert_eq!(
             extract_flow_range_text(&flow, 0, first_idx + 4),
             "可读性强的"
         );
+    }
+
+    #[test]
+    fn cross_line_selection_preserves_spaces_and_avoids_cjk_gaps() {
+        // Explicit newline between English words -> collapses to single space
+        let (_, flow_nl) = tokenize_text_to_rows("New\nYork", 20.0, 12.0);
+        assert_eq!(flow_nl.rows.len(), 2);
+        let last_nl = (flow_nl.tokens_by_idx.len() - 1) as i32;
+        assert_eq!(extract_flow_range_text(&flow_nl, 0, last_nl), "New York");
+
+        // Soft wrap where space is dropped at line break -> still extracts "New York"
+        let (_, flow_wrap) = tokenize_text_to_rows("New York", 2.2, 12.0);
+        assert_eq!(flow_wrap.rows.len(), 2);
+        let last_wrap = (flow_wrap.tokens_by_idx.len() - 1) as i32;
+        assert_eq!(extract_flow_range_text(&flow_wrap, 0, last_wrap), "New York");
+
+        // CJK soft wrap -> does NOT insert spurious spaces
+        let (_, flow_cjk) = tokenize_text_to_rows("名称空间困扰", 3.2, 12.0);
+        assert!(flow_cjk.rows.len() >= 2);
+        assert_eq!(extract_flow_range_text(&flow_cjk, 0, 3), "名称空间");
+    }
+
+    #[test]
+    fn overwide_token_wraps_across_rows_without_losing_text() {
+        let long_id = "superlongidentifierwithoutanyspacesatall1234567890";
+        let (rows, flow) = tokenize_text_to_rows(long_id, 10.0, 12.0);
+        assert!(rows.row_count() >= 2, "expected overwide token to wrap");
+        let last = (flow.tokens_by_idx.len() - 1) as i32;
+        assert_eq!(extract_flow_range_text(&flow, 0, last), long_id);
     }
 
     #[test]
