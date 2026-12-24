@@ -89,8 +89,7 @@ impl SilentCapturer {
                     let _ = std::fs::remove_file(&self.0);
                 }
             }
-            let tmp = std::env::temp_dir()
-                .join(format!("hd_hov_{}.png", uuid::Uuid::new_v4().simple()));
+            let tmp = crate::core::cache::create_owned_temp_path("hd_hov", "png").ok()?;
             let _cleanup = TempCleanup(tmp.clone());
             let rect = format!("{ax},{ay},{aw},{ah}");
             let ok = Command::new("screencapture")

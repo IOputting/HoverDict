@@ -239,6 +239,8 @@ pub struct InputStateMachine {
     #[cfg(any(target_os = "linux", test))]
     evdev_click_count: u8,
     #[cfg(any(target_os = "linux", test))]
+    evdev_inter_click_moved: i32,
+    #[cfg(any(target_os = "linux", test))]
     hover_none_moved: i32,
 
     last_fire: HashMap<String, Instant>,
@@ -289,6 +291,8 @@ impl InputStateMachine {
             evdev_down_at: past,
             #[cfg(any(target_os = "linux", test))]
             evdev_click_count: 0,
+            #[cfg(any(target_os = "linux", test))]
+            evdev_inter_click_moved: 0,
             #[cfg(any(target_os = "linux", test))]
             hover_none_moved: 0,
             last_fire: HashMap::new(),
@@ -760,6 +764,7 @@ impl InputStateMachine {
                     is_multi_click: is_dbl && dist < 10,
                     started_on_text: on_text,
                     drag_span: Some([self.down_pos.0, self.down_pos.1, pos.0, pos.1]),
+                    evdev_delta: None,
                 });
             }
         }
@@ -803,6 +808,8 @@ impl InputStateMachine {
         }
         if self.lbtn {
             self.evdev_moved_px = self.evdev_moved_px.saturating_add(abs_d);
+        } else {
+            self.evdev_inter_click_moved = self.evdev_inter_click_moved.saturating_add(abs_d);
         }
     }
 
@@ -844,29 +851,35 @@ impl InputStateMachine {
         }
         let elapsed = now.duration_since(self.evdev_down_at).as_secs_f32();
         let is_quick_click = self.evdev_moved_px < 14 && elapsed < 0.45;
-        let within_dbl = now.duration_since(self.last_click_up).as_secs_f32() <= 0.48;
+        let within_dbl = now.duration_since(self.last_click_up).as_secs_f32() <= 0.48
+            && self.evdev_inter_click_moved <= 36;
         if is_quick_click && within_dbl {
             self.evdev_click_count = self.evdev_click_count.saturating_add(1);
             self.last_click_up = now;
+            self.evdev_inter_click_moved = 0;
             if self.evdev_click_count >= 2 {
                 self.last_selection_gesture = now;
                 out.push(InputAction::SelectionGesture {
                     is_multi_click: true,
                     started_on_text: false,
                     drag_span: None,
+                    evdev_delta: None,
                 });
             }
         } else if self.evdev_moved_px >= 6 && (0.02..=30.0).contains(&elapsed) {
             self.evdev_click_count = 0;
+            self.evdev_inter_click_moved = 0;
             self.last_selection_gesture = now;
             out.push(InputAction::SelectionGesture {
                 is_multi_click: false,
                 started_on_text: false,
                 drag_span: None,
+                evdev_delta: None,
             });
         } else if is_quick_click {
             self.evdev_click_count = 1;
             self.last_click_up = now;
+            self.evdev_inter_click_moved = 0;
         }
         out
     }
@@ -1492,5 +1505,39 @@ mod tests {
             false,
         );
         assert!(matches!(rel.as_slice(), [InputAction::HoverRelease]));
+    }
+
+    #[test]
+    fn evdev_far_apart_rapid_clicks_do_not_trigger_multi_click() {
+        let t0 = Instant::now();
+        let mut sm = InputStateMachine::new(default_cfg(), t0);
+
+        // First click at control A
+        let _ = sm.on_evdev_lbutton_down(t0, false);
+        let up1 = sm.on_evdev_lbutton_up(t0 + Duration::from_millis(40), false);
+        assert!(up1.is_empty());
+
+        // Move mouse far away (e.g. 120 raw units) before second rapid click
+        sm.on_relative_motion(120, true, t0 + Duration::from_millis(90));
+
+        // Second click 150ms later at control B: must NOT fire SelectionGesture
+        let _ = sm.on_evdev_lbutton_down(t0 + Duration::from_millis(150), false);
+        let up2 = sm.on_evdev_lbutton_up(t0 + Duration::from_millis(190), false);
+        assert!(
+            up2.is_empty(),
+            "rapid clicks on two distant controls must not trigger double-click selection: {up2:?}"
+        );
+
+        // Now double-click in place at control B -> MUST fire SelectionGesture
+        sm.on_relative_motion(2, true, t0 + Duration::from_millis(210));
+        let _ = sm.on_evdev_lbutton_down(t0 + Duration::from_millis(240), false);
+        let up3 = sm.on_evdev_lbutton_up(t0 + Duration::from_millis(280), false);
+        assert!(matches!(
+            up3.as_slice(),
+            [InputAction::SelectionGesture {
+                is_multi_click: true,
+                ..
+            }]
+        ));
     }
 }

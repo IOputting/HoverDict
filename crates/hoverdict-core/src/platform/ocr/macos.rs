@@ -84,8 +84,7 @@ pub(super) fn run_macos_ocr_boxes(
     scale: i32,
 ) -> Option<Vec<OcrBox>> {
     let helper = get_macos_ocr_helper()?;
-    let tmp = std::env::temp_dir()
-        .join(format!("hd_macocr_{}.png", uuid::Uuid::new_v4().simple()));
+    let tmp = crate::core::cache::create_owned_temp_path("hd_macocr", "png").ok()?;
     std::fs::write(&tmp, png_bytes).ok()?;
 
     let out = Command::new(helper)

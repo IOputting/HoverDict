@@ -134,7 +134,7 @@ pub trait UiHost: Send + Sync + 'static {
     fn open_snip_windows(
         &self,
         session_id: u64,
-        frames: Vec<image::RgbImage>,
+        frames: Vec<Arc<image::RgbImage>>,
         geoms: Vec<SnipGeom>,
     ) -> usize;
     #[cfg(target_os = "linux")]

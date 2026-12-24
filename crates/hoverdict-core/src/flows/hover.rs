@@ -183,6 +183,9 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
         };
 
         if sel_takes_priority {
+            st.selection
+                .wait_for_probe(Duration::from_millis(220))
+                .await;
             let pending_txt = st
                 .selection
                 .take_pending_for_trigger(Duration::from_secs(15));

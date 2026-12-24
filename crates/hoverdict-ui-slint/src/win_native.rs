@@ -222,8 +222,8 @@ pub fn configure_popup_window(win: &slint::Window, is_overlay: bool) {
     });
 }
 
-/// Hint Windows to release freed heap / softbuffer / GDI pages from the process working set
-/// when heavy windows are hidden or destroyed. Zero impact on active rendering performance.
+/// Hint the OS allocator to release freed heap / softbuffer / GDI pages from the process
+/// working set when heavy windows are hidden or destroyed. Zero impact on active rendering.
 pub fn trim_process_working_set() {
     #[cfg(target_os = "windows")]
     {
@@ -234,6 +234,15 @@ pub fn trim_process_working_set() {
         }
         unsafe {
             let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
         }
     }
 }

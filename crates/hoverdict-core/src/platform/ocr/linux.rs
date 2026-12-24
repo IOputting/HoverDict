@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use std::process::Command;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-use super::CapturedArea;
+use super::{CapturedArea, CapturedFileOwnership};
+use crate::core::cache::create_owned_temp_path;
 use crate::platform::{desktop_env, is_wayland, which};
 
 fn parse_slurp_rect(geom: &str) -> Option<[i32; 4]> {
@@ -24,8 +25,7 @@ pub(super) async fn capture_interactive_area() -> Option<CapturedArea> {
             && which("grim")
             && which("slurp")
         {
-            let out = std::env::temp_dir()
-                .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
+            let out = create_owned_temp_path("hd_ocr", "png").ok()?;
             let out_c = out.clone();
             let res = tokio::task::spawn_blocking(move || -> Option<Option<[i32; 4]>> {
                 let g = Command::new("slurp").output().ok()?;
@@ -46,8 +46,12 @@ pub(super) async fn capture_interactive_area() -> Option<CapturedArea> {
             .flatten();
             // Once slurp+grim is available, a non-success means user cancelled (Esc/right-click);
             // return None directly instead of cascading into another screenshot tool.
+            if res.is_none() {
+                let _ = std::fs::remove_file(&out);
+            }
             return res.map(|rect| CapturedArea {
                 path: Some(out),
+                file_ownership: CapturedFileOwnership::OwnedTemp,
                 rgb: None,
                 rect,
                 rect_is_logical: true,
@@ -55,8 +59,7 @@ pub(super) async fn capture_interactive_area() -> Option<CapturedArea> {
         }
 
         if !is_wayland() && which("scrot") {
-            let out = std::env::temp_dir()
-                .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
+            let out = create_owned_temp_path("hd_ocr", "png").ok()?;
             let out_c = out.clone();
             let spawned_ok = tokio::task::spawn_blocking(move || {
                 Command::new("scrot")
@@ -72,20 +75,22 @@ pub(super) async fn capture_interactive_area() -> Option<CapturedArea> {
                 return if ok && out.exists() {
                     Some(CapturedArea {
                         path: Some(out),
+                        file_ownership: CapturedFileOwnership::OwnedTemp,
                         rgb: None,
                         rect: None,
                         rect_is_logical: false,
                     })
                 } else {
+                    let _ = std::fs::remove_file(&out);
                     None
                 };
             }
+            let _ = std::fs::remove_file(&out);
         }
 
         // Try native area screenshot tools if installed (instant interactive region selection)
         if which("gnome-screenshot") {
-            let out = std::env::temp_dir()
-                .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
+            let out = create_owned_temp_path("hd_ocr", "png").ok()?;
             let out_c = out.clone();
             let spawned_ok = tokio::task::spawn_blocking(move || {
                 Command::new("gnome-screenshot")
@@ -102,19 +107,21 @@ pub(super) async fn capture_interactive_area() -> Option<CapturedArea> {
                 return if ok && out.exists() {
                     Some(CapturedArea {
                         path: Some(out),
+                        file_ownership: CapturedFileOwnership::OwnedTemp,
                         rgb: None,
                         rect: None,
                         rect_is_logical: false,
                     })
                 } else {
+                    let _ = std::fs::remove_file(&out);
                     None
                 };
             }
+            let _ = std::fs::remove_file(&out);
         }
 
         if which("spectacle") {
-            let out = std::env::temp_dir()
-                .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
+            let out = create_owned_temp_path("hd_ocr", "png").ok()?;
             let out_c = out.clone();
             let spawned_ok = tokio::task::spawn_blocking(move || {
                 Command::new("spectacle")
@@ -131,14 +138,17 @@ pub(super) async fn capture_interactive_area() -> Option<CapturedArea> {
                 return if ok && out.exists() {
                     Some(CapturedArea {
                         path: Some(out),
+                        file_ownership: CapturedFileOwnership::OwnedTemp,
                         rgb: None,
                         rect: None,
                         rect_is_logical: false,
                     })
                 } else {
+                    let _ = std::fs::remove_file(&out);
                     None
                 };
             }
+            let _ = std::fs::remove_file(&out);
         }
 
         // XDG Desktop Portal Screenshot (Ubuntu GNOME Wayland, KDE, X11)
@@ -192,8 +202,11 @@ pub(super) async fn capture_interactive_area() -> Option<CapturedArea> {
         })?;
         let parsed = url::Url::parse(&uri_str).ok()?;
         let path = parsed.to_file_path().ok()?;
+        // Portal-returned URI may point to the user's Pictures/Screenshots directory;
+        // mark External so HoverDict never deletes it.
         Some(CapturedArea {
             path: Some(path),
+            file_ownership: CapturedFileOwnership::External,
             rgb: None,
             rect: None,
             rect_is_logical: false,

@@ -29,17 +29,17 @@ pub fn estimate_selection_rect(cx: i32, cy: i32, text: &str) -> [i32; 4] {
     let units = text_visual_units(text);
     let has_nl = text.contains('\n');
     let (est_w, est_h) = if !has_nl && units <= 16.0 {
-        (((units * 13.5 + 20.0).round() as i32).clamp(56, 260), 28)
+        (((units * 13.0 + 16.0).round() as i32).clamp(36, 260), 24)
     } else if !has_nl && units <= 38.0 {
-        (((units * 13.5 + 24.0).round() as i32).clamp(120, 460), 34)
+        (((units * 13.5 + 22.0).round() as i32).clamp(110, 460), 32)
     } else {
         let max_line_units = text
             .lines()
             .map(text_visual_units)
             .fold(0.0f64, f64::max)
             .max(units.min(34.0));
-        let est_w = ((max_line_units * 13.0 + 28.0).round() as i32).clamp(240, 560);
-        let chars_per_line = ((est_w - 24) as f64 / 13.0).max(16.0);
+        let est_w = ((max_line_units * 13.0 + 24.0).round() as i32).clamp(160, 560);
+        let chars_per_line = ((est_w - 24) as f64 / 13.0).max(12.0);
         let est_lines = text
             .lines()
             .map(|l| (text_visual_units(l) / chars_per_line).ceil().max(1.0) as i32)
@@ -126,14 +126,14 @@ fn compute_selection_rect(
                     return Some([cx, ry, width, rh]);
                 }
             }
-            let max_line_chars = text
+            let max_line_units = text
                 .lines()
-                .map(|l| l.chars().count())
-                .max()
-                .unwrap_or(text.chars().count()) as i32;
-            let est_w = (max_line_chars * 8 + 32).clamp(320, 860);
+                .map(text_visual_units)
+                .fold(0.0f64, f64::max)
+                .max(text_visual_units(text).min(36.0));
+            let est_w = ((max_line_units * 12.5 + 24.0).round() as i32).clamp(120, 860);
             let rx = min_x - 4;
-            return Some([rx, ry, dx.max(est_w).clamp(280, 960), rh]);
+            return Some([rx, ry, dx.max(est_w).clamp(120, 960), rh]);
         }
         if dx >= 10 {
             let rx = x0.min(x1) - 4;
@@ -152,6 +152,7 @@ pub fn handle_selection_gesture(
     is_multi_click: bool,
     #[allow(unused_variables)] started_on_text: bool,
     drag_span: Option<[i32; 4]>,
+    #[allow(unused_variables)] evdev_delta: Option<(i32, i32)>,
 ) {
     crate::runtime::spawn(async move {
         for own in [WindowId::Mini, WindowId::Settings] {
@@ -166,15 +167,21 @@ pub fn handle_selection_gesture(
         if st.snip.ocr_capturing.load(Ordering::SeqCst) {
             return;
         }
-        st.selection.record_gesture();
-        struct InflightGuard<'a>(&'a std::sync::atomic::AtomicBool);
-        impl Drop for InflightGuard<'_> {
+        let gesture_id = st.selection.begin_gesture();
+        struct ProbeGuard<'a> {
+            sel: &'a crate::state::SelectionState,
+            gesture_id: u64,
+        }
+        impl Drop for ProbeGuard<'_> {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
+                self.sel.end_probe(self.gesture_id);
             }
         }
-        st.selection.probe_inflight.store(true, Ordering::SeqCst);
-        let _inflight_guard = InflightGuard(&st.selection.probe_inflight);
+        st.selection.begin_probe(gesture_id);
+        let _inflight_guard = ProbeGuard {
+            sel: &st.selection,
+            gesture_id,
+        };
         let blacklist = st.config_snapshot().app_blacklist.clone();
         if !blacklist.is_empty() {
             let blocked = tokio::task::spawn_blocking(move || {
@@ -192,6 +199,10 @@ pub fn handle_selection_gesture(
             let delay = if is_multi_click { 35 } else { 50 };
             tokio::time::sleep(Duration::from_millis(delay)).await;
 
+            if st.selection.current_gesture_id() != gesture_id {
+                return;
+            }
+
             let prev_text = st.selection.last_primary_text();
 
             let (text_res, pos_res) = tokio::join!(
@@ -201,6 +212,9 @@ pub fn handle_selection_gesture(
             let mut text = text_res.ok().flatten().unwrap_or_default();
             if text.is_empty() || (!prev_text.is_empty() && text == prev_text) {
                 tokio::time::sleep(Duration::from_millis(65)).await;
+                if st.selection.current_gesture_id() != gesture_id {
+                    return;
+                }
                 if let Ok(Some(next_txt)) =
                     tokio::task::spawn_blocking(|| selection::read_passive(None)).await
                 {
@@ -213,28 +227,24 @@ pub fn handle_selection_gesture(
                 return;
             }
             let text = truncate_chars(&text, MAX_SELECTION_CHARS);
-            st.selection.record_gesture();
-            if !st.selection.accept_if_changed(&text, false) {
-                return;
-            }
             let cur_xy = pos_res.as_ref().ok().and_then(|o| o.map(|(x, y, _, _)| (x, y)));
             let sel_rect = if drag_span.is_some() {
-                crate::platform::cursor::clear_evdev_drag_delta();
                 compute_selection_rect(drag_span, cur_xy, None, &text)
             } else if !is_multi_click {
-                if let (Some(xy), Some(delta)) = (
-                    cur_xy,
-                    crate::platform::cursor::take_evdev_drag_delta(Duration::from_secs(2)),
-                ) {
+                if let (Some(xy), Some(delta)) = (cur_xy, evdev_delta) {
                     Some(compute_selection_rect_with_drag_delta(xy, delta, &text))
                 } else {
                     compute_selection_rect(None, cur_xy, None, &text)
                 }
             } else {
-                crate::platform::cursor::clear_evdev_drag_delta();
                 compute_selection_rect(None, cur_xy, None, &text)
             };
-            st.selection.set_pending(text, sel_rect);
+            if !st
+                .selection
+                .finish_probe_ready(gesture_id, text, sel_rect, false)
+            {
+                return;
+            }
             if st.config_snapshot().selection_popup_enabled() {
                 if let Ok(Some((x, y, sw, sh))) = pos_res {
                     let (mut px, mut py) =

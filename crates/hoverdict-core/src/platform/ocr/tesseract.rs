@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -7,6 +8,28 @@ use super::OcrBlock;
 
 const TESSERACT_HOVER_TIMEOUT: Duration = Duration::from_millis(2500);
 const TESSERACT_REGION_TIMEOUT: Duration = Duration::from_millis(15000);
+
+#[derive(Debug, Clone)]
+pub(super) enum TesseractError {
+    NotInstalled,
+    SpawnFailed(String),
+    TimedOut,
+    Failed(String),
+}
+
+impl TesseractError {
+    pub(super) fn user_message(&self) -> String {
+        match self {
+            Self::NotInstalled => "未检测到 tesseract-ocr，请先安装 tesseract-ocr".into(),
+            Self::SpawnFailed(e) => format!("无法启动 Tesseract OCR：{e}"),
+            Self::TimedOut => "Tesseract OCR 识别超时，请尝试缩小截屏区域".into(),
+            Self::Failed(detail) if !detail.is_empty() => {
+                format!("Tesseract OCR 执行失败：{detail}")
+            }
+            Self::Failed(_) => "Tesseract OCR 执行失败，请检查语言包配置".into(),
+        }
+    }
+}
 pub(super) fn tesseract_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {
@@ -55,15 +78,15 @@ pub(super) fn tesseract_default_lang() -> &'static str {
     })
 }
 
-pub(super) fn run_tesseract_lang_timeout(
-    png_bytes: &[u8],
+pub(super) fn run_tesseract_lang_timeout_res(
+    img_bytes: Cow<'_, [u8]>,
     lang: &str,
     psm: &str,
     tsv: bool,
     timeout: Duration,
-) -> Option<String> {
+) -> Result<String, TesseractError> {
     if !tesseract_available() {
-        return None;
+        return Err(TesseractError::NotInstalled);
     }
     let mut args = vec!["stdin", "stdout", "-l", lang, "--psm", psm, "--dpi", "300"];
     if tsv {
@@ -76,14 +99,16 @@ pub(super) fn run_tesseract_lang_timeout(
         .env("OMP_THREAD_LIMIT", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
     let deadline = Instant::now() + timeout;
-    let mut child = cmd.spawn().ok()?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| TesseractError::SpawnFailed(e.to_string()))?;
     let stdout = child.stdout.take();
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -92,18 +117,28 @@ pub(super) fn run_tesseract_lang_timeout(
         }
         buf
     });
+    let stderr = child.stderr.take();
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(err) = stderr {
+            let _ = err.take(4096).read_to_end(&mut buf);
+        }
+        buf
+    });
     let stdin = child.stdin.take();
-    let payload = png_bytes.to_vec();
+    let payload: Vec<u8> = img_bytes.into_owned();
     let writer = std::thread::spawn(move || {
         if let Some(mut s) = stdin {
             let _ = s.write_all(&payload);
         }
     });
+    let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    timed_out = true;
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
@@ -119,20 +154,53 @@ pub(super) fn run_tesseract_lang_timeout(
     };
     let _ = writer.join();
     let buf = reader.join().unwrap_or_default();
-    if status.map(|s| s.success()).unwrap_or(false) {
-        Some(String::from_utf8_lossy(&buf).to_string())
-    } else {
-        None
+    let err_buf = err_reader.join().unwrap_or_default();
+    if timed_out {
+        crate::core::log::warn(
+            "ocr",
+            &format!("tesseract timed out after {}ms (lang={lang} psm={psm})", timeout.as_millis()),
+        );
+        return Err(TesseractError::TimedOut);
     }
+    if status.map(|s| s.success()).unwrap_or(false) {
+        Ok(String::from_utf8_lossy(&buf).to_string())
+    } else {
+        let err_msg = String::from_utf8_lossy(&err_buf)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("Warning:"))
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("; ");
+        crate::core::log::warn(
+            "ocr",
+            &format!("tesseract failed (lang={lang} psm={psm}): {err_msg}"),
+        );
+        Err(TesseractError::Failed(err_msg))
+    }
+}
+
+pub(super) fn run_tesseract_lang_timeout(
+    png_bytes: &[u8],
+    lang: &str,
+    psm: &str,
+    tsv: bool,
+    timeout: Duration,
+) -> Option<String> {
+    run_tesseract_lang_timeout_res(Cow::Borrowed(png_bytes), lang, psm, tsv, timeout).ok()
 }
 
 pub(super) fn run_tesseract_lang(png_bytes: &[u8], lang: &str, psm: &str, tsv: bool) -> Option<String> {
     run_tesseract_lang_timeout(png_bytes, lang, psm, tsv, TESSERACT_HOVER_TIMEOUT)
 }
 
-pub(super) fn run_tesseract_region(png_bytes: &[u8], psm: &str, tsv: bool) -> Option<String> {
-    run_tesseract_lang_timeout(
-        png_bytes,
+pub(super) fn run_tesseract_region_res(
+    png_bytes: &[u8],
+    psm: &str,
+    tsv: bool,
+) -> Result<String, TesseractError> {
+    run_tesseract_lang_timeout_res(
+        Cow::Borrowed(png_bytes),
         tesseract_default_lang(),
         psm,
         tsv,

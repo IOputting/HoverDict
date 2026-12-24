@@ -28,6 +28,7 @@ fn elapsed_since_ms(recorded_ms: u64) -> Duration {
 pub enum PendingSelection {
     None,
     Ready {
+        gesture_id: u64,
         text: String,
         at: Instant,
         rect: Option<[i32; 4]>,
@@ -174,23 +175,88 @@ impl Default for OverlayState {
 struct SelectionInner {
     pending: PendingSelection,
     last_primary_text: String,
+    last_consumed_rect: Option<[i32; 4]>,
+    last_consumed_gesture_id: u64,
     last_gesture_at: Instant,
 }
 
+fn rect_moved_significantly(prev: Option<[i32; 4]>, next: Option<[i32; 4]>) -> bool {
+    match (prev, next) {
+        (Some([ax, ay, aw, ah]), Some([bx, by, bw, bh])) => {
+            let acx = ax + aw / 2;
+            let acy = ay + ah / 2;
+            let bcx = bx + bw / 2;
+            let bcy = by + bh / 2;
+            (acx - bcx).abs() >= 16 || (acy - bcy).abs() >= 16
+        }
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
 pub struct SelectionState {
-    pub probe_inflight: AtomicBool,
+    gesture_seq: AtomicU64,
+    inflight_gen: AtomicU64,
+    probe_notify: tokio::sync::Notify,
     inner: Mutex<SelectionInner>,
 }
 
 impl SelectionState {
     pub fn new() -> Self {
         Self {
-            probe_inflight: AtomicBool::new(false),
+            gesture_seq: AtomicU64::new(0),
+            inflight_gen: AtomicU64::new(0),
+            probe_notify: tokio::sync::Notify::new(),
             inner: Mutex::new(SelectionInner {
                 pending: PendingSelection::None,
                 last_primary_text: String::new(),
+                last_consumed_rect: None,
+                last_consumed_gesture_id: 0,
                 last_gesture_at: Instant::now() - Duration::from_secs(60),
             }),
+        }
+    }
+
+    /// Start a new selection gesture, returning its monotonic generation ID and invalidating
+    /// any pending selection from an earlier gesture.
+    pub fn begin_gesture(&self) -> u64 {
+        let id = self.gesture_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut guard = self.inner.lock_safe();
+        guard.last_gesture_at = Instant::now();
+        guard.pending = PendingSelection::None;
+        id
+    }
+
+    pub fn current_gesture_id(&self) -> u64 {
+        self.gesture_seq.load(Ordering::SeqCst)
+    }
+
+    pub fn begin_probe(&self, gesture_id: u64) {
+        self.inflight_gen.store(gesture_id, Ordering::SeqCst);
+    }
+
+    pub fn end_probe(&self, gesture_id: u64) {
+        if self
+            .inflight_gen
+            .compare_exchange(gesture_id, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.probe_notify.notify_waiters();
+        }
+    }
+
+    /// Wait up to `timeout` for any in-flight selection probe to finish.
+    pub async fn wait_for_probe(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while self.inflight_gen.load(Ordering::SeqCst) != 0 {
+            let notified = self.probe_notify.notified();
+            // Re-check after registering the waiter so we never miss a wakeup.
+            if self.inflight_gen.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                break;
+            }
         }
     }
 
@@ -204,15 +270,62 @@ impl SelectionState {
     }
 
     pub fn set_pending(&self, text: String, rect: Option<[i32; 4]>) {
+        let gesture_id = self.gesture_seq.load(Ordering::SeqCst);
         self.inner.lock_safe().pending = PendingSelection::Ready {
+            gesture_id,
             text,
             at: Instant::now(),
             rect,
         };
     }
 
+    /// Commit a probed selection result bound to `gesture_id`.
+    /// Returns `false` if a newer gesture has superseded `gesture_id` or if the text is a
+    /// duplicate without new geometry evidence (e.g. stale PRIMARY at the same location).
+    pub fn finish_probe_ready(
+        &self,
+        gesture_id: u64,
+        text: String,
+        rect: Option<[i32; 4]>,
+        allow_same_position: bool,
+    ) -> bool {
+        if self.gesture_seq.load(Ordering::SeqCst) != gesture_id {
+            return false;
+        }
+        let mut guard = self.inner.lock_safe();
+        if self.gesture_seq.load(Ordering::SeqCst) != gesture_id {
+            return false;
+        }
+        if !allow_same_position && guard.last_primary_text == text {
+            let is_newer_gesture = gesture_id > guard.last_consumed_gesture_id;
+            let moved = rect_moved_significantly(guard.last_consumed_rect, rect);
+            if !(is_newer_gesture && moved) {
+                return false;
+            }
+        }
+        guard.last_gesture_at = Instant::now();
+        guard.pending = PendingSelection::Ready {
+            gesture_id,
+            text,
+            at: Instant::now(),
+            rect,
+        };
+        true
+    }
+
     pub fn clear_pending(&self) {
         self.inner.lock_safe().pending = PendingSelection::None;
+    }
+
+    /// Clear pending selection ONLY if it belongs to `max_gesture_id` or an older gesture.
+    /// Prevents delayed outside-click cleanups (85ms) from wiping a newer selection.
+    pub fn clear_pending_for_gesture(&self, max_gesture_id: u64) {
+        let mut guard = self.inner.lock_safe();
+        if let PendingSelection::Ready { gesture_id, .. } = guard.pending {
+            if gesture_id <= max_gesture_id {
+                guard.pending = PendingSelection::None;
+            }
+        }
     }
 
     pub fn purge_expired_pending(&self) {
@@ -226,15 +339,20 @@ impl SelectionState {
         let mut guard = self.inner.lock_safe();
         let prev = std::mem::replace(&mut guard.pending, PendingSelection::None);
         match prev {
-            PendingSelection::Ready { text, at, rect }
-                if at.elapsed() < max_age && !text.is_empty() =>
-            {
+            PendingSelection::Ready {
+                gesture_id,
+                text,
+                at,
+                rect,
+            } if at.elapsed() < max_age && !text.is_empty() => {
                 #[cfg(not(target_os = "linux"))]
                 guard.last_primary_text.clear();
                 #[cfg(target_os = "linux")]
                 {
                     guard.last_primary_text = text.clone();
                 }
+                guard.last_consumed_rect = rect;
+                guard.last_consumed_gesture_id = gesture_id;
                 Some((text, rect))
             }
             _ => None,
@@ -520,4 +638,70 @@ pub struct LogInfo {
 pub struct SecretStatus {
     pub backend: String,
     pub undecryptable_services: Vec<String>,
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn stale_probe_cannot_overwrite_newer_gesture_or_clear_inflight() {
+        let sel = SelectionState::new();
+        let g1 = sel.begin_gesture();
+        sel.begin_probe(g1);
+
+        let g2 = sel.begin_gesture();
+        sel.begin_probe(g2);
+
+        // Newer gesture B finishes fast
+        assert!(sel.finish_probe_ready(g2, "second".into(), Some([100, 200, 80, 24]), false));
+        sel.end_probe(g2);
+
+        // Older slow gesture A finishes last: must be discarded and must not overwrite B
+        assert!(!sel.finish_probe_ready(g1, "first".into(), Some([10, 20, 60, 24]), false));
+        sel.end_probe(g1);
+
+        let taken = sel.take_pending_for_trigger(Duration::from_secs(10));
+        assert_eq!(taken, Some(("second".into(), Some([100, 200, 80, 24]))));
+    }
+
+    #[test]
+    fn delayed_outside_click_cleanup_does_not_wipe_newer_selection() {
+        let sel = SelectionState::new();
+        let g1 = sel.begin_gesture();
+        assert!(sel.finish_probe_ready(g1, "old".into(), Some([10, 10, 50, 20]), false));
+
+        // Outside click captures g1 before sleeping 85ms; meanwhile user starts g2
+        let g2 = sel.begin_gesture();
+        assert!(sel.finish_probe_ready(g2, "new".into(), Some([300, 300, 50, 20]), false));
+
+        // 85ms cleanup from g1 fires late: must NOT wipe g2
+        sel.clear_pending_for_gesture(g1);
+        let taken = sel.take_pending_for_trigger(Duration::from_secs(10));
+        assert_eq!(taken, Some(("new".into(), Some([300, 300, 50, 20]))));
+    }
+
+    #[test]
+    fn same_text_reselected_at_new_position_is_accepted_with_new_rect() {
+        let sel = SelectionState::new();
+        let g1 = sel.begin_gesture();
+        assert!(sel.finish_probe_ready(g1, "Settings".into(), Some([20, 40, 70, 20]), false));
+        assert_eq!(
+            sel.take_pending_for_trigger(Duration::from_secs(10)),
+            Some(("Settings".into(), Some([20, 40, 70, 20])))
+        );
+
+        // Same text selected at bottom of page -> must be accepted with updated rect
+        let g2 = sel.begin_gesture();
+        assert!(sel.finish_probe_ready(g2, "Settings".into(), Some([20, 640, 70, 20]), false));
+        assert_eq!(
+            sel.take_pending_for_trigger(Duration::from_secs(10)),
+            Some(("Settings".into(), Some([20, 640, 70, 20])))
+        );
+
+        // Same text at the exact same spot without moving -> rejected
+        let g3 = sel.begin_gesture();
+        assert!(!sel.finish_probe_ready(g3, "Settings".into(), Some([22, 642, 70, 20]), false));
+        assert_eq!(sel.take_pending_for_trigger(Duration::from_secs(10)), None);
+    }
 }

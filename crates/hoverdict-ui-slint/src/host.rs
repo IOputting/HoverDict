@@ -1561,7 +1561,7 @@ impl UiHost for SlintHost {
     fn open_snip_windows(
         &self,
         session_id: u64,
-        frames: Vec<image::RgbImage>,
+        frames: Vec<Arc<image::RgbImage>>,
         geoms: Vec<hoverdict_core::state::SnipGeom>,
     ) -> usize {
         let count = frames.len().min(geoms.len());

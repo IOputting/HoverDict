@@ -156,48 +156,75 @@ pub(super) fn preprocess_crop_f32(rgb: &RgbImage, scale: f32) -> GrayImage {
         return gray;
     }
 
-    // Build 1-padded integral image (summed-area table) of size (w + 1) x (h + 1)
-    let stride = w + 1;
-    let mut sat = vec![0u64; stride * (h + 1)];
-    for y in 0..h {
-        let mut row_sum = 0u64;
-        for x in 0..w {
-            row_sum += gray.get_pixel(x as u32, y as u32).0[0] as u64;
-            sat[(y + 1) * stride + (x + 1)] = sat[y * stride + (x + 1)] + row_sum;
+    // Sliding-window separable O(W*H) local mean using only O(W) memory (~10 KiB for 2560px
+    // wide vs ~31 MiB for a full u64 summed-area table), producing bit-identical sums.
+    let radius = (9.0 * scale_f).round().max(0.0) as usize;
+    let raw = gray.as_raw();
+    let mut col_sum = vec![0u32; w];
+    let init_y1 = (radius + 1).min(h);
+    for row in 0..init_y1 {
+        let row_slice = &raw[row * w..(row + 1) * w];
+        for (cs, &px) in col_sum.iter_mut().zip(row_slice.iter()) {
+            *cs += px as u32;
         }
     }
 
-    let radius = (9.0 * scale_f).round() as isize;
-    let mut out = GrayImage::new(w as u32, h as u32);
+    let mut out_raw = vec![0u8; w * h];
+    let init_x1 = (radius + 1).min(w);
     for y in 0..h {
-        let y0 = (y as isize - radius).max(0) as usize;
-        let y1 = (y as isize + radius + 1).min(h as isize) as usize;
+        if y > 0 {
+            if let Some(add_y) = y.checked_add(radius).filter(|&ay| ay < h) {
+                let row_slice = &raw[add_y * w..(add_y + 1) * w];
+                for (cs, &px) in col_sum.iter_mut().zip(row_slice.iter()) {
+                    *cs += px as u32;
+                }
+            }
+            if let Some(sub_y) = y.checked_sub(radius + 1) {
+                let row_slice = &raw[sub_y * w..(sub_y + 1) * w];
+                for (cs, &px) in col_sum.iter_mut().zip(row_slice.iter()) {
+                    *cs -= px as u32;
+                }
+            }
+        }
+
+        let y0 = y.saturating_sub(radius);
+        let y1 = (y + radius + 1).min(h);
+        let win_h = (y1 - y0).max(1) as u64;
+
+        let mut win_sum: u64 = col_sum[..init_x1].iter().map(|&v| v as u64).sum();
+        let gray_row = &raw[y * w..(y + 1) * w];
+        let out_row = &mut out_raw[y * w..(y + 1) * w];
+
         for x in 0..w {
-            let x0 = (x as isize - radius).max(0) as usize;
-            let x1 = (x as isize + radius + 1).min(w as isize) as usize;
-            let area = ((x1 - x0) * (y1 - y0)).max(1) as u64;
-            let sum = sat[y1 * stride + x1] + sat[y0 * stride + x0]
-                - sat[y0 * stride + x1]
-                - sat[y1 * stride + x0];
-            let local_mean = (sum / area) as i32;
-            let v = gray.get_pixel(x as u32, y as u32).0[0] as i32;
+            if x > 0 {
+                if let Some(add_x) = x.checked_add(radius).filter(|&ax| ax < w) {
+                    win_sum += col_sum[add_x] as u64;
+                }
+                if let Some(sub_x) = x.checked_sub(radius + 1) {
+                    win_sum -= col_sum[sub_x] as u64;
+                }
+            }
+            let x0 = x.saturating_sub(radius);
+            let x1 = (x + radius + 1).min(w);
+            let area = ((x1 - x0).max(1) as u64) * win_h;
+            let local_mean = (win_sum / area) as i32;
+            let v = gray_row[x] as i32;
             // Polarity-aware: white text on dark bg OR dark/gray text on light bg -> black ink on white
             let diff = if local_mean < 128 {
                 v - local_mean
             } else {
                 local_mean - v
             };
-            let px = if diff <= 6 {
+            out_row[x] = if diff <= 6 {
                 255u8
             } else if diff >= 60 {
                 0u8
             } else {
                 (((60 - diff) * 255) / 54) as u8
             };
-            out.put_pixel(x as u32, y as u32, Luma([px]));
         }
     }
-    out
+    GrayImage::from_raw(w as u32, h as u32, out_raw).unwrap_or_else(|| GrayImage::new(w as u32, h as u32))
 }
 
 /// Zero-compression binary PGM (P5) encoder for Tesseract stdin — ~1ms vs ~200ms for PNG.

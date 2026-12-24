@@ -81,14 +81,9 @@ async fn run_translate_selection(ctx: Arc<AppContext>, allow_copy_fallback: bool
     }
 
     let st = &ctx.state;
-    if st.selection.probe_inflight.load(Ordering::SeqCst) {
-        for _ in 0..11 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            if !st.selection.probe_inflight.load(Ordering::SeqCst) {
-                break;
-            }
-        }
-    }
+    st.selection
+        .wait_for_probe(Duration::from_millis(220))
+        .await;
     let cached_pending = st
         .selection
         .take_pending_for_trigger(Duration::from_secs(15));
@@ -197,6 +192,7 @@ pub fn handle_action(ctx: &Arc<AppContext>, action: &str, payload: Option<String
 }
 
 pub fn handle_outside_click(ctx: Arc<AppContext>) {
+    let click_gesture_id = ctx.state.selection.current_gesture_id();
     crate::runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(85)).await;
         let ptr_pos = tokio::task::spawn_blocking(query_pointer_fast)
@@ -207,7 +203,7 @@ pub fn handle_outside_click(ctx: Arc<AppContext>) {
         let (pop_recent, hover_recent, overlay_recent, mini_recent) = st.recent_popup_clicks();
 
         if !pop_recent {
-            st.selection.clear_pending();
+            st.selection.clear_pending_for_gesture(click_gesture_id);
         }
 
         for (id, recent) in [

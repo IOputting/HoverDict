@@ -76,6 +76,7 @@ pub enum InputAction {
         is_multi_click: bool,
         started_on_text: bool,
         drag_span: Option<[i32; 4]>,
+        evdev_delta: Option<(i32, i32)>,
     },
     HoverTrigger,
     HoverRelease,

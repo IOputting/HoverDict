@@ -9,13 +9,30 @@ use std::time::Duration;
 use crate::geometry::monitor_scale_at;
 use crate::platform::clipboard::write_clipboard;
 use crate::platform::ocr::{
-    capture_interactive_area, ocr_image_blocks, ocr_image_file, ocr_rgb_blocks, ocr_rgb_text,
+    capture_interactive_area, ocr_image_file, ocr_rgb_blocks, ocr_rgb_text, CapturedFileOwnership,
     OcrBlocksOutcome,
 };
 use crate::platform::send_notification;
 use crate::ui_host::AppContext;
 
 pub use overlay::show_selection_overlay;
+
+struct OwnedTempGuard(Option<std::path::PathBuf>);
+impl OwnedTempGuard {
+    fn new(path: Option<std::path::PathBuf>, ownership: CapturedFileOwnership) -> Self {
+        match ownership {
+            CapturedFileOwnership::OwnedTemp => Self(path),
+            CapturedFileOwnership::External => Self(None),
+        }
+    }
+}
+impl Drop for OwnedTempGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
 
 struct OcrCaptureGuard(Arc<AppContext>);
 impl Drop for OcrCaptureGuard {
@@ -74,6 +91,7 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
             return;
         };
         let path = captured.path;
+        let _owned_temp = OwnedTempGuard::new(path.clone(), captured.file_ownership);
         let rgb_opt = captured.rgb;
         let rect_opt = captured.rect.map(|[rx, ry, rw, rh]| {
             if captured.rect_is_logical && !cfg!(target_os = "macos") {
@@ -88,8 +106,8 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                 [rx, ry, rw, rh]
             }
         });
-        let use_overlay =
-            !silent && rect_opt.is_some() && ctx.state.config_snapshot().ocr_overlay_replace;
+        let overlay_requested = !silent && ctx.state.config_snapshot().ocr_overlay_replace;
+        let use_overlay = overlay_requested && rect_opt.is_some();
 
         if use_overlay {
             // Allocate overlay generation BEFORE OCR starts so a newer capture immediately
@@ -123,9 +141,15 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                         let ocr = ocr_rgb_blocks(&rgb);
                         (ocr, Some(rgb))
                     } else if let Some(ref p) = p {
-                        let ocr = ocr_image_blocks(p);
-                        let rgb = image::open(p).ok().map(|i| i.to_rgb8());
-                        (ocr, rgb)
+                        // Decode image file ONCE and share for both OCR and color sampling.
+                        match image::open(p) {
+                            Ok(img) => {
+                                let rgb = img.to_rgb8();
+                                let ocr = ocr_rgb_blocks(&rgb);
+                                (ocr, Some(rgb))
+                            }
+                            Err(e) => (Err(e.to_string()), None),
+                        }
                     } else {
                         (Ok(OcrBlocksOutcome::Empty), None)
                     }
@@ -134,9 +158,7 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
             .await
             .unwrap_or_else(|_| (Err("OCR 线程异常".into()), None));
 
-            if let Some(ref p) = path {
-                let _ = std::fs::remove_file(p);
-            }
+            drop(_owned_temp);
 
             if ctx.state.overlay.seq.load(Ordering::SeqCst) != seq {
                 return;
@@ -215,9 +237,7 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
         .await
         .unwrap_or_else(|_| Err("OCR 线程异常".into()));
 
-        if let Some(ref p) = path {
-            let _ = std::fs::remove_file(p);
-        }
+        drop(_owned_temp);
 
         match ocr_res {
             Ok(text) if !text.trim().is_empty() => {
@@ -233,6 +253,16 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                     let chars = text.chars().count();
                     send_notification("HoverDict OCR", &format!("已复制识别文字（{chars} 字）"));
                 } else {
+                    if overlay_requested && rect_opt.is_none() {
+                        crate::core::log::info(
+                            "ocr",
+                            "overlay degraded to mini window: capture tool did not provide screen coordinates",
+                        );
+                        send_notification(
+                            "HoverDict OCR",
+                            "当前截图方式未返回屏幕坐标，已降级到迷你窗口显示翻译",
+                        );
+                    }
                     ctx.query_in_mini(&text);
                 }
             }

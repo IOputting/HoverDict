@@ -24,7 +24,7 @@ struct PwStream {
     mon_y: i32,
     mon_w: i32,
     mon_h: i32,
-    last_frame: Option<RgbImage>,
+    last_frame: Option<(Arc<RgbImage>, Instant)>,
 }
 
 struct PwState {
@@ -130,7 +130,7 @@ impl SilentCapturer {
             let x2 = (((rel_rx + rw) as f32 * sx).round() as i32).clamp(x1 + 1, fw);
             let y2 = (((rel_ry + rh) as f32 * sy).round() as i32).clamp(y1 + 1, fh);
             let crop = image::imageops::crop_imm(
-                &frame,
+                &*frame,
                 x1 as u32,
                 y1 as u32,
                 (x2 - x1) as u32,

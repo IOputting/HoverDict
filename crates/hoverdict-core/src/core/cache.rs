@@ -380,10 +380,113 @@ pub fn put_hover_word_cache(
     schedule_hover_cache_flush();
 }
 
-/// Remove leftover temporary files created by HoverDict (`hd_*`) older than `TEMP_FILE_MAX_AGE`.
-pub fn purge_temp_files() {
-    let tmp_dir = std::env::temp_dir();
-    let Ok(entries) = std::fs::read_dir(&tmp_dir) else {
+/// Resolve and verify HoverDict's private temporary directory.
+/// Refuses symlinks or directories owned by another user so cleanup can never touch
+/// foreign files in the shared system temp directory.
+pub fn app_temp_dir() -> std::io::Result<PathBuf> {
+    let base = {
+        #[cfg(unix)]
+        {
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .filter(|p| {
+                    std::fs::symlink_metadata(p)
+                        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                        .unwrap_or(false)
+                })
+                .map(|p| p.join("hoverdict-tmp"))
+                .unwrap_or_else(|| {
+                    std::env::temp_dir()
+                        .join(format!("hoverdict-tmp-{}", unsafe { libc::getuid() }))
+                })
+        }
+        #[cfg(not(unix))]
+        {
+            std::env::temp_dir().join("hoverdict-tmp")
+        }
+    };
+    ensure_private_temp_dir(&base)?;
+    Ok(base)
+}
+
+fn ensure_private_temp_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "temp dir is not a regular directory",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.uid() != unsafe { libc::getuid() } {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "temp dir is owned by another user",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = std::fs::DirBuilder::new();
+                builder.mode(0o700).recursive(false);
+                if let Err(create_err) = builder.create(dir) {
+                    if create_err.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(create_err);
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir_all(dir)?;
+            }
+            // Re-verify after creation to guard against TOCTOU symlink swaps.
+            let meta = std::fs::symlink_metadata(dir)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "temp dir replaced during creation",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.uid() != unsafe { libc::getuid() } {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "temp dir owned by another user",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Allocate a unique file path inside HoverDict's private temporary directory.
+pub fn create_owned_temp_path(prefix: &str, ext: &str) -> std::io::Result<PathBuf> {
+    let dir = app_temp_dir()?;
+    let clean_ext = ext.trim_start_matches('.');
+    Ok(dir.join(format!(
+        "{prefix}_{}.{clean_ext}",
+        uuid::Uuid::new_v4().simple()
+    )))
+}
+
+const OWNED_TEMP_PREFIXES: &[&str] = &["hd_ocr_", "hd_hov_", "hd_macocr_"];
+
+fn purge_temp_files_in(dir: &std::path::Path, max_age: Duration) {
+    if ensure_private_temp_dir(dir).is_err() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let now = SystemTime::now();
@@ -392,18 +495,34 @@ pub fn purge_temp_files() {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !name.starts_with("hd_") {
+        if !OWNED_TEMP_PREFIXES.iter().any(|p| name.starts_with(p)) {
             continue;
         }
-        if !path.is_file() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
-        if let Ok(meta) = entry.metadata() {
-            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            if now.duration_since(mtime).unwrap_or_default() > TEMP_FILE_MAX_AGE {
-                let _ = std::fs::remove_file(&path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.uid() != unsafe { libc::getuid() } {
+                continue;
             }
         }
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if now.duration_since(mtime).unwrap_or_default() > max_age {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Remove leftover temporary files inside HoverDict's private temp directory older than
+/// `TEMP_FILE_MAX_AGE`. Never scans the shared system temp directory.
+pub fn purge_temp_files() {
+    if let Ok(dir) = app_temp_dir() {
+        purge_temp_files_in(&dir, TEMP_FILE_MAX_AGE);
     }
 }
 
@@ -419,6 +538,70 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(c.get(&"a".to_string()), None);
         assert_eq!(c.len(), 0);
+    }
+
+    #[test]
+    fn purge_temp_files_only_removes_owned_expired_files_and_skips_foreign_or_symlinks() {
+        let root = std::env::temp_dir().join(format!(
+            "hoverdict_purge_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let owned_old = root.join("hd_ocr_old.png");
+        let foreign_hd = root.join("hd_other_app.png");
+        let normal_img = root.join("screenshot.png");
+        let target_file = root.join("target_do_not_delete.png");
+        std::fs::write(&owned_old, b"old").unwrap();
+        std::fs::write(&foreign_hd, b"other").unwrap();
+        std::fs::write(&normal_img, b"img").unwrap();
+        std::fs::write(&target_file, b"target").unwrap();
+
+        #[cfg(unix)]
+        let symlink_path = {
+            let link = root.join("hd_ocr_link.png");
+            std::os::unix::fs::symlink(&target_file, &link).unwrap();
+            link
+        };
+
+        std::thread::sleep(Duration::from_millis(25));
+        purge_temp_files_in(&root, Duration::from_millis(5));
+
+        assert!(!owned_old.exists(), "expired owned temp file should be removed");
+        assert!(foreign_hd.exists(), "foreign hd_* file must never be deleted");
+        assert!(normal_img.exists(), "regular user file must never be deleted");
+        assert!(target_file.exists(), "symlink target must never be deleted");
+        #[cfg(unix)]
+        assert!(
+            std::fs::symlink_metadata(&symlink_path).is_ok(),
+            "symlink inside temp dir must not be followed or deleted"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_temp_files_aborts_if_dir_is_symlink() {
+        let real_dir = std::env::temp_dir().join(format!(
+            "hoverdict_real_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let link_dir = std::env::temp_dir().join(format!(
+            "hoverdict_link_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let file = real_dir.join("hd_ocr_keep.png");
+        std::fs::write(&file, b"keep").unwrap();
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        std::thread::sleep(Duration::from_millis(20));
+        purge_temp_files_in(&link_dir, Duration::from_millis(5));
+        assert!(file.exists(), "must abort cleanup when dir is a symlink");
+
+        let _ = std::fs::remove_file(&link_dir);
+        let _ = std::fs::remove_dir_all(&real_dir);
     }
 
     #[test]

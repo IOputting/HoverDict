@@ -31,7 +31,7 @@ use macos::{get_macos_ocr_helper, run_macos_ocr, run_macos_ocr_lines};
 #[cfg(test)]
 use preprocess::{extract_color_contrast_crop, extract_white_text_mask};
 use preprocess::{encode_pgm, pad_white, preprocess_crop_f32};
-use tesseract::{parse_tsv_lines, run_tesseract_region};
+use tesseract::{parse_tsv_lines, run_tesseract_region_res};
 use text_score::{looks_garbled_latin, score_ocr_text};
 #[cfg(target_os = "windows")]
 use windows::{
@@ -55,33 +55,257 @@ pub enum OcrBlocksOutcome {
     Empty,
 }
 
+/// Detect and trim outer uniform margins (e.g. large whitespace or solid-color canvas
+/// padding around a smaller content area), returning `(offset_x, offset_y, cropped_rgb)`
+/// when trimming shrinks the area by at least 20%. Preserves exact origin coordinates.
+fn trim_uniform_margins(img: &RgbImage) -> Option<(u32, u32, RgbImage)> {
+    let (w, h) = img.dimensions();
+    if w < 64 || h < 64 {
+        return None;
+    }
+    let raw = img.as_raw();
+    let row_stride = (w as usize) * 3;
+    // Reference background color from the four corners; only trim if at least 3 corners match.
+    let corners = [
+        (0usize, 0usize),
+        (w as usize - 1, 0usize),
+        (0usize, h as usize - 1),
+        (w as usize - 1, h as usize - 1),
+    ];
+    let c_rgb: [[u8; 3]; 4] = corners.map(|(cx, cy)| {
+        let idx = cy * row_stride + cx * 3;
+        [raw[idx], raw[idx + 1], raw[idx + 2]]
+    });
+    let close = |a: [u8; 3], b: [u8; 3]| -> bool {
+        (a[0] as i16 - b[0] as i16).abs() <= 10
+            && (a[1] as i16 - b[1] as i16).abs() <= 10
+            && (a[2] as i16 - b[2] as i16).abs() <= 10
+    };
+    let bg = c_rgb
+        .iter()
+        .copied()
+        .find(|&cand| c_rgb.iter().filter(|&&other| close(cand, other)).count() >= 3)?;
+
+    let mut min_x = w as usize;
+    let mut min_y = h as usize;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for y in 0..(h as usize) {
+        let row = &raw[y * row_stride..(y + 1) * row_stride];
+        let mut row_has_fg = false;
+        for x in 0..(w as usize) {
+            let p = [row[x * 3], row[x * 3 + 1], row[x * 3 + 2]];
+            if !close(p, bg) {
+                row_has_fg = true;
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+            }
+        }
+        if row_has_fg {
+            if y < min_y {
+                min_y = y;
+            }
+            max_y = y;
+        }
+    }
+    if min_x > max_x || min_y > max_y {
+        return None;
+    }
+    let pad = 16usize;
+    let x0 = min_x.saturating_sub(pad) as u32;
+    let y0 = min_y.saturating_sub(pad) as u32;
+    let x1 = (max_x + 1 + pad).min(w as usize) as u32;
+    let y1 = (max_y + 1 + pad).min(h as usize) as u32;
+    let cw = x1.saturating_sub(x0);
+    let ch = y1.saturating_sub(y0);
+    if cw < 16 || ch < 16 {
+        return None;
+    }
+    // Only allocate a trimmed subimage when it meaningfully reduces canvas size (>= 20%).
+    if (cw as u64 * ch as u64) * 5 >= (w as u64 * h as u64) * 4 {
+        return None;
+    }
+    let cropped = image::imageops::crop_imm(img, x0, y0, cw, ch).to_image();
+    Some((x0, y0, cropped))
+}
+
+fn choose_tesseract_scale(cw: u32, ch: u32) -> f32 {
+    let scale: f32 = if cw.min(ch) < 220 && cw.max(ch) < 1000 {
+        3.0
+    } else if cw.max(ch) <= 1200 {
+        2.0
+    } else {
+        1.5
+    };
+    // Cap total scaled pixels (~9.2M px, e.g. 3840x2400) so huge multi-monitor canvases
+    // stay fast and bounded in memory.
+    let scaled_px = (cw as f64 * scale as f64) * (ch as f64 * scale as f64);
+    if scaled_px > 9_500_000.0 {
+        1.0
+    } else {
+        scale
+    }
+}
+
+/// Refine a single-line OCR block's bounding box against original RGB ink when the local
+/// border background is uniform. Eliminates Tesseract's generous CJK vertical padding
+/// (e.g. 26px box on a 13px glyph) while preserving punctuation, ascenders, and descenders,
+/// and leaves boxes over complex/photo backgrounds untouched.
+fn refine_line_box_to_ink(rgb: &RgbImage, b: &mut OcrBlock) {
+    if b.line_count > 1 || b.w < 8 || b.h < 10 {
+        return;
+    }
+    let (iw, ih) = rgb.dimensions();
+    if iw == 0 || ih == 0 {
+        return;
+    }
+    let x0 = b.x.clamp(0, iw as i32 - 1) as u32;
+    let y0 = b.y.clamp(0, ih as i32 - 1) as u32;
+    let x1 = (b.x + b.w).clamp(x0 as i32 + 1, iw as i32) as u32;
+    let y1 = (b.y + b.h).clamp(y0 as i32 + 1, ih as i32) as u32;
+    let bw = (x1 - x0) as usize;
+    let bh = (y1 - y0) as usize;
+    if bw < 6 || bh < 10 {
+        return;
+    }
+
+    // Sample 1px border outside the box to estimate background color and uniformity.
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+    let bx0 = x0.saturating_sub(1);
+    let by0 = y0.saturating_sub(1);
+    let bx1 = (x1 + 1).min(iw);
+    let by1 = (y1 + 1).min(ih);
+    let step_x = (bw / 24).max(1) as u32;
+    for x in (bx0..bx1).step_by(step_x as usize) {
+        let p_top = rgb.get_pixel(x, by0).0;
+        rs.push(p_top[0]);
+        gs.push(p_top[1]);
+        bs.push(p_top[2]);
+        let p_bot = rgb.get_pixel(x, by1 - 1).0;
+        rs.push(p_bot[0]);
+        gs.push(p_bot[1]);
+        bs.push(p_bot[2]);
+    }
+    for y in by0..by1 {
+        let p_left = rgb.get_pixel(bx0, y).0;
+        rs.push(p_left[0]);
+        gs.push(p_left[1]);
+        bs.push(p_left[2]);
+        let p_right = rgb.get_pixel(bx1 - 1, y).0;
+        rs.push(p_right[0]);
+        gs.push(p_right[1]);
+        bs.push(p_right[2]);
+    }
+    if rs.len() < 8 {
+        return;
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let n = rs.len();
+    let bg = [rs[n / 2], gs[n / 2], bs[n / 2]];
+    // Check interquartile spread: if background is textured/photo/gradient, skip refinement.
+    let iqr = (rs[n * 3 / 4] - rs[n / 4])
+        .max(gs[n * 3 / 4] - gs[n / 4])
+        .max(bs[n * 3 / 4] - bs[n / 4]);
+    if iqr > 22 {
+        return;
+    }
+
+    let is_ink = |p: [u8; 3]| -> bool {
+        let dr = (p[0] as i16 - bg[0] as i16).abs();
+        let dg = (p[1] as i16 - bg[1] as i16).abs();
+        let db = (p[2] as i16 - bg[2] as i16).abs();
+        dr.max(dg).max(db) >= 28
+    };
+
+    let mut ink_y0: Option<u32> = None;
+    let mut ink_y1: u32 = y0;
+    let mut ink_x0: u32 = x1;
+    let mut ink_x1: u32 = x0;
+    for y in y0..y1 {
+        let mut row_ink = 0usize;
+        let mut row_x0 = x1;
+        let mut row_x1 = x0;
+        for x in x0..x1 {
+            if is_ink(rgb.get_pixel(x, y).0) {
+                row_ink += 1;
+                if x < row_x0 {
+                    row_x0 = x;
+                }
+                if x + 1 > row_x1 {
+                    row_x1 = x + 1;
+                }
+            }
+        }
+        if row_ink > 0 {
+            if ink_y0.is_none() {
+                ink_y0 = Some(y);
+            }
+            ink_y1 = y + 1;
+            ink_x0 = ink_x0.min(row_x0);
+            ink_x1 = ink_x1.max(row_x1);
+        }
+    }
+
+    let Some(ny0) = ink_y0 else {
+        return;
+    };
+    let nh = ink_y1.saturating_sub(ny0) as i32;
+    let nw = ink_x1.saturating_sub(ink_x0) as i32;
+    // Safety bounds: keep refined box only if it represents real glyph strokes (>= 6px tall
+    // and at least 35% of the original height so we never collapse onto a stray dot).
+    if nh >= 6 && nh * 100 >= b.h * 35 && nw >= 4 && nw * 100 >= b.w * 40 {
+        b.x = ink_x0 as i32;
+        b.y = ny0 as i32;
+        b.w = nw;
+        b.h = nh;
+    }
+}
+
 fn ocr_rgb_tesseract_blocks(img: &RgbImage) -> Result<OcrBlocksOutcome, String> {
     let (ow, oh) = img.dimensions();
     if ow == 0 || oh == 0 {
         return Ok(OcrBlocksOutcome::Empty);
     }
-    // Upscale 1x screen captures so small 11-13px UI/web fonts reach ~20-26px glyph height
-    // that Tesseract 5 expects, using 1.5x for large captures to keep OCR fast (~1.5s).
-    let scale: f32 = if ow.min(oh) < 180 && ow.max(oh) < 900 {
-        3.0
-    } else if ow.max(oh) <= 900 {
-        2.0
-    } else if ow.max(oh) <= 1900 && ow.min(oh) < 1200 {
-        1.5
-    } else {
-        1.0
+    let trimmed = trim_uniform_margins(img);
+    let (off_x, off_y, work_img): (i32, i32, &RgbImage) = match trimmed {
+        Some((ox, oy, ref sub)) => (ox as i32, oy as i32, sub),
+        None => (0, 0, img),
     };
-    let gray = pad_white(&preprocess_crop_f32(img, scale), 12);
+    let (cw, ch) = work_img.dimensions();
+    let scale = choose_tesseract_scale(cw, ch);
+    let gray = pad_white(&preprocess_crop_f32(work_img, scale), 12);
     let pgm = encode_pgm(&gray);
+    drop(gray);
     // Prefer --psm 3 (automatic page segmentation) so multi-column layouts, tables, and
     // UI dialogs stay cleanly separated; fall back to --psm 6 if --psm 3 finds no lines.
-    let mut lines = run_tesseract_region(&pgm, "3", true)
-        .map(|tsv| parse_tsv_lines(&tsv, scale, 12))
-        .unwrap_or_default();
+    let mut lines = match run_tesseract_region_res(&pgm, "3", true) {
+        Ok(tsv) => parse_tsv_lines(&tsv, scale, 12),
+        Err(tesseract::TesseractError::NotInstalled) => {
+            return Err(tesseract::TesseractError::NotInstalled.user_message());
+        }
+        Err(_) => Vec::new(),
+    };
     if lines.is_empty() {
-        let tsv = run_tesseract_region(&pgm, "6", true)
-            .ok_or_else(|| "Tesseract OCR 失败，请确认已安装 tesseract-ocr".to_string())?;
+        let tsv = run_tesseract_region_res(&pgm, "6", true)
+            .map_err(|e| e.user_message())?;
         lines = parse_tsv_lines(&tsv, scale, 12);
+    }
+    if off_x != 0 || off_y != 0 {
+        for l in &mut lines {
+            l.x += off_x;
+            l.y += off_y;
+        }
+    }
+    for l in &mut lines {
+        refine_line_box_to_ink(img, l);
     }
     let blocks = group_lines_into_blocks(lines);
     if blocks.is_empty() {
@@ -105,21 +329,23 @@ fn ocr_rgb_tesseract_text(img: &RgbImage) -> Result<String, String> {
     if ow == 0 || oh == 0 {
         return Ok(String::new());
     }
-    let scale: f32 = if ow.min(oh) < 180 && ow.max(oh) < 900 {
-        3.0
-    } else if ow.max(oh) <= 900 {
-        2.0
-    } else if ow.max(oh) <= 1900 && ow.min(oh) < 1200 {
-        1.5
-    } else {
-        1.0
+    let trimmed = trim_uniform_margins(img);
+    let work_img: &RgbImage = match trimmed {
+        Some((_, _, ref sub)) => sub,
+        None => img,
     };
-    let gray = pad_white(&preprocess_crop_f32(img, scale), 12);
+    let (cw, ch) = work_img.dimensions();
+    let scale = choose_tesseract_scale(cw, ch);
+    let gray = pad_white(&preprocess_crop_f32(work_img, scale), 12);
     let pgm = encode_pgm(&gray);
-    let raw = run_tesseract_region(&pgm, "3", false)
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| run_tesseract_region(&pgm, "6", false))
-        .ok_or_else(|| "Tesseract OCR 失败，请确认已安装 tesseract-ocr".to_string())?;
+    drop(gray);
+    let raw = match run_tesseract_region_res(&pgm, "3", false) {
+        Ok(s) if !s.trim().is_empty() => s,
+        Err(tesseract::TesseractError::NotInstalled) => {
+            return Err(tesseract::TesseractError::NotInstalled.user_message());
+        }
+        _ => run_tesseract_region_res(&pgm, "6", false).map_err(|e| e.user_message())?,
+    };
     Ok(clean_ocr_text(&raw))
 }
 
@@ -240,8 +466,17 @@ pub fn prewarm_ocr() {
 }
 
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapturedFileOwnership {
+    /// Created by HoverDict inside our private temp dir; safe to delete when finished.
+    OwnedTemp,
+    /// Returned by an external provider (e.g. XDG Desktop Portal) or borrowed; never delete.
+    External,
+}
+
 pub struct CapturedArea {
     pub path: Option<PathBuf>,
+    pub file_ownership: CapturedFileOwnership,
     pub rgb: Option<RgbImage>,
     pub rect: Option<[i32; 4]>,
     pub rect_is_logical: bool,
@@ -258,8 +493,7 @@ pub async fn capture_interactive_area() -> Option<CapturedArea> {
         if !crate::platform::screencast::ensure_screen_capture_permission() {
             return None;
         }
-        let out = std::env::temp_dir()
-            .join(format!("hd_ocr_{}.png", uuid::Uuid::new_v4().simple()));
+        let out = crate::core::cache::create_owned_temp_path("hd_ocr", "png").ok()?;
         let status = tokio::task::spawn_blocking({
             let o = out.clone();
             move || Command::new("screencapture").args(["-i", "-x"]).arg(&o).status()
@@ -270,11 +504,13 @@ pub async fn capture_interactive_area() -> Option<CapturedArea> {
         if status.success() && out.exists() {
             Some(CapturedArea {
                 path: Some(out),
+                file_ownership: CapturedFileOwnership::OwnedTemp,
                 rgb: None,
                 rect: None,
                 rect_is_logical: false,
             })
         } else {
+            let _ = std::fs::remove_file(&out);
             None
         }
     }
@@ -287,6 +523,7 @@ pub async fn capture_interactive_area() -> Option<CapturedArea> {
             .flatten()
             .map(|(rgb, rect)| CapturedArea {
                 path: None,
+                file_ownership: CapturedFileOwnership::External,
                 rgb: Some(rgb),
                 rect: Some(rect),
                 rect_is_logical: false,

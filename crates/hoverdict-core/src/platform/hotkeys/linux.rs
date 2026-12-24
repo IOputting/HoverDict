@@ -174,6 +174,7 @@ where
                 is_multi_click: false,
                 started_on_text: true,
                 drag_span: None,
+                evdev_delta: None,
             });
         }
     }
@@ -402,11 +403,11 @@ where
                                     (dx.abs() + dy.abs() >= 6).then_some((dx, dy))
                                 });
                                 let mut acts = sm.on_evdev_lbutton_up(now, recording);
-                                let mut needs_evdev_delta = false;
                                 for act in &mut acts {
                                     if let InputAction::SelectionGesture {
                                         is_multi_click,
                                         drag_span,
+                                        evdev_delta: act_delta,
                                         ..
                                     } = act
                                     {
@@ -414,17 +415,9 @@ where
                                             if let Some(span) = x11_span {
                                                 *drag_span = Some(span);
                                             } else {
-                                                needs_evdev_delta = true;
+                                                *act_delta = evdev_delta;
                                             }
                                         }
-                                    }
-                                }
-                                // Only record evdev drag delta for an actual drag gesture that
-                                // had no X11 span; prevents stale deltas from leaking into a
-                                // subsequent double-click.
-                                if needs_evdev_delta {
-                                    if let Some((dx, dy)) = evdev_delta {
-                                        crate::platform::cursor::record_evdev_drag_delta(dx, dy);
                                     }
                                 }
                                 emit_all(acts);

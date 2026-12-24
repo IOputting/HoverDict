@@ -4,12 +4,18 @@ use gstreamer as gst;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use image::RgbImage;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::core::sync::LockExt;
 use crate::platform::{desktop_env, is_wayland};
 
 use super::SilentCapturer;
+
+/// Maximum age for reusing a cached PipeWire frame when the compositor hasn't pushed
+/// a new damage frame (static screen). Beyond this, avoid returning very stale frames
+/// across long idle intervals.
+const MAX_CACHED_FRAME_AGE: Duration = Duration::from_secs(12);
 
 fn sample_to_rgb(sample: &gst::Sample) -> Option<RgbImage> {
     let caps = sample.caps()?;
@@ -85,7 +91,7 @@ impl SilentCapturer {
         cy: i32,
         screen_w: i32,
         screen_h: i32,
-    ) -> Option<(RgbImage, i32, i32, i32, i32)> {
+    ) -> Option<(Arc<RgbImage>, i32, i32, i32, i32)> {
         let state = self.state.clone();
         let res = tokio::task::spawn_blocking(move || {
             let (idx, appsink, has_cached, mx, my, mw, mh) = {
@@ -153,21 +159,29 @@ impl SilentCapturer {
 
             if let Some(sample) = latest {
                 if let Some(img) = sample_to_rgb(&sample) {
+                    let shared = Arc::new(img);
                     let mut g = state.lock_safe();
                     g.last_used = Instant::now();
                     if let Some(s) = g.streams.get_mut(idx) {
-                        s.last_frame = Some(img.clone());
+                        s.last_frame = Some((Arc::clone(&shared), Instant::now()));
                     }
-                    let out_w = if mw > 0 { mw } else { img.width() as i32 };
-                    let out_h = if mh > 0 { mh } else { img.height() as i32 };
-                    return Some((img, mx, my, out_w, out_h));
+                    let out_w = if mw > 0 { mw } else { shared.width() as i32 };
+                    let out_h = if mh > 0 { mh } else { shared.height() as i32 };
+                    return Some((shared, mx, my, out_w, out_h));
                 }
             }
             let g = state.lock_safe();
-            let img = g.streams.get(idx).and_then(|s| s.last_frame.clone())?;
-            let out_w = if mw > 0 { mw } else { img.width() as i32 };
-            let out_h = if mh > 0 { mh } else { img.height() as i32 };
-            Some((img, mx, my, out_w, out_h))
+            let (shared, captured_at) = g.streams.get(idx).and_then(|s| s.last_frame.clone())?;
+            if captured_at.elapsed() > MAX_CACHED_FRAME_AGE {
+                crate::core::log::warn(
+                    "screencast",
+                    "discarding stale cached PipeWire frame exceeding max age",
+                );
+                return None;
+            }
+            let out_w = if mw > 0 { mw } else { shared.width() as i32 };
+            let out_h = if mh > 0 { mh } else { shared.height() as i32 };
+            Some((shared, mx, my, out_w, out_h))
         })
         .await
         .ok()
@@ -188,7 +202,7 @@ impl SilentCapturer {
         &self,
         screen_w: i32,
         screen_h: i32,
-    ) -> Option<Vec<(RgbImage, i32, i32, i32, i32)>> {
+    ) -> Option<Vec<(Arc<RgbImage>, i32, i32, i32, i32)>> {
         if !is_wayland() || matches!(desktop_env().as_str(), "sway" | "hyprland") {
             return None;
         }
@@ -221,7 +235,7 @@ impl SilentCapturer {
                     .collect()
             };
 
-            type CapturedFrame = (RgbImage, i32, i32, i32, i32);
+            type CapturedFrame = (Arc<RgbImage>, i32, i32, i32, i32);
             let mut results: Vec<Option<CapturedFrame>> =
                 vec![None; targets.len()];
             std::thread::scope(|s| {
@@ -247,19 +261,29 @@ impl SilentCapturer {
                             }
                             let img_opt = if let Some(sample) = latest {
                                 if let Some(img) = sample_to_rgb(&sample) {
+                                    let shared = Arc::new(img);
                                     let mut g = state_c.lock_safe();
                                     g.last_used = Instant::now();
                                     if let Some(st) = g.streams.get_mut(idx) {
-                                        st.last_frame = Some(img.clone());
+                                        st.last_frame =
+                                            Some((Arc::clone(&shared), Instant::now()));
                                     }
-                                    Some(img)
+                                    Some(shared)
                                 } else {
                                     let g = state_c.lock_safe();
-                                    g.streams.get(idx).and_then(|st| st.last_frame.clone())
+                                    g.streams
+                                        .get(idx)
+                                        .and_then(|st| st.last_frame.clone())
+                                        .filter(|(_, at)| at.elapsed() <= MAX_CACHED_FRAME_AGE)
+                                        .map(|(f, _)| f)
                                 }
                             } else {
                                 let g = state_c.lock_safe();
-                                g.streams.get(idx).and_then(|st| st.last_frame.clone())
+                                g.streams
+                                    .get(idx)
+                                    .and_then(|st| st.last_frame.clone())
+                                    .filter(|(_, at)| at.elapsed() <= MAX_CACHED_FRAME_AGE)
+                                    .map(|(f, _)| f)
                             };
                             img_opt.map(|img| {
                                 let out_w = if mw > 0 { mw } else { img.width() as i32 };

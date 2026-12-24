@@ -16,7 +16,7 @@ use crate::SnipWindow;
 pub fn create_snip_windows(
     ctx: &Arc<AppContext>,
     session_id: u64,
-    frames: Vec<image::RgbImage>,
+    frames: Vec<Arc<image::RgbImage>>,
     geoms: Vec<SnipGeom>,
 ) -> Vec<SnipWindow> {
     let finished = Arc::new(AtomicBool::new(false));

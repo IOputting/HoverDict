@@ -191,6 +191,10 @@ pub(super) async fn run_ocr_blocks_overlay(
         work_items.push((idx, cleaned, from_lang.to_string(), target, est_lines));
     }
 
+    // Release the full-screen/region RGB buffer immediately after border color sampling so it
+    // is never held across async network translation awaits.
+    drop(rgb_opt);
+
     if work_items.is_empty() {
         if st.overlay.seq.load(Ordering::SeqCst) == seq {
             ctx.destroy_window(WindowId::Overlay);

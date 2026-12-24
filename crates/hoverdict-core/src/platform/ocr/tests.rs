@@ -1073,3 +1073,171 @@ fn real_cjk_connector_and_separate_english_segments_stay_isolated() {
     assert!(!rects.is_empty());
     assert_eq!((rects[0].0, rects[0].2), (45, 126));
 }
+
+#[test]
+fn sliding_window_preprocess_matches_integral_image_exactly() {
+    use image::{GrayImage, Luma, Rgb};
+
+    fn ref_integral_preprocess(rgb: &RgbImage, scale: f32) -> GrayImage {
+        let gray0 = image::imageops::grayscale(rgb);
+        let scale_f = scale.max(1.0);
+        let gray = if scale_f > 1.01 {
+            let nw = ((gray0.width() as f32 * scale_f).round() as u32).max(1);
+            let nh = ((gray0.height() as f32 * scale_f).round() as u32).max(1);
+            image::imageops::resize(&gray0, nw, nh, image::imageops::FilterType::Triangle)
+        } else {
+            gray0
+        };
+        let w = gray.width() as usize;
+        let h = gray.height() as usize;
+        let stride = w + 1;
+        let mut sat = vec![0u64; stride * (h + 1)];
+        for y in 0..h {
+            let mut row_sum = 0u64;
+            for x in 0..w {
+                row_sum += gray.get_pixel(x as u32, y as u32).0[0] as u64;
+                sat[(y + 1) * stride + (x + 1)] = sat[y * stride + (x + 1)] + row_sum;
+            }
+        }
+        let radius = (9.0 * scale_f).round() as isize;
+        let mut out = GrayImage::new(w as u32, h as u32);
+        for y in 0..h {
+            let y0 = (y as isize - radius).max(0) as usize;
+            let y1 = (y as isize + radius + 1).min(h as isize) as usize;
+            for x in 0..w {
+                let x0 = (x as isize - radius).max(0) as usize;
+                let x1 = (x as isize + radius + 1).min(w as isize) as usize;
+                let area = ((x1 - x0) * (y1 - y0)).max(1) as u64;
+                let sum = sat[y1 * stride + x1] + sat[y0 * stride + x0]
+                    - sat[y0 * stride + x1]
+                    - sat[y1 * stride + x0];
+                let local_mean = (sum / area) as i32;
+                let v = gray.get_pixel(x as u32, y as u32).0[0] as i32;
+                let diff = if local_mean < 128 {
+                    v - local_mean
+                } else {
+                    local_mean - v
+                };
+                let px = if diff <= 6 {
+                    255u8
+                } else if diff >= 60 {
+                    0u8
+                } else {
+                    (((60 - diff) * 255) / 54) as u8
+                };
+                out.put_pixel(x as u32, y as u32, Luma([px]));
+            }
+        }
+        out
+    }
+
+    for (w, h, scale) in [(17, 13, 1.0f32), (65, 41, 1.5), (93, 55, 2.0)] {
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let v = ((x * 37 + y * 73 + (x ^ y) * 11) % 256) as u8;
+                img.put_pixel(x, y, Rgb([v, v.wrapping_add(30), v.wrapping_sub(20)]));
+            }
+        }
+        let actual = preprocess_crop_f32(&img, scale);
+        let expected = ref_integral_preprocess(&img, scale);
+        assert_eq!(actual.dimensions(), expected.dimensions());
+        assert_eq!(
+            actual.as_raw(),
+            expected.as_raw(),
+            "sliding-window preprocess must be bit-identical for {w}x{h} @ {scale}x"
+        );
+    }
+}
+
+#[test]
+fn trim_uniform_margins_and_ink_refinement_tighten_boxes_safely() {
+    use image::Rgb;
+
+    // 1. Large white canvas with small dark text block at (20, 51, 117, 13)
+    let mut canvas = RgbImage::from_pixel(1200, 600, Rgb([255, 255, 255]));
+    for y in 51..64 {
+        for x in 20..137 {
+            canvas.put_pixel(x, y, Rgb([10, 10, 10]));
+        }
+    }
+    let (ox, oy, cropped) = trim_uniform_margins(&canvas).expect("should trim large margins");
+    assert_eq!((ox, oy), (4, 35));
+    assert_eq!(cropped.dimensions(), (149, 45));
+
+    // Bloated Tesseract box (21, 47, 120, 26) must tighten to exact ink (20/21..137, 51..64)
+    let mut blk = OcrBlock {
+        text: "截图识别与位置测试".into(),
+        x: 20,
+        y: 47,
+        w: 120,
+        h: 26,
+        line_count: 1,
+    };
+    refine_line_box_to_ink(&canvas, &mut blk);
+    assert_eq!((blk.x, blk.y, blk.w, blk.h), (20, 51, 117, 13));
+
+    // 2. Complex/textured background must NOT shrink the box
+    let mut noisy = RgbImage::new(200, 80);
+    for y in 0..80 {
+        for x in 0..200 {
+            let v = if (x + y) % 2 == 0 { 240 } else { 40 };
+            noisy.put_pixel(x, y, Rgb([v, v, v]));
+        }
+    }
+    let mut blk2 = OcrBlock {
+        text: "Test".into(),
+        x: 20,
+        y: 20,
+        w: 80,
+        h: 24,
+        line_count: 1,
+    };
+    refine_line_box_to_ink(&noisy, &mut blk2);
+    assert_eq!((blk2.x, blk2.y, blk2.w, blk2.h), (20, 20, 80, 24));
+}
+
+#[test]
+#[ignore]
+fn bench_review_ocr_and_memory() {
+    let dir = std::env::var("HOVERDICT_BENCH_DIR").expect("set HOVERDICT_BENCH_DIR");
+    for i in 0..4 {
+        let im = image::open(format!("{dir}/ocr_case_{i}.png"))
+            .unwrap()
+            .into_rgb8();
+        match ocr_rgb_blocks(&im).unwrap() {
+            OcrBlocksOutcome::Blocks { blocks, .. } => {
+                for b in blocks {
+                    println!("case {i} {:?} {} {} {} {}", b.text, b.x, b.y, b.w, b.h);
+                }
+            }
+            _ => println!("case {i} empty"),
+        }
+    }
+    let stats = |stage: &str| {
+        if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
+            let vals: Vec<&str> = s
+                .lines()
+                .filter(|l| l.starts_with("VmRSS") || l.starts_with("VmHWM"))
+                .collect();
+            println!("mem {stage}: {vals:?}");
+        }
+    };
+    stats("start");
+    for i in 0..5 {
+        let im = image::open(format!("{dir}/ocr_case_3.png"))
+            .unwrap()
+            .into_rgb8();
+        let res = ocr_rgb_blocks(&im).unwrap();
+        drop(res);
+        drop(im);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        unsafe {
+            extern "C" {
+                fn malloc_trim(pad: usize) -> std::ffi::c_int;
+            }
+            let _ = malloc_trim(0);
+        }
+        stats(&format!("after_{i}"));
+    }
+}

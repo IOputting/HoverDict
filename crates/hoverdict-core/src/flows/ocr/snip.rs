@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::geometry::MonitorRect;
 use crate::platform::cursor::probe_exact_cursor;
-use crate::platform::ocr::CapturedArea;
+use crate::platform::ocr::{CapturedArea, CapturedFileOwnership};
 use crate::platform::send_notification;
 use crate::state::SnipGeom;
 use crate::ui_host::AppContext;
@@ -120,7 +120,8 @@ pub(super) async fn capture_via_pipewire_snip(ctx: &Arc<AppContext>) -> Option<O
         }
     }
 
-    let rgb_frames: Vec<image::RgbImage> = frames.iter().map(|(f, _, _, _, _)| f.clone()).collect();
+    let rgb_frames: Vec<Arc<image::RgbImage>> =
+        frames.iter().map(|(f, _, _, _, _)| Arc::clone(f)).collect();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let session_id = ctx.state.snip.begin_session(tx);
 
@@ -157,21 +158,28 @@ pub(super) async fn capture_via_pipewire_snip(ctx: &Arc<AppContext>) -> Option<O
     if px1 <= px0 + 8 || py1 <= py0 + 8 {
         return Some(None);
     }
-    let rx = g.x + (x0.clamp(0.0, 1.0) * g.w as f64).round() as i32;
-    let ry = g.y + (y0.clamp(0.0, 1.0) * g.h as f64).round() as i32;
-    let rw = ((x1.clamp(0.0, 1.0) - x0.clamp(0.0, 1.0)) * g.w as f64).round() as i32;
-    let rh = ((y1.clamp(0.0, 1.0) - y0.clamp(0.0, 1.0)) * g.h as f64).round() as i32;
+    // Map the actual cropped half-open pixel endpoints [px0, px1) x [py0, py1) back to desktop
+    // coordinates so overlay placement matches the cropped image to the exact pixel.
+    let rx0 = g.x + ((px0 as f64 / fw.max(1) as f64) * g.w as f64).round() as i32;
+    let ry0 = g.y + ((py0 as f64 / fh.max(1) as f64) * g.h as f64).round() as i32;
+    let rx1 = g.x + ((px1 as f64 / fw.max(1) as f64) * g.w as f64).round() as i32;
+    let ry1 = g.y + ((py1 as f64 / fh.max(1) as f64) * g.h as f64).round() as i32;
+    let rx = rx0;
+    let ry = ry0;
+    let rw = rx1 - rx0;
+    let rh = ry1 - ry0;
     if rw < 8 || rh < 8 {
         return Some(None);
     }
     let crop = tokio::task::spawn_blocking(move || {
-        image::imageops::crop_imm(&frame, px0, py0, px1 - px0, py1 - py0).to_image()
+        image::imageops::crop_imm(&*frame, px0, py0, px1 - px0, py1 - py0).to_image()
     })
     .await
     .ok();
     if let Some(rgb) = crop {
         Some(Some(CapturedArea {
             path: None,
+            file_ownership: CapturedFileOwnership::External,
             rgb: Some(rgb),
             rect: Some([rx, ry, rw, rh]),
             rect_is_logical: false,
