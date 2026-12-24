@@ -12,6 +12,9 @@ use slint::{Color, ComponentHandle, Model, ModelRc, VecModel};
 
 use crate::{OverlayBlockItem, OverlayWindow};
 
+type NormRect = (f64, f64, f64, f64);
+type BlockEntry = (OverlayBlockData, Option<String>, bool, NormRect);
+
 struct OverlayInner {
     seq: u64,
     original: String,
@@ -22,7 +25,8 @@ struct OverlayInner {
     content_h: f64,
     tools_pos: i32,
     pinned: bool,
-    blocks: Vec<(OverlayBlockData, Option<String>, bool)>, // (block, error, visible_fit)
+    /// `(block, error, visible_fit, effective_rect_norm)`
+    blocks: Vec<BlockEntry>,
 }
 
 impl Default for OverlayInner {
@@ -70,7 +74,7 @@ impl OverlayController {
                     .map(|g| {
                         g.blocks
                             .iter()
-                            .map(|(b, _, _)| b.text.trim())
+                            .map(|(b, _, _, _)| b.text.trim())
                             .filter(|s| !s.is_empty())
                             .collect::<Vec<_>>()
                             .join("\n")
@@ -105,7 +109,7 @@ impl OverlayController {
                         } else {
                             g.blocks
                                 .iter()
-                                .map(|(b, _, _)| b.text.trim())
+                                .map(|(b, _, _, _)| b.text.trim())
                                 .filter(|s| !s.is_empty())
                                 .collect::<Vec<_>>()
                                 .join("\n")
@@ -181,7 +185,14 @@ impl OverlayController {
             g.content_h = payload.content_h.max(1.0);
             g.tools_pos = tools_pos;
             g.pinned = false;
-            g.blocks = payload.blocks.into_iter().map(|b| (b, None, false)).collect();
+            g.blocks = payload
+                .blocks
+                .into_iter()
+                .map(|b| {
+                    let r = (b.x, b.y, b.w, b.h);
+                    (b, None, false, r)
+                })
+                .collect();
         }
         win.global::<crate::Theme>().set_dark(payload.dark);
         win.set_space_peeking(false);
@@ -210,19 +221,50 @@ impl OverlayController {
                 .blocks
                 .iter_mut()
                 .enumerate()
-                .find(|(_, (b, _, _))| b.idx == upd.idx)
-                .map(|(row_idx, (blk, err_slot, vis_slot))| {
+                .find(|(_, (b, _, _, _))| b.idx == upd.idx)
+                .map(|(row_idx, (blk, err_slot, vis_slot, eff_rect))| {
                     blk.loading = false;
                     blk.text = upd.text;
                     *err_slot = upd.error;
-                    let item = build_block_item(blk, err_slot.as_deref(), content_w, content_h);
+                    let (item, eff) =
+                        build_block_item(blk, err_slot.as_deref(), content_w, content_h);
                     *vis_slot = item.visible;
+                    *eff_rect = eff;
                     (row_idx, item)
                 });
             found.map(|(row_idx, item)| {
                 let total = g.blocks.len();
-                let done = g.blocks.iter().filter(|(b, _, _)| !b.loading).count();
-                let hidden = g.blocks.iter().filter(|(b, _, vis)| !b.loading && !*vis).count();
+                let done = g.blocks.iter().filter(|(b, _, _, _)| !b.loading).count();
+                let hidden = g
+                    .blocks
+                    .iter()
+                    .filter(|(b, _, vis, _)| !b.loading && !*vis)
+                    .count();
+                if done == total && hidden > 0 {
+                    let mut hidden_err = 0usize;
+                    let mut hidden_suppressed = 0usize;
+                    let mut hidden_fit = 0usize;
+                    for (b, err, vis, _) in &g.blocks {
+                        if *vis {
+                            continue;
+                        }
+                        if b.w <= 1e-4 || b.h <= 1e-4 {
+                            hidden_suppressed += 1;
+                        } else if err.is_some() || b.text.trim().is_empty() {
+                            hidden_err += 1;
+                        } else {
+                            hidden_fit += 1;
+                        }
+                    }
+                    hoverdict_core::core::log::info(
+                        "overlay",
+                        &format!(
+                            "seq={} done={total} visible={} hidden_fit={hidden_fit} hidden_err={hidden_err} hidden_suppressed={hidden_suppressed}",
+                            g.seq,
+                            total.saturating_sub(hidden)
+                        ),
+                    );
+                }
                 let next_status = if done < total {
                     format!("正在翻译 {done}/{total}")
                 } else if hidden > 0 {
@@ -320,13 +362,93 @@ impl OverlayController {
         let items: Vec<OverlayBlockItem> = g
             .blocks
             .iter_mut()
-            .map(|(b, err, vis)| {
-                let item = build_block_item(b, err.as_deref(), cw, ch);
+            .map(|(b, err, vis, eff_rect)| {
+                let (item, eff) = build_block_item(b, err.as_deref(), cw, ch);
                 *vis = item.visible;
+                *eff_rect = eff;
                 item
             })
             .collect();
         self.model.set_vec(items);
+    }
+}
+
+/// Fit `display_text` inside `b`'s initial rect; if it does not fit, try expanding
+/// strictly within `b.safe_expand` (obstacle-free uniform background margins) by just
+/// the minimum width/height needed for readable layout.
+fn fit_or_expand_block(
+    b: &OverlayBlockData,
+    display_text: &str,
+    content_w: f64,
+    content_h: f64,
+) -> ((f64, f64, f64, f64), f32, bool, bool, bool) {
+    let cw = content_w.max(1.0);
+    let ch = content_h.max(1.0);
+    let mut ex = b.x;
+    let mut ey = b.y;
+    let mut ew = b.w;
+    let mut eh = b.h;
+
+    let w_px = (ew * cw).max(1.0);
+    let h_px = (eh * ch).max(1.0);
+    let compact = h_px < 22.0 || w_px < 48.0;
+    let (font_px, center_v, fits) = fit_block_font(display_text, w_px, h_px, b.lines, compact);
+    if fits || display_text.trim().is_empty() || b.w <= 1e-4 || b.h <= 1e-4 {
+        return ((ex, ey, ew, eh), font_px, center_v, fits, compact);
+    }
+
+    let [sl, st, sr, sb] = b.safe_expand;
+    if sl + st + sr + sb <= 1e-5 {
+        return ((ex, ey, ew, eh), font_px, center_v, false, compact);
+    }
+
+    // 1. If height is below ~16px for a single-line block, borrow minimal safe vertical space.
+    let mut eff_h_px = h_px;
+    if b.lines <= 1 && eff_h_px < 16.0 && (st + sb) > 1e-5 {
+        let need_h = (16.0 - eff_h_px).max(0.0);
+        let st_px = st * ch;
+        let sb_px = sb * ch;
+        let take_t = (need_h * 0.5).min(st_px);
+        let take_b = (need_h - take_t).min(sb_px);
+        let take_t = (need_h - take_b).min(st_px).max(take_t);
+        ey = (ey - take_t / ch).max(0.0);
+        eh = (eh + (take_t + take_b) / ch).min(1.0 - ey);
+        eff_h_px = (eh * ch).max(1.0);
+    }
+
+    // 2. Borrow minimal safe horizontal space so the translation fits at >= 8.5px font.
+    let eff_compact = eff_h_px < 22.0 || w_px < 48.0;
+    let pad_x = if eff_compact { 4.0 } else { 8.0 };
+    let max_line_units = display_text
+        .split('\n')
+        .map(|para| {
+            para.chars()
+                .map(|c| if c.is_ascii() { 0.56 } else { 1.02 })
+                .sum::<f64>()
+        })
+        .fold(0.0f64, f64::max);
+    let min_needed_w = (max_line_units * 8.5 + pad_x + 1.0).ceil();
+    if min_needed_w > w_px && (sl + sr) > 1e-5 {
+        let need_w = min_needed_w - w_px;
+        let sl_px = sl * cw;
+        let sr_px = sr * cw;
+        // Prefer expanding right first (natural reading direction for left-aligned labels),
+        // then spill into left safe clearance if right alone isn't enough.
+        let take_r = need_w.min(sr_px);
+        let take_l = (need_w - take_r).min(sl_px);
+        ex = (ex - take_l / cw).max(0.0);
+        ew = (ew + (take_l + take_r) / cw).min(1.0 - ex);
+    }
+
+    let final_w_px = (ew * cw).max(1.0);
+    let final_h_px = (eh * ch).max(1.0);
+    let final_compact = final_h_px < 22.0 || final_w_px < 48.0;
+    let (f2, cv2, fits2) =
+        fit_block_font(display_text, final_w_px, final_h_px, b.lines, final_compact);
+    if fits2 {
+        ((ex, ey, ew, eh), f2, cv2, true, final_compact)
+    } else {
+        ((b.x, b.y, b.w, b.h), font_px, center_v, false, compact)
     }
 }
 
@@ -335,20 +457,18 @@ fn build_block_item(
     err: Option<&str>,
     content_w: f64,
     content_h: f64,
-) -> OverlayBlockItem {
+) -> (OverlayBlockItem, (f64, f64, f64, f64)) {
     let suppressed = b.w <= 1e-4 || b.h <= 1e-4;
-    let w_px = (b.w * content_w).max(1.0);
-    let h_px = (b.h * content_h).max(1.0);
-    let compact = h_px < 22.0 || w_px < 48.0;
     let has_error = err.is_some() && b.text.trim().is_empty();
     let display_text = if has_error {
         err.unwrap_or_default().to_string()
     } else {
         b.text.clone()
     };
-    let (font_px, center_v, fits) = fit_block_font(&display_text, w_px, h_px, b.lines, compact);
+    let (eff_rect, font_px, center_v, fits, compact) =
+        fit_or_expand_block(b, &display_text, content_w, content_h);
     // Preserve original pixels when a block was suppressed due to overlap, failed to translate,
-    // or cannot fit even the minimum readable font size.
+    // or cannot fit even the minimum readable font size within safe margins.
     let visible = !suppressed && !has_error && !b.loading && !display_text.trim().is_empty() && fits;
     let raw_bg = parse_css_color(
         &b.bg,
@@ -358,28 +478,31 @@ fn build_block_item(
             Color::from_rgb_u8(255, 255, 255)
         },
     );
-    OverlayBlockItem {
-        x_pct: b.x as f32,
-        y_pct: b.y as f32,
-        w_pct: b.w as f32,
-        h_pct: b.h as f32,
-        bg: raw_bg,
-        fg: parse_css_color(
-            &b.fg,
-            if b.dark {
-                Color::from_rgb_u8(250, 246, 238)
-            } else {
-                Color::from_rgb_u8(33, 31, 28)
-            },
-        ),
-        text: display_text.into(),
-        loading: b.loading,
-        has_error,
-        font_size: font_px,
-        center_v,
-        visible,
-        compact,
-    }
+    (
+        OverlayBlockItem {
+            x_pct: eff_rect.0 as f32,
+            y_pct: eff_rect.1 as f32,
+            w_pct: eff_rect.2 as f32,
+            h_pct: eff_rect.3 as f32,
+            bg: raw_bg,
+            fg: parse_css_color(
+                &b.fg,
+                if b.dark {
+                    Color::from_rgb_u8(250, 246, 238)
+                } else {
+                    Color::from_rgb_u8(33, 31, 28)
+                },
+            ),
+            text: display_text.into(),
+            loading: b.loading,
+            has_error,
+            font_size: font_px,
+            center_v,
+            visible,
+            compact,
+        },
+        eff_rect,
+    )
 }
 
 fn sync_overlay_region(win: &OverlayWindow, inner: &Arc<Mutex<OverlayInner>>) {
@@ -414,14 +537,14 @@ fn sync_overlay_region(win: &OverlayWindow, inner: &Arc<Mutex<OverlayInner>>) {
     }
 
     if !eye_only {
-        for (b, _, visible) in &g.blocks {
+        for (b, _, visible, eff) in &g.blocks {
             if !*visible || b.loading {
                 continue;
             }
-            let bx = g.content_x + b.x * g.content_w;
-            let by = g.content_y + b.y * g.content_h;
-            let bw = b.w * g.content_w;
-            let bh = b.h * g.content_h;
+            let bx = g.content_x + eff.0 * g.content_w;
+            let by = g.content_y + eff.1 * g.content_h;
+            let bw = eff.2 * g.content_w;
+            let bh = eff.3 * g.content_h;
             let rad = if bh < 22.0 || bw < 48.0 { 2.0 } else { 4.0 };
             rects.push((bx, by, bw, bh, rad));
         }
@@ -542,5 +665,39 @@ mod tests {
         // Normal paragraph box fits comfortably
         let (_, _, fits_para) = fit_block_font("启用后，ADC 自由运行。", 260.0, 48.0, 2, false);
         assert!(fits_para);
+    }
+
+    #[test]
+    fn fit_or_expand_block_uses_safe_margins_only_when_needed() {
+        let mk = |w_px: f64, h_px: f64, safe_r_px: f64| OverlayBlockData {
+            idx: 0,
+            x: 100.0 / 740.0,
+            y: 40.0 / 190.0,
+            w: w_px / 740.0,
+            h: h_px / 190.0,
+            safe_expand: [0.0, 0.0, safe_r_px / 740.0, 0.0],
+            lines: 1,
+            bg: "#ffffff".into(),
+            fg: "#211f1c".into(),
+            dark: false,
+            original: "File".into(),
+            text: "文件".into(),
+            loading: false,
+        };
+
+        // 19x17 File with 0 safe margin cannot fit "文件" -> stays hidden
+        let blocked = mk(19.0, 17.0, 0.0);
+        let (_, _, _, fits_blocked, _) = fit_or_expand_block(&blocked, "文件", 740.0, 190.0);
+        assert!(!fits_blocked);
+
+        // 19x17 File with 30px obstacle-free right margin expands cleanly to fit "文件" and "系统设置"
+        let clear = mk(19.0, 17.0, 30.0);
+        let (eff2, _, _, fits2, _) = fit_or_expand_block(&clear, "文件", 740.0, 190.0);
+        assert!(fits2);
+        assert!(eff2.2 * 740.0 >= 22.0 && eff2.2 * 740.0 <= 25.0);
+
+        let (eff4, _, _, fits4, _) = fit_or_expand_block(&clear, "系统设置", 740.0, 190.0);
+        assert!(fits4);
+        assert!(eff4.2 * 740.0 >= 39.0 && eff4.2 * 740.0 <= 49.0);
     }
 }

@@ -304,10 +304,12 @@ fn ocr_rgb_tesseract_blocks(img: &RgbImage) -> Result<OcrBlocksOutcome, String> 
             l.y += off_y;
         }
     }
-    for l in &mut lines {
-        refine_line_box_to_ink(img, l);
+    // Group lines into blocks BEFORE ink refinement so raw Tesseract line heights and
+    // baselines drive paragraph grouping; then refine single-line blocks to exact ink bounds.
+    let mut blocks = group_lines_into_blocks(lines);
+    for b in &mut blocks {
+        refine_line_box_to_ink(img, b);
     }
-    let blocks = group_lines_into_blocks(lines);
     if blocks.is_empty() {
         return Ok(OcrBlocksOutcome::Empty);
     }

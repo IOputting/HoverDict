@@ -1241,3 +1241,46 @@ fn bench_review_ocr_and_memory() {
         stats(&format!("after_{i}"));
     }
 }
+
+#[test]
+#[ignore]
+fn bench_review2_240_labels() {
+    let dir = std::env::var("HOVERDICT_BENCH_DIR").expect("set HOVERDICT_BENCH_DIR");
+    let expected: std::collections::HashSet<&str> = [
+        "Settings", "Search", "File", "Open", "Save", "Close", "Network", "System", "Display",
+        "Help", "Enable", "Cancel",
+    ]
+    .into_iter()
+    .collect();
+    let mut total_blocks = 0usize;
+    let mut exact_match = 0usize;
+    let mut mismatches = Vec::new();
+    for i in 4..24 {
+        let im = image::open(format!("{dir}/label_case_{i}.png"))
+            .unwrap()
+            .into_rgb8();
+        let OcrBlocksOutcome::Blocks { blocks, .. } = ocr_rgb_blocks(&im).unwrap() else {
+            panic!("case {i} empty");
+        };
+        for b in &blocks {
+            total_blocks += 1;
+            if expected.contains(b.text.as_str()) {
+                exact_match += 1;
+            } else {
+                mismatches.push(format!("img {i}: {:?}", b.text));
+            }
+        }
+        let json_blocks: Vec<String> = blocks
+            .iter()
+            .map(|b| format!("{},{},{},{},{}", b.x, b.y, b.w, b.h, b.text.replace(' ', "_")))
+            .collect();
+        println!(
+            "LABEL_DATA {i} {} {} {}",
+            im.width(),
+            im.height(),
+            json_blocks.join(" ")
+        );
+    }
+    println!("SUMMARY total={total_blocks} exact={exact_match} mismatches={mismatches:?}");
+    assert_eq!(total_blocks, 240);
+}

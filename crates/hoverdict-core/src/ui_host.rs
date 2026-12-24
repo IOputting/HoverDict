@@ -71,6 +71,9 @@ pub struct OverlayBlockData {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    /// Safe obstacle-free uniform-background expansion margins `[left, top, right, bottom]`
+    /// in normalized `[0, 1]` coordinates, precomputed from the screenshot before dropping RGB.
+    pub safe_expand: [f64; 4],
     pub lines: usize,
     pub bg: String,
     pub fg: String,

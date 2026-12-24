@@ -83,10 +83,10 @@ pub(super) fn compute_padded_block_rects(
 
     let line_h = ((oy1 - oy0) / est_lines.max(1) as f64).max(1.0);
     let pad_x = (line_h * 0.10).round().clamp(1.0, 3.0);
-    // For readable single-line labels/table cells (10..20px tall, e.g. 12px Evaluation Board
-    // or 15px headings on 150% DPI), borrow up to 4px vertical padding to reach ~20px height.
-    // `clamp_overlay_rects` trims any padding collision with neighboring lines afterwards.
-    let pad_y = if est_lines <= 1 && (10.0..20.0).contains(&line_h) {
+    // For readable single-line labels/table cells (6..20px tall, including ink-refined
+    // 10-12px UI labels whose glyph height is 7-9px), borrow up to 4px vertical padding to
+    // reach ~20px height. `clamp_overlay_rects` trims any collision with neighboring lines.
+    let pad_y = if est_lines <= 1 && (6.0..20.0).contains(&line_h) {
         ((20.0 - line_h) * 0.5).ceil().clamp(pad_x, 4.0)
     } else {
         pad_x

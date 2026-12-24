@@ -379,17 +379,79 @@ pub(super) fn parse_tsv_lines(tsv: &str, scale: f32, pad: i32) -> Vec<OcrBlock> 
                 conf_sum = w.conf;
                 cur_words.push(w.text);
             } else {
+                let glued = cur_words
+                    .last_mut()
+                    .map(|prev| {
+                        if should_glue_intra_word_latin(prev, &w.text, gap_x) {
+                            prev.push_str(&w.text);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
                 bx0 = bx0.min(w.x0);
                 by0 = by0.min(w.y0);
                 bx1 = bx1.max(w.x1);
                 by1 = by1.max(w.y1);
                 conf_sum += w.conf;
-                cur_words.push(w.text);
+                if !glued {
+                    cur_words.push(w.text);
+                }
             }
         }
         push_if_valid(&mut out, &cur_words, conf_sum, bx0, by0, bx1, by1);
     }
     out
+}
+
+/// Detect an intra-word Latin kerning split emitted by Tesseract at high upscale factors
+/// (e.g. `"Settin"` + `"gs"` with `gap_x <= 1px`), while never merging real two-word
+/// English phrases (which have larger spaces or start with common standalone short words).
+fn should_glue_intra_word_latin(prev: &str, next: &str, gap_x: i32) -> bool {
+    if gap_x > 1 {
+        return false;
+    }
+    if prev.len() < 2 || next.is_empty() || next.len() > 3 {
+        return false;
+    }
+    let prev_ends_alpha = prev.chars().last().map(|c| c.is_ascii_alphabetic()).unwrap_or(false);
+    let next_all_lower = next.chars().all(|c| c.is_ascii_lowercase());
+    if !prev_ends_alpha || !next_all_lower {
+        return false;
+    }
+    // Never merge if `next` is a common standalone English word.
+    !matches!(
+        next,
+        "a" | "an"
+            | "as"
+            | "at"
+            | "be"
+            | "by"
+            | "do"
+            | "for"
+            | "go"
+            | "he"
+            | "if"
+            | "in"
+            | "is"
+            | "it"
+            | "me"
+            | "my"
+            | "no"
+            | "not"
+            | "of"
+            | "off"
+            | "on"
+            | "or"
+            | "out"
+            | "so"
+            | "the"
+            | "to"
+            | "up"
+            | "us"
+            | "we"
+    )
 }
 
 /// Detect tall narrow pseudo-text boxes emitted by Tesseract PSM 3 over vertical columns of
@@ -428,6 +490,16 @@ mod tests {
         assert!(!is_vertical_icon_column_artifact("OO CO", 120, 22));
         // Preserves real English words
         assert!(!is_vertical_icon_column_artifact("Set up job", 25, 180));
+    }
+
+    #[test]
+    fn intra_word_latin_glue_heals_settin_gs_without_merging_real_words() {
+        assert!(should_glue_intra_word_latin("Settin", "gs", 0));
+        assert!(should_glue_intra_word_latin("Settin", "gs", 1));
+        assert!(!should_glue_intra_word_latin("Settin", "gs", 3));
+        assert!(!should_glue_intra_word_latin("HoverDict", "OCR", 1));
+        assert!(!should_glue_intra_word_latin("Save", "as", 1));
+        assert!(!should_glue_intra_word_latin("Log", "in", 0));
     }
 }
 

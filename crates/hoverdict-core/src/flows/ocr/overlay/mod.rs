@@ -17,7 +17,9 @@ use crate::ui_host::{
     resolve_dark, AppContext, OverlayBlockData, OverlayBlockUpdate, OverlayStatePayload, WindowId,
 };
 
-use color::{sample_rgb_border_color, sample_subrect_border_color};
+use color::{
+    compute_safe_clear_margins, sample_rgb_border_color, sample_subrect_border_color,
+};
 use layout::{
     clamp_overlay_rects, compute_padded_block_rects, count_cjk_and_latin,
     resolve_overlay_block_langs, strip_ui_bullet_ocr_artifacts,
@@ -148,6 +150,7 @@ pub(super) async fn run_ocr_blocks_overlay(
 
     let mut raw_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
     let mut orig_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let mut clear_px_list: Vec<[i32; 4]> = Vec::new();
     let mut block_meta: Vec<(usize, String, String, bool, String, usize)> = Vec::new();
     let mut work_items: Vec<(usize, String, String, String, usize)> = Vec::new();
     let mut first_dark: Option<bool> = None;
@@ -177,6 +180,10 @@ pub(super) async fn run_ocr_blocks_overlay(
             .as_ref()
             .map(|rgb| sample_subrect_border_color(rgb, b.x, b.y, b.w, b.h))
             .unwrap_or_else(|| ("#ffffff".into(), "#0f172a".into(), false));
+        let clear_px = rgb_opt
+            .as_ref()
+            .map(|rgb| compute_safe_clear_margins(rgb, b.x, b.y, b.w, b.h, 48, 12))
+            .unwrap_or([0; 4]);
         if first_dark.is_none() {
             first_dark = Some(dark);
         }
@@ -187,12 +194,13 @@ pub(super) async fn run_ocr_blocks_overlay(
 
         orig_rects.push(orig_r);
         raw_rects.push(pad_r);
+        clear_px_list.push(clear_px);
         block_meta.push((idx, bg, fg, dark, cleaned.clone(), est_lines));
         work_items.push((idx, cleaned, from_lang.to_string(), target, est_lines));
     }
 
-    // Release the full-screen/region RGB buffer immediately after border color sampling so it
-    // is never held across async network translation awaits.
+    // Release the full-screen/region RGB buffer immediately after border color & clearance
+    // sampling so it is never held across async network translation awaits.
     drop(rgb_opt);
 
     if work_items.is_empty() {
@@ -205,23 +213,82 @@ pub(super) async fn run_ocr_blocks_overlay(
 
     clamp_overlay_rects(&mut raw_rects, &orig_rects);
 
+    // Compute normalized safe expansion margins relative to each clamped padded rect,
+    // further bounded by midpoints to any neighboring block so translations never collide.
+    let iw = img_w.max(1) as f64;
+    let ih = img_h.max(1) as f64;
+    let safe_expands: Vec<[f64; 4]> = (0..raw_rects.len())
+        .map(|i| {
+            let (rx_n, ry_n, rw_n, rh_n) = raw_rects[i];
+            if rw_n <= 1e-4 || rh_n <= 1e-4 {
+                return [0.0; 4];
+            }
+            let (ox_n, oy_n, ow_n, oh_n) = orig_rects[i];
+            let [cl, ct, cr, cb] = clear_px_list[i];
+            // Safe outer boundaries from original ink box + obstacle-free background scan
+            let mut min_x = (ox_n - cl as f64 / iw).max(0.0);
+            let mut min_y = (oy_n - ct as f64 / ih).max(0.0);
+            let mut max_x = (ox_n + ow_n + cr as f64 / iw).min(1.0);
+            let mut max_y = (oy_n + oh_n + cb as f64 / ih).min(1.0);
+            let gap_x = 2.0 / iw;
+            let gap_y = 2.0 / ih;
+            for (j, &(bx, by, bw, bh)) in raw_rects.iter().enumerate() {
+                if i == j || bw <= 1e-4 || bh <= 1e-4 {
+                    continue;
+                }
+                let y_ov = (ry_n + rh_n).min(by + bh) > ry_n.max(by) - gap_y;
+                if y_ov {
+                    if bx + bw <= rx_n {
+                        let mid = ((bx + bw + rx_n) * 0.5 + gap_x).min(rx_n);
+                        min_x = min_x.max(mid);
+                    } else if bx >= rx_n + rw_n {
+                        let mid = ((rx_n + rw_n + bx) * 0.5 - gap_x).max(rx_n + rw_n);
+                        max_x = max_x.min(mid);
+                    }
+                }
+                let x_ov = (rx_n + rw_n).min(bx + bw) > rx_n.max(bx) - gap_x;
+                if x_ov {
+                    if by + bh <= ry_n {
+                        let mid = ((by + bh + ry_n) * 0.5 + gap_y).min(ry_n);
+                        min_y = min_y.max(mid);
+                    } else if by >= ry_n + rh_n {
+                        let mid = ((ry_n + rh_n + by) * 0.5 - gap_y).max(ry_n + rh_n);
+                        max_y = max_y.min(mid);
+                    }
+                }
+            }
+            [
+                (rx_n - min_x).max(0.0),
+                (ry_n - min_y).max(0.0),
+                (max_x - (rx_n + rw_n)).max(0.0),
+                (max_y - (ry_n + rh_n)).max(0.0),
+            ]
+        })
+        .collect();
+
     let styled_blocks: Vec<OverlayBlockData> = block_meta
         .into_iter()
         .zip(raw_rects)
-        .map(|((idx, bg, fg, dark, original, est_lines), (nx, ny, nw, nh))| OverlayBlockData {
-            idx,
-            x: nx,
-            y: ny,
-            w: nw,
-            h: nh,
-            lines: est_lines,
-            bg,
-            fg,
-            dark,
-            original,
-            text: String::new(),
-            loading: true,
-        })
+        .zip(safe_expands)
+        .map(
+            |(((idx, bg, fg, dark, original, est_lines), (nx, ny, nw, nh)), safe_expand)| {
+                OverlayBlockData {
+                    idx,
+                    x: nx,
+                    y: ny,
+                    w: nw,
+                    h: nh,
+                    safe_expand,
+                    lines: est_lines,
+                    bg,
+                    fg,
+                    dark,
+                    original,
+                    text: String::new(),
+                    loading: true,
+                }
+            },
+        )
         .collect();
 
     if st.overlay.seq.load(Ordering::SeqCst) != seq {
@@ -532,6 +599,7 @@ pub async fn show_selection_overlay(
             y: 0.0,
             w: 1.0,
             h: 1.0,
+            safe_expand: [0.0; 4],
             lines: est_lines,
             bg,
             fg,
