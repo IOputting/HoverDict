@@ -1,5 +1,5 @@
-import { Palette, ComboBox, ScrollView, TextEdit } from "std-widgets.slint";
-import { Theme, TokenRow, ServiceCardItem, IconBtn, PillBtn } from "theme.slint";
+import { Palette, ScrollView, TextEdit } from "std-widgets.slint";
+import { Theme, TokenRow, ServiceCardItem, IconBtn, PillBtn, ThemedCombo } from "theme.slint";
 
 component TokenFlow inherits Rectangle {
     in property <int> flow-id: -1;
@@ -406,17 +406,18 @@ component QueryInputBox inherits Rectangle {
         spacing: 4px;
 
         if root.drawer-open: Rectangle {
-            min-height: max(30px, Theme.font-size + 16px);
+            min-height: max(32px, Theme.font-size + 18px);
             border-radius: 8px;
             border-width: 1px;
             border-color: Theme.border;
             background: Theme.surface-alt;
-            clip: true;
             HorizontalLayout {
-                padding-left: root.width < 300px ? 4px : 6px;
-                padding-right: root.width < 300px ? 4px : 6px;
-                spacing: root.width < 300px ? 4px : 6px;
-                ComboBox {
+                padding-left: 4px;
+                padding-right: 4px;
+                padding-top: 3px;
+                padding-bottom: 3px;
+                spacing: 4px;
+                ThemedCombo {
                     min-width: 0px;
                     horizontal-stretch: 1;
                     model: root.lang-labels;
@@ -425,10 +426,11 @@ component QueryInputBox inherits Rectangle {
                 }
                 IconBtn {
                     btn-size: root.width < 300px ? 24px : 26px;
+                    y: (parent.height - self.height) / 2;
                     icon: @image-url("icons/ui/swap.svg");
                     clicked => { root.swap-langs(); }
                 }
-                ComboBox {
+                ThemedCombo {
                     min-width: 0px;
                     horizontal-stretch: 1;
                     model: root.lang-labels;

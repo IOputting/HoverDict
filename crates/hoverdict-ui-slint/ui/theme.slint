@@ -1,6 +1,6 @@
 // Shared theme tokens, data models, and reusable UI primitives for HoverDict.
 
-import { Palette } from "std-widgets.slint";
+import { Palette, ScrollView } from "std-widgets.slint";
 
 export global Theme {
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
@@ -288,6 +288,142 @@ export component CheckRow inherits Rectangle {
         clicked => {
             root.checked = !root.checked;
             root.toggled(root.checked);
+        }
+    }
+}
+
+export component ThemedCombo inherits Rectangle {
+    in property <[string]> model: [];
+    in-out property <int> current-index: 0;
+    in property <bool> enabled: true;
+    callback selected(string);
+
+    property <length> item-h: max(28px, Theme.font-size + 14px);
+    property <length> popup-content-h: root.model.length * root.item-h
+        + max(0, root.model.length - 1) * 2px + 10px;
+
+    min-height: max(28px, Theme.font-size + 14px);
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: !root.enabled ? Theme.border.transparentize(0.4)
+        : (ta.has-hover || ta.pressed) ? Theme.accent
+        : Theme.border;
+    background: !root.enabled ? Theme.surface-alt
+        : ta.pressed ? Theme.surface-alt
+        : ta.has-hover ? Theme.surface-alt.transparentize(0.45)
+        : Theme.surface;
+    animate border-color { duration: 110ms; }
+    animate background { duration: 110ms; }
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 7px;
+        spacing: 6px;
+        alignment: space-between;
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.current-index >= 0 && root.current-index < root.model.length
+                ? root.model[root.current-index]
+                : "";
+            font-size: Theme.fs-xs;
+            color: root.enabled ? Theme.text : Theme.muted;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+
+        Image {
+            width: 12px;
+            height: 12px;
+            y: (parent.height - self.height) / 2;
+            source: @image-url("icons/ui/arrow-down.svg");
+            colorize: !root.enabled ? Theme.muted.transparentize(0.5)
+                : ta.has-hover ? Theme.accent : Theme.muted;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled && root.model.length > 0;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            popup.show();
+        }
+    }
+
+    popup := PopupWindow {
+        x: 0px;
+        y: root.height + 3px;
+        width: max(root.width, 132px);
+        height: min(root.popup-content-h, 224px);
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Theme.popup;
+            border-radius: 9px;
+            border-width: 1px;
+            border-color: Theme.outline;
+            drop-shadow-blur: 14px;
+            drop-shadow-offset-y: 4px;
+            drop-shadow-color: Theme.dark ? #00000080 : #0000001e;
+            clip: true;
+
+            sv := ScrollView {
+                x: 4px;
+                y: 4px;
+                width: parent.width - 8px;
+                height: parent.height - 8px;
+                content-width: self.visible-width;
+
+                VerticalLayout {
+                    width: sv.visible-width;
+                    spacing: 2px;
+
+                    for item[idx] in root.model: row-box := Rectangle {
+                        property <bool> is-current: idx == root.current-index;
+                        height: root.item-h;
+                        border-radius: 6px;
+                        background: self.is-current ? Theme.badge-bg
+                            : row-ta.has-hover ? Theme.surface-alt
+                            : transparent;
+                        animate background { duration: 90ms; }
+
+                        HorizontalLayout {
+                            padding-left: 6px;
+                            padding-right: 10px;
+                            spacing: 7px;
+                            alignment: start;
+
+                            Rectangle {
+                                width: 3px;
+                                height: 14px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 2px;
+                                background: row-box.is-current ? Theme.primary-pressed : transparent;
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: item;
+                                font-size: Theme.fs-xs;
+                                font-weight: row-box.is-current ? 600 : 400;
+                                color: row-box.is-current ? Theme.accent : Theme.text;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        row-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.current-index = idx;
+                                root.selected(item);
+                                popup.close();
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

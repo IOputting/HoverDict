@@ -1,6 +1,6 @@
-import { Palette, ComboBox, LineEdit, ScrollView, Slider, TextEdit } from "std-widgets.slint";
+import { Palette, LineEdit, ScrollView, Slider, TextEdit } from "std-widgets.slint";
 import {
-    Theme, CheckRow, IconBtn, PillBtn,
+    Theme, CheckRow, IconBtn, PillBtn, ThemedCombo,
     SettingsServiceItem, VocabRowItem, HistoryRowItem, BlacklistRow
 } from "theme.slint";
 
@@ -407,7 +407,7 @@ export component SettingsWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: 12px;
                                     Text { text: "外观主题"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(100px, Theme.font-size * 6.5); }
-                                    ComboBox {
+                                    ThemedCombo {
                                         horizontal-stretch: 1;
                                         model: ["跟随系统", "深色模式", "浅色模式"];
                                         current-index <=> root.theme-idx;
@@ -681,7 +681,7 @@ export component SettingsWindow inherits Window {
                                     if root.sel-svc-is-bing: HorizontalLayout {
                                         spacing: 10px;
                                         Text { text: "线路域名"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(68px, Theme.font-size * 5.2); }
-                                        ComboBox {
+                                        ThemedCombo {
                                             horizontal-stretch: 1;
                                             model: ["自动（失败时自动切换）", "cn.bing.com", "www.bing.com"];
                                             current-index <=> root.sel-svc-bing-ep-idx;
@@ -891,7 +891,7 @@ export component SettingsWindow inherits Window {
                                         horizontal-stretch: 1;
                                         spacing: 4px;
                                         Text { text: "触发修饰键"; font-size: Theme.fs-xs; color: Theme.muted; }
-                                        ComboBox {
+                                        ThemedCombo {
                                             enabled: root.enable-hover-lookup;
                                             model: ["Ctrl", "Alt", "Shift", "免修饰键（悬停即查）"];
                                             current-index <=> root.hover-modifier-idx;
@@ -902,7 +902,7 @@ export component SettingsWindow inherits Window {
                                         horizontal-stretch: 1;
                                         spacing: 4px;
                                         Text { text: "悬浮取词翻译服务"; font-size: Theme.fs-xs; color: Theme.muted; }
-                                        ComboBox {
+                                        ThemedCombo {
                                             enabled: root.enable-hover-lookup;
                                             model: root.hover-service-labels;
                                             current-index <=> root.hover-service-idx;
@@ -962,7 +962,7 @@ export component SettingsWindow inherits Window {
                                 title: "应用黑名单（不触发划词与悬停）";
                                 HorizontalLayout {
                                     spacing: 6px;
-                                    ComboBox {
+                                    ThemedCombo {
                                         min-width: 0px;
                                         horizontal-stretch: 1;
                                         model: root.running-apps;
@@ -1235,21 +1235,21 @@ export component SettingsWindow inherits Window {
                                             spacing: 4px;
                                             HorizontalLayout {
                                                 spacing: 6px;
-                                                ComboBox {
+                                                ThemedCombo {
                                                     horizontal-stretch: 1;
                                                     min-width: 0px;
                                                     model: ["全部生词", "未掌握(<3次)"];
                                                     current-index <=> root.review-scope;
                                                     selected(_) => { root.review-option-changed(); }
                                                 }
-                                                ComboBox {
+                                                ThemedCombo {
                                                     horizontal-stretch: 1;
                                                     min-width: 0px;
                                                     model: ["薄弱优先", "随机顺序"];
                                                     current-index <=> root.review-order;
                                                     selected(_) => { root.review-option-changed(); }
                                                 }
-                                                ComboBox {
+                                                ThemedCombo {
                                                     horizontal-stretch: 1;
                                                     min-width: 0px;
                                                     model: ["看词想义", "看义想词"];
@@ -1472,7 +1472,7 @@ export component SettingsWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: 12px;
                                     Text { text: "代理模式"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(100px, Theme.font-size * 6.5); }
-                                    ComboBox {
+                                    ThemedCombo {
                                         horizontal-stretch: 1;
                                         model: ["跟随系统代理", "自定义代理", "直连（不使用代理）"];
                                         current-index <=> root.proxy-mode-idx;
