@@ -262,6 +262,43 @@ pub(super) fn build_line_blocks_from_spans(mut spans: Vec<WordSpan>) -> Vec<OcrB
     }
     spans.sort_by_key(|s| (s.line_id, s.x0));
 
+    // Pre-scan for vertically aligned leading radio/checkbox glyphs (e.g. `O` + 21px gap + text)
+    // that OCR placed on the same `line_id`. Only split a leading glyph when >= 2 lines share
+    // an aligned leading radio glyph with a clear gap to the next word, so prose `"O my"` is untouched.
+    let mut leading_radio_lines: Vec<(usize, i32, i32, i32)> = Vec::new();
+    {
+        let mut i = 0;
+        while i < spans.len() {
+            let lid = spans[i].line_id;
+            let mut j = i + 1;
+            while j < spans.len() && spans[j].line_id == lid {
+                j += 1;
+            }
+            if j - i >= 2 && is_standalone_radio_glyph(&spans[i].text) {
+                let first = &spans[i];
+                let second = &spans[i + 1];
+                let h = (first.y1 - first.y0).max(second.y1 - second.y0).max(12);
+                let gap_x = second.x0 - first.x1;
+                let min_marker_gap = ((h as f32) * 0.65).round().max(10.0) as i32;
+                if gap_x >= min_marker_gap {
+                    leading_radio_lines.push((lid, first.x0, first.y0, h));
+                }
+            }
+            i = j;
+        }
+    }
+    let confirmed_leading_radio_lids: std::collections::HashSet<usize> = leading_radio_lines
+        .iter()
+        .filter(|&&(lid, x0, y0, h)| {
+            let x_tol = h.max(12);
+            let max_dy = (h * 12).max(160);
+            leading_radio_lines.iter().any(|&(olid, ox0, oy0, _)| {
+                olid != lid && (x0 - ox0).abs() <= x_tol && (y0 - oy0).abs() <= max_dy
+            })
+        })
+        .map(|&(lid, _, _, _)| lid)
+        .collect();
+
     let mut out = Vec::new();
     let mut i = 0;
     while i < spans.len() {
@@ -271,13 +308,28 @@ pub(super) fn build_line_blocks_from_spans(mut spans: Vec<WordSpan>) -> Vec<OcrB
             j += 1;
         }
 
+        let line_start = if confirmed_leading_radio_lids.contains(&lid) && j - i >= 2 {
+            let sp = &spans[i];
+            out.push(OcrBlock {
+                text: sp.text.clone(),
+                x: sp.x0,
+                y: sp.y0,
+                w: (sp.x1 - sp.x0).max(1),
+                h: (sp.y1 - sp.y0).max(1),
+                line_count: 1,
+            });
+            i + 1
+        } else {
+            i
+        };
+
         let mut cur_words: Vec<String> = Vec::new();
         let mut bx0 = 0i32;
         let mut by0 = 0i32;
         let mut bx1 = 0i32;
         let mut by1 = 0i32;
 
-        for sp in &spans[i..j] {
+        for sp in &spans[line_start..j] {
             if cur_words.is_empty() {
                 bx0 = sp.x0;
                 by0 = sp.y0;
@@ -385,16 +437,31 @@ fn is_standalone_radio_glyph(s: &str) -> bool {
     )
 }
 
-/// Remove vertically stacked left-aligned UI radio-button / checkbox circle OCR artifacts
-/// (e.g. sidebar `O` beside `Small`/`Standard`/`Large` or `Light`/`Dark`) when they were
-/// split into separate `OcrBlock`s from their right-hand labels.
-/// Requires `>= 2` left-aligned radio glyphs each paired with a same-baseline right label so
-/// standalone `O`, `O-ring`, or prose is never touched.
-fn strip_aligned_radio_bullet_lines(lines: &mut Vec<OcrBlock>) {
+struct LineEntry {
+    block: OcrBlock,
+    is_list_start: bool,
+}
+
+/// Pair vertically stacked left-aligned UI radio-button / checkbox circle OCR artifacts
+/// (e.g. sidebar `O` beside `Small`/`Standard`/`Large` or checklist items) with their
+/// nearest same-baseline right-hand text label, remove the marker glyphs so they are never
+/// translated, and preserve `is_list_start = true` on each paired label so list items stay
+/// independent during paragraph grouping.
+/// Requires `>= 2` aligned markers so standalone `O`, `O-ring`, or prose is never touched.
+fn extract_lines_with_marker_evidence(lines: Vec<OcrBlock>) -> Vec<LineEntry> {
     if lines.len() < 4 {
-        return;
+        return lines
+            .into_iter()
+            .map(|block| LineEntry {
+                block,
+                is_list_start: false,
+            })
+            .collect();
     }
-    let mut radio_candidates: Vec<usize> = Vec::new();
+
+    // For each candidate radio glyph, find the nearest same-baseline right-hand text block.
+    let mut radio_pairs: Vec<(usize, usize)> = Vec::new();
+    let mut label_claimed = vec![false; lines.len()];
     for (i, a) in lines.iter().enumerate() {
         if !is_standalone_radio_glyph(&a.text) {
             continue;
@@ -402,33 +469,52 @@ fn strip_aligned_radio_bullet_lines(lines: &mut Vec<OcrBlock>) {
         let max_gap = ((a.h as f32) * 3.5).round().max(36.0) as i32;
         let a_right = a.x + a.w;
         let a_bot = a.y + a.h;
-        let has_right_label = lines.iter().enumerate().any(|(j, b)| {
-            if i == j || is_standalone_radio_glyph(&b.text) {
-                return false;
-            }
-            let gap_x = b.x - a_right;
-            if gap_x < -2 || gap_x > max_gap {
-                return false;
-            }
-            let y_ov = a_bot.min(b.y + b.h) - a.y.max(b.y);
-            let min_h = a.h.min(b.h).max(1);
-            y_ov * 100 >= min_h * 45 && b.text.trim().chars().count() >= 2
-        });
-        if has_right_label {
-            radio_candidates.push(i);
+        let best_label = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(j, b)| {
+                if i == j || label_claimed[j] || is_standalone_radio_glyph(&b.text) {
+                    return None;
+                }
+                let gap_x = b.x - a_right;
+                if gap_x < -2 || gap_x > max_gap {
+                    return None;
+                }
+                let y_ov = a_bot.min(b.y + b.h) - a.y.max(b.y);
+                let min_h = a.h.min(b.h).max(1);
+                if y_ov * 100 >= min_h * 45 && b.text.trim().chars().count() >= 2 {
+                    Some((j, gap_x.max(0)))
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|&(_, gap)| gap)
+            .map(|(j, _)| j);
+        if let Some(j) = best_label {
+            label_claimed[j] = true;
+            radio_pairs.push((i, j));
         }
     }
-    if radio_candidates.len() < 2 {
-        return;
+
+    if radio_pairs.len() < 2 {
+        return lines
+            .into_iter()
+            .map(|block| LineEntry {
+                block,
+                is_list_start: false,
+            })
+            .collect();
     }
+
     let mut to_remove = vec![false; lines.len()];
-    for &i in &radio_candidates {
+    let mut list_start = vec![false; lines.len()];
+    for &(i, label_idx) in &radio_pairs {
         let a = &lines[i];
         let x_tol = a.h.max(12);
         let max_dy = (a.h * 12).max(160);
-        let aligned_peers = radio_candidates
+        let aligned_peers = radio_pairs
             .iter()
-            .filter(|&&j| {
+            .filter(|&&(j, _)| {
                 if i == j {
                     return false;
                 }
@@ -438,43 +524,52 @@ fn strip_aligned_radio_bullet_lines(lines: &mut Vec<OcrBlock>) {
             .count();
         if aligned_peers >= 1 {
             to_remove[i] = true;
+            list_start[label_idx] = true;
         }
     }
-    if to_remove.iter().any(|&r| r) {
-        let mut idx = 0usize;
-        lines.retain(|_| {
-            let keep = !to_remove[idx];
-            idx += 1;
-            keep
-        });
-    }
+
+    lines
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, block)| {
+            if to_remove[idx] {
+                None
+            } else {
+                Some(LineEntry {
+                    block,
+                    is_list_start: list_start[idx],
+                })
+            }
+        })
+        .collect()
 }
 
 /// Group OCR text lines into visual paragraphs / UI sections / options based on
 /// vertical spacing, horizontal alignment, and font height similarity.
 pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
     lines.retain(|l| !l.text.trim().is_empty() && l.w > 0 && l.h > 0);
-    strip_aligned_radio_bullet_lines(&mut lines);
-    if lines.len() <= 1 {
-        return lines;
+    let mut entries = extract_lines_with_marker_evidence(lines);
+    if entries.len() <= 1 {
+        return entries.into_iter().map(|e| e.block).collect();
     }
-    lines.sort_by_key(|l| (l.y, l.x));
+    entries.sort_by_key(|e| (e.block.y, e.block.x));
 
     // Count nearby horizontal sibling columns on the same y-band for each line so
     // real multi-column table rows stay separated while far-away sidebars (e.g. 680px
     // across a Wiki page) never interfere with body paragraphs.
-    let sibling_counts: Vec<usize> = (0..lines.len())
+    let sibling_counts: Vec<usize> = (0..entries.len())
         .map(|i| {
-            let a = &lines[i];
+            let a = &entries[i].block;
             let a_bot = a.y + a.h;
             let a_right = a.x + a.w;
-            lines
+            entries
                 .iter()
                 .enumerate()
-                .filter(|&(j, b)| {
+                .filter(|&(j, eb)| {
                     if i == j {
                         return false;
                     }
+                    let b = &eb.block;
                     let y_ov = a_bot.min(b.y + b.h) - a.y.max(b.y);
                     let min_h = a.h.min(b.h).max(1);
                     if y_ov * 100 < min_h * 50 {
@@ -506,153 +601,184 @@ pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock>
         last_line_text: String,
         last_line_siblings: usize,
         line_count: usize,
+        is_list_item: bool,
     }
 
     let mut accs: Vec<AccBlock> = Vec::new();
-    for (idx, line) in lines.into_iter().enumerate() {
+    for (idx, entry) in entries.into_iter().enumerate() {
+        let line = entry.block;
         let line_right = line.x + line.w;
         let line_bottom = line.y + line.h;
         let line_siblings = sibling_counts[idx];
+        let line_is_confirmed_list_start = entry.is_list_start;
         let line_is_list = starts_with_list_marker(&line.text);
         let line_is_unit_cont = starts_with_unit_sentence_break(&line.text);
         let mut merged = false;
 
-        // Try to attach to the most recent compatible block above
-        for b in accs.iter_mut().rev() {
-            let prev_ends_digit = b
-                .text
-                .trim_end()
-                .chars()
-                .last()
-                .map(|c| c.is_ascii_digit())
-                .unwrap_or(false);
-            if line_is_list {
-                if !line_is_unit_cont {
-                    break;
+        // Confirmed list-item starts (paired marker or unmarked vertical list) always begin
+        // a new block instead of merging into the item above.
+        if !line_is_confirmed_list_start {
+            // Try to attach to the most recent compatible block above
+            for b in accs.iter_mut().rev() {
+                let prev_ends_digit = b
+                    .text
+                    .trim_end()
+                    .chars()
+                    .last()
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false);
+                if line_is_list {
+                    if !line_is_unit_cont {
+                        break;
+                    }
+                    if !prev_ends_digit {
+                        continue;
+                    }
                 }
-                if !prev_ends_digit {
+                let x_overlap = line_right.min(b.right) - line.x.max(b.x);
+                if x_overlap <= 0 {
                     continue;
                 }
-            }
-            let gap_y = line.y - b.bottom;
-            let avg_h = (b.sum_line_h / (b.line_count.max(1) as i32)).max(12);
-            let ref_h = avg_h.max(line.h).max(12);
-            let y_step = line.y - b.last_line_y;
-            let rhythm_ok = b.line_count >= 2
-                && b.sum_y_step > 0
-                && y_step > 0
-                && {
-                    let avg_step = b.sum_y_step / ((b.line_count - 1) as i32);
-                    y_step * 100 <= avg_step * 125 && gap_y <= (ref_h * 120) / 100
-                };
-            // Reject lines that significantly overlap vertically (same horizontal row / columns)
-            // and lines separated by more than ~85% of line height (or consistent paragraph rhythm).
-            let y_close = gap_y >= -(ref_h / 3) && (gap_y <= (ref_h * 85) / 100 || rhythm_ok);
-            if !y_close {
-                continue;
-            }
-            let x_overlap = line_right.min(b.right) - line.x.max(b.x);
-            if x_overlap <= 0 {
-                continue;
-            }
-            let left_aligned = (line.x - b.x).abs() <= ((ref_h * 3) / 2).max(24);
-            // Allow up to 1.55x height variance against the running average line height so
-            // superscripts ([1], [note 1]) or inline icons don't fracture a body paragraph.
-            let similar_h = line.h * 100 <= avg_h * 155 && avg_h * 100 <= line.h * 155;
-            if !similar_h {
-                continue;
-            }
-            // Split wrap-around prose bands when right margin expands abruptly past a floating
-            // illustration (e.g. x=824 beside image -> x=993 below image) so the upper band
-            // never paints over the image and the lower band never clips right-side tails.
-            let right_jump_thresh = (ref_h * 5).max(100);
-            if b.line_count >= 2 && line_right > b.right + right_jump_thresh {
-                continue;
-            }
-            // Keep identical stacked table/list labels separate (e.g. 4x "Evaluation Board")
-            if b.last_line_text.eq_ignore_ascii_case(line.text.trim()) {
-                continue;
-            }
-            // Protect multi-column table rows from collapsing vertically while allowing
-            // wide left-aligned prose lines (>= 14 * ref_h) to merge even if sidebars exist.
-            let both_wide_prose = (line.x - b.x).abs() <= ref_h
-                && b.last_line_w >= ref_h * 14
-                && line.w >= ref_h * 14;
-            let is_table_row_boundary = !both_wide_prose
-                && ((b.last_line_siblings >= 2 && line_siblings >= 2)
-                    || (b.last_line_siblings >= 1
-                        && line_siblings >= 1
-                        && b.last_line_w < ref_h * 14
-                        && line.w < ref_h * 14));
-            if is_table_row_boundary {
-                continue;
-            }
-            // Keep short standalone vertical UI labels / menu items separate (e.g. "File" / "Edit")
-            let both_short_labels = b.line_count == 1
-                && b.last_line_w < ref_h * 6
-                && line.w < ref_h * 6
-                && gap_y > (ref_h * 25) / 100;
-            if both_short_labels {
-                continue;
-            }
-            // Respect paragraph breaks when the previous line clearly ended a sentence early
-            let prev_ended_short = b.line_count >= 2
-                && b.last_line_w * 100 < (b.right - b.x) * 72
-                && b.text
-                    .trim_end()
-                    .ends_with(['.', '!', '?', '。', '！', '？'])
-                && gap_y > (ref_h * 25) / 100;
-            if prev_ended_short {
-                continue;
-            }
-            // Require left-alignment OR substantial horizontal overlap (>= 55% of the narrower line)
-            let min_w = line.w.min(b.right - b.x).max(1);
-            let strong_overlap = x_overlap * 100 >= min_w * 55;
-            if left_aligned || strong_overlap {
-                let is_cjk_or_punct = |c: char| {
-                    is_cjk(c)
-                        || matches!(
-                            c,
-                            '，' | '。' | '！' | '？' | '；' | '：' | '、' | '（' | '）' | '《'
-                                | '》' | '「' | '」' | '『' | '』' | '【' | '】' | '“' | '”'
-                        )
-                };
-                let trimmed_line = line.text.trim();
-                let prev_cjk = b.text.chars().last().map(is_cjk_or_punct).unwrap_or(false);
-                let next_cjk = trimmed_line.chars().next().map(is_cjk_or_punct).unwrap_or(false);
-                // Rejoin hyphenated line wraps like "web-" + "based" -> "web-based" without space
-                let hyphen_wrap = b.text.ends_with('-')
+                let gap_y = line.y - b.bottom;
+                let avg_h = (b.sum_line_h / (b.line_count.max(1) as i32)).max(12);
+                let ref_h = avg_h.max(line.h).max(12);
+                let y_step = line.y - b.last_line_y;
+                let rhythm_ok = b.line_count >= 2
+                    && b.sum_y_step > 0
+                    && y_step > 0
+                    && {
+                        let avg_step = b.sum_y_step / ((b.line_count - 1) as i32);
+                        y_step * 100 <= avg_step * 125 && gap_y <= (ref_h * 120) / 100
+                    };
+                // Reject lines that significantly overlap vertically (same horizontal row / columns)
+                // and lines separated by more than ~85% of line height (or consistent paragraph rhythm).
+                let y_close = gap_y >= -(ref_h / 3) && (gap_y <= (ref_h * 85) / 100 || rhythm_ok);
+                if !y_close {
+                    if b.is_list_item {
+                        break;
+                    }
+                    continue;
+                }
+                let left_aligned = (line.x - b.x).abs() <= ((ref_h * 3) / 2).max(24);
+                // Allow up to 1.55x height variance against the running average line height so
+                // superscripts ([1], [note 1]) or inline icons don't fracture a body paragraph.
+                let similar_h = line.h * 100 <= avg_h * 155 && avg_h * 100 <= line.h * 155;
+                if !similar_h {
+                    if b.is_list_item {
+                        break;
+                    }
+                    continue;
+                }
+                // Split wrap-around prose bands when right margin expands abruptly past a floating
+                // illustration (e.g. x=824 beside image -> x=993 below image) so the upper band
+                // never paints over the image and the lower band never clips right-side tails.
+                let right_jump_thresh = (ref_h * 5).max(100);
+                if b.line_count >= 2 && line_right > b.right + right_jump_thresh {
+                    if b.is_list_item {
+                        break;
+                    }
+                    continue;
+                }
+                // Keep identical stacked table/list labels separate (e.g. 4x "Evaluation Board")
+                if b.last_line_text.eq_ignore_ascii_case(line.text.trim()) {
+                    if b.is_list_item {
+                        break;
+                    }
+                    continue;
+                }
+                // Protect multi-column table rows from collapsing vertically while allowing
+                // wide left-aligned prose lines (>= 14 * ref_h) to merge even if sidebars exist.
+                let both_wide_prose = (line.x - b.x).abs() <= ref_h
+                    && b.last_line_w >= ref_h * 14
+                    && line.w >= ref_h * 14;
+                let is_table_row_boundary = !both_wide_prose
+                    && ((b.last_line_siblings >= 2 && line_siblings >= 2)
+                        || (b.last_line_siblings >= 1
+                            && line_siblings >= 1
+                            && b.last_line_w < ref_h * 14
+                            && line.w < ref_h * 14));
+                if is_table_row_boundary {
+                    if b.is_list_item {
+                        break;
+                    }
+                    continue;
+                }
+                // Keep short standalone vertical UI labels / menu items separate (e.g. "File" / "Edit")
+                let both_short_labels = b.line_count == 1
+                    && b.last_line_w < ref_h * 6
+                    && line.w < ref_h * 6
+                    && gap_y > (ref_h * 25) / 100;
+                if both_short_labels {
+                    if b.is_list_item {
+                        break;
+                    }
+                    continue;
+                }
+                // Respect paragraph breaks when the previous line clearly ended a sentence early
+                let prev_ended_short = b.line_count >= 2
+                    && b.last_line_w * 100 < (b.right - b.x) * 72
                     && b.text
-                        .chars()
-                        .rev()
-                        .nth(1)
-                        .map(|c| c.is_ascii_alphabetic())
-                        .unwrap_or(false)
-                    && trimmed_line
-                        .chars()
-                        .next()
-                        .map(|c| c.is_ascii_lowercase())
-                        .unwrap_or(false);
-                if !(prev_cjk && next_cjk) && !hyphen_wrap {
-                    b.text.push(' ');
+                        .trim_end()
+                        .ends_with(['.', '!', '?', '。', '！', '？'])
+                    && gap_y > (ref_h * 25) / 100;
+                if prev_ended_short {
+                    if b.is_list_item {
+                        break;
+                    }
+                    continue;
                 }
-                b.text.push_str(trimmed_line);
-                b.x = b.x.min(line.x);
-                b.y = b.y.min(line.y);
-                b.right = b.right.max(line_right);
-                b.bottom = b.bottom.max(line_bottom);
-                b.sum_line_h = b.sum_line_h.saturating_add(line.h);
-                if y_step > 0 {
-                    b.sum_y_step = b.sum_y_step.saturating_add(y_step);
+                // Require left-alignment OR substantial horizontal overlap (>= 55% of the narrower line)
+                let min_w = line.w.min(b.right - b.x).max(1);
+                let strong_overlap = x_overlap * 100 >= min_w * 55;
+                if left_aligned || strong_overlap {
+                    let is_cjk_or_punct = |c: char| {
+                        is_cjk(c)
+                            || matches!(
+                                c,
+                                '，' | '。' | '！' | '？' | '；' | '：' | '、' | '（' | '）' | '《'
+                                    | '》' | '「' | '」' | '『' | '』' | '【' | '】' | '“' | '”'
+                            )
+                    };
+                    let trimmed_line = line.text.trim();
+                    let prev_cjk = b.text.chars().last().map(is_cjk_or_punct).unwrap_or(false);
+                    let next_cjk = trimmed_line.chars().next().map(is_cjk_or_punct).unwrap_or(false);
+                    // Rejoin hyphenated line wraps like "web-" + "based" -> "web-based" without space
+                    let hyphen_wrap = b.text.ends_with('-')
+                        && b.text
+                            .chars()
+                            .rev()
+                            .nth(1)
+                            .map(|c| c.is_ascii_alphabetic())
+                            .unwrap_or(false)
+                        && trimmed_line
+                            .chars()
+                            .next()
+                            .map(|c| c.is_ascii_lowercase())
+                            .unwrap_or(false);
+                    if !(prev_cjk && next_cjk) && !hyphen_wrap {
+                        b.text.push(' ');
+                    }
+                    b.text.push_str(trimmed_line);
+                    b.x = b.x.min(line.x);
+                    b.y = b.y.min(line.y);
+                    b.right = b.right.max(line_right);
+                    b.bottom = b.bottom.max(line_bottom);
+                    b.sum_line_h = b.sum_line_h.saturating_add(line.h);
+                    if y_step > 0 {
+                        b.sum_y_step = b.sum_y_step.saturating_add(y_step);
+                    }
+                    b.last_line_y = line.y;
+                    b.last_line_h = line.h;
+                    b.last_line_w = line.w;
+                    b.last_line_text = trimmed_line.to_string();
+                    b.last_line_siblings = line_siblings;
+                    b.line_count += 1;
+                    merged = true;
+                    break;
                 }
-                b.last_line_y = line.y;
-                b.last_line_h = line.h;
-                b.last_line_w = line.w;
-                b.last_line_text = trimmed_line.to_string();
-                b.last_line_siblings = line_siblings;
-                b.line_count += 1;
-                merged = true;
-                break;
+                if b.is_list_item {
+                    break;
+                }
             }
         }
         if !merged {
@@ -671,6 +797,7 @@ pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock>
                 last_line_text: trimmed_line,
                 last_line_siblings: line_siblings,
                 line_count: 1,
+                is_list_item: line_is_confirmed_list_start || (line_is_list && !line_is_unit_cont),
             });
         }
     }
