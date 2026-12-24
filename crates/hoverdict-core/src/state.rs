@@ -699,7 +699,9 @@ mod selection_tests {
             Some(("Settings".into(), Some([20, 640, 70, 20])))
         );
 
-        // Same text at the exact same spot without moving -> rejected
+        // Same text at the exact same spot when last_primary_text is still sticky -> rejected
+        #[cfg(not(target_os = "linux"))]
+        sel.set_last_primary_text("Settings".into());
         let g3 = sel.begin_gesture();
         assert!(!sel.finish_probe_ready(g3, "Settings".into(), Some([22, 642, 70, 20]), false));
         assert_eq!(sel.take_pending_for_trigger(Duration::from_secs(10)), None);
