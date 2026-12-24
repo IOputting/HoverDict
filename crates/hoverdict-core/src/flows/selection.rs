@@ -402,4 +402,23 @@ mod tests {
         assert_eq!(multi[0], -1420);
         assert_eq!(multi[1], -310);
     }
+
+    #[test]
+    fn selection_rect_with_drag_delta_anchors_by_direction() {
+        // Left-to-right drag: anchor right edge near release x=1000 so rect extends left
+        let ltr = compute_selection_rect_with_drag_delta((1000, 500), (400, 0), "Hello world example");
+        assert!(ltr[0] < 1000 && ltr[0] + ltr[2] >= 990 && ltr[0] + ltr[2] <= 1015);
+
+        // Right-to-left drag: anchor left edge near release x=600 so rect extends right
+        let rtl = compute_selection_rect_with_drag_delta((600, 500), (-400, 0), "Hello world example");
+        assert!(rtl[0] >= 585 && rtl[0] <= 605 && rtl[0] + rtl[2] > 650);
+
+        // Multiline downward drag: anchor bottom-right near release (1000, 620)
+        let multi = compute_selection_rect_with_drag_delta(
+            (1000, 620),
+            (500, 180),
+            "First line of text\nSecond line of text\nThird line of text",
+        );
+        assert!(multi[1] < 600 && multi[1] + multi[3] >= 615);
+    }
 }
