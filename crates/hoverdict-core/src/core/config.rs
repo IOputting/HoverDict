@@ -413,8 +413,8 @@ impl AppConfig {
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            match serde_json::from_str::<AppConfig>(&raw) {
+        match fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
                 Ok(mut cfg) => {
                     cfg.normalize();
                     let mut should_migrate_secrets = false;
@@ -428,7 +428,7 @@ impl AppConfig {
                     if should_migrate_secrets {
                         let _ = cfg.save();
                     }
-                    return cfg;
+                    cfg
                 }
                 Err(e) => {
                     // Preserve corrupt config file before resetting to defaults so user API keys
@@ -438,17 +438,44 @@ impl AppConfig {
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
                     let backup = path.with_extension(format!("json.corrupt.{ts}"));
-                    let _ = fs::copy(&path, &backup);
-                    crate::core::log::warn(
-                        "config",
-                        &format!("corrupt config.json ({e}), backed up to {}", backup.display()),
-                    );
+                    match fs::copy(&path, &backup) {
+                        Ok(_) => {
+                            crate::core::log::warn(
+                                "config",
+                                &format!(
+                                    "corrupt config.json ({e}), backed up to {}",
+                                    backup.display()
+                                ),
+                            );
+                            let cfg = AppConfig::default();
+                            let _ = cfg.save();
+                            cfg
+                        }
+                        Err(copy_err) => {
+                            crate::core::log::warn(
+                                "config",
+                                &format!(
+                                    "corrupt config.json ({e}), backup failed ({copy_err}); keeping original file untouched"
+                                ),
+                            );
+                            AppConfig::default()
+                        }
+                    }
                 }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let cfg = AppConfig::default();
+                let _ = cfg.save();
+                cfg
+            }
+            Err(e) => {
+                crate::core::log::warn(
+                    "config",
+                    &format!("failed to read config.json ({e}); using defaults without overwriting"),
+                );
+                AppConfig::default()
             }
         }
-        let cfg = AppConfig::default();
-        let _ = cfg.save();
-        cfg
     }
 
     pub fn normalize(&mut self) {

@@ -147,23 +147,24 @@ fn spawn_background_prewarm(ctx: Arc<AppContext>) {
             let http = ctx.state.engine.http_client();
             let cfg_snap = ctx.state.config_snapshot();
             let mut warm_urls: Vec<&'static str> = Vec::new();
-            let primary_svc = if cfg_snap.hover_service != "auto" {
-                cfg_snap.hover_service.clone()
-            } else {
-                cfg_snap
-                    .service_order
-                    .iter()
-                    .find(|id| {
-                        cfg_snap
-                            .services
-                            .get(*id)
-                            .map(|s| s.enabled)
-                            .unwrap_or(false)
-                    })
-                    .cloned()
-                    .unwrap_or_else(|| "youdao".into())
-            };
-            for svc in [primary_svc.as_str(), "bing_dict", "youdao"] {
+            let mut candidates: Vec<&str> = Vec::new();
+            if cfg_snap.hover_service != "auto"
+                && cfg_snap
+                    .services
+                    .get(&cfg_snap.hover_service)
+                    .map(|s| s.enabled)
+                    .unwrap_or(false)
+            {
+                candidates.push(cfg_snap.hover_service.as_str());
+            }
+            for id in &cfg_snap.service_order {
+                if cfg_snap.services.get(id).map(|s| s.enabled).unwrap_or(false)
+                    && !candidates.contains(&id.as_str())
+                {
+                    candidates.push(id.as_str());
+                }
+            }
+            for svc in candidates {
                 let url = match svc {
                     "bing_dict" | "bing" => {
                         let ep = cfg_snap

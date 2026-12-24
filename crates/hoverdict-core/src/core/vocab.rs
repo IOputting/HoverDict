@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::core::config::config_dir;
 use crate::core::sync::LockExt;
 
-const MAX_VOCAB_ENTRIES: usize = 2000;
 const MAX_HISTORY_ENTRIES: usize = 200;
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -75,25 +75,73 @@ fn history_path() -> PathBuf {
     config_dir().join("history.json")
 }
 
-fn atomic_write_json<T: Serialize>(path: &PathBuf, data: &T) {
-    let Ok(raw) = serde_json::to_string_pretty(data) else {
-        return;
-    };
-    let tmp = path.with_extension("json.tmp");
-    if fs::write(&tmp, raw).is_ok() && fs::rename(&tmp, path).is_err() {
+fn atomic_write_json<T: Serialize>(path: &Path, data: &T) -> std::io::Result<()> {
+    let raw = serde_json::to_string_pretty(data).map_err(std::io::Error::other)?;
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = path.with_extension(format!("json.{pid}.{seq}.tmp"));
+    fs::write(&tmp, raw)?;
+    if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn load_json_store<T: for<'de> Deserialize<'de>>(path: &Path, label: &str) -> (Vec<T>, bool) {
+    match fs::read_to_string(path) {
+        Ok(raw) => match serde_json::from_str::<Vec<T>>(&raw) {
+            Ok(list) => (list, false),
+            Err(e) => {
+                let ts = now_unix_secs();
+                let backup = path.with_extension(format!("json.corrupt.{ts}"));
+                match fs::copy(path, &backup) {
+                    Ok(_) => {
+                        crate::core::log::warn(
+                            label,
+                            &format!(
+                                "corrupt {label}.json ({e}), backed up to {}",
+                                backup.display()
+                            ),
+                        );
+                        (Vec::new(), false)
+                    }
+                    Err(copy_err) => {
+                        crate::core::log::warn(
+                            label,
+                            &format!(
+                                "corrupt {label}.json ({e}), backup failed ({copy_err}); disabling writes to preserve file"
+                            ),
+                        );
+                        (Vec::new(), true)
+                    }
+                }
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
+        Err(e) => {
+            crate::core::log::warn(
+                label,
+                &format!("failed to read {label}.json ({e}); disabling writes to preserve file"),
+            );
+            (Vec::new(), true)
+        }
     }
 }
 
 struct VocabStore {
     entries: Vec<VocabEntry>,
     keys: HashSet<String>,
-    dirty: bool,
+    version: u64,
+    flushed_version: u64,
+    write_blocked: bool,
 }
 
 struct HistoryStore {
     entries: Vec<HistoryEntry>,
-    dirty: bool,
+    version: u64,
+    flushed_version: u64,
+    write_blocked: bool,
 }
 
 static VOCAB_STORE: OnceLock<Mutex<VocabStore>> = OnceLock::new();
@@ -103,28 +151,26 @@ static HISTORY_FLUSH_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn vocab_store() -> &'static Mutex<VocabStore> {
     VOCAB_STORE.get_or_init(|| {
-        let loaded = fs::read_to_string(vocab_path())
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<VocabEntry>>(&s).ok())
-            .unwrap_or_default();
+        let (loaded, write_blocked) = load_json_store::<VocabEntry>(&vocab_path(), "vocab");
         let keys = loaded.iter().map(|e| norm_key(&e.word)).collect();
         Mutex::new(VocabStore {
             entries: loaded,
             keys,
-            dirty: false,
+            version: 0,
+            flushed_version: 0,
+            write_blocked,
         })
     })
 }
 
 fn history_store() -> &'static Mutex<HistoryStore> {
     HISTORY_STORE.get_or_init(|| {
-        let loaded = fs::read_to_string(history_path())
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<HistoryEntry>>(&s).ok())
-            .unwrap_or_default();
+        let (loaded, write_blocked) = load_json_store::<HistoryEntry>(&history_path(), "history");
         Mutex::new(HistoryStore {
             entries: loaded,
-            dirty: false,
+            version: 0,
+            flushed_version: 0,
+            write_blocked,
         })
     })
 }
@@ -134,16 +180,23 @@ fn flush_vocab_now() {
         return;
     };
     let snapshot = {
-        let mut guard = store.lock_safe();
-        if !guard.dirty {
+        let guard = store.lock_safe();
+        if guard.write_blocked || guard.flushed_version >= guard.version {
             None
         } else {
-            guard.dirty = false;
-            Some(guard.entries.clone())
+            Some((guard.version, guard.entries.clone()))
         }
     };
-    if let Some(entries) = snapshot {
-        atomic_write_json(&vocab_path(), &entries);
+    if let Some((ver, entries)) = snapshot {
+        match atomic_write_json(&vocab_path(), &entries) {
+            Ok(()) => {
+                let mut guard = store.lock_safe();
+                guard.flushed_version = guard.flushed_version.max(ver);
+            }
+            Err(e) => {
+                crate::core::log::warn("vocab", &format!("failed to save vocab.json: {e}"));
+            }
+        }
     }
 }
 
@@ -152,16 +205,23 @@ fn flush_history_now() {
         return;
     };
     let snapshot = {
-        let mut guard = store.lock_safe();
-        if !guard.dirty {
+        let guard = store.lock_safe();
+        if guard.write_blocked || guard.flushed_version >= guard.version {
             None
         } else {
-            guard.dirty = false;
-            Some(guard.entries.clone())
+            Some((guard.version, guard.entries.clone()))
         }
     };
-    if let Some(entries) = snapshot {
-        atomic_write_json(&history_path(), &entries);
+    if let Some((ver, entries)) = snapshot {
+        match atomic_write_json(&history_path(), &entries) {
+            Ok(()) => {
+                let mut guard = store.lock_safe();
+                guard.flushed_version = guard.flushed_version.max(ver);
+            }
+            Err(e) => {
+                crate::core::log::warn("history", &format!("failed to save history.json: {e}"));
+            }
+        }
     }
 }
 
@@ -229,7 +289,7 @@ pub fn toggle_vocab(
                 guard.entries.remove(pos);
             }
             guard.keys.remove(&key);
-            guard.dirty = true;
+            guard.version = guard.version.wrapping_add(1);
             false
         } else {
             let now = now_unix_secs();
@@ -255,13 +315,7 @@ pub fn toggle_vocab(
                 },
             );
             guard.keys.insert(key);
-            let store = &mut *guard;
-            if store.entries.len() > MAX_VOCAB_ENTRIES {
-                for evicted in store.entries.drain(MAX_VOCAB_ENTRIES..) {
-                    store.keys.remove(&norm_key(&evicted.word));
-                }
-            }
-            store.dirty = true;
+            guard.version = guard.version.wrapping_add(1);
             true
         }
     };
@@ -275,7 +329,7 @@ pub fn delete_vocab(word: &str) -> Vec<VocabEntry> {
         let mut guard = vocab_store().lock_safe();
         guard.entries.retain(|e| norm_key(&e.word) != key);
         guard.keys.remove(&key);
-        guard.dirty = true;
+        guard.version = guard.version.wrapping_add(1);
         guard.entries.clone()
     };
     schedule_vocab_flush();
@@ -290,7 +344,7 @@ pub fn bump_review(word: &str) -> Vec<VocabEntry> {
         if let Some(entry) = guard.entries.iter_mut().find(|e| norm_key(&e.word) == key) {
             entry.review_count = entry.review_count.saturating_add(1);
             entry.updated_at = now_unix_secs();
-            guard.dirty = true;
+            guard.version = guard.version.wrapping_add(1);
             changed = true;
         }
         (changed, guard.entries.clone())
@@ -416,7 +470,7 @@ pub fn record_history(text: &str, summary: &str, lang: &str) {
         if guard.entries.len() > MAX_HISTORY_ENTRIES {
             guard.entries.truncate(MAX_HISTORY_ENTRIES);
         }
-        guard.dirty = true;
+        guard.version = guard.version.wrapping_add(1);
     }
     schedule_history_flush();
 }
@@ -425,7 +479,7 @@ pub fn clear_history() {
     {
         let mut guard = history_store().lock_safe();
         guard.entries.clear();
-        guard.dirty = true;
+        guard.version = guard.version.wrapping_add(1);
     }
     schedule_history_flush();
 }
@@ -456,5 +510,31 @@ mod tests {
         assert!(csv.contains("\"ephemeral\",\"/ɪˈfem.ər.əl/\""));
         let md = format_export(&items, "markdown");
         assert!(md.contains("| ephemeral | /ɪˈfem.ər.əl/ | adj. 短暂的；瞬息的 | 2 |"));
+    }
+
+    #[test]
+    fn load_json_store_backs_up_corrupt_file_and_handles_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "hoverdict_vocab_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let missing = dir.join("missing.json");
+        let (list, blocked) = load_json_store::<VocabEntry>(&missing, "vocab");
+        assert!(list.is_empty());
+        assert!(!blocked);
+
+        let corrupt = dir.join("vocab.json");
+        fs::write(&corrupt, "{not valid json").unwrap();
+        let (list2, blocked2) = load_json_store::<VocabEntry>(&corrupt, "vocab");
+        assert!(list2.is_empty());
+        assert!(!blocked2);
+        let has_backup = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with("vocab.json.corrupt."));
+        assert!(has_backup, "expected corrupt vocab backup file");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

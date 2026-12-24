@@ -114,16 +114,11 @@ pub(super) fn response_matches_expected_lines(
         == expected
 }
 
-pub(super) async fn translate_fastest_race(
-    engine: std::sync::Arc<crate::services::ServiceEngine>,
-    cfg: std::sync::Arc<crate::core::config::AppConfig>,
-    seq: u64,
-    text: String,
-    from_lang: String,
-    target: String,
-    expected_lines: Option<usize>,
-) -> (String, Option<String>) {
-    let is_word = is_single_word_query(&text);
+pub(super) fn select_overlay_candidates(
+    cfg: &crate::core::config::AppConfig,
+    text: &str,
+) -> Vec<String> {
+    let is_word = is_single_word_query(text);
     let is_dict_only = |id: &str| matches!(id, "bing_dict" | "freedict");
     let is_dict_like = |id: &str| matches!(id, "bing_dict" | "freedict" | "youdao");
 
@@ -195,8 +190,22 @@ pub(super) async fn translate_fastest_race(
             .cloned()
             .collect();
     }
+    candidates
+}
+
+pub(super) async fn translate_fastest_race(
+    engine: std::sync::Arc<crate::services::ServiceEngine>,
+    cfg: std::sync::Arc<crate::core::config::AppConfig>,
+    seq: u64,
+    text: String,
+    from_lang: String,
+    target: String,
+    expected_lines: Option<usize>,
+) -> (String, Option<String>) {
+    let candidates = select_overlay_candidates(&cfg, &text);
     if candidates.is_empty() {
-        candidates.push("google".into());
+        let msg = "未启用翻译服务，请在设置中开启".to_string();
+        return (msg.clone(), Some(msg));
     }
 
     let (tx, mut rx) =
@@ -285,5 +294,27 @@ mod tests {
         assert_eq!(format_overlay_line(auxadc_src, auxadc_zh), auxadc_zh);
         assert_eq!(format_overlay_line("offer", "n. 报价；出价"), "报价");
         assert_eq!(format_overlay_line("A. First option, with comma", "A. 第一选项，带逗号"), "A. 第一选项，带逗号");
+    }
+
+    #[test]
+    fn overlay_candidates_empty_when_all_services_disabled() {
+        let mut cfg = crate::core::config::AppConfig::default();
+        for svc in cfg.services.values_mut() {
+            svc.enabled = false;
+        }
+        assert!(select_overlay_candidates(&cfg, "hello world").is_empty());
+        assert!(select_overlay_candidates(&cfg, "hello").is_empty());
+    }
+
+    #[test]
+    fn overlay_candidates_respects_local_only_ollama() {
+        let mut cfg = crate::core::config::AppConfig::default();
+        for (id, svc) in cfg.services.iter_mut() {
+            svc.enabled = id == "ollama";
+        }
+        assert_eq!(
+            select_overlay_candidates(&cfg, "hello world"),
+            vec!["ollama".to_string()]
+        );
     }
 }
