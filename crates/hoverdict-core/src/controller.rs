@@ -652,8 +652,12 @@ pub async fn download_ocr_component(
     crate::platform::ocr::ppocr::download_component(&http, &component_id, &mirror).await
 }
 
-pub fn cancel_ocr_download() {
-    crate::platform::ocr::ppocr::cancel_active_download();
+pub fn cancel_ocr_download(component_id: String) {
+    if component_id.is_empty() {
+        crate::platform::ocr::ppocr::cancel_active_download();
+    } else {
+        crate::platform::ocr::ppocr::cancel_component_download(&component_id);
+    }
 }
 
 pub async fn delete_ocr_component(component_id: String) -> Result<String, String> {

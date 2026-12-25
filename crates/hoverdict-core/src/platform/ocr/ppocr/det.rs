@@ -243,14 +243,23 @@ pub(super) fn extract_db_boxes_from_prob_map(
 }
 
 fn sort_boxes_reading_order(boxes: &mut [DetBox]) {
-    boxes.sort_by(|a, b| {
-        let min_h = a.height().min(b.height()).max(6);
-        if (a.y0 - b.y0).abs() <= min_h / 2 {
-            a.x0.cmp(&b.x0)
-        } else {
-            a.y0.cmp(&b.y0)
+    if boxes.len() <= 1 {
+        return;
+    }
+    // 1. Strict total-order sort by (y0, x0) — guaranteed transitive.
+    boxes.sort_by_key(|b| (b.y0, b.x0));
+    // 2. Group consecutive boxes on the same horizontal band and sort each band by (x0, y0).
+    let mut start = 0usize;
+    while start < boxes.len() {
+        let band_y = boxes[start].y0;
+        let band_tol = (boxes[start].height() / 2).max(6);
+        let mut end = start + 1;
+        while end < boxes.len() && (boxes[end].y0 - band_y).abs() <= band_tol {
+            end += 1;
         }
-    });
+        boxes[start..end].sort_by_key(|b| (b.x0, b.y0));
+        start = end;
+    }
 }
 
 #[cfg(test)]
@@ -286,5 +295,31 @@ mod tests {
         // Scaled 2x from [12..36, 10..16] => [24..72, 20..32], then unclipped slightly outward
         assert!(b.x0 < 24 && b.x1 > 72);
         assert!(b.y0 < 20 && b.y1 > 32);
+    }
+
+    #[test]
+    fn reading_order_sort_handles_staggered_boxes_without_panic() {
+        // Staggered y-coordinates that violate transitivity in approximate comparators.
+        let mut boxes: Vec<DetBox> = (0..32)
+            .map(|i| DetBox {
+                x0: ((31 - i) * 17) % 400,
+                y0: i * 4,
+                x1: ((31 - i) * 17) % 400 + 60,
+                y1: i * 4 + 20,
+            })
+            .collect();
+        sort_boxes_reading_order(&mut boxes);
+        assert_eq!(boxes.len(), 32);
+
+        // Two boxes on the same horizontal band sort left-to-right; lower band comes after.
+        let mut simple = vec![
+            DetBox { x0: 200, y0: 10, x1: 260, y1: 30 },
+            DetBox { x0: 20, y0: 13, x1: 80, y1: 33 },
+            DetBox { x0: 10, y0: 60, x1: 90, y1: 80 },
+        ];
+        sort_boxes_reading_order(&mut simple);
+        assert_eq!(simple[0].x0, 20);
+        assert_eq!(simple[1].x0, 200);
+        assert_eq!(simple[2].y0, 60);
     }
 }

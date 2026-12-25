@@ -186,7 +186,6 @@ export component SettingsWindow inherits Window {
     in-out property <string> ocr-total-size-label: "未下载";
     in-out property <string> ocr-storage-dir: "";
     in-out property <bool> ocr-download-busy: false;
-    in-out property <float> ocr-download-progress: 0.0;
     in-out property <string> ocr-download-status: "";
     in-out property <int> ocr-download-status-kind: 0; // 0=muted, 1=success, 2=danger
     in-out property <bool> ocr-delete-all-confirm: false;
@@ -265,7 +264,7 @@ export component SettingsWindow inherits Window {
     callback remove-blacklist-app(string);
     callback ocr-config-changed();
     callback ocr-download-clicked(string);
-    callback ocr-download-cancel-clicked();
+    callback ocr-download-cancel-clicked(string);
     callback ocr-delete-component-clicked(string);
     callback ocr-delete-all-clicked();
     callback ocr-unload-memory-clicked();
@@ -1093,15 +1092,16 @@ export component SettingsWindow inherits Window {
                                         HorizontalLayout {
                                             spacing: 10px;
                                             Text {
+                                                horizontal-stretch: 1;
                                                 text: "截图原地覆盖翻译";
                                                 font-size: Theme.fs-sm;
                                                 font-weight: 600;
                                                 color: Theme.text;
                                                 vertical-alignment: center;
-                                                width: max(145px, Theme.font-size * 10.0);
+                                                wrap: word-wrap;
                                             }
                                             ThemedCombo {
-                                                horizontal-stretch: 1;
+                                                width: max(205px, Theme.font-size * 13.8);
                                                 model: ["系统默认 OCR", "PP-OCRv6 (ONNX CPU)"];
                                                 current-index <=> root.ocr-overlay-engine-idx;
                                                 selected(_) => { root.ocr-config-changed(); }
@@ -1114,14 +1114,14 @@ export component SettingsWindow inherits Window {
                                                 Text { text: "检测"; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; }
                                                 ThemedCombo {
                                                     horizontal-stretch: 1;
-                                                    model: ["Tiny Det (1.7 MB · 极快)", "Small Det (9.4 MB · 精准)"];
+                                                    model: ["Tiny Det · 极快 (1.7M)", "Small Det · 精准 (9.4M)"];
                                                     current-index <=> root.ocr-overlay-det-idx;
                                                     selected(_) => { root.ocr-config-changed(); }
                                                 }
                                                 Text { text: "识别"; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; }
                                                 ThemedCombo {
                                                     horizontal-stretch: 1;
-                                                    model: ["Tiny Rec (4.3 MB · 无日语)", "Small Rec (20.2 MB · 含中日英)"];
+                                                    model: ["Tiny Rec · 无日语 (4.3M)", "Small Rec · 中日英 (20.2M)"];
                                                     current-index <=> root.ocr-overlay-rec-idx;
                                                     selected(_) => { root.ocr-config-changed(); }
                                                 }
@@ -1150,15 +1150,16 @@ export component SettingsWindow inherits Window {
                                         HorizontalLayout {
                                             spacing: 10px;
                                             Text {
+                                                horizontal-stretch: 1;
                                                 text: "截图提取文字（复制/迷你窗）";
                                                 font-size: Theme.fs-sm;
                                                 font-weight: 600;
                                                 color: Theme.text;
                                                 vertical-alignment: center;
-                                                width: max(145px, Theme.font-size * 10.0);
+                                                wrap: word-wrap;
                                             }
                                             ThemedCombo {
-                                                horizontal-stretch: 1;
+                                                width: max(205px, Theme.font-size * 13.8);
                                                 model: ["系统默认 OCR", "PP-OCRv6 (ONNX CPU)"];
                                                 current-index <=> root.ocr-snip-engine-idx;
                                                 selected(_) => { root.ocr-config-changed(); }
@@ -1171,14 +1172,14 @@ export component SettingsWindow inherits Window {
                                                 Text { text: "检测"; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; }
                                                 ThemedCombo {
                                                     horizontal-stretch: 1;
-                                                    model: ["Tiny Det (1.7 MB · 极快)", "Small Det (9.4 MB · 精准)"];
+                                                    model: ["Tiny Det · 极快 (1.7M)", "Small Det · 精准 (9.4M)"];
                                                     current-index <=> root.ocr-snip-det-idx;
                                                     selected(_) => { root.ocr-config-changed(); }
                                                 }
                                                 Text { text: "识别"; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; }
                                                 ThemedCombo {
                                                     horizontal-stretch: 1;
-                                                    model: ["Tiny Rec (4.3 MB · 无日语)", "Small Rec (20.2 MB · 含中日英)"];
+                                                    model: ["Tiny Rec · 无日语 (4.3M)", "Small Rec · 中日英 (20.2M)"];
                                                     current-index <=> root.ocr-snip-rec-idx;
                                                     selected(_) => { root.ocr-config-changed(); }
                                                 }
@@ -1207,15 +1208,16 @@ export component SettingsWindow inherits Window {
                                         HorizontalLayout {
                                             spacing: 10px;
                                             Text {
+                                                horizontal-stretch: 1;
                                                 text: "悬停取词 OCR";
                                                 font-size: Theme.fs-sm;
                                                 font-weight: 600;
                                                 color: Theme.text;
                                                 vertical-alignment: center;
-                                                width: max(145px, Theme.font-size * 10.0);
+                                                wrap: word-wrap;
                                             }
                                             ThemedCombo {
-                                                horizontal-stretch: 1;
+                                                width: max(205px, Theme.font-size * 13.8);
                                                 model: ["系统默认 OCR（推荐）", "PP-OCRv6 (ONNX CPU)"];
                                                 current-index <=> root.ocr-hover-engine-idx;
                                                 selected(_) => { root.ocr-config-changed(); }
@@ -1228,14 +1230,14 @@ export component SettingsWindow inherits Window {
                                                 Text { text: "检测"; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; }
                                                 ThemedCombo {
                                                     horizontal-stretch: 1;
-                                                    model: ["Tiny Det (1.7 MB · 极快)", "Small Det (9.4 MB · 精准)"];
+                                                    model: ["Tiny Det · 极快 (1.7M)", "Small Det · 精准 (9.4M)"];
                                                     current-index <=> root.ocr-hover-det-idx;
                                                     selected(_) => { root.ocr-config-changed(); }
                                                 }
                                                 Text { text: "识别"; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; }
                                                 ThemedCombo {
                                                     horizontal-stretch: 1;
-                                                    model: ["Tiny Rec (4.3 MB · 无日语)", "Small Rec (20.2 MB · 含中日英)"];
+                                                    model: ["Tiny Rec · 无日语 (4.3M)", "Small Rec · 中日英 (20.2M)"];
                                                     current-index <=> root.ocr-hover-rec-idx;
                                                     selected(_) => { root.ocr-config-changed(); }
                                                 }
@@ -1257,20 +1259,20 @@ export component SettingsWindow inherits Window {
                                 title: "ONNX CPU 性能与内存控制";
                                 HorizontalLayout {
                                     spacing: 12px;
-                                    Text { text: "CPU 推理线程"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(110px, Theme.font-size * 7.5); }
+                                    Text { text: "CPU 推理线程"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(106px, Theme.font-size * 7.2); }
                                     ThemedCombo {
                                         horizontal-stretch: 1;
-                                        model: ["自动（平衡功耗与速度）", "2 线程", "4 线程", "6 线程", "8 线程"];
+                                        model: ["自动（推荐）", "2 线程", "4 线程", "6 线程", "8 线程"];
                                         current-index <=> root.ocr-cpu-threads-idx;
                                         selected(_) => { root.ocr-config-changed(); }
                                     }
                                 }
                                 HorizontalLayout {
                                     spacing: 12px;
-                                    Text { text: "闲置自动释放"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(110px, Theme.font-size * 7.5); }
+                                    Text { text: "闲置自动释放"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(106px, Theme.font-size * 7.2); }
                                     ThemedCombo {
                                         horizontal-stretch: 1;
-                                        model: ["5 分钟后释放内存（推荐）", "10 分钟后释放内存", "2 分钟后释放内存", "常驻内存不自动释放"];
+                                        model: ["5 分钟后释放（推荐）", "10 分钟后释放", "2 分钟后释放", "不自动释放"];
                                         current-index <=> root.ocr-idle-unload-idx;
                                         selected(_) => { root.ocr-config-changed(); }
                                     }
@@ -1303,45 +1305,23 @@ export component SettingsWindow inherits Window {
                                     }
                                 }
 
-                                if root.ocr-download-busy || root.ocr-download-status != "": Rectangle {
+                                if root.ocr-download-status != "": Rectangle {
                                     border-radius: 8px;
                                     border-width: 1px;
                                     border-color: Theme.border;
                                     background: Theme.surface-alt;
-                                    VerticalLayout {
-                                        padding: 10px;
-                                        spacing: 6px;
-                                        HorizontalLayout {
-                                            spacing: 8px;
-                                            Text {
-                                                horizontal-stretch: 1;
-                                                text: root.ocr-download-status;
-                                                font-size: Theme.fs-xs;
-                                                color: root.ocr-download-status-kind == 1 ? Theme.success
-                                                    : root.ocr-download-status-kind == 2 ? Theme.danger
-                                                    : Theme.text;
-                                                wrap: word-wrap;
-                                                vertical-alignment: center;
-                                            }
-                                            if root.ocr-download-busy: PillBtn {
-                                                label: "取消";
-                                                danger: true;
-                                                clicked => { root.ocr-download-cancel-clicked(); }
-                                            }
-                                        }
-                                        if root.ocr-download-busy: Rectangle {
-                                            height: 6px;
-                                            border-radius: 3px;
-                                            background: Theme.border.transparentize(0.25);
-                                            clip: true;
-                                            Rectangle {
-                                                x: 0px;
-                                                y: 0px;
-                                                height: 100%;
-                                                width: parent.width * clamp(root.ocr-download-progress, 0.02, 1.0);
-                                                border-radius: 3px;
-                                                background: Theme.primary;
-                                            }
+                                    HorizontalLayout {
+                                        padding: 8px;
+                                        spacing: 8px;
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: root.ocr-download-status;
+                                            font-size: Theme.fs-xs;
+                                            color: root.ocr-download-status-kind == 1 ? Theme.success
+                                                : root.ocr-download-status-kind == 2 ? Theme.danger
+                                                : Theme.text;
+                                            wrap: word-wrap;
+                                            vertical-alignment: center;
                                         }
                                     }
                                 }
@@ -1349,67 +1329,100 @@ export component SettingsWindow inherits Window {
                                 for comp in root.ocr-components: Rectangle {
                                     border-radius: 9px;
                                     border-width: 1px;
-                                    border-color: comp.installed ? Theme.success.transparentize(0.65) : Theme.border.transparentize(0.35);
+                                    border-color: comp.installed ? Theme.success.transparentize(0.65)
+                                        : comp.downloading ? Theme.accent.transparentize(0.45)
+                                        : Theme.border.transparentize(0.35);
                                     background: Theme.surface;
-                                    HorizontalLayout {
+                                    VerticalLayout {
                                         padding: 10px;
-                                        spacing: 10px;
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            spacing: 3px;
-                                            HorizontalLayout {
-                                                spacing: 8px;
-                                                Text {
-                                                    text: comp.name;
-                                                    font-size: Theme.fs-sm;
-                                                    font-weight: 600;
-                                                    color: Theme.text;
-                                                    vertical-alignment: center;
-                                                }
-                                                Rectangle {
-                                                    border-radius: 99px;
-                                                    background: comp.installed ? Theme.success.transparentize(0.84)
-                                                        : comp.pending-delete ? Theme.badge-bg
-                                                        : Theme.surface-alt;
-                                                    HorizontalLayout {
-                                                        padding-left: 7px;
-                                                        padding-right: 7px;
-                                                        padding-top: 2px;
-                                                        padding-bottom: 2px;
-                                                        Text {
-                                                            text: comp.installed ? comp.size-label
-                                                                : comp.pending-delete ? "待重启移除"
-                                                                : comp.approx-size;
-                                                            font-size: Theme.fs-xxs;
-                                                            color: comp.installed ? Theme.success
-                                                                : comp.pending-delete ? Theme.accent
-                                                                : Theme.muted;
+                                        spacing: 6px;
+
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                spacing: 3px;
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    Text {
+                                                        text: comp.name;
+                                                        font-size: Theme.fs-sm;
+                                                        font-weight: 600;
+                                                        color: Theme.text;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    Rectangle {
+                                                        border-radius: 99px;
+                                                        background: comp.installed ? Theme.success.transparentize(0.84)
+                                                            : comp.pending-delete ? Theme.badge-bg
+                                                            : Theme.surface-alt;
+                                                        HorizontalLayout {
+                                                            padding-left: 7px;
+                                                            padding-right: 7px;
+                                                            padding-top: 2px;
+                                                            padding-bottom: 2px;
+                                                            Text {
+                                                                text: comp.installed ? comp.size-label
+                                                                    : comp.pending-delete ? "待重启移除"
+                                                                    : comp.approx-size;
+                                                                font-size: Theme.fs-xxs;
+                                                                color: comp.installed ? Theme.success
+                                                                    : comp.pending-delete ? Theme.accent
+                                                                    : Theme.muted;
+                                                            }
                                                         }
                                                     }
                                                 }
+                                                Text {
+                                                    text: comp.desc;
+                                                    font-size: Theme.fs-xxs;
+                                                    color: Theme.muted;
+                                                    wrap: word-wrap;
+                                                }
                                             }
-                                            Text {
-                                                text: comp.desc;
-                                                font-size: Theme.fs-xxs;
-                                                color: Theme.muted;
-                                                wrap: word-wrap;
+
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                alignment: end;
+                                                if comp.downloading: PillBtn {
+                                                    label: "取消";
+                                                    danger: true;
+                                                    clicked => { root.ocr-download-cancel-clicked(comp.id); }
+                                                }
+                                                if !comp.installed && !comp.downloading: PillBtn {
+                                                    label: "下载";
+                                                    primary: true;
+                                                    clicked => { root.ocr-download-clicked(comp.id); }
+                                                }
+                                                if comp.installed && !comp.downloading: PillBtn {
+                                                    label: "删除";
+                                                    danger: true;
+                                                    clicked => { root.ocr-delete-component-clicked(comp.id); }
+                                                }
                                             }
                                         }
 
-                                        HorizontalLayout {
-                                            spacing: 6px;
-                                            alignment: end;
-                                            if !comp.installed: PillBtn {
-                                                label: comp.downloading ? "下载中…" : "下载";
-                                                primary: true;
-                                                enabled: !root.ocr-download-busy;
-                                                clicked => { root.ocr-download-clicked(comp.id); }
+                                        if comp.downloading: VerticalLayout {
+                                            spacing: 4px;
+                                            Text {
+                                                text: comp.download-text != "" ? comp.download-text : "准备下载…";
+                                                font-size: Theme.fs-xxs;
+                                                color: Theme.accent;
+                                                wrap: word-wrap;
                                             }
-                                            if comp.installed: PillBtn {
-                                                label: "删除";
-                                                danger: true;
-                                                enabled: !root.ocr-download-busy;
-                                                clicked => { root.ocr-delete-component-clicked(comp.id); }
+                                            Rectangle {
+                                                height: 5px;
+                                                border-radius: 2.5px;
+                                                background: Theme.border.transparentize(0.25);
+                                                clip: true;
+                                                Rectangle {
+                                                    x: 0px;
+                                                    y: 0px;
+                                                    height: 100%;
+                                                    width: parent.width * clamp(comp.download-progress, 0.02, 1.0);
+                                                    border-radius: 2.5px;
+                                                    background: Theme.primary;
+                                                }
                                             }
                                         }
                                     }

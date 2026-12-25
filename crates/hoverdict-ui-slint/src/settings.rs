@@ -1231,6 +1231,7 @@ impl SettingsController {
             let inner_c = Arc::clone(&inner);
             let ctx_c = Arc::clone(&ctx);
             let weak = win.as_weak();
+            let poll_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
             win.on_ocr_download_clicked(move |comp_id| {
                 let cid = comp_id.to_string();
                 let mirror = inner_c
@@ -1240,18 +1241,19 @@ impl SettingsController {
                 if let Some(w) = weak.upgrade() {
                     w.set_ocr_delete_all_confirm(false);
                     w.set_ocr_download_busy(true);
-                    w.set_ocr_download_progress(0.02);
-                    w.set_ocr_download_status("准备下载…".into());
-                    w.set_ocr_download_status_kind(0);
                 }
-                let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                // Spawn a single shared UI progress poller while any component is downloading.
+                if poll_running
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
                 {
-                    let done_poll = Arc::clone(&done_flag);
+                    let poll_flag = Arc::clone(&poll_running);
                     let weak_poll = weak.clone();
                     let inner_poll = Arc::clone(&inner_c);
                     hoverdict_core::runtime::spawn(async move {
-                        while !done_poll.load(Ordering::SeqCst) {
-                            tokio::time::sleep(Duration::from_millis(180)).await;
+                        // Give the spawned download task a brief moment to register itself.
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        loop {
                             let weak_ui = weak_poll.clone();
                             let inner_ui = Arc::clone(&inner_poll);
                             let _ = slint::invoke_from_event_loop(move || {
@@ -1259,7 +1261,12 @@ impl SettingsController {
                                     sync_ocr_storage_ui(&w, &inner_ui);
                                 }
                             });
+                            if !hoverdict_core::platform::ocr::ppocr::has_active_downloads() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(180)).await;
                         }
+                        poll_flag.store(false, Ordering::SeqCst);
                     });
                 }
                 let ctx_run = Arc::clone(&ctx_c);
@@ -1267,7 +1274,6 @@ impl SettingsController {
                 let weak_done = weak.clone();
                 hoverdict_core::runtime::spawn(async move {
                     let res = controller::download_ocr_component(&ctx_run, cid, mirror).await;
-                    done_flag.store(true, Ordering::SeqCst);
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_done.upgrade() {
                             sync_ocr_storage_ui(&w, &inner_done);
@@ -1287,8 +1293,8 @@ impl SettingsController {
             });
         }
         {
-            win.on_ocr_download_cancel_clicked(move || {
-                controller::cancel_ocr_download();
+            win.on_ocr_download_cancel_clicked(move |comp_id| {
+                controller::cancel_ocr_download(comp_id.to_string());
             });
         }
         {
@@ -2160,28 +2166,22 @@ fn sync_ocr_storage_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) 
     } else {
         format!("已占 {}", format_bytes_human(st.total_bytes)).into()
     });
-    win.set_ocr_download_busy(st.download.busy);
-    win.set_ocr_download_progress(st.download.progress);
-    if st.download.busy {
-        win.set_ocr_download_status(st.download.status_text.clone().into());
-        win.set_ocr_download_status_kind(0);
-    }
+    win.set_ocr_download_busy(st.any_downloading);
 
     let items: Vec<OcrComponentItem> = st
         .components
         .into_iter()
-        .map(|c| {
-            let downloading = st.download.busy && st.download.active_id == c.id;
-            OcrComponentItem {
-                id: c.id.into(),
-                name: c.name.into(),
-                desc: c.desc.into(),
-                approx_size: c.approx_size.into(),
-                installed: c.installed,
-                size_label: format_bytes_human(c.size_bytes).into(),
-                pending_delete: c.pending_delete,
-                downloading,
-            }
+        .map(|c| OcrComponentItem {
+            id: c.id.into(),
+            name: c.name.into(),
+            desc: c.desc.into(),
+            approx_size: c.approx_size.into(),
+            installed: c.installed,
+            size_label: format_bytes_human(c.size_bytes).into(),
+            pending_delete: c.pending_delete,
+            downloading: c.downloading,
+            download_progress: c.download_progress,
+            download_text: c.download_text.into(),
         })
         .collect();
     win.set_ocr_components(ModelRc::from(Rc::new(VecModel::from(items))));

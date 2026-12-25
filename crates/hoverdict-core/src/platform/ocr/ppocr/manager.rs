@@ -1,12 +1,13 @@
-//! ONNX Runtime CPU & PP-OCRv6 model catalog, streaming download manager, and cleanup.
+//! ONNX Runtime CPU & PP-OCRv6 model catalog, concurrent streaming download manager, and cleanup.
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use crate::core::config::{
@@ -73,15 +74,9 @@ pub struct OcrComponentStatus {
     pub installed: bool,
     pub size_bytes: u64,
     pub pending_delete: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OcrDownloadState {
-    pub busy: bool,
-    pub active_id: String,
-    pub progress: f32,
-    pub status_text: String,
-    pub is_error: bool,
+    pub downloading: bool,
+    pub download_progress: f32,
+    pub download_text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,21 +84,23 @@ pub struct OcrStorageStatus {
     pub root_dir: String,
     pub total_bytes: u64,
     pub runtime_installed: bool,
+    pub any_downloading: bool,
     pub components: Vec<OcrComponentStatus>,
-    pub download: OcrDownloadState,
 }
 
-static DOWNLOAD_STATE: LazyLock<Mutex<OcrDownloadState>> = LazyLock::new(|| {
-    Mutex::new(OcrDownloadState {
-        busy: false,
-        active_id: String::new(),
-        progress: 0.0,
-        status_text: String::new(),
-        is_error: false,
-    })
-});
+struct ActiveDownload {
+    progress: f32,
+    status_text: String,
+    cancel: Arc<AtomicBool>,
+}
 
-static DOWNLOAD_CANCEL: AtomicBool = AtomicBool::new(false);
+static ACTIVE_DOWNLOADS: LazyLock<Mutex<HashMap<String, ActiveDownload>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Serializes one-time ONNX Runtime archive installation so clicking multiple models
+/// concurrently never double-downloads the runtime while still downloading all models in parallel.
+static RUNTIME_INSTALL_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 pub fn ocr_root_dir() -> PathBuf {
     cache_dir().join("ocr")
@@ -213,26 +210,42 @@ fn dir_size_bytes(dir: &Path) -> u64 {
     total
 }
 
-pub fn get_download_state() -> OcrDownloadState {
-    DOWNLOAD_STATE.lock_safe().clone()
+fn update_component_progress(component_id: &str, progress: f32, status_text: &str) {
+    let mut g = ACTIVE_DOWNLOADS.lock_safe();
+    if let Some(entry) = g.get_mut(component_id) {
+        entry.progress = progress.clamp(0.0, 1.0);
+        entry.status_text = status_text.to_string();
+    }
 }
 
-fn set_download_state(busy: bool, active_id: &str, progress: f32, status_text: &str, is_error: bool) {
-    let mut g = DOWNLOAD_STATE.lock_safe();
-    g.busy = busy;
-    g.active_id = active_id.to_string();
-    g.progress = progress.clamp(0.0, 1.0);
-    g.status_text = status_text.to_string();
-    g.is_error = is_error;
+pub fn has_active_downloads() -> bool {
+    !ACTIVE_DOWNLOADS.lock_safe().is_empty()
+}
+
+pub fn cancel_component_download(component_id: &str) {
+    let g = ACTIVE_DOWNLOADS.lock_safe();
+    if let Some(entry) = g.get(component_id) {
+        entry.cancel.store(true, Ordering::SeqCst);
+    }
 }
 
 pub fn cancel_active_download() {
-    DOWNLOAD_CANCEL.store(true, Ordering::SeqCst);
+    let g = ACTIVE_DOWNLOADS.lock_safe();
+    for entry in g.values() {
+        entry.cancel.store(true, Ordering::SeqCst);
+    }
 }
 
 pub fn get_storage_status() -> OcrStorageStatus {
     let runtime_pending = is_runtime_pending_delete();
     let runtime_ok = is_runtime_installed();
+    let active_snap: HashMap<String, (f32, String)> = {
+        let g = ACTIVE_DOWNLOADS.lock_safe();
+        g.iter()
+            .map(|(k, v)| (k.clone(), (v.progress, v.status_text.clone())))
+            .collect()
+    };
+    let any_downloading = !active_snap.is_empty();
     let mut total_bytes = 0u64;
     let mut components = Vec::with_capacity(OCR_COMPONENT_SPECS.len());
 
@@ -254,6 +267,10 @@ pub fn get_storage_status() -> OcrStorageStatus {
             (ok, sz, false)
         };
         total_bytes = total_bytes.saturating_add(size_bytes);
+        let (downloading, download_progress, download_text) = match active_snap.get(spec.id) {
+            Some((prog, txt)) => (true, *prog, txt.clone()),
+            None => (false, 0.0, String::new()),
+        };
         components.push(OcrComponentStatus {
             id: spec.id.to_string(),
             name: spec.name.to_string(),
@@ -262,6 +279,9 @@ pub fn get_storage_status() -> OcrStorageStatus {
             installed,
             size_bytes,
             pending_delete,
+            downloading,
+            download_progress,
+            download_text,
         });
     }
 
@@ -269,8 +289,8 @@ pub fn get_storage_status() -> OcrStorageStatus {
         root_dir: ocr_root_dir().to_string_lossy().to_string(),
         total_bytes,
         runtime_installed: runtime_ok,
+        any_downloading,
         components,
-        download: get_download_state(),
     }
 }
 
@@ -302,21 +322,23 @@ fn runtime_archive_url() -> Result<&'static str, String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_file_streaming(
     http: &reqwest::Client,
     urls: &[String],
     dest_part: &Path,
-    active_id: &str,
+    component_id: &str,
     label: &str,
     prog_start: f32,
     prog_span: f32,
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
     if let Some(parent) = dest_part.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
     }
     let mut last_err = String::new();
     for url in urls {
-        if DOWNLOAD_CANCEL.load(Ordering::SeqCst) {
+        if cancel.load(Ordering::SeqCst) {
             let _ = fs::remove_file(dest_part);
             return Err("已取消下载".into());
         }
@@ -345,7 +367,7 @@ async fn download_file_streaming(
         let mut failed = None;
 
         while let Some(chunk_res) = stream.next().await {
-            if DOWNLOAD_CANCEL.load(Ordering::SeqCst) {
+            if cancel.load(Ordering::SeqCst) {
                 failed = Some("已取消下载".to_string());
                 break;
             }
@@ -364,11 +386,11 @@ async fn download_file_streaming(
                     let mb_done = downloaded as f64 / (1024.0 * 1024.0);
                     let text = if total > 0 {
                         let mb_tot = total as f64 / (1024.0 * 1024.0);
-                        format!("正在下载 {label}… {mb_done:.1} / {mb_tot:.1} MB")
+                        format!("{label} {mb_done:.1} / {mb_tot:.1} MB")
                     } else {
-                        format!("正在下载 {label}… {mb_done:.1} MB")
+                        format!("{label} {mb_done:.1} MB")
                     };
-                    set_download_state(true, active_id, prog_start + prog_span * frac, &text, false);
+                    update_component_progress(component_id, prog_start + prog_span * frac, &text);
                 }
                 Err(e) => {
                     failed = Some(format!("网络中断: {e}"));
@@ -471,14 +493,23 @@ fn extract_runtime_archive(archive_path: &Path, dest_lib: &Path) -> Result<(), S
     Err("压缩包中未找到 ONNX Runtime 动态库".into())
 }
 
-async fn install_runtime(
+async fn install_runtime_locked(
     http: &reqwest::Client,
-    active_id: &str,
+    component_id: &str,
     prog_start: f32,
     prog_span: f32,
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
     if is_runtime_installed() {
         return Ok(());
+    }
+    update_component_progress(component_id, prog_start, "等待运行库安装…");
+    let _rt_guard = RUNTIME_INSTALL_LOCK.lock().await;
+    if is_runtime_installed() {
+        return Ok(());
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err("已取消下载".into());
     }
     let url = runtime_archive_url()?.to_string();
     let rdir = runtime_dir();
@@ -490,19 +521,18 @@ async fn install_runtime(
         http,
         &[url],
         &archive_part,
-        active_id,
-        "ONNX Runtime CPU",
+        component_id,
+        "ONNX Runtime",
         prog_start,
         prog_span * 0.85,
+        cancel,
     )
     .await?;
 
-    set_download_state(
-        true,
-        active_id,
+    update_component_progress(
+        component_id,
         prog_start + prog_span * 0.9,
-        "正在解压 ONNX Runtime 运行库…",
-        false,
+        "正在解压运行库…",
     );
     let dest_lib = runtime_lib_path();
     let archive_clone = archive_part.clone();
@@ -535,6 +565,7 @@ async fn install_model(
     mirror: &str,
     prog_start: f32,
     prog_span: f32,
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
     let repo = spec
         .hf_repo
@@ -555,9 +586,10 @@ async fn install_model(
         &yml_urls,
         &yml_part,
         spec.id,
-        &format!("{} 配置", spec.name),
+        "配置文件",
         prog_start,
         prog_span * 0.12,
+        cancel,
     )
     .await?;
     let _ = fs::remove_file(&yml_dest);
@@ -578,9 +610,10 @@ async fn install_model(
         &onnx_urls,
         &onnx_part,
         spec.id,
-        spec.name,
+        "模型权重",
         prog_start + prog_span * 0.12,
         prog_span * 0.88,
+        cancel,
     )
     .await?;
     let _ = fs::remove_file(&onnx_dest);
@@ -591,9 +624,9 @@ async fn install_model(
     Ok(())
 }
 
-/// Download a component (either `ort_runtime` or a PP-OCRv6 model).
-/// When downloading a model and `ort_runtime` is not yet installed, automatically installs
-/// `ort_runtime` first so the user can get running in one click.
+/// Download a component concurrently with other components.
+/// When downloading a model and `ort_runtime` is not yet installed, serializes the one-time
+/// runtime install via `RUNTIME_INSTALL_LOCK` and then downloads all requested models in parallel.
 pub async fn download_component(
     http: &reqwest::Client,
     component_id: &str,
@@ -604,51 +637,48 @@ pub async fn download_component(
         .find(|s| s.id == component_id)
         .ok_or_else(|| format!("未知 OCR 组件: {component_id}"))?;
 
+    let cancel = Arc::new(AtomicBool::new(false));
     {
-        let mut g = DOWNLOAD_STATE.lock_safe();
-        if g.busy {
-            return Err("已有正在进行的 OCR 下载任务，请稍候或先取消".into());
+        let mut g = ACTIVE_DOWNLOADS.lock_safe();
+        if g.contains_key(component_id) {
+            return Err(format!("{} 正在下载中", spec.name));
         }
-        g.busy = true;
-        g.active_id = component_id.to_string();
-        g.progress = 0.0;
-        g.status_text = format!("准备下载 {}…", spec.name);
-        g.is_error = false;
+        g.insert(
+            component_id.to_string(),
+            ActiveDownload {
+                progress: 0.02,
+                status_text: "准备下载…".into(),
+                cancel: Arc::clone(&cancel),
+            },
+        );
     }
-    DOWNLOAD_CANCEL.store(false, Ordering::SeqCst);
 
     let res = if component_id == COMP_ORT_RUNTIME {
-        install_runtime(http, component_id, 0.0, 1.0)
+        install_runtime_locked(http, component_id, 0.0, 1.0, &cancel)
             .await
             .map(|_| "✓ ONNX Runtime CPU 运行库已就绪".to_string())
-    } else {
-        let need_rt = !is_runtime_installed();
-        if need_rt {
-            if let Err(e) = install_runtime(http, component_id, 0.0, 0.55).await {
-                Err(e)
-            } else {
-                install_model(http, spec, mirror, 0.55, 0.45)
-                    .await
-                    .map(|_| format!("✓ 已安装运行库与 {}", spec.name))
-            }
+    } else if !is_runtime_installed() {
+        if let Err(e) = install_runtime_locked(http, component_id, 0.0, 0.55, &cancel).await {
+            Err(e)
         } else {
-            install_model(http, spec, mirror, 0.0, 1.0)
+            install_model(http, spec, mirror, 0.55, 0.45, &cancel)
                 .await
-                .map(|_| format!("✓ {} 已下载就绪", spec.name))
+                .map(|_| format!("✓ 已安装运行库与 {}", spec.name))
         }
+    } else {
+        install_model(http, spec, mirror, 0.0, 1.0, &cancel)
+            .await
+            .map(|_| format!("✓ {} 已下载就绪", spec.name))
     };
 
-    match &res {
-        Ok(msg) => set_download_state(false, "", 1.0, msg, false),
-        Err(err) => set_download_state(false, "", 0.0, err, true),
-    }
+    ACTIVE_DOWNLOADS.lock_safe().remove(component_id);
     res
 }
 
 /// Delete a single component (unloads active ONNX sessions first).
 pub fn delete_component(component_id: &str) -> Result<String, String> {
-    if get_download_state().busy {
-        return Err("请先等待或取消当前下载任务".into());
+    if ACTIVE_DOWNLOADS.lock_safe().contains_key(component_id) {
+        return Err("该组件正在下载中，请先取消下载".into());
     }
     super::runtime::unload_all_sessions();
     if component_id == COMP_ORT_RUNTIME {
@@ -670,9 +700,6 @@ fn delete_runtime_dir() -> Result<String, String> {
     match fs::remove_dir_all(&rdir) {
         Ok(()) => Ok("已删除 ONNX Runtime 运行库".into()),
         Err(_) => {
-            // On Windows, a previously LoadLibrary'd DLL remains locked until process exit.
-            // Mark it pending deletion so the app immediately treats it as uninstalled and
-            // removes the file cleanly on the very next startup before loading anything.
             let _ = fs::create_dir_all(&rdir);
             let _ = fs::write(pending_delete_marker(), b"1");
             Ok("已停用 ONNX Runtime，运行库文件将在下次重启软件时自动移除".into())
@@ -682,8 +709,8 @@ fn delete_runtime_dir() -> Result<String, String> {
 
 /// One-click delete for all downloaded PP-OCRv6 models and the ONNX Runtime library.
 pub fn delete_all_ppocr() -> Result<String, String> {
-    if get_download_state().busy {
-        return Err("请先等待或取消当前下载任务".into());
+    if has_active_downloads() {
+        return Err("请先等待或取消正在进行的下载任务".into());
     }
     super::runtime::unload_all_sessions();
     let mdir = models_dir();
