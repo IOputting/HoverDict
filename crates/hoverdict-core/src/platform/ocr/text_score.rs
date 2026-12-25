@@ -3,6 +3,39 @@
 use regex::Regex;
 
 use super::word_hit::is_cjk;
+
+pub(super) fn is_han(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}')
+}
+
+/// Remove single horizontal spaces (` `, NBSP, ideographic space) adjacent to Chinese
+/// full-width punctuation in lines containing Han characters, while preserving multi-space
+/// runs, newlines, tabs, ASCII punctuation, Latin words, and numbers.
+pub(super) fn clean_cjk_punctuation_spaces(s: &str) -> String {
+    const CJK_PUNCT: &str = "，。！？：；、（）【】《》“”‘’「」『』";
+    if !s.chars().any(is_han) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut prev: Option<char> = None;
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        let mut drop_space = false;
+        if matches!(c, ' ' | '\u{a0}' | '\u{3000}') {
+            if let (Some(a), Some(&b)) = (prev, it.peek()) {
+                let is_punct = |x: char| CJK_PUNCT.contains(x);
+                let glue = |x: char| is_han(x) || is_punct(x);
+                drop_space = glue(a) && glue(b) && (is_punct(a) || is_punct(b));
+            }
+        }
+        if !drop_space {
+            out.push(c);
+        }
+        prev = Some(c);
+    }
+    out
+}
+
 pub fn clean_ocr_text(raw: &str) -> String {
     static CJK_SP_RE: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r"([\u{4e00}-\u{9fff}])\s+([\u{4e00}-\u{9fff}])").unwrap());
@@ -20,7 +53,7 @@ pub fn clean_ocr_text(raw: &str) -> String {
         }
         cur = next;
     }
-    cur.trim().to_string()
+    clean_cjk_punctuation_spaces(&cur).trim().to_string()
 }
 
 /// Heuristic readability score used to choose between language engines (e.g. `en-GB`

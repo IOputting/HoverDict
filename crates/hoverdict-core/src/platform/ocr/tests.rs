@@ -1284,3 +1284,47 @@ fn bench_review2_240_labels() {
     println!("SUMMARY total={total_blocks} exact={exact_match} mismatches={mismatches:?}");
     assert_eq!(total_blocks, 240);
 }
+
+#[test]
+fn clean_cjk_punctuation_spaces_trims_only_single_cjk_punct_gaps() {
+    assert_eq!(clean_cjk_punctuation_spaces("中文 ， 测试 。"), "中文，测试。");
+    assert_eq!(
+        clean_cjk_punctuation_spaces("“ 识别 ” 、 【 文字 】"),
+        "“识别”、【文字】"
+    );
+    assert_eq!(clean_cjk_punctuation_spaces("测试 ， 123"), "测试， 123");
+    for unchanged in [
+        "Ctrl + Shift + Z",
+        "中文 OCR 1.25",
+        "甲  ，  乙",
+        "甲\n。\t乙",
+        "Hi, world!",
+    ] {
+        assert_eq!(clean_cjk_punctuation_spaces(unchanged), unchanged);
+    }
+    assert_eq!(clean_ocr_text("中 文 ， 测 试 。"), "中文，测试。");
+}
+
+#[test]
+fn estimate_median_line_height_distinguishes_small_and_large_text_bands() {
+    let blank = RgbImage::from_pixel(120, 80, image::Rgb([255, 255, 255]));
+    assert_eq!(estimate_median_line_height(&blank), None);
+
+    let mut small = RgbImage::from_pixel(120, 80, image::Rgb([255, 255, 255]));
+    for y in 10..22 {
+        for x in (10..90).step_by(6) {
+            small.put_pixel(x, y, image::Rgb([0, 0, 0]));
+        }
+    }
+    assert_eq!(estimate_median_line_height(&small), Some(12));
+
+    let mut large = RgbImage::from_pixel(120, 100, image::Rgb([255, 255, 255]));
+    for y in 20..60 {
+        for x in (10..90).step_by(6) {
+            large.put_pixel(x, y, image::Rgb([0, 0, 0]));
+        }
+    }
+    assert_eq!(estimate_median_line_height(&large), Some(40));
+    assert_eq!(choose_tesseract_scale(400, 100, Some(40)), 1.0);
+    assert_eq!(choose_tesseract_scale(400, 100, Some(14)), 3.0);
+}

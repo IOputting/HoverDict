@@ -1,6 +1,7 @@
 //! Windows.Media.Ocr engine caching and RGBA recognition passes.
 
 mod boxes;
+mod screenshot;
 
 pub use boxes::{
     ocr_boxes_from_gray, ocr_boxes_from_rgb, ocr_boxes_from_rgb_en, ocr_file_lines, ocr_rgb_lines,
@@ -201,7 +202,11 @@ pub fn ocr_rgb(rgb_in: &image::RgbImage) -> Option<String> {
         let nh = ((h as f32 * ratio).round() as u32).max(1);
         owned = image::imageops::resize(rgb_in, nw, nh, image::imageops::FilterType::Lanczos3);
         &owned
-    } else if w * 2 <= max_dim && h * 2 <= max_dim && (w < 1400 || h < 600) {
+    } else if w * 2 <= max_dim
+        && h * 2 <= max_dim
+        && (w < 1400 || h < 600)
+        && screenshot::needs_2x_upscale(rgb_in)
+    {
         let scale = 2u32;
         owned = image::imageops::resize(
             rgb_in,

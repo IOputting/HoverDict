@@ -488,3 +488,41 @@ pub(super) fn pad_border_rgb(rgb: &RgbImage, pad: u32) -> RgbImage {
     out
 }
 
+/// Estimate the median horizontal text line height in pixels by measuring contiguous
+/// scanline runs that contain at least 6 strong luminance transitions.
+/// Returns `None` when the image has too little text structure or continuous texture.
+pub(super) fn estimate_median_line_height(img: &RgbImage) -> Option<u32> {
+    let mut runs: Vec<u32> = Vec::new();
+    let mut height: u32 = 0;
+    for row in img.rows() {
+        let mut last: Option<i32> = None;
+        let mut edges = 0u32;
+        for pixel in row {
+            let lum = (pixel[0] as i32 + 2 * pixel[1] as i32 + pixel[2] as i32) / 4;
+            if last.is_some_and(|prev| (lum - prev).abs() > 28) {
+                edges += 1;
+            }
+            last = Some(lum);
+            if edges >= 6 {
+                break;
+            }
+        }
+        if edges >= 6 {
+            height += 1;
+        } else {
+            if (6..=100).contains(&height) {
+                runs.push(height);
+            }
+            height = 0;
+        }
+    }
+    if (6..=100).contains(&height) {
+        runs.push(height);
+    }
+    if runs.is_empty() {
+        return None;
+    }
+    runs.sort_unstable();
+    Some(runs[runs.len() / 2])
+}
+

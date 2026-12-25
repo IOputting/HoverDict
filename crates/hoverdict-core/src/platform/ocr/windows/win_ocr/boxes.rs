@@ -12,8 +12,11 @@ use super::super::super::preprocess::{
 use super::super::super::word_hit::{
     clean_word_token, filter_en_boxes_overlapping_cjk, is_cjk, split_mixed_script_boxes, OcrBox,
 };
+use super::super::super::text_score::clean_cjk_punctuation_spaces;
 use super::super::super::{looks_garbled_latin, score_ocr_text, OcrBlock};
-use super::{ocr_result_text, recognize_all_langs_rgba, recognize_en_only_rgba, recognize_rgba};
+use super::{
+    ocr_result_text, recognize_all_langs_rgba, recognize_en_only_rgba, recognize_rgba, screenshot,
+};
 
 pub enum WinOcrLinesOutcome {
     Lines(Vec<OcrBlock>, u32, u32),
@@ -65,7 +68,7 @@ fn extract_line_blocks(res: &OcrResult, scale_x: f32, scale_y: f32) -> (Vec<OcrB
     (blocks, filtered_all)
 }
 
-fn recognize_tile_lines(
+pub(super) fn recognize_tile_lines(
     rgb: &image::RgbImage,
     ox: i32,
     oy: i32,
@@ -153,13 +156,18 @@ pub fn ocr_rgb_lines(rgb: &image::RgbImage) -> WinOcrLinesOutcome {
             }
         }
         (merged, any_filtered_all)
-    } else if ow * 2 <= max_dim && oh * 2 <= max_dim && (ow < 1400 || oh < 600) {
-        let up = image::imageops::resize(rgb, ow * 2, oh * 2, image::imageops::FilterType::Lanczos3);
-        let (rw, rh) = up.dimensions();
-        recognize_tile_lines(&up, 0, 0, rw as f32 / ow as f32, rh as f32 / oh as f32)
     } else {
-        recognize_tile_lines(rgb, 0, 0, 1.0, 1.0)
+        let can_double = ow * 2 <= max_dim && oh * 2 <= max_dim && (ow < 1400 || oh < 600);
+        screenshot::recognize_lines_adaptive(rgb, can_double)
     };
+
+    let lines: Vec<OcrBlock> = lines
+        .into_iter()
+        .map(|mut b| {
+            b.text = clean_cjk_punctuation_spaces(&b.text);
+            b
+        })
+        .collect();
 
     if !lines.is_empty() {
         WinOcrLinesOutcome::Lines(lines, ow, oh)

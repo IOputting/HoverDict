@@ -30,8 +30,10 @@ use hover::{crop_hover_fingerprint, hover_crop_cache_get, hover_crop_cache_put};
 use macos::{get_macos_ocr_helper, run_macos_ocr, run_macos_ocr_lines};
 #[cfg(test)]
 use preprocess::{extract_color_contrast_crop, extract_white_text_mask};
-use preprocess::{encode_pgm, pad_white, preprocess_crop_f32};
+use preprocess::{encode_pgm, estimate_median_line_height, pad_white, preprocess_crop_f32};
 use tesseract::{parse_tsv_lines, run_tesseract_region_res};
+#[cfg(test)]
+use text_score::clean_cjk_punctuation_spaces;
 use text_score::{looks_garbled_latin, score_ocr_text};
 #[cfg(target_os = "windows")]
 use windows::{
@@ -133,7 +135,11 @@ fn trim_uniform_margins(img: &RgbImage) -> Option<(u32, u32, RgbImage)> {
     Some((x0, y0, cropped))
 }
 
-fn choose_tesseract_scale(cw: u32, ch: u32) -> f32 {
+fn choose_tesseract_scale(cw: u32, ch: u32, median_line_h: Option<u32>) -> f32 {
+    // Already-large headings (>= 36px tall) degrade and slow down if upscaled 2x-3x.
+    if median_line_h.is_some_and(|h| h >= 36) {
+        return 1.0;
+    }
     let scale: f32 = if cw.min(ch) < 220 && cw.max(ch) < 1000 {
         3.0
     } else if cw.max(ch) <= 1200 {
@@ -280,7 +286,7 @@ fn ocr_rgb_tesseract_blocks(img: &RgbImage) -> Result<OcrBlocksOutcome, String> 
         None => (0, 0, img),
     };
     let (cw, ch) = work_img.dimensions();
-    let scale = choose_tesseract_scale(cw, ch);
+    let scale = choose_tesseract_scale(cw, ch, estimate_median_line_height(work_img));
     let gray = pad_white(&preprocess_crop_f32(work_img, scale), 12);
     let pgm = encode_pgm(&gray);
     drop(gray);
@@ -337,7 +343,7 @@ fn ocr_rgb_tesseract_text(img: &RgbImage) -> Result<String, String> {
         None => img,
     };
     let (cw, ch) = work_img.dimensions();
-    let scale = choose_tesseract_scale(cw, ch);
+    let scale = choose_tesseract_scale(cw, ch, estimate_median_line_height(work_img));
     let gray = pad_white(&preprocess_crop_f32(work_img, scale), 12);
     let pgm = encode_pgm(&gray);
     drop(gray);
