@@ -13,7 +13,16 @@ use slint::{Color, ComponentHandle, Model, ModelRc, VecModel};
 use crate::{OverlayBlockItem, OverlayWindow};
 
 type NormRect = (f64, f64, f64, f64);
-type BlockEntry = (OverlayBlockData, Option<String>, bool, NormRect);
+
+struct OverlayBlockState {
+    data: OverlayBlockData,
+    error: Option<String>,
+    visible_fit: bool,
+    preserved_original: bool,
+    revealed: bool,
+    eff_rect: NormRect,
+    pop_rect: (f64, f64, f64, f64),
+}
 
 struct OverlayInner {
     seq: u64,
@@ -26,8 +35,7 @@ struct OverlayInner {
     tools_pos: i32,
     is_selection: bool,
     pinned: bool,
-    /// `(block, error, visible_fit, effective_rect_norm)`
-    blocks: Vec<BlockEntry>,
+    blocks: Vec<OverlayBlockState>,
 }
 
 impl Default for OverlayInner {
@@ -76,7 +84,7 @@ impl OverlayController {
                     .map(|g| {
                         g.blocks
                             .iter()
-                            .map(|(b, _, _, _)| b.text.trim())
+                            .map(|e| e.data.text.trim())
                             .filter(|s| !s.is_empty())
                             .collect::<Vec<_>>()
                             .join("\n")
@@ -111,7 +119,7 @@ impl OverlayController {
                         } else {
                             g.blocks
                                 .iter()
-                                .map(|(b, _, _, _)| b.text.trim())
+                                .map(|e| e.data.text.trim())
                                 .filter(|s| !s.is_empty())
                                 .collect::<Vec<_>>()
                                 .join("\n")
@@ -159,6 +167,113 @@ impl OverlayController {
                 }
             });
         }
+        {
+            let inner_c = Arc::clone(&inner);
+            let model_c = model.clone();
+            let weak = win.as_weak();
+            win.on_toggle_preserved_block(move |block_idx| {
+                let Some(w) = weak.upgrade() else { return };
+                let (win_w, win_h) = window_logical_size(&w);
+                let update = {
+                    let Ok(mut g) = inner_c.lock() else { return };
+                    let ctx_geom = OverlayGeom {
+                        content_x: g.content_x,
+                        content_y: g.content_y,
+                        content_w: g.content_w,
+                        content_h: g.content_h,
+                        win_w: win_w.max(g.content_x + g.content_w),
+                        win_h: win_h.max(g.content_y + g.content_h + 32.0),
+                        tools_pos: g.tools_pos,
+                        is_selection: g.is_selection,
+                    };
+                    let row = g
+                        .blocks
+                        .iter_mut()
+                        .enumerate()
+                        .find(|(_, e)| e.data.idx as i32 == block_idx && e.preserved_original)
+                        .map(|(row_idx, entry)| {
+                            entry.revealed = !entry.revealed;
+                            let built = build_block_item(
+                                &entry.data,
+                                entry.error.as_deref(),
+                                entry.revealed,
+                                ctx_geom,
+                            );
+                            entry.visible_fit = built.item.visible;
+                            entry.preserved_original = built.item.preserved_original;
+                            entry.eff_rect = built.eff_rect;
+                            entry.pop_rect = built.pop_rect;
+                            (row_idx, built.item)
+                        });
+                    row.map(|(row_idx, item)| {
+                        let (status, has_pres, all_rev) = compute_overlay_status(&g);
+                        g.status_text = status.clone();
+                        (row_idx, item, status, has_pres, all_rev)
+                    })
+                };
+                if let Some((row_idx, item, status, has_pres, all_rev)) = update {
+                    if row_idx < model_c.row_count() {
+                        model_c.set_row_data(row_idx, item);
+                    }
+                    w.set_status_text(status.into());
+                    w.set_has_preserved_original(has_pres);
+                    w.set_all_preserved_revealed(all_rev);
+                    sync_overlay_region(&w, &inner_c);
+                }
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let model_c = model.clone();
+            let weak = win.as_weak();
+            win.on_toggle_all_preserved(move || {
+                let Some(w) = weak.upgrade() else { return };
+                let (win_w, win_h) = window_logical_size(&w);
+                let (items, status, has_pres, all_rev) = {
+                    let Ok(mut g) = inner_c.lock() else { return };
+                    let any_hidden = g
+                        .blocks
+                        .iter()
+                        .any(|e| e.preserved_original && !e.revealed);
+                    let target_reveal = any_hidden;
+                    let ctx_geom = OverlayGeom {
+                        content_x: g.content_x,
+                        content_y: g.content_y,
+                        content_w: g.content_w,
+                        content_h: g.content_h,
+                        win_w: win_w.max(g.content_x + g.content_w),
+                        win_h: win_h.max(g.content_y + g.content_h + 32.0),
+                        tools_pos: g.tools_pos,
+                        is_selection: g.is_selection,
+                    };
+                    let mut out = Vec::with_capacity(g.blocks.len());
+                    for entry in &mut g.blocks {
+                        if entry.preserved_original {
+                            entry.revealed = target_reveal;
+                        }
+                        let built = build_block_item(
+                            &entry.data,
+                            entry.error.as_deref(),
+                            entry.revealed,
+                            ctx_geom,
+                        );
+                        entry.visible_fit = built.item.visible;
+                        entry.preserved_original = built.item.preserved_original;
+                        entry.eff_rect = built.eff_rect;
+                        entry.pop_rect = built.pop_rect;
+                        out.push(built.item);
+                    }
+                    let (status, has_pres, all_rev) = compute_overlay_status(&g);
+                    g.status_text = status.clone();
+                    (out, status, has_pres, all_rev)
+                };
+                model_c.set_vec(items);
+                w.set_status_text(status.into());
+                w.set_has_preserved_original(has_pres);
+                w.set_all_preserved_revealed(all_rev);
+                sync_overlay_region(&w, &inner_c);
+            });
+        }
 
         Self { inner, model }
     }
@@ -197,7 +312,15 @@ impl OverlayController {
                 .into_iter()
                 .map(|b| {
                     let r = (b.x, b.y, b.w, b.h);
-                    (b, None, false, r)
+                    OverlayBlockState {
+                        data: b,
+                        error: None,
+                        visible_fit: false,
+                        preserved_original: false,
+                        revealed: false,
+                        eff_rect: r,
+                        pop_rect: (0.0, 0.0, 0.0, 0.0),
+                    }
                 })
                 .collect();
         }
@@ -205,6 +328,8 @@ impl OverlayController {
         win.set_space_peeking(false);
         win.set_eye_peeking(false);
         win.set_pinned(false);
+        win.set_has_preserved_original(false);
+        win.set_all_preserved_revealed(false);
         win.set_status_text(status_text.into());
         win.set_content_x(payload.content_x as f32);
         win.set_content_y(payload.content_y as f32);
@@ -217,48 +342,62 @@ impl OverlayController {
     }
 
     pub fn apply_block_update(&self, win: &OverlayWindow, upd: OverlayBlockUpdate) {
-        let updated: Option<(usize, OverlayBlockItem, String)> = {
+        let (win_w, win_h) = window_logical_size(win);
+        let updated: Option<(usize, OverlayBlockItem, String, bool, bool)> = {
             let Ok(mut g) = self.inner.lock() else { return };
             if g.seq != upd.seq {
                 return;
             }
-            let content_w = g.content_w;
-            let content_h = g.content_h;
-            let is_selection = g.is_selection;
+            let ctx_geom = OverlayGeom {
+                content_x: g.content_x,
+                content_y: g.content_y,
+                content_w: g.content_w,
+                content_h: g.content_h,
+                win_w: win_w.max(g.content_x + g.content_w),
+                win_h: win_h.max(g.content_y + g.content_h + 32.0),
+                tools_pos: g.tools_pos,
+                is_selection: g.is_selection,
+            };
             let found = g
                 .blocks
                 .iter_mut()
                 .enumerate()
-                .find(|(_, (b, _, _, _))| b.idx == upd.idx)
-                .map(|(row_idx, (blk, err_slot, vis_slot, eff_rect))| {
-                    blk.loading = false;
-                    blk.text = upd.text;
-                    *err_slot = upd.error;
-                    let (item, eff) =
-                        build_block_item(blk, err_slot.as_deref(), content_w, content_h, is_selection);
-                    *vis_slot = item.visible;
-                    *eff_rect = eff;
-                    (row_idx, item)
+                .find(|(_, e)| e.data.idx == upd.idx)
+                .map(|(row_idx, entry)| {
+                    entry.data.loading = false;
+                    entry.data.text = upd.text;
+                    entry.error = upd.error;
+                    let built = build_block_item(
+                        &entry.data,
+                        entry.error.as_deref(),
+                        entry.revealed,
+                        ctx_geom,
+                    );
+                    entry.visible_fit = built.item.visible;
+                    entry.preserved_original = built.item.preserved_original;
+                    entry.eff_rect = built.eff_rect;
+                    entry.pop_rect = built.pop_rect;
+                    (row_idx, built.item)
                 });
             found.map(|(row_idx, item)| {
                 let total = g.blocks.len();
-                let done = g.blocks.iter().filter(|(b, _, _, _)| !b.loading).count();
+                let done = g.blocks.iter().filter(|e| !e.data.loading).count();
                 let hidden = g
                     .blocks
                     .iter()
-                    .filter(|(b, _, vis, _)| !b.loading && !*vis)
+                    .filter(|e| !e.data.loading && !e.visible_fit)
                     .count();
                 if done == total && hidden > 0 {
                     let mut hidden_err = 0usize;
                     let mut hidden_suppressed = 0usize;
                     let mut hidden_fit = 0usize;
-                    for (b, err, vis, _) in &g.blocks {
-                        if *vis {
+                    for e in &g.blocks {
+                        if e.visible_fit {
                             continue;
                         }
-                        if b.w <= 1e-4 || b.h <= 1e-4 {
+                        if e.data.w <= 1e-4 || e.data.h <= 1e-4 {
                             hidden_suppressed += 1;
-                        } else if err.is_some() || b.text.trim().is_empty() {
+                        } else if e.error.is_some() || e.data.text.trim().is_empty() {
                             hidden_err += 1;
                         } else {
                             hidden_fit += 1;
@@ -273,26 +412,18 @@ impl OverlayController {
                         ),
                     );
                 }
-                let next_status = if done < total {
-                    if is_selection {
-                        "正在翻译…".into()
-                    } else {
-                        format!("正在翻译 {done}/{total}")
-                    }
-                } else if hidden > 0 && !is_selection {
-                    format!("另有 {hidden} 处保留原图")
-                } else {
-                    String::new()
-                };
+                let (next_status, has_pres, all_rev) = compute_overlay_status(&g);
                 g.status_text = next_status.clone();
-                (row_idx, item, next_status)
+                (row_idx, item, next_status, has_pres, all_rev)
             })
         };
-        if let Some((row_idx, item, next_status)) = updated {
+        if let Some((row_idx, item, next_status, has_pres, all_rev)) = updated {
             if row_idx < self.model.row_count() {
                 self.model.set_row_data(row_idx, item);
             }
             win.set_status_text(next_status.into());
+            win.set_has_preserved_original(has_pres);
+            win.set_all_preserved_revealed(all_rev);
             sync_overlay_region(win, &self.inner);
         }
     }
@@ -367,22 +498,49 @@ impl OverlayController {
         sync_overlay_region(win, &self.inner);
     }
 
-    fn sync_blocks(&self, _win: &OverlayWindow) {
-        let Ok(mut g) = self.inner.lock() else { return };
-        let cw = g.content_w;
-        let ch = g.content_h;
-        let is_selection = g.is_selection;
-        let items: Vec<OverlayBlockItem> = g
-            .blocks
-            .iter_mut()
-            .map(|(b, err, vis, eff_rect)| {
-                let (item, eff) = build_block_item(b, err.as_deref(), cw, ch, is_selection);
-                *vis = item.visible;
-                *eff_rect = eff;
-                item
-            })
-            .collect();
+    fn sync_blocks(&self, win: &OverlayWindow) {
+        let (win_w, win_h) = window_logical_size(win);
+        let (items, status, has_pres, all_rev) = {
+            let Ok(mut g) = self.inner.lock() else { return };
+            let ctx_geom = OverlayGeom {
+                content_x: g.content_x,
+                content_y: g.content_y,
+                content_w: g.content_w,
+                content_h: g.content_h,
+                win_w: win_w.max(g.content_x + g.content_w),
+                win_h: win_h.max(g.content_y + g.content_h + 32.0),
+                tools_pos: g.tools_pos,
+                is_selection: g.is_selection,
+            };
+            let items: Vec<OverlayBlockItem> = g
+                .blocks
+                .iter_mut()
+                .map(|entry| {
+                    let built = build_block_item(
+                        &entry.data,
+                        entry.error.as_deref(),
+                        entry.revealed,
+                        ctx_geom,
+                    );
+                    entry.visible_fit = built.item.visible;
+                    entry.preserved_original = built.item.preserved_original;
+                    entry.eff_rect = built.eff_rect;
+                    entry.pop_rect = built.pop_rect;
+                    built.item
+                })
+                .collect();
+            let (status, has_pres, all_rev) = if g.blocks.is_empty() {
+                (g.status_text.clone(), false, false)
+            } else {
+                compute_overlay_status(&g)
+            };
+            g.status_text = status.clone();
+            (items, status, has_pres, all_rev)
+        };
         self.model.set_vec(items);
+        win.set_status_text(status.into());
+        win.set_has_preserved_original(has_pres);
+        win.set_all_preserved_revealed(all_rev);
     }
 }
 
@@ -465,13 +623,133 @@ fn fit_or_expand_block(
     }
 }
 
+#[derive(Clone, Copy)]
+struct OverlayGeom {
+    content_x: f64,
+    content_y: f64,
+    content_w: f64,
+    content_h: f64,
+    win_w: f64,
+    win_h: f64,
+    tools_pos: i32,
+    is_selection: bool,
+}
+
+struct BuiltBlockItem {
+    item: OverlayBlockItem,
+    eff_rect: NormRect,
+    pop_rect: (f64, f64, f64, f64),
+}
+
+fn window_logical_size(win: &OverlayWindow) -> (f64, f64) {
+    let sz = win.window().size();
+    let sf = (win.window().scale_factor() as f64).max(0.5);
+    ((sz.width as f64) / sf, (sz.height as f64) / sf)
+}
+
+fn compute_overlay_status(g: &OverlayInner) -> (String, bool, bool) {
+    let total = g.blocks.len();
+    let done = g.blocks.iter().filter(|e| !e.data.loading).count();
+    if done < total {
+        let msg = if g.is_selection {
+            "正在翻译…".into()
+        } else {
+            format!("正在翻译 {done}/{total}")
+        };
+        return (msg, false, false);
+    }
+    if g.is_selection {
+        return (String::new(), false, false);
+    }
+    let preserved_total = g.blocks.iter().filter(|e| e.preserved_original).count();
+    let preserved_hidden = g
+        .blocks
+        .iter()
+        .filter(|e| e.preserved_original && !e.revealed)
+        .count();
+    if preserved_total > 0 {
+        if preserved_hidden == 0 {
+            return (
+                format!("已展开 {preserved_total} 处原图译文 · 点此收起"),
+                true,
+                true,
+            );
+        }
+        return (
+            format!("另有 {preserved_hidden} 处保留原图 · 点此展开"),
+            true,
+            false,
+        );
+    }
+    let hidden_other = g
+        .blocks
+        .iter()
+        .filter(|e| !e.data.loading && !e.visible_fit)
+        .count();
+    if hidden_other > 0 {
+        return (format!("另有 {hidden_other} 处保留原图"), false, false);
+    }
+    (String::new(), false, false)
+}
+
+/// Compute a readable floating card rectangle (in overlay window logical coordinates)
+/// anchored near a preserved-original block, clamped cleanly inside the window bounds
+/// and clear of the floating toolbar strip.
+fn compute_preserved_popup_rect(
+    b: &OverlayBlockData,
+    display_text: &str,
+    geom: OverlayGeom,
+) -> ((f64, f64, f64, f64), f32) {
+    let pop_fs = if geom.win_h < 120.0 { 11.0 } else { 12.0 };
+    let pad_x = 14.0;
+    let pad_y = 8.0;
+    let max_card_w = (geom.win_w - 8.0).clamp(64.0, 320.0);
+    let max_line_units = display_text
+        .split('\n')
+        .map(|para| {
+            para.chars()
+                .map(|c| if c.is_ascii() { 0.58 } else { 1.04 })
+                .sum::<f64>()
+        })
+        .fold(0.0f64, f64::max);
+    let ideal_w = (max_line_units * pop_fs + pad_x + 4.0).ceil();
+    let orig_w = (b.w * geom.content_w).max(16.0);
+    let pop_w = ideal_w.max(orig_w.min(max_card_w)).clamp(44.0, max_card_w);
+
+    let avail_w = (pop_w - pad_x).max(20.0);
+    let mut total_lines = 0usize;
+    for para in display_text.split('\n') {
+        let units: f64 = para
+            .chars()
+            .map(|c| if c.is_ascii() { 0.58 } else { 1.04 })
+            .sum();
+        let wrapped = ((units * pop_fs) / avail_w).ceil().max(1.0) as usize;
+        total_lines += wrapped;
+    }
+    let top_min = if geom.tools_pos == 0 { 32.0 } else { 4.0 };
+    let bot_max = if geom.tools_pos == 1 {
+        (geom.win_h - 32.0).max(top_min + 26.0)
+    } else {
+        (geom.win_h - 4.0).max(top_min + 26.0)
+    };
+    let max_card_h = (bot_max - top_min).max(26.0);
+    let pop_h = ((total_lines as f64) * pop_fs * 1.38 + pad_y)
+        .ceil()
+        .clamp(24.0, max_card_h);
+
+    let orig_cx = geom.content_x + (b.x + b.w * 0.5) * geom.content_w;
+    let orig_cy = geom.content_y + (b.y + b.h * 0.5) * geom.content_h;
+    let pop_x = (orig_cx - pop_w * 0.5).clamp(4.0, (geom.win_w - pop_w - 4.0).max(4.0));
+    let pop_y = (orig_cy - pop_h * 0.5).clamp(top_min, (bot_max - pop_h).max(top_min));
+    ((pop_x, pop_y, pop_w, pop_h), pop_fs as f32)
+}
+
 fn build_block_item(
     b: &OverlayBlockData,
     err: Option<&str>,
-    content_w: f64,
-    content_h: f64,
-    is_selection: bool,
-) -> (OverlayBlockItem, (f64, f64, f64, f64)) {
+    revealed: bool,
+    geom: OverlayGeom,
+) -> BuiltBlockItem {
     let suppressed = b.w <= 1e-4 || b.h <= 1e-4;
     let has_error = err.is_some() && b.text.trim().is_empty();
     let display_text = if has_error {
@@ -480,14 +758,25 @@ fn build_block_item(
         b.text.clone()
     };
     let (eff_rect, font_px, center_v, fits, compact) =
-        fit_or_expand_block(b, &display_text, content_w, content_h);
+        fit_or_expand_block(b, &display_text, geom.content_w, geom.content_h);
     // Selection overlays always display the translation (or error) over the selected text;
     // multi-block OCR overlays preserve original pixels when a block is suppressed, failed,
     // or cannot fit even the minimum readable font size within safe margins.
-    let visible = if is_selection {
+    let visible = if geom.is_selection {
         !suppressed && !b.loading && !display_text.trim().is_empty()
     } else {
         !suppressed && !has_error && !b.loading && !display_text.trim().is_empty() && fits
+    };
+    let preserved_original = !geom.is_selection
+        && !suppressed
+        && !has_error
+        && !b.loading
+        && !display_text.trim().is_empty()
+        && !fits;
+    let (pop_rect, pop_font_size) = if preserved_original {
+        compute_preserved_popup_rect(b, &display_text, geom)
+    } else {
+        ((0.0, 0.0, 0.0, 0.0), 12.0)
     };
     let raw_bg = parse_css_color(
         &b.bg,
@@ -497,8 +786,9 @@ fn build_block_item(
             Color::from_rgb_u8(255, 255, 255)
         },
     );
-    (
-        OverlayBlockItem {
+    BuiltBlockItem {
+        item: OverlayBlockItem {
+            idx: b.idx as i32,
             x_pct: eff_rect.0 as f32,
             y_pct: eff_rect.1 as f32,
             w_pct: eff_rect.2 as f32,
@@ -519,9 +809,17 @@ fn build_block_item(
             center_v,
             visible,
             compact,
+            preserved_original,
+            revealed: preserved_original && revealed,
+            pop_x: pop_rect.0 as f32,
+            pop_y: pop_rect.1 as f32,
+            pop_w: pop_rect.2 as f32,
+            pop_h: pop_rect.3 as f32,
+            pop_font_size,
         },
         eff_rect,
-    )
+        pop_rect,
+    }
 }
 
 fn sync_overlay_region(win: &OverlayWindow, inner: &Arc<Mutex<OverlayInner>>) {
@@ -530,10 +828,7 @@ fn sync_overlay_region(win: &OverlayWindow, inner: &Arc<Mutex<OverlayInner>>) {
         return;
     }
     let eye_only = win.get_eye_peeking();
-    let sz = win.window().size();
-    let sf = (win.window().scale_factor() as f64).max(0.5);
-    let win_w = (sz.width as f64) / sf;
-    let win_h = (sz.height as f64) / sf;
+    let (win_w, win_h) = window_logical_size(win);
 
     let Ok(g) = inner.lock() else { return };
     let mut rects: Vec<(f64, f64, f64, f64, f64)> = Vec::with_capacity(g.blocks.len() + 2);
@@ -559,16 +854,29 @@ fn sync_overlay_region(win: &OverlayWindow, inner: &Arc<Mutex<OverlayInner>>) {
     }
 
     if !eye_only {
-        for (b, _, visible, eff) in &g.blocks {
-            if !*visible || b.loading {
+        for entry in &g.blocks {
+            if entry.data.loading {
                 continue;
             }
-            let bx = g.content_x + eff.0 * g.content_w;
-            let by = g.content_y + eff.1 * g.content_h;
-            let bw = eff.2 * g.content_w;
-            let bh = eff.3 * g.content_h;
-            let rad = if bh < 22.0 || bw < 48.0 { 2.0 } else { 4.0 };
-            rects.push((bx, by, bw, bh, rad));
+            if entry.visible_fit {
+                let bx = g.content_x + entry.eff_rect.0 * g.content_w;
+                let by = g.content_y + entry.eff_rect.1 * g.content_h;
+                let bw = entry.eff_rect.2 * g.content_w;
+                let bh = entry.eff_rect.3 * g.content_h;
+                let rad = if bh < 22.0 || bw < 48.0 { 2.0 } else { 4.0 };
+                rects.push((bx, by, bw, bh, rad));
+            } else if entry.preserved_original {
+                if entry.revealed {
+                    let (px, py, pw, ph) = entry.pop_rect;
+                    rects.push((px, py, pw, ph, 6.0));
+                } else {
+                    let bx = g.content_x + entry.eff_rect.0 * g.content_w;
+                    let by = g.content_y + entry.eff_rect.1 * g.content_h;
+                    let bw = (entry.eff_rect.2 * g.content_w).max(12.0);
+                    let bh = (entry.eff_rect.3 * g.content_h).max(12.0);
+                    rects.push((bx, by, bw, bh, 3.0));
+                }
+            }
         }
     }
 
@@ -738,16 +1046,45 @@ mod tests {
             text: "这是一段比选框更长的中文译文".into(),
             loading: false,
         };
-        let (ocr_item, _) = build_block_item(&tight, None, 60.0, 20.0, false);
-        assert!(!ocr_item.visible, "OCR overlay preserves original pixels on tight overflow");
+        let ocr_geom = OverlayGeom {
+            content_x: 0.0,
+            content_y: 32.0,
+            content_w: 60.0,
+            content_h: 20.0,
+            win_w: 220.0,
+            win_h: 80.0,
+            tools_pos: 0,
+            is_selection: false,
+        };
+        let ocr_built = build_block_item(&tight, None, false, ocr_geom);
+        assert!(
+            !ocr_built.item.visible,
+            "OCR overlay preserves original pixels on tight overflow"
+        );
+        assert!(
+            ocr_built.item.preserved_original,
+            "tight overflow OCR block should be marked preserved_original for click-to-reveal"
+        );
+        assert!(!ocr_built.item.revealed);
+        assert!(ocr_built.pop_rect.2 >= 44.0 && ocr_built.pop_rect.3 >= 24.0);
+        assert!(ocr_built.pop_rect.1 >= 32.0);
 
-        let (sel_item, _) = build_block_item(&tight, None, 60.0, 20.0, true);
-        assert!(sel_item.visible, "selection overlay must always show translation");
+        let ocr_revealed = build_block_item(&tight, None, true, ocr_geom);
+        assert!(ocr_revealed.item.preserved_original);
+        assert!(ocr_revealed.item.revealed);
+
+        let sel_geom = OverlayGeom {
+            is_selection: true,
+            ..ocr_geom
+        };
+        let sel_built = build_block_item(&tight, None, false, sel_geom);
+        assert!(sel_built.item.visible, "selection overlay must always show translation");
+        assert!(!sel_built.item.preserved_original);
 
         let mut err_blk = tight.clone();
         err_blk.text.clear();
-        let (sel_err, _) = build_block_item(&err_blk, Some("网络超时"), 60.0, 20.0, true);
-        assert!(sel_err.visible);
-        assert!(sel_err.has_error);
+        let sel_err = build_block_item(&err_blk, Some("网络超时"), false, sel_geom);
+        assert!(sel_err.item.visible);
+        assert!(sel_err.item.has_error);
     }
 }

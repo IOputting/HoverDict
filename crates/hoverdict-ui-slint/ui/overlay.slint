@@ -14,6 +14,8 @@ export component OverlayWindow inherits Window {
     in-out property <bool> external-space-peek: false;
     in-out property <bool> pinned: false;
     in-out property <bool> copy-flashed: false;
+    in-out property <bool> has-preserved-original: false;
+    in-out property <bool> all-preserved-revealed: false;
     in-out property <string> status-text: "";
     in-out property <length> content-x: 0px;
     in-out property <length> content-y: 0px;
@@ -32,6 +34,8 @@ export component OverlayWindow inherits Window {
     callback toggle-pin-clicked();
     callback close-clicked();
     callback peek-changed(bool);
+    callback toggle-preserved-block(int);
+    callback toggle-all-preserved();
 
     public function focus-root() {
         ov-focus.focus();
@@ -119,9 +123,110 @@ export component OverlayWindow inherits Window {
                     vertical-alignment: blk.center-v ? center : top;
                 }
             }
+
+            // Subtle clickable markers over preserved-original blocks (thin underline + tiny corner dot).
+            // Single-click reveals the full translation card; single-click again hides it.
+            for blk in root.blocks: Rectangle {
+                x: blk.x-pct * parent.width;
+                y: blk.y-pct * parent.height;
+                width: max(12px, blk.w-pct * parent.width);
+                height: max(12px, blk.h-pct * parent.height);
+                visible: blk.preserved-original && !blk.revealed && !blk.loading;
+                border-radius: 3px;
+                background: pres-ta.has-hover ? Theme.accent.transparentize(0.86) : transparent;
+                border-width: pres-ta.has-hover ? 1px : 0px;
+                border-color: Theme.accent.transparentize(0.42);
+                animate background { duration: 100ms; }
+
+                // Thin bottom underline cue
+                Rectangle {
+                    x: 1px;
+                    y: max(0px, parent.height - 2px);
+                    width: max(4px, parent.width - 2px);
+                    height: 1.5px;
+                    border-radius: 1px;
+                    background: pres-ta.has-hover
+                        ? Theme.accent.transparentize(0.12)
+                        : Theme.accent.transparentize(0.55);
+                }
+
+                // Subtle top-right corner dot cue
+                Rectangle {
+                    x: max(0px, parent.width - 4.5px);
+                    y: 0.5px;
+                    width: 4px;
+                    height: 4px;
+                    border-radius: 2px;
+                    background: pres-ta.has-hover
+                        ? Theme.accent.transparentize(0.05)
+                        : Theme.accent.transparentize(0.45);
+                }
+
+                pres-ta := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    mouse-cursor: pointer;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down) {
+                            root.internal-click();
+                            if (ev.button == PointerEventButton.right) {
+                                root.close-clicked();
+                            } else if (ev.button == PointerEventButton.left) {
+                                root.toggle-preserved-block(blk.idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Topmost layer for click-revealed preserved-original translation cards (above all regular blocks).
+        for blk in root.blocks: Rectangle {
+            x: blk.pop-x;
+            y: blk.pop-y;
+            width: blk.pop-w;
+            height: blk.pop-h;
+            visible: !root.any-peeking && blk.preserved-original && blk.revealed && !blk.loading;
+            background: blk.bg;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Theme.accent.transparentize(0.32);
+            drop-shadow-blur: 8px;
+            drop-shadow-color: #00000033;
+            drop-shadow-offset-y: 2px;
+            clip: true;
+
+            Text {
+                x: 7px;
+                y: 4px;
+                width: max(8px, parent.width - 14px);
+                height: max(8px, parent.height - 8px);
+                text: blk.text;
+                color: blk.fg;
+                font-size: blk.pop-font-size;
+                wrap: word-wrap;
+                vertical-alignment: center;
+            }
+
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                mouse-cursor: pointer;
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) {
+                        root.internal-click();
+                        if (ev.button == PointerEventButton.right) {
+                            root.close-clicked();
+                        } else if (ev.button == PointerEventButton.left) {
+                            root.toggle-preserved-block(blk.idx);
+                        }
+                    }
+                }
+            }
         }
 
         // Lightweight progress/status pill shown during OCR and translation.
+        // When preserved-original blocks exist, clicking the pill toggles revealing/hiding all of them.
         // Strictly capped to `toolbar.x - 10px` so it can never overlap the toolbar on narrow selections.
         status-pill := Rectangle {
             property <length> avail-w: max(0px, toolbar.x - 10px);
@@ -132,18 +237,41 @@ export component OverlayWindow inherits Window {
             y: toolbar.y + 1px;
             border-radius: 7px;
             border-width: 1px;
-            border-color: Theme.outline;
-            background: Theme.surface.transparentize(0.04);
+            border-color: root.has-preserved-original && (status-ta.has-hover || root.all-preserved-revealed)
+                ? Theme.accent.transparentize(0.35)
+                : Theme.outline;
+            background: root.has-preserved-original && status-ta.has-hover
+                ? Theme.surface-alt
+                : root.has-preserved-original && root.all-preserved-revealed
+                ? Theme.badge-bg
+                : Theme.surface.transparentize(0.04);
 
             status-lbl := Text {
                 x: 10px;
                 width: parent.width - 20px;
                 height: 100%;
                 text: root.status-text;
-                color: Theme.muted;
+                color: root.has-preserved-original ? Theme.accent : Theme.muted;
                 font-size: 11px;
                 vertical-alignment: center;
                 overflow: elide;
+            }
+
+            status-ta := TouchArea {
+                width: 100%;
+                height: 100%;
+                enabled: root.has-preserved-original;
+                mouse-cursor: root.has-preserved-original ? pointer : default;
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) {
+                        root.internal-click();
+                        if (ev.button == PointerEventButton.right) {
+                            root.close-clicked();
+                        } else if (ev.button == PointerEventButton.left && root.has-preserved-original) {
+                            root.toggle-all-preserved();
+                        }
+                    }
+                }
             }
         }
 

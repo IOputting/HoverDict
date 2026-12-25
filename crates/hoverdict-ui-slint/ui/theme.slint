@@ -98,6 +98,7 @@ export struct ServiceCardItem {
 }
 
 export struct OverlayBlockItem {
+    idx: int,
     x-pct: float,
     y-pct: float,
     w-pct: float,
@@ -111,6 +112,13 @@ export struct OverlayBlockItem {
     center-v: bool,
     visible: bool,
     compact: bool,
+    preserved-original: bool,
+    revealed: bool,
+    pop-x: length,
+    pop-y: length,
+    pop-w: length,
+    pop-h: length,
+    pop-font-size: length,
 }
 
 export struct SettingsServiceItem {
