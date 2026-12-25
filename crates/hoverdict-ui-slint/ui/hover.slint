@@ -1,4 +1,4 @@
-import { Theme, PartItem, IconBtn, PillBtn } from "theme.slint";
+import { Theme, PartItem, TokenRow, TokenFlow, IconBtn, PillBtn } from "theme.slint";
 
 export component HoverWindow inherits Window {
     title: "";
@@ -23,10 +23,20 @@ export component HoverWindow inherits Window {
     in-out property <string> status-title: "需要一次静默截屏授权";
     in-out property <string> status-message: "授权后即可使用鼠标悬停取词功能";
     in-out property <[PartItem]> parts: [];
+    in-out property <int> text-flow-id: -1;
+    in-out property <[TokenRow]> text-rows: [];
+    in-out property <int> selected-flow-id: -1;
+    in-out property <int> selection-start: -1;
+    in-out property <int> selection-end: -1;
 
     out property <length> desired-height: card.preferred-height + 4px;
 
     callback internal-click();
+    callback clear-selection();
+    callback flow-pointer-down(int, float, float, float);
+    callback flow-pointer-move(int, float, float, float);
+    callback flow-pointer-up(int, float, float, float);
+    callback flow-pointer-cancel();
     callback close-requested();
     callback authorize-clicked();
     callback star-clicked();
@@ -78,6 +88,7 @@ export component HoverWindow inherits Window {
                 pointer-event(ev) => {
                     if (ev.kind == PointerEventKind.down) {
                         root.internal-click();
+                        root.clear-selection();
                         card-focus.focus();
                     }
                 }
@@ -322,40 +333,32 @@ export component HoverWindow inherits Window {
                         }
                         if root.error-text == "" && root.parts.length > 0: VerticalLayout {
                             spacing: 2px;
-                            for p in root.parts: HorizontalLayout {
-                                spacing: 5px;
-                                alignment: start;
-                                if p.pos != "": Rectangle {
-                                    vertical-stretch: 0;
-                                    height: max(16px, Theme.font-size + 2px);
-                                    border-radius: 4px;
-                                    background: Theme.badge-bg;
-                                    HorizontalLayout {
-                                        padding-left: 4px;
-                                        padding-right: 4px;
-                                        Text {
-                                            text: p.pos;
-                                            font-size: Theme.fs-xxs;
-                                            font-weight: 600;
-                                            color: Theme.accent;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-                                }
-                                Text {
-                                    horizontal-stretch: 1;
-                                    text: p.means;
-                                    font-size: Theme.fs-sm;
-                                    color: Theme.text;
-                                    wrap: word-wrap;
-                                }
+                            for p in root.parts: TokenFlow {
+                                flow-id: p.flow-id;
+                                rows: p.token-rows;
+                                selected-flow-id: root.selected-flow-id;
+                                selection-start: root.selection-start;
+                                selection-end: root.selection-end;
+                                font-size: Theme.fs-sm;
+                                text-color: Theme.text;
+                                pointer-down(fid, x, y, h) => { root.flow-pointer-down(fid, x, y, h); }
+                                pointer-move(fid, x, y, h) => { root.flow-pointer-move(fid, x, y, h); }
+                                pointer-up(fid, x, y, h) => { root.flow-pointer-up(fid, x, y, h); }
+                                pointer-cancel => { root.flow-pointer-cancel(); }
                             }
                         }
-                        if root.error-text == "" && root.parts.length == 0 && root.translated-text != "": Text {
-                            text: root.translated-text;
+                        if root.error-text == "" && root.parts.length == 0 && root.text-rows.length > 0: TokenFlow {
+                            flow-id: root.text-flow-id;
+                            rows: root.text-rows;
+                            selected-flow-id: root.selected-flow-id;
+                            selection-start: root.selection-start;
+                            selection-end: root.selection-end;
                             font-size: Theme.fs-sm;
-                            color: Theme.text;
-                            wrap: word-wrap;
+                            text-color: Theme.text;
+                            pointer-down(fid, x, y, h) => { root.flow-pointer-down(fid, x, y, h); }
+                            pointer-move(fid, x, y, h) => { root.flow-pointer-move(fid, x, y, h); }
+                            pointer-up(fid, x, y, h) => { root.flow-pointer-up(fid, x, y, h); }
+                            pointer-cancel => { root.flow-pointer-cancel(); }
                         }
                         if root.has-more-hint: Text {
                             text: "更多释义可点击右上角展开";

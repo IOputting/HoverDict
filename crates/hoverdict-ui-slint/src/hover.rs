@@ -1,5 +1,6 @@
 //! Controller for the OCR hover lookup card (`HoverWindow`).
 
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,6 +10,10 @@ use hoverdict_core::controller;
 use hoverdict_core::ui_host::{AppContext, HoverStatePayload, WindowId};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
+use crate::mini::{
+    handle_flow_cancel, handle_flow_down, handle_flow_move, handle_flow_up,
+    tokenize_glosses_to_rows, tokenize_text_to_rows, FlowMeta, FlowUpOutcome, SelectionState,
+};
 use crate::{HoverWindow, PartItem};
 
 #[derive(Default)]
@@ -19,6 +24,8 @@ struct HoverCardMeta {
     lang: String,
     audio_url: Option<String>,
     state_kind: i32,
+    flows: HashMap<i32, FlowMeta>,
+    sel: SelectionState,
 }
 
 pub struct HoverController {
@@ -37,6 +44,101 @@ impl HoverController {
             let ctx_c = Arc::clone(&ctx);
             win.on_internal_click(move || {
                 controller::mark_internal_click(&ctx_c, "hover");
+            });
+        }
+        {
+            let m = Arc::clone(&meta);
+            let weak = win.as_weak();
+            win.on_clear_selection(move || {
+                if let Ok(mut g) = m.lock() {
+                    g.sel.clear_all();
+                }
+                if let Some(w) = weak.upgrade() {
+                    clear_hover_selection_ui(&w);
+                }
+            });
+        }
+        {
+            let m = Arc::clone(&meta);
+            let ctx_c = Arc::clone(&ctx);
+            let tg = Arc::clone(&timer_gen);
+            let weak = win.as_weak();
+            win.on_flow_pointer_down(move |flow_id, x, y, flow_h| {
+                tg.fetch_add(1, Ordering::SeqCst);
+                controller::mark_internal_click(&ctx_c, "hover");
+                let cleared = {
+                    let Ok(mut g) = m.lock() else { return };
+                    let HoverCardMeta { flows, sel, .. } = &mut *g;
+                    handle_flow_down(flows, sel, flow_id, x as f64, y as f64, flow_h as f64)
+                };
+                if cleared {
+                    if let Some(w) = weak.upgrade() {
+                        clear_hover_selection_ui(&w);
+                    }
+                }
+            });
+        }
+        {
+            let m = Arc::clone(&meta);
+            let weak = win.as_weak();
+            win.on_flow_pointer_move(move |flow_id, x, y, flow_h| {
+                let ui_update = {
+                    let Ok(mut g) = m.lock() else { return };
+                    let HoverCardMeta { flows, sel, .. } = &mut *g;
+                    handle_flow_move(flows, sel, flow_id, x as f64, y as f64, flow_h as f64)
+                };
+                if let (Some((fid, lo, hi)), Some(w)) = (ui_update, weak.upgrade()) {
+                    sync_hover_selection_ui(&w, fid, lo, hi);
+                }
+            });
+        }
+        {
+            let m = Arc::clone(&meta);
+            let ctx_c = Arc::clone(&ctx);
+            let tg = Arc::clone(&timer_gen);
+            let weak = win.as_weak();
+            win.on_flow_pointer_up(move |flow_id, x, y, flow_h| {
+                let (outcome, cur_word) = {
+                    let Ok(mut g) = m.lock() else { return };
+                    let cur = g.word.clone();
+                    let HoverCardMeta { flows, sel, .. } = &mut *g;
+                    (
+                        handle_flow_up(flows, sel, flow_id, x as f64, y as f64, flow_h as f64),
+                        cur,
+                    )
+                };
+                if let Some(w) = weak.upgrade() {
+                    match outcome {
+                        FlowUpOutcome::None => {}
+                        FlowUpOutcome::Clear => clear_hover_selection_ui(&w),
+                        FlowUpOutcome::Select(fid, lo, hi) => {
+                            tg.fetch_add(1, Ordering::SeqCst);
+                            sync_hover_selection_ui(&w, fid, lo, hi);
+                        }
+                        FlowUpOutcome::Lookup(candidate) => {
+                            clear_hover_selection_ui(&w);
+                            if !cur_word.trim().eq_ignore_ascii_case(&candidate) {
+                                controller::hover_lookup_word(&ctx_c, candidate);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        {
+            let m = Arc::clone(&meta);
+            let weak = win.as_weak();
+            win.on_flow_pointer_cancel(move || {
+                let restore = {
+                    let Ok(mut g) = m.lock() else { return };
+                    handle_flow_cancel(&mut g.sel)
+                };
+                if let Some(w) = weak.upgrade() {
+                    match restore {
+                        Some((fid, lo, hi)) => sync_hover_selection_ui(&w, fid, lo, hi),
+                        None => clear_hover_selection_ui(&w),
+                    }
+                }
             });
         }
         {
@@ -176,6 +278,10 @@ impl HoverController {
         payload: HoverStatePayload,
     ) {
         self.timer_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut g) = self.meta.lock() {
+            g.sel.clear_all();
+        }
+        clear_hover_selection_ui(win);
 
         match payload {
             HoverStatePayload::Focusing => {
@@ -267,34 +373,53 @@ impl HoverController {
                     .find(|p| !p.audio_url.is_empty())
                     .map(|p| p.audio_url.clone());
 
+                let font_px = (ctx.state.config_snapshot().font_size as f64).clamp(12.0, 20.0);
+                let def_px = (font_px - 1.0).max(11.0);
+                // HoverWindow width=320px, card inset=4px, horizontal padding=22px -> 294px inner width.
+                let def_units = (294.0 * 0.95 / def_px).clamp(12.0, 48.0);
+                let mut new_flows: HashMap<i32, FlowMeta> = HashMap::new();
+
                 let mut has_more = result.parts.len() > 3;
                 let parts_vec: Vec<PartItem> = result
                     .parts
                     .iter()
                     .take(3)
-                    .map(|p| {
+                    .enumerate()
+                    .map(|(p_idx, p)| {
                         let extra = p.means.len() > 3;
                         if extra {
                             has_more = true;
                         }
-                        let mut means = p
-                            .means
-                            .iter()
-                            .take(3)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join("；");
+                        let mut means_slice: Vec<String> = p.means.iter().take(3).cloned().collect();
                         if extra {
-                            means.push('…');
+                            if let Some(last) = means_slice.last_mut() {
+                                last.push('…');
+                            }
                         }
+                        let means = means_slice.join("；");
+                        let fid = 10 + p_idx as i32;
+                        let (rows, fmeta) =
+                            tokenize_glosses_to_rows(&p.pos, &means_slice, def_units, def_px);
+                        new_flows.insert(fid, fmeta);
                         PartItem {
                             pos: p.pos.clone().into(),
                             means: means.into(),
-                            flow_id: -1,
-                            token_rows: ModelRc::default(),
+                            flow_id: fid,
+                            token_rows: rows,
                         }
                     })
                     .collect();
+
+                let (text_flow_id, text_rows) =
+                    if parts_vec.is_empty() && !result.translated_text.trim().is_empty() {
+                        let fid = 1;
+                        let (rows, fmeta) =
+                            tokenize_text_to_rows(result.translated_text.trim(), def_units, def_px);
+                        new_flows.insert(fid, fmeta);
+                        (fid, rows)
+                    } else {
+                        (-1, ModelRc::default())
+                    };
 
                 let meaning_summary = crate::mini::extract_result_text(&result);
 
@@ -311,6 +436,8 @@ impl HoverController {
                     g.meaning = meaning_summary;
                     g.lang = lang;
                     g.audio_url = audio_url;
+                    g.flows = new_flows;
+                    g.sel.clear_all();
                 }
 
                 win.set_word(SharedString::from(word.clone()));
@@ -320,6 +447,8 @@ impl HoverController {
                 win.set_phonetics_line(phonetics_line.into());
                 win.set_error_text(result.error.unwrap_or_default().into());
                 win.set_translated_text(result.translated_text.into());
+                win.set_text_flow_id(text_flow_id);
+                win.set_text_rows(text_rows);
                 win.set_parts(ModelRc::from(Rc::new(VecModel::from(parts_vec))));
                 win.set_has_more_hint(has_more);
                 win.set_card_state(4);
@@ -407,6 +536,18 @@ impl HoverController {
             .clamp(800, 30_000);
         schedule_hide(Arc::clone(ctx), Arc::clone(&self.timer_gen), ms);
     }
+}
+
+fn sync_hover_selection_ui(win: &HoverWindow, flow_id: i32, lo: i32, hi: i32) {
+    win.set_selected_flow_id(flow_id);
+    win.set_selection_start(lo);
+    win.set_selection_end(hi);
+}
+
+fn clear_hover_selection_ui(win: &HoverWindow) {
+    win.set_selected_flow_id(-1);
+    win.set_selection_start(-1);
+    win.set_selection_end(-1);
 }
 
 fn request_hover_fit(win: &HoverWindow, ctx: &Arc<AppContext>) {

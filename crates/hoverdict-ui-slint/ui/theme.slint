@@ -159,6 +159,106 @@ export struct OcrComponentItem {
     download-text: string,
 }
 
+export component TokenFlow inherits Rectangle {
+    in property <int> flow-id: -1;
+    in property <[TokenRow]> rows;
+    in property <int> selected-flow-id: -1;
+    in property <int> selection-start: -1;
+    in property <int> selection-end: -1;
+    in property <length> font-size: Theme.fs-sm;
+    in property <color> text-color: Theme.text;
+
+    callback pointer-down(int, float, float, float);
+    callback pointer-move(int, float, float, float);
+    callback pointer-up(int, float, float, float);
+    callback pointer-cancel();
+
+    preferred-height: col.preferred-height;
+    min-height: col.min-height;
+
+    property <int> sel-lo: root.selected-flow-id == root.flow-id && root.selection-start >= 0
+        ? min(root.selection-start, root.selection-end) : -1;
+    property <int> sel-hi: root.selected-flow-id == root.flow-id && root.selection-start >= 0
+        ? max(root.selection-start, root.selection-end) : -1;
+
+    col := VerticalLayout {
+        width: 100%;
+        spacing: 0px;
+
+        for row in root.rows: row-el := Rectangle {
+            height: self.preferred-height;
+            HorizontalLayout {
+                spacing: 0px;
+                alignment: start;
+
+                for tok in row.tokens: chip := Rectangle {
+                    property <bool> is-selected: !tok.is-pos && root.sel-lo >= 0
+                        && tok.idx >= root.sel-lo && tok.idx <= root.sel-hi;
+                    property <bool> is-hovered: !tok.is-pos && tok.is-word
+                        && ta.has-hover && !ta.pressed
+                        && ta.mouse-y >= row-el.y && ta.mouse-y < row-el.y + row-el.height
+                        && ta.mouse-x >= chip.x && ta.mouse-x < chip.x + chip.width;
+                    border-radius: 3px;
+                    background: self.is-selected ? Theme.badge-bg
+                        : self.is-hovered ? Theme.surface-alt
+                        : transparent;
+
+                    HorizontalLayout {
+                        padding-left: 0px;
+                        padding-right: 0px;
+                        padding-top: 0px;
+                        padding-bottom: 0px;
+                        Text {
+                            text: tok.display;
+                            font-size: root.font-size;
+                            font-italic: tok.is-pos;
+                            font-weight: tok.is-pos ? 700 : 400;
+                            color: tok.is-pos ? Theme.accent
+                                : (chip.is-selected ? Theme.accent : root.text-color);
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: root.sel-lo >= 0 ? pointer : text;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                root.pointer-down(
+                    root.flow-id,
+                    self.mouse-x / 1px,
+                    self.mouse-y / 1px,
+                    max(1px, root.height) / 1px
+                );
+            } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) {
+                root.pointer-up(
+                    root.flow-id,
+                    self.mouse-x / 1px,
+                    self.mouse-y / 1px,
+                    max(1px, root.height) / 1px
+                );
+            } else if (ev.kind == PointerEventKind.cancel) {
+                root.pointer-cancel();
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.pointer-move(
+                    root.flow-id,
+                    self.mouse-x / 1px,
+                    self.mouse-y / 1px,
+                    max(1px, root.height) / 1px
+                );
+            }
+        }
+    }
+}
+
 export component IconBtn inherits Rectangle {
     in property <image> icon;
     in property <bool> active: false;

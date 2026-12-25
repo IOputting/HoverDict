@@ -77,37 +77,181 @@ struct FlowTokenMeta {
 }
 
 #[derive(Clone, Default)]
-struct FlowMeta {
+pub(crate) struct FlowMeta {
     source_text: String,
     rows: Vec<Vec<FlowTokenMeta>>,
     tokens_by_idx: Vec<FlowTokenMeta>,
 }
 
 #[derive(Default)]
-struct SelectionState {
-    active_flow_id: Option<i32>,
-    active_range: Option<(i32, i32)>,
-    active_text: String,
-    dragging_flow_id: Option<i32>,
-    drag_anchor_idx: Option<i32>,
-    drag_current_idx: Option<i32>,
-    drag_start_xy: (f64, f64),
-    drag_moved: bool,
-    down_in_active: bool,
+pub(crate) struct SelectionState {
+    pub(crate) active_flow_id: Option<i32>,
+    pub(crate) active_range: Option<(i32, i32)>,
+    pub(crate) active_text: String,
+    pub(crate) dragging_flow_id: Option<i32>,
+    pub(crate) drag_anchor_idx: Option<i32>,
+    pub(crate) drag_current_idx: Option<i32>,
+    pub(crate) drag_start_xy: (f64, f64),
+    pub(crate) drag_moved: bool,
+    pub(crate) down_in_active: bool,
 }
 
 impl SelectionState {
-    fn clear_all(&mut self) {
+    pub(crate) fn clear_all(&mut self) {
         *self = Self::default();
     }
 
-    fn clear_drag(&mut self) {
+    pub(crate) fn clear_drag(&mut self) {
         self.dragging_flow_id = None;
         self.drag_anchor_idx = None;
         self.drag_current_idx = None;
         self.drag_moved = false;
         self.down_in_active = false;
     }
+}
+
+pub(crate) enum FlowUpOutcome {
+    None,
+    Clear,
+    Select(i32, i32, i32),
+    Lookup(String),
+}
+
+pub(crate) fn handle_flow_down(
+    flows: &HashMap<i32, FlowMeta>,
+    sel: &mut SelectionState,
+    flow_id: i32,
+    x: f64,
+    y: f64,
+    flow_h: f64,
+) -> bool {
+    let hit = flows
+        .get(&flow_id)
+        .and_then(|f| hit_test_flow(f, x, y, flow_h, true));
+    match hit {
+        Some(idx) => {
+            let down_in_active = sel.active_flow_id == Some(flow_id)
+                && sel
+                    .active_range
+                    .map(|(lo, hi)| (lo..=hi).contains(&idx))
+                    .unwrap_or(false);
+            sel.dragging_flow_id = Some(flow_id);
+            sel.drag_anchor_idx = Some(idx);
+            sel.drag_current_idx = Some(idx);
+            sel.drag_start_xy = (x, y);
+            sel.drag_moved = false;
+            sel.down_in_active = down_in_active;
+            false
+        }
+        None => {
+            sel.clear_all();
+            true
+        }
+    }
+}
+
+pub(crate) fn handle_flow_move(
+    flows: &HashMap<i32, FlowMeta>,
+    sel: &mut SelectionState,
+    flow_id: i32,
+    x: f64,
+    y: f64,
+    flow_h: f64,
+) -> Option<(i32, i32, i32)> {
+    if sel.dragging_flow_id != Some(flow_id) {
+        return None;
+    }
+    let anchor = sel.drag_anchor_idx?;
+    let dx = x - sel.drag_start_xy.0;
+    let dy = y - sel.drag_start_xy.1;
+    if !sel.drag_moved && (dx * dx + dy * dy) >= 16.0 {
+        sel.drag_moved = true;
+    }
+    let cur_idx = flows
+        .get(&flow_id)
+        .and_then(|f| hit_test_flow(f, x, y, flow_h, false))?;
+    if cur_idx != anchor {
+        sel.drag_moved = true;
+    }
+    if !sel.drag_moved || sel.drag_current_idx == Some(cur_idx) {
+        return None;
+    }
+    sel.drag_current_idx = Some(cur_idx);
+    Some((flow_id, anchor.min(cur_idx), anchor.max(cur_idx)))
+}
+
+pub(crate) fn handle_flow_up(
+    flows: &HashMap<i32, FlowMeta>,
+    sel: &mut SelectionState,
+    flow_id: i32,
+    x: f64,
+    y: f64,
+    flow_h: f64,
+) -> FlowUpOutcome {
+    if sel.dragging_flow_id != Some(flow_id) {
+        return FlowUpOutcome::None;
+    }
+    let anchor = sel.drag_anchor_idx.unwrap_or(0);
+    let drag_moved = sel.drag_moved;
+    let down_in_active = sel.down_in_active;
+    let last_cur = sel.drag_current_idx.unwrap_or(anchor);
+    sel.clear_drag();
+
+    if drag_moved {
+        let end_idx = flows
+            .get(&flow_id)
+            .and_then(|f| hit_test_flow(f, x, y, flow_h, false))
+            .unwrap_or(last_cur);
+        let (lo, hi) = (anchor.min(end_idx), anchor.max(end_idx));
+        let text = flows
+            .get(&flow_id)
+            .map(|f| extract_flow_range_text(f, lo, hi))
+            .unwrap_or_default();
+        if !text.is_empty() && text.chars().count() <= 48 {
+            sel.active_flow_id = Some(flow_id);
+            sel.active_range = Some((lo, hi));
+            sel.active_text = text;
+            FlowUpOutcome::Select(flow_id, lo, hi)
+        } else {
+            sel.clear_all();
+            FlowUpOutcome::Clear
+        }
+    } else if down_in_active {
+        let query = sel.active_text.clone();
+        sel.clear_all();
+        if query.is_empty() || query.chars().count() > 48 {
+            FlowUpOutcome::Clear
+        } else {
+            FlowUpOutcome::Lookup(query)
+        }
+    } else {
+        let word_query = flows
+            .get(&flow_id)
+            .and_then(|f| f.tokens_by_idx.get(anchor as usize))
+            .and_then(|tok| {
+                if tok.is_word && !tok.query.is_empty() {
+                    Some(tok.query.clone())
+                } else {
+                    None
+                }
+            });
+        if let Some(q) = word_query {
+            sel.active_flow_id = Some(flow_id);
+            sel.active_range = Some((anchor, anchor));
+            sel.active_text = q;
+            FlowUpOutcome::Select(flow_id, anchor, anchor)
+        } else {
+            sel.clear_all();
+            FlowUpOutcome::Clear
+        }
+    }
+}
+
+pub(crate) fn handle_flow_cancel(sel: &mut SelectionState) -> Option<(i32, i32, i32)> {
+    sel.clear_drag();
+    sel.active_flow_id
+        .zip(sel.active_range)
+        .map(|(fid, (lo, hi))| (fid, lo, hi))
 }
 
 struct MiniInner {
@@ -216,30 +360,8 @@ impl MiniController {
                 controller::mark_internal_click(&ctx_c, "mini");
                 let cleared = {
                     let Ok(mut g) = inner_c.lock() else { return };
-                    let hit = g
-                        .flows
-                        .get(&flow_id)
-                        .and_then(|f| hit_test_flow(f, x as f64, y as f64, flow_h as f64, true));
-                    match hit {
-                        Some(idx) => {
-                            let down_in_active = g.sel.active_flow_id == Some(flow_id)
-                                && g.sel
-                                    .active_range
-                                    .map(|(lo, hi)| (lo..=hi).contains(&idx))
-                                    .unwrap_or(false);
-                            g.sel.dragging_flow_id = Some(flow_id);
-                            g.sel.drag_anchor_idx = Some(idx);
-                            g.sel.drag_current_idx = Some(idx);
-                            g.sel.drag_start_xy = (x as f64, y as f64);
-                            g.sel.drag_moved = false;
-                            g.sel.down_in_active = down_in_active;
-                            false
-                        }
-                        None => {
-                            g.sel.clear_all();
-                            true
-                        }
-                    }
+                    let MiniInner { flows, sel, .. } = &mut *g;
+                    handle_flow_down(flows, sel, flow_id, x as f64, y as f64, flow_h as f64)
                 };
                 if cleared {
                     if let Some(w) = weak.upgrade() {
@@ -252,34 +374,10 @@ impl MiniController {
             let inner_c = Arc::clone(&inner);
             let weak = win.as_weak();
             win.on_flow_pointer_move(move |flow_id, x, y, flow_h| {
-                let ui_update: Option<(i32, i32, i32)> = {
+                let ui_update = {
                     let Ok(mut g) = inner_c.lock() else { return };
-                    if g.sel.dragging_flow_id != Some(flow_id) {
-                        return;
-                    }
-                    let Some(anchor) = g.sel.drag_anchor_idx else { return };
-                    let dx = x as f64 - g.sel.drag_start_xy.0;
-                    let dy = y as f64 - g.sel.drag_start_xy.1;
-                    if !g.sel.drag_moved && (dx * dx + dy * dy) >= 16.0 {
-                        g.sel.drag_moved = true;
-                    }
-                    let hit = g
-                        .flows
-                        .get(&flow_id)
-                        .and_then(|f| hit_test_flow(f, x as f64, y as f64, flow_h as f64, false));
-                    let Some(cur_idx) = hit else { return };
-                    if cur_idx != anchor {
-                        g.sel.drag_moved = true;
-                    }
-                    if !g.sel.drag_moved {
-                        return;
-                    }
-                    if g.sel.drag_current_idx == Some(cur_idx) {
-                        return;
-                    }
-                    g.sel.drag_current_idx = Some(cur_idx);
-                    let (lo, hi) = (anchor.min(cur_idx), anchor.max(cur_idx));
-                    Some((flow_id, lo, hi))
+                    let MiniInner { flows, sel, .. } = &mut *g;
+                    handle_flow_move(flows, sel, flow_id, x as f64, y as f64, flow_h as f64)
                 };
                 if let (Some((fid, lo, hi)), Some(w)) = (ui_update, weak.upgrade()) {
                     sync_selection_ui(&w, fid, lo, hi);
@@ -291,86 +389,19 @@ impl MiniController {
             let ctx_c = Arc::clone(&ctx);
             let weak = win.as_weak();
             win.on_flow_pointer_up(move |flow_id, x, y, flow_h| {
-                enum UpOutcome {
-                    None,
-                    Clear,
-                    Select(i32, i32, i32),
-                    Lookup(String),
-                }
                 let outcome = {
                     let Ok(mut g) = inner_c.lock() else { return };
-                    if g.sel.dragging_flow_id != Some(flow_id) {
-                        UpOutcome::None
-                    } else {
-                        let anchor = g.sel.drag_anchor_idx.unwrap_or(0);
-                        let drag_moved = g.sel.drag_moved;
-                        let down_in_active = g.sel.down_in_active;
-                        let last_cur = g.sel.drag_current_idx.unwrap_or(anchor);
-                        g.sel.clear_drag();
-
-                        if drag_moved {
-                            let end_idx = g
-                                .flows
-                                .get(&flow_id)
-                                .and_then(|f| {
-                                    hit_test_flow(f, x as f64, y as f64, flow_h as f64, false)
-                                })
-                                .unwrap_or(last_cur);
-                            let (lo, hi) = (anchor.min(end_idx), anchor.max(end_idx));
-                            let text = g
-                                .flows
-                                .get(&flow_id)
-                                .map(|f| extract_flow_range_text(f, lo, hi))
-                                .unwrap_or_default();
-                            if !text.is_empty() && text.chars().count() <= 48 {
-                                g.sel.active_flow_id = Some(flow_id);
-                                g.sel.active_range = Some((lo, hi));
-                                g.sel.active_text = text;
-                                UpOutcome::Select(flow_id, lo, hi)
-                            } else {
-                                g.sel.clear_all();
-                                UpOutcome::Clear
-                            }
-                        } else if down_in_active {
-                            let query = g.sel.active_text.clone();
-                            g.sel.clear_all();
-                            if query.is_empty() || query.chars().count() > 48 {
-                                UpOutcome::Clear
-                            } else {
-                                UpOutcome::Lookup(query)
-                            }
-                        } else {
-                            let word_query = g
-                                .flows
-                                .get(&flow_id)
-                                .and_then(|f| f.tokens_by_idx.get(anchor as usize))
-                                .and_then(|tok| {
-                                    if tok.is_word && !tok.query.is_empty() {
-                                        Some(tok.query.clone())
-                                    } else {
-                                        None
-                                    }
-                                });
-                            if let Some(q) = word_query {
-                                g.sel.active_flow_id = Some(flow_id);
-                                g.sel.active_range = Some((anchor, anchor));
-                                g.sel.active_text = q;
-                                UpOutcome::Select(flow_id, anchor, anchor)
-                            } else {
-                                g.sel.clear_all();
-                                UpOutcome::Clear
-                            }
-                        }
-                    }
+                    let MiniInner { flows, sel, .. } = &mut *g;
+                    handle_flow_up(flows, sel, flow_id, x as f64, y as f64, flow_h as f64)
                 };
                 if let Some(w) = weak.upgrade() {
                     match outcome {
-                        UpOutcome::None => {}
-                        UpOutcome::Clear => clear_selection_ui(&w),
-                        UpOutcome::Select(fid, lo, hi) => {
+                        FlowUpOutcome::None => {}
+                        FlowUpOutcome::Clear => clear_selection_ui(&w),
+                        FlowUpOutcome::Select(fid, lo, hi) => {
                             sync_selection_ui(&w, fid, lo, hi);
                         }
-                        UpOutcome::Lookup(candidate) => {
+                        FlowUpOutcome::Lookup(candidate) => {
                             clear_selection_ui(&w);
                             if !w.get_query_text().trim().eq_ignore_ascii_case(&candidate) {
                                 w.set_query_text(candidate.clone().into());
@@ -387,11 +418,7 @@ impl MiniController {
             win.on_flow_pointer_cancel(move || {
                 let restore = {
                     let Ok(mut g) = inner_c.lock() else { return };
-                    g.sel.clear_drag();
-                    match (g.sel.active_flow_id, g.sel.active_range) {
-                        (Some(fid), Some((lo, hi))) => Some((fid, lo, hi)),
-                        _ => None,
-                    }
+                    handle_flow_cancel(&mut g.sel)
                 };
                 if let Some(w) = weak.upgrade() {
                     if let Some((fid, lo, hi)) = restore {
@@ -1333,7 +1360,7 @@ fn pack_raw_into_rows(
     )
 }
 
-fn tokenize_glosses_to_rows(
+pub(crate) fn tokenize_glosses_to_rows(
     pos: &str,
     means: &[String],
     max_units: f64,
@@ -1369,7 +1396,7 @@ fn tokenize_glosses_to_rows(
     pack_raw_into_rows(joined, raw, max_units, font_px)
 }
 
-fn tokenize_text_to_rows(
+pub(crate) fn tokenize_text_to_rows(
     text: &str,
     max_units: f64,
     font_px: f64,
