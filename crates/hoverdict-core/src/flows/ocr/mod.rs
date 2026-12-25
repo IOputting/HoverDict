@@ -9,8 +9,8 @@ use std::time::Duration;
 use crate::geometry::monitor_scale_at;
 use crate::platform::clipboard::write_clipboard;
 use crate::platform::ocr::{
-    capture_interactive_area, ocr_image_file, ocr_rgb_blocks, ocr_rgb_text, CapturedFileOwnership,
-    OcrBlocksOutcome,
+    capture_interactive_area, ocr_image_file_with_route, ocr_rgb_blocks_with_route,
+    ocr_rgb_text_with_route, CapturedFileOwnership, OcrBlocksOutcome,
 };
 use crate::platform::send_notification;
 use crate::ui_host::AppContext;
@@ -106,8 +106,12 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                 [rx, ry, rw, rh]
             }
         });
-        let overlay_requested = !silent && ctx.state.config_snapshot().ocr_overlay_replace;
+        let cfg_snap = ctx.state.config_snapshot();
+        let overlay_requested = !silent && cfg_snap.ocr_overlay_replace;
         let use_overlay = overlay_requested && rect_opt.is_some();
+        let overlay_route = cfg_snap.ocr.overlay.clone();
+        let snip_route = cfg_snap.ocr.snip_text.clone();
+        let ocr_cpu_threads = cfg_snap.ocr.cpu_threads;
 
         if use_overlay {
             // Allocate overlay generation BEFORE OCR starts so a newer capture immediately
@@ -137,16 +141,17 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
 
             let parsed = tokio::task::spawn_blocking({
                 let p = path.clone();
+                let route = overlay_route.clone();
                 move || {
                     if let Some(rgb) = rgb_opt {
-                        let ocr = ocr_rgb_blocks(&rgb);
+                        let ocr = ocr_rgb_blocks_with_route(&rgb, &route, ocr_cpu_threads);
                         (ocr, Some(rgb))
                     } else if let Some(ref p) = p {
                         // Decode image file ONCE and share for both OCR and color sampling.
                         match image::open(p) {
                             Ok(img) => {
                                 let rgb = img.to_rgb8();
-                                let ocr = ocr_rgb_blocks(&rgb);
+                                let ocr = ocr_rgb_blocks_with_route(&rgb, &route, ocr_cpu_threads);
                                 (ocr, Some(rgb))
                             }
                             Err(e) => (Err(e.to_string()), None),
@@ -225,11 +230,12 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
 
         let ocr_res = tokio::task::spawn_blocking({
             let p = path.clone();
+            let route = snip_route.clone();
             move || {
                 if let Some(ref rgb) = rgb_opt {
-                    ocr_rgb_text(rgb)
+                    ocr_rgb_text_with_route(rgb, &route, ocr_cpu_threads)
                 } else if let Some(ref p) = p {
-                    ocr_image_file(p)
+                    ocr_image_file_with_route(p, &route, ocr_cpu_threads)
                 } else {
                     Ok(String::new())
                 }

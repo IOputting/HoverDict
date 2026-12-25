@@ -146,6 +146,17 @@ export struct BlacklistRow {
     items: [string],
 }
 
+export struct OcrComponentItem {
+    id: string,
+    name: string,
+    desc: string,
+    approx-size: string,
+    installed: bool,
+    size-label: string,
+    pending-delete: bool,
+    downloading: bool,
+}
+
 export component IconBtn inherits Rectangle {
     in property <image> icon;
     in property <bool> active: false;

@@ -11,9 +11,7 @@ pub(super) use hit::{find_mixed_latin_reocr_rects, hit_test_below_icon};
 #[cfg(test)]
 pub(super) use hit::find_mixed_latin_reocr_rect;
 pub(super) use hit::hit_test_candidate;
-pub(super) use vote::{has_consensus_early_return, select_best_candidate, HitCandidate};
-#[cfg(any(target_os = "windows", test))]
-pub(super) use vote::HitTier;
+pub(super) use vote::{has_consensus_early_return, select_best_candidate, HitCandidate, HitTier};
 
 const PUNCT_STRIP: &[char] = &[
     ' ', '\t', '\r', '\n', '.', ',', ';', ':', '!', '?', '"', '\'', '(', ')', '[', ']', '{', '}',
@@ -114,6 +112,10 @@ pub struct HoverOcrHints {
     /// True display DPI scale factor (e.g. 1.0, 1.5, 2.0) of the captured monitor.
     /// Values <= 0.0 fall back to heuristic detection.
     pub dpi_scale: f32,
+    /// Per-scenario OCR routing for hover lookup (`system` or `ppocr_v6` with Det+Rec choice).
+    pub ocr_route: crate::core::config::OcrRouteConfig,
+    /// Configured CPU thread count for ONNX Runtime (0 = auto).
+    pub ocr_cpu_threads: u32,
 }
 
 #[derive(Debug, Clone)]

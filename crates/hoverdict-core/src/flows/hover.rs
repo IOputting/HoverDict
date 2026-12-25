@@ -329,10 +329,13 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
                 return;
             }
 
+            let cfg_ocr = ctx.state.config_snapshot();
             let hints = HoverOcrHints {
                 is_desktop,
                 uia_words: uia_res.context_words,
                 dpi_scale,
+                ocr_route: cfg_ocr.ocr.hover.clone(),
+                ocr_cpu_threads: cfg_ocr.ocr.cpu_threads,
             };
             match crop_opt {
                 Some((crop, ax, ay, sx, sy)) => {

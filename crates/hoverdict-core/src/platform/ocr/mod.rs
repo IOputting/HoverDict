@@ -6,6 +6,7 @@ mod hover;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+pub mod ppocr;
 mod preprocess;
 mod tesseract;
 mod text_score;
@@ -364,6 +365,45 @@ fn ocr_rgb_tesseract_text(img: &RgbImage) -> Result<String, String> {
     Ok(clean_ocr_text(&raw))
 }
 
+/// Perform OCR directly on an in-memory `RgbImage` (zero PNG encode/decode overhead),
+/// honoring the caller's per-scenario OCR routing (`system` or `ppocr_v6`, with automatic
+/// fallback to system OCR if PP-OCRv6 is not installed or fails).
+pub fn ocr_rgb_blocks_with_route(
+    rgb: &RgbImage,
+    route: &crate::core::config::OcrRouteConfig,
+    cpu_threads: u32,
+) -> Result<OcrBlocksOutcome, String> {
+    if route.uses_ppocr() {
+        let (ow, oh) = rgb.dimensions();
+        match ppocr::recognize_line_blocks(rgb, &route.det_model, &route.rec_model, cpu_threads) {
+            Ok(lines) => {
+                let blocks = group_lines_into_blocks(lines);
+                if blocks.is_empty() {
+                    return Ok(OcrBlocksOutcome::Empty);
+                }
+                let full_text = blocks
+                    .iter()
+                    .map(|b| b.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Ok(OcrBlocksOutcome::Blocks {
+                    full_text,
+                    blocks,
+                    img_w: ow.max(1),
+                    img_h: oh.max(1),
+                });
+            }
+            Err(e) => {
+                crate::core::log::warn(
+                    "ocr",
+                    &format!("ppocr overlay fallback to system OCR: {e}"),
+                );
+            }
+        }
+    }
+    ocr_rgb_blocks(rgb)
+}
+
 /// Perform OCR directly on an in-memory `RgbImage` (zero PNG encode/decode overhead).
 pub fn ocr_rgb_blocks(rgb: &RgbImage) -> Result<OcrBlocksOutcome, String> {
     #[cfg(target_os = "windows")]
@@ -420,6 +460,25 @@ pub fn ocr_rgb_blocks(rgb: &RgbImage) -> Result<OcrBlocksOutcome, String> {
     ocr_rgb_tesseract_blocks(rgb)
 }
 
+pub fn ocr_rgb_text_with_route(
+    rgb: &RgbImage,
+    route: &crate::core::config::OcrRouteConfig,
+    cpu_threads: u32,
+) -> Result<String, String> {
+    if route.uses_ppocr() {
+        match ppocr::recognize_text(rgb, &route.det_model, &route.rec_model, cpu_threads) {
+            Ok(raw) => return Ok(clean_ocr_text(&raw)),
+            Err(e) => {
+                crate::core::log::warn(
+                    "ocr",
+                    &format!("ppocr text fallback to system OCR: {e}"),
+                );
+            }
+        }
+    }
+    ocr_rgb_text(rgb)
+}
+
 pub fn ocr_rgb_text(rgb: &RgbImage) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     if let Some(raw) = run_windows_ocr_rgb(rgb) {
@@ -427,6 +486,28 @@ pub fn ocr_rgb_text(rgb: &RgbImage) -> Result<String, String> {
     }
 
     ocr_rgb_tesseract_text(rgb)
+}
+
+pub fn ocr_image_file_with_route(
+    path: &PathBuf,
+    route: &crate::core::config::OcrRouteConfig,
+    cpu_threads: u32,
+) -> Result<String, String> {
+    if route.uses_ppocr() {
+        if let Ok(img) = image::open(path) {
+            let rgb = img.to_rgb8();
+            match ppocr::recognize_text(&rgb, &route.det_model, &route.rec_model, cpu_threads) {
+                Ok(raw) => return Ok(clean_ocr_text(&raw)),
+                Err(e) => {
+                    crate::core::log::warn(
+                        "ocr",
+                        &format!("ppocr file fallback to system OCR: {e}"),
+                    );
+                }
+            }
+        }
+    }
+    ocr_image_file(path)
 }
 
 pub fn ocr_image_file(path: &PathBuf) -> Result<String, String> {

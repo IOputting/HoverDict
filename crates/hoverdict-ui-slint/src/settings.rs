@@ -1,4 +1,4 @@
-//! Controller for the 6-tab Settings & Vocab/Flashcard window (`SettingsWindow`).
+//! Controller for the 7-tab Settings & Vocab/Flashcard window (`SettingsWindow`).
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -7,14 +7,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hoverdict_core::controller;
-use hoverdict_core::core::config::{AppConfig, ServiceConfig};
+use hoverdict_core::core::config::{
+    AppConfig, ServiceConfig, OCR_ENGINE_PPOCR_V6, OCR_ENGINE_SYSTEM, PPOCR_DET_SMALL,
+    PPOCR_DET_TINY, PPOCR_REC_SMALL, PPOCR_REC_TINY,
+};
 use hoverdict_core::core::vocab::{HistoryEntry, VocabEntry};
 use hoverdict_core::services::ServiceMeta;
 use hoverdict_core::ui_host::{AppContext, WindowId};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::icons::load_service_icon;
-use crate::{BlacklistRow, HistoryRowItem, SettingsServiceItem, SettingsWindow, VocabRowItem};
+use crate::{
+    BlacklistRow, HistoryRowItem, OcrComponentItem, SettingsServiceItem, SettingsWindow,
+    VocabRowItem,
+};
 
 #[derive(Default)]
 struct ReviewState {
@@ -35,6 +41,7 @@ struct SettingsInner {
     undecryptable: Vec<String>,
     selected_svc: String,
     delete_confirm_gen: u64,
+    ocr_delete_all_gen: u64,
     saved_gen: u64,
     vocab: Vec<VocabEntry>,
     history: Vec<HistoryEntry>,
@@ -87,6 +94,7 @@ impl SettingsController {
             undecryptable: secret_status.undecryptable_services,
             selected_svc,
             delete_confirm_gen: 0,
+            ocr_delete_all_gen: 0,
             saved_gen: 0,
             vocab: Vec::new(),
             history: Vec::new(),
@@ -99,12 +107,13 @@ impl SettingsController {
         win.set_secret_plaintext_warn(secret_status.backend == "plaintext_0600");
 
         if let Some(ver) = controller::take_just_updated(&ctx) {
-            win.set_active_tab(5);
+            win.set_active_tab(6);
             win.set_update_status(format!("✓ 已成功更新至 v{ver}").into());
             win.set_update_status_kind(1);
         }
 
         sync_all_config_to_ui(win, &inner);
+        sync_ocr_storage_ui(win, &inner);
 
         // Async hydrate log info, vocab, history, running apps
         {
@@ -142,7 +151,10 @@ impl SettingsController {
                     w.set_recording_hk_idx(-1);
                     if tab == 2 {
                         refresh_running_apps_async(&w, Arc::clone(&inner_c));
-                    } else if tab == 4 {
+                    } else if tab == 3 {
+                        w.set_ocr_delete_all_confirm(false);
+                        sync_ocr_storage_ui(&w, &inner_c);
+                    } else if tab == 5 {
                         refresh_vocab_history_async(&w, Arc::clone(&inner_c));
                     }
                 }
@@ -1129,7 +1141,257 @@ impl SettingsController {
             });
         }
 
-        // Tab 5: Network & About
+        // Tab 3: OCR Settings
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
+            win.on_ocr_config_changed(move || {
+                let Some(w) = weak.upgrade() else { return };
+                if let Ok(mut g) = inner_c.lock() {
+                    g.cfg.ocr.overlay.engine = if w.get_ocr_overlay_engine_idx() == 1 {
+                        OCR_ENGINE_PPOCR_V6.into()
+                    } else {
+                        OCR_ENGINE_SYSTEM.into()
+                    };
+                    g.cfg.ocr.overlay.det_model = if w.get_ocr_overlay_det_idx() == 1 {
+                        PPOCR_DET_SMALL.into()
+                    } else {
+                        PPOCR_DET_TINY.into()
+                    };
+                    g.cfg.ocr.overlay.rec_model = if w.get_ocr_overlay_rec_idx() == 0 {
+                        PPOCR_REC_TINY.into()
+                    } else {
+                        PPOCR_REC_SMALL.into()
+                    };
+
+                    g.cfg.ocr.snip_text.engine = if w.get_ocr_snip_engine_idx() == 1 {
+                        OCR_ENGINE_PPOCR_V6.into()
+                    } else {
+                        OCR_ENGINE_SYSTEM.into()
+                    };
+                    g.cfg.ocr.snip_text.det_model = if w.get_ocr_snip_det_idx() == 1 {
+                        PPOCR_DET_SMALL.into()
+                    } else {
+                        PPOCR_DET_TINY.into()
+                    };
+                    g.cfg.ocr.snip_text.rec_model = if w.get_ocr_snip_rec_idx() == 0 {
+                        PPOCR_REC_TINY.into()
+                    } else {
+                        PPOCR_REC_SMALL.into()
+                    };
+
+                    g.cfg.ocr.hover.engine = if w.get_ocr_hover_engine_idx() == 1 {
+                        OCR_ENGINE_PPOCR_V6.into()
+                    } else {
+                        OCR_ENGINE_SYSTEM.into()
+                    };
+                    g.cfg.ocr.hover.det_model = if w.get_ocr_hover_det_idx() == 1 {
+                        PPOCR_DET_SMALL.into()
+                    } else {
+                        PPOCR_DET_TINY.into()
+                    };
+                    g.cfg.ocr.hover.rec_model = if w.get_ocr_hover_rec_idx() == 1 {
+                        PPOCR_REC_SMALL.into()
+                    } else {
+                        PPOCR_REC_TINY.into()
+                    };
+
+                    g.cfg.ocr.cpu_threads = match w.get_ocr_cpu_threads_idx() {
+                        1 => 2,
+                        2 => 4,
+                        3 => 6,
+                        4 => 8,
+                        _ => 0,
+                    };
+                    g.cfg.ocr.idle_unload_secs = match w.get_ocr_idle_unload_idx() {
+                        1 => 600,
+                        2 => 120,
+                        3 => 0,
+                        _ => 300,
+                    };
+                    g.cfg.ocr.download_mirror = if w.get_ocr_mirror_idx() == 1 {
+                        "huggingface".into()
+                    } else {
+                        "hf_mirror".into()
+                    };
+                }
+                sync_ocr_storage_ui(&w, &inner_c);
+                schedule_save(
+                    weak.clone(),
+                    Arc::clone(&ctx_c),
+                    Arc::clone(&inner_c),
+                    Arc::clone(&sg),
+                    200,
+                );
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let weak = win.as_weak();
+            win.on_ocr_download_clicked(move |comp_id| {
+                let cid = comp_id.to_string();
+                let mirror = inner_c
+                    .lock()
+                    .map(|g| g.cfg.ocr.download_mirror.clone())
+                    .unwrap_or_else(|_| "hf_mirror".into());
+                if let Some(w) = weak.upgrade() {
+                    w.set_ocr_delete_all_confirm(false);
+                    w.set_ocr_download_busy(true);
+                    w.set_ocr_download_progress(0.02);
+                    w.set_ocr_download_status("准备下载…".into());
+                    w.set_ocr_download_status_kind(0);
+                }
+                let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                {
+                    let done_poll = Arc::clone(&done_flag);
+                    let weak_poll = weak.clone();
+                    let inner_poll = Arc::clone(&inner_c);
+                    hoverdict_core::runtime::spawn(async move {
+                        while !done_poll.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(180)).await;
+                            let weak_ui = weak_poll.clone();
+                            let inner_ui = Arc::clone(&inner_poll);
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(w) = weak_ui.upgrade() {
+                                    sync_ocr_storage_ui(&w, &inner_ui);
+                                }
+                            });
+                        }
+                    });
+                }
+                let ctx_run = Arc::clone(&ctx_c);
+                let inner_done = Arc::clone(&inner_c);
+                let weak_done = weak.clone();
+                hoverdict_core::runtime::spawn(async move {
+                    let res = controller::download_ocr_component(&ctx_run, cid, mirror).await;
+                    done_flag.store(true, Ordering::SeqCst);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = weak_done.upgrade() {
+                            sync_ocr_storage_ui(&w, &inner_done);
+                            match res {
+                                Ok(msg) => {
+                                    w.set_ocr_download_status(msg.into());
+                                    w.set_ocr_download_status_kind(1);
+                                }
+                                Err(err) => {
+                                    w.set_ocr_download_status(err.into());
+                                    w.set_ocr_download_status_kind(2);
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+        }
+        {
+            win.on_ocr_download_cancel_clicked(move || {
+                controller::cancel_ocr_download();
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let weak = win.as_weak();
+            win.on_ocr_delete_component_clicked(move |comp_id| {
+                let cid = comp_id.to_string();
+                let inner_done = Arc::clone(&inner_c);
+                let weak_done = weak.clone();
+                hoverdict_core::runtime::spawn(async move {
+                    let res = controller::delete_ocr_component(cid).await;
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = weak_done.upgrade() {
+                            sync_ocr_storage_ui(&w, &inner_done);
+                            match res {
+                                Ok(msg) => {
+                                    w.set_ocr_download_status(msg.into());
+                                    w.set_ocr_download_status_kind(1);
+                                }
+                                Err(err) => {
+                                    w.set_ocr_download_status(err.into());
+                                    w.set_ocr_download_status_kind(2);
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let weak = win.as_weak();
+            win.on_ocr_delete_all_clicked(move || {
+                let Some(w) = weak.upgrade() else { return };
+                if !w.get_ocr_delete_all_confirm() {
+                    w.set_ocr_delete_all_confirm(true);
+                    let gen = inner_c
+                        .lock()
+                        .map(|mut g| {
+                            g.ocr_delete_all_gen += 1;
+                            g.ocr_delete_all_gen
+                        })
+                        .unwrap_or(0);
+                    let weak_t = weak.clone();
+                    let inner_t = Arc::clone(&inner_c);
+                    hoverdict_core::runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if inner_t
+                                .lock()
+                                .map(|g| g.ocr_delete_all_gen == gen)
+                                .unwrap_or(false)
+                            {
+                                if let Some(w) = weak_t.upgrade() {
+                                    w.set_ocr_delete_all_confirm(false);
+                                }
+                            }
+                        });
+                    });
+                    return;
+                }
+                w.set_ocr_delete_all_confirm(false);
+                let ctx_run = Arc::clone(&ctx_c);
+                let inner_done = Arc::clone(&inner_c);
+                let weak_done = weak.clone();
+                hoverdict_core::runtime::spawn(async move {
+                    let res = controller::delete_all_ppocr(&ctx_run).await;
+                    let latest_cfg = controller::get_config(&ctx_run);
+                    if let Ok(mut g) = inner_done.lock() {
+                        g.cfg.ocr = latest_cfg.ocr;
+                    }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = weak_done.upgrade() {
+                            sync_ocr_config_to_ui(&w, &inner_done);
+                            sync_ocr_storage_ui(&w, &inner_done);
+                            match res {
+                                Ok(msg) => {
+                                    w.set_ocr_download_status(msg.into());
+                                    w.set_ocr_download_status_kind(1);
+                                }
+                                Err(err) => {
+                                    w.set_ocr_download_status(err.into());
+                                    w.set_ocr_download_status_kind(2);
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+        }
+        {
+            let weak = win.as_weak();
+            win.on_ocr_unload_memory_clicked(move || {
+                controller::unload_ppocr_sessions();
+                if let Some(w) = weak.upgrade() {
+                    w.set_ocr_download_status("✓ 已释放内存中的 ONNX 推理会话".into());
+                    w.set_ocr_download_status_kind(1);
+                }
+            });
+        }
+
+        // Tab 6: Network & About
         {
             let inner_c = Arc::clone(&inner);
             let ctx_c = Arc::clone(&ctx);
@@ -1461,6 +1723,7 @@ fn sync_all_config_to_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>
         win.set_auto_update(c.auto_update);
         win.set_enable_debug_log(c.enable_debug_log);
     }
+    sync_ocr_config_to_ui(win, inner);
     sync_services_ui(win, inner);
     sync_hover_service_list(win, inner);
     sync_blacklist_ui(win, inner);
@@ -1820,6 +2083,108 @@ fn sync_review_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
             win.set_review_back_main(back.into());
         }
     }
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    if bytes == 0 {
+        return "未下载".into();
+    }
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1.0 {
+        format!("{mb:.1} MB")
+    } else {
+        format!("{:.0} KB", (bytes as f64 / 1024.0).max(1.0))
+    }
+}
+
+fn sync_ocr_config_to_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
+    let Ok(g) = inner.lock() else { return };
+    let o = &g.cfg.ocr;
+    win.set_ocr_overlay_engine_idx(if o.overlay.uses_ppocr() { 1 } else { 0 });
+    win.set_ocr_overlay_det_idx(if o.overlay.det_model == PPOCR_DET_SMALL { 1 } else { 0 });
+    win.set_ocr_overlay_rec_idx(if o.overlay.rec_model == PPOCR_REC_TINY { 0 } else { 1 });
+
+    win.set_ocr_snip_engine_idx(if o.snip_text.uses_ppocr() { 1 } else { 0 });
+    win.set_ocr_snip_det_idx(if o.snip_text.det_model == PPOCR_DET_SMALL { 1 } else { 0 });
+    win.set_ocr_snip_rec_idx(if o.snip_text.rec_model == PPOCR_REC_TINY { 0 } else { 1 });
+
+    win.set_ocr_hover_engine_idx(if o.hover.uses_ppocr() { 1 } else { 0 });
+    win.set_ocr_hover_det_idx(if o.hover.det_model == PPOCR_DET_SMALL { 1 } else { 0 });
+    win.set_ocr_hover_rec_idx(if o.hover.rec_model == PPOCR_REC_SMALL { 1 } else { 0 });
+
+    win.set_ocr_cpu_threads_idx(match o.cpu_threads {
+        2 => 1,
+        4 => 2,
+        6 => 3,
+        8 => 4,
+        _ => 0,
+    });
+    win.set_ocr_idle_unload_idx(match o.idle_unload_secs {
+        600 => 1,
+        120 => 2,
+        0 => 3,
+        _ => 0,
+    });
+    win.set_ocr_mirror_idx(if o.download_mirror == "huggingface" { 1 } else { 0 });
+}
+
+fn sync_ocr_storage_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
+    let st = controller::get_ocr_storage_status();
+    let (ov_ready, sn_ready, hv_ready) = inner
+        .lock()
+        .map(|g| {
+            let o = &g.cfg.ocr;
+            (
+                hoverdict_core::platform::ocr::ppocr::is_pair_ready(
+                    &o.overlay.det_model,
+                    &o.overlay.rec_model,
+                ),
+                hoverdict_core::platform::ocr::ppocr::is_pair_ready(
+                    &o.snip_text.det_model,
+                    &o.snip_text.rec_model,
+                ),
+                hoverdict_core::platform::ocr::ppocr::is_pair_ready(
+                    &o.hover.det_model,
+                    &o.hover.rec_model,
+                ),
+            )
+        })
+        .unwrap_or((false, false, false));
+
+    win.set_ocr_overlay_ready(ov_ready);
+    win.set_ocr_snip_ready(sn_ready);
+    win.set_ocr_hover_ready(hv_ready);
+    win.set_ocr_storage_dir(st.root_dir.into());
+    win.set_ocr_total_size_label(if st.total_bytes == 0 {
+        "未下载".into()
+    } else {
+        format!("已占 {}", format_bytes_human(st.total_bytes)).into()
+    });
+    win.set_ocr_download_busy(st.download.busy);
+    win.set_ocr_download_progress(st.download.progress);
+    if st.download.busy {
+        win.set_ocr_download_status(st.download.status_text.clone().into());
+        win.set_ocr_download_status_kind(0);
+    }
+
+    let items: Vec<OcrComponentItem> = st
+        .components
+        .into_iter()
+        .map(|c| {
+            let downloading = st.download.busy && st.download.active_id == c.id;
+            OcrComponentItem {
+                id: c.id.into(),
+                name: c.name.into(),
+                desc: c.desc.into(),
+                approx_size: c.approx_size.into(),
+                installed: c.installed,
+                size_label: format_bytes_human(c.size_bytes).into(),
+                pending_delete: c.pending_delete,
+                downloading,
+            }
+        })
+        .collect();
+    win.set_ocr_components(ModelRc::from(Rc::new(VecModel::from(items))));
 }
 
 #[cfg(test)]

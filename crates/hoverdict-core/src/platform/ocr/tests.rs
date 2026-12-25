@@ -160,6 +160,7 @@ fn uia_context_words_correct_minor_ocr_typo() {
         is_desktop: true,
         uia_words: vec!["Internet".into(), "Explorer".into()],
         dpi_scale: 1.0,
+        ..Default::default()
     };
     assert_eq!(
         select_best_candidate(&candidates, &hints),

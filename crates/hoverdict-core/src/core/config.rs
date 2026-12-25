@@ -139,6 +139,110 @@ fn default_true() -> bool {
     true
 }
 
+pub const OCR_ENGINE_SYSTEM: &str = "system";
+pub const OCR_ENGINE_PPOCR_V6: &str = "ppocr_v6";
+
+pub const PPOCR_DET_TINY: &str = "ppocrv6_tiny_det";
+pub const PPOCR_DET_SMALL: &str = "ppocrv6_small_det";
+pub const PPOCR_REC_TINY: &str = "ppocrv6_tiny_rec";
+pub const PPOCR_REC_SMALL: &str = "ppocrv6_small_rec";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OcrRouteConfig {
+    /// "system" | "ppocr_v6"
+    pub engine: String,
+    /// "ppocrv6_tiny_det" | "ppocrv6_small_det"
+    pub det_model: String,
+    /// "ppocrv6_tiny_rec" | "ppocrv6_small_rec"
+    pub rec_model: String,
+}
+
+impl Default for OcrRouteConfig {
+    fn default() -> Self {
+        Self {
+            engine: OCR_ENGINE_SYSTEM.into(),
+            det_model: PPOCR_DET_TINY.into(),
+            rec_model: PPOCR_REC_SMALL.into(),
+        }
+    }
+}
+
+impl OcrRouteConfig {
+    pub fn normalize(&mut self) {
+        if !matches!(self.engine.as_str(), OCR_ENGINE_SYSTEM | OCR_ENGINE_PPOCR_V6) {
+            self.engine = OCR_ENGINE_SYSTEM.into();
+        }
+        if !matches!(self.det_model.as_str(), PPOCR_DET_TINY | PPOCR_DET_SMALL) {
+            self.det_model = PPOCR_DET_TINY.into();
+        }
+        if !matches!(self.rec_model.as_str(), PPOCR_REC_TINY | PPOCR_REC_SMALL) {
+            self.rec_model = PPOCR_REC_SMALL.into();
+        }
+    }
+
+    pub fn uses_ppocr(&self) -> bool {
+        self.engine == OCR_ENGINE_PPOCR_V6
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OcrConfig {
+    /// Screenshot in-place overlay translation OCR routing
+    pub overlay: OcrRouteConfig,
+    /// Screenshot text extraction (silent copy / mini window) OCR routing
+    pub snip_text: OcrRouteConfig,
+    /// Hover word lookup OCR routing
+    pub hover: OcrRouteConfig,
+    /// ONNX Runtime CPU intra-op threads (0 = auto)
+    pub cpu_threads: u32,
+    /// Auto-unload loaded ONNX sessions after idle seconds (0 = disable)
+    pub idle_unload_secs: u64,
+    /// Model download mirror: "hf_mirror" | "huggingface"
+    pub download_mirror: String,
+}
+
+impl Default for OcrConfig {
+    fn default() -> Self {
+        Self {
+            overlay: OcrRouteConfig {
+                engine: OCR_ENGINE_SYSTEM.into(),
+                det_model: PPOCR_DET_TINY.into(),
+                rec_model: PPOCR_REC_SMALL.into(),
+            },
+            snip_text: OcrRouteConfig {
+                engine: OCR_ENGINE_SYSTEM.into(),
+                det_model: PPOCR_DET_TINY.into(),
+                rec_model: PPOCR_REC_SMALL.into(),
+            },
+            hover: OcrRouteConfig {
+                engine: OCR_ENGINE_SYSTEM.into(),
+                det_model: PPOCR_DET_TINY.into(),
+                rec_model: PPOCR_REC_TINY.into(),
+            },
+            cpu_threads: 0,
+            idle_unload_secs: 300,
+            download_mirror: "hf_mirror".into(),
+        }
+    }
+}
+
+impl OcrConfig {
+    pub fn normalize(&mut self) {
+        self.overlay.normalize();
+        self.snip_text.normalize();
+        self.hover.normalize();
+        self.cpu_threads = self.cpu_threads.min(16);
+        if self.idle_unload_secs > 3600 {
+            self.idle_unload_secs = 3600;
+        }
+        if !matches!(self.download_mirror.as_str(), "hf_mirror" | "huggingface") {
+            self.download_mirror = "hf_mirror".into();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServiceConfig {
@@ -360,6 +464,8 @@ pub struct AppConfig {
     pub service_order: Vec<String>,
     pub services: HashMap<String, ServiceConfig>,
     pub window_geometry: HashMap<String, [i32; 4]>,
+    #[serde(default)]
+    pub ocr: OcrConfig,
 }
 
 impl Default for AppConfig {
@@ -402,6 +508,7 @@ impl Default for AppConfig {
             service_order: BUILTIN_SERVICES.iter().map(|s| s.to_string()).collect(),
             services: default_services(),
             window_geometry: HashMap::new(),
+            ocr: OcrConfig::default(),
         }
     }
 }
@@ -552,6 +659,7 @@ impl AppConfig {
             }
         }
         self.app_blacklist = bl;
+        self.ocr.normalize();
     }
 
     pub fn selection_popup_enabled(&self) -> bool {
@@ -667,5 +775,27 @@ mod tests {
         none_mode.normalize();
         assert!(!none_mode.enable_mouse_selection_popup);
         assert!(!none_mode.effective_hotkeys().contains_key("translate_selection"));
+    }
+
+    #[test]
+    fn test_ocr_config_defaults_and_normalization() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.ocr.overlay.engine, OCR_ENGINE_SYSTEM);
+        assert_eq!(cfg.ocr.overlay.det_model, PPOCR_DET_TINY);
+        assert_eq!(cfg.ocr.overlay.rec_model, PPOCR_REC_SMALL);
+        assert_eq!(cfg.ocr.hover.rec_model, PPOCR_REC_TINY);
+
+        cfg.ocr.overlay.engine = "invalid".into();
+        cfg.ocr.overlay.det_model = "bad_det".into();
+        cfg.ocr.snip_text.rec_model = "bad_rec".into();
+        cfg.ocr.cpu_threads = 99;
+        cfg.ocr.download_mirror = "unknown".into();
+        cfg.normalize();
+
+        assert_eq!(cfg.ocr.overlay.engine, OCR_ENGINE_SYSTEM);
+        assert_eq!(cfg.ocr.overlay.det_model, PPOCR_DET_TINY);
+        assert_eq!(cfg.ocr.snip_text.rec_model, PPOCR_REC_SMALL);
+        assert_eq!(cfg.ocr.cpu_threads, 16);
+        assert_eq!(cfg.ocr.download_mirror, "hf_mirror");
     }
 }

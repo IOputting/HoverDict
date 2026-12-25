@@ -1,7 +1,7 @@
 import { Palette, LineEdit, ScrollView, Slider, TextEdit } from "std-widgets.slint";
 import {
     Theme, CheckRow, IconBtn, PillBtn, ThemedCombo,
-    SettingsServiceItem, VocabRowItem, HistoryRowItem, BlacklistRow
+    SettingsServiceItem, VocabRowItem, HistoryRowItem, BlacklistRow, OcrComponentItem
 } from "theme.slint";
 
 component SectionCard inherits Rectangle {
@@ -91,7 +91,7 @@ export component SettingsWindow inherits Window {
     background: Theme.bg;
     default-font-family: Theme.font-family;
 
-    // Navigation: 0=general, 1=services, 2=capture, 3=hotkeys, 4=vocab, 5=network
+    // Navigation: 0=general, 1=services, 2=capture, 3=ocr, 4=hotkeys, 5=vocab, 6=network
     in-out property <int> active-tab: 0;
     in-out property <string> footer-status: "所有更改自动保存并即时生效";
     // 0=muted, 1=success, 2=danger
@@ -166,7 +166,33 @@ export component SettingsWindow inherits Window {
     in-out property <string> blacklist-input: "";
     in-out property <[BlacklistRow]> app-blacklist-rows: [];
 
-    // --- Tab 3: Hotkeys ---
+    // --- Tab 3: OCR Settings ---
+    // Engine index: 0=system, 1=ppocr_v6; Det: 0=tiny, 1=small; Rec: 0=tiny, 1=small
+    in-out property <int> ocr-overlay-engine-idx: 0;
+    in-out property <int> ocr-overlay-det-idx: 0;
+    in-out property <int> ocr-overlay-rec-idx: 1;
+    in-out property <bool> ocr-overlay-ready: true;
+    in-out property <int> ocr-snip-engine-idx: 0;
+    in-out property <int> ocr-snip-det-idx: 0;
+    in-out property <int> ocr-snip-rec-idx: 1;
+    in-out property <bool> ocr-snip-ready: true;
+    in-out property <int> ocr-hover-engine-idx: 0;
+    in-out property <int> ocr-hover-det-idx: 0;
+    in-out property <int> ocr-hover-rec-idx: 0;
+    in-out property <bool> ocr-hover-ready: true;
+    in-out property <int> ocr-cpu-threads-idx: 0; // 0=auto, 1=2, 2=4, 3=6, 4=8
+    in-out property <int> ocr-idle-unload-idx: 0; // 0=5m, 1=10m, 2=2m, 3=never
+    in-out property <int> ocr-mirror-idx: 0; // 0=hf_mirror, 1=huggingface
+    in-out property <string> ocr-total-size-label: "未下载";
+    in-out property <string> ocr-storage-dir: "";
+    in-out property <bool> ocr-download-busy: false;
+    in-out property <float> ocr-download-progress: 0.0;
+    in-out property <string> ocr-download-status: "";
+    in-out property <int> ocr-download-status-kind: 0; // 0=muted, 1=success, 2=danger
+    in-out property <bool> ocr-delete-all-confirm: false;
+    in-out property <[OcrComponentItem]> ocr-components: [];
+
+    // --- Tab 4: Hotkeys ---
     in-out property <string> hk-toggle-mini: "Ctrl+Alt+N";
     in-out property <string> hk-translate-selection: "Ctrl";
     in-out property <string> hk-ocr-translate: "Ctrl+Shift+Z";
@@ -237,6 +263,12 @@ export component SettingsWindow inherits Window {
     callback refresh-running-apps();
     callback add-blacklist-app(string);
     callback remove-blacklist-app(string);
+    callback ocr-config-changed();
+    callback ocr-download-clicked(string);
+    callback ocr-download-cancel-clicked();
+    callback ocr-delete-component-clicked(string);
+    callback ocr-delete-all-clicked();
+    callback ocr-unload-memory-clicked();
     callback hotkey-record-start(int);
     callback hotkey-record-stop();
     callback hotkey-clear(int);
@@ -304,7 +336,7 @@ export component SettingsWindow inherits Window {
                 );
                 return accept;
             }
-            if (root.active-tab == 4 && root.vocab-subtab == 1 && !root.review-done && !root.review-empty) {
+            if (root.active-tab == 5 && root.vocab-subtab == 1 && !root.review-done && !root.review-empty) {
                 if (ev.text == " ") {
                     if (!root.review-revealed) { root.review-reveal(); } else { root.review-speak(); }
                     return accept;
@@ -347,6 +379,7 @@ export component SettingsWindow inherits Window {
                             { icon: @image-url("icons/ui/settings.svg"), label: "常规" },
                             { icon: @image-url("icons/ui/languages.svg"), label: "翻译服务" },
                             { icon: @image-url("icons/ui/capture.svg"), label: "取词设置" },
+                            { icon: @image-url("icons/ui/ocr.svg"), label: "OCR 设置" },
                             { icon: @image-url("icons/ui/keyboard.svg"), label: "快捷键" },
                             { icon: @image-url("icons/ui/book.svg"), label: "生词与历史" },
                             { icon: @image-url("icons/ui/globe.svg"), label: "网络与关于" },
@@ -1032,8 +1065,367 @@ export component SettingsWindow inherits Window {
                             }
                         }
 
-                        // ===== TAB 3: HOTKEYS =====
-                        if root.active-tab == 3: Rectangle {
+                        // ===== TAB 3: OCR SETTINGS =====
+                        if root.active-tab == 3: VerticalLayout {
+                            spacing: 12px;
+
+                            SectionCard {
+                                title: "各功能 OCR 引擎与模型组合";
+                                badge: "支持场景独立混搭";
+                                badge-active: root.ocr-overlay-engine-idx == 1 || root.ocr-snip-engine-idx == 1 || root.ocr-hover-engine-idx == 1;
+
+                                Text {
+                                    text: "每个场景可独立选择系统 OCR 或本地 ONNX Runtime CPU + PP-OCRv6，并自由混搭 Det/Rec（如 Tiny Det + Small Rec）。所选模型未就绪时将自动回退系统 OCR。";
+                                    font-size: Theme.fs-xxs;
+                                    color: Theme.muted;
+                                    wrap: word-wrap;
+                                }
+
+                                // Scenario 1: Screenshot Overlay Translation
+                                Rectangle {
+                                    border-radius: 9px;
+                                    border-width: 1px;
+                                    border-color: Theme.border.transparentize(0.35);
+                                    background: Theme.surface-alt.transparentize(0.45);
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 8px;
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "截图原地覆盖翻译";
+                                                font-size: Theme.fs-sm;
+                                                font-weight: 600;
+                                                color: Theme.text;
+                                                vertical-alignment: center;
+                                                width: max(145px, Theme.font-size * 10.0);
+                                            }
+                                            ThemedCombo {
+                                                horizontal-stretch: 1;
+                                                model: ["系统默认 OCR", "PP-OCRv6 (ONNX CPU)"];
+                                                current-index <=> root.ocr-overlay-engine-idx;
+                                                selected(_) => { root.ocr-config-changed(); }
+                                            }
+                                        }
+                                        if root.ocr-overlay-engine-idx == 1: VerticalLayout {
+                                            spacing: 6px;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text { text: "检测"; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; }
+                                                ThemedCombo {
+                                                    horizontal-stretch: 1;
+                                                    model: ["Tiny Det (1.7 MB · 极快)", "Small Det (9.4 MB · 精准)"];
+                                                    current-index <=> root.ocr-overlay-det-idx;
+                                                    selected(_) => { root.ocr-config-changed(); }
+                                                }
+                                                Text { text: "识别"; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; }
+                                                ThemedCombo {
+                                                    horizontal-stretch: 1;
+                                                    model: ["Tiny Rec (4.3 MB · 无日语)", "Small Rec (20.2 MB · 含中日英)"];
+                                                    current-index <=> root.ocr-overlay-rec-idx;
+                                                    selected(_) => { root.ocr-config-changed(); }
+                                                }
+                                            }
+                                            Text {
+                                                text: root.ocr-overlay-ready
+                                                    ? "✓ 已就绪（推荐组合：Tiny Det + Small Rec）"
+                                                    : "⚠ 所需运行库或模型尚未下载，请在下方点击下载（未就绪前自动使用系统 OCR）";
+                                                font-size: Theme.fs-xxs;
+                                                color: root.ocr-overlay-ready ? Theme.success : Theme.accent;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Scenario 2: Screenshot Text Extraction (Silent / Mini)
+                                Rectangle {
+                                    border-radius: 9px;
+                                    border-width: 1px;
+                                    border-color: Theme.border.transparentize(0.35);
+                                    background: Theme.surface-alt.transparentize(0.45);
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 8px;
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "截图提取文字（复制/迷你窗）";
+                                                font-size: Theme.fs-sm;
+                                                font-weight: 600;
+                                                color: Theme.text;
+                                                vertical-alignment: center;
+                                                width: max(145px, Theme.font-size * 10.0);
+                                            }
+                                            ThemedCombo {
+                                                horizontal-stretch: 1;
+                                                model: ["系统默认 OCR", "PP-OCRv6 (ONNX CPU)"];
+                                                current-index <=> root.ocr-snip-engine-idx;
+                                                selected(_) => { root.ocr-config-changed(); }
+                                            }
+                                        }
+                                        if root.ocr-snip-engine-idx == 1: VerticalLayout {
+                                            spacing: 6px;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text { text: "检测"; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; }
+                                                ThemedCombo {
+                                                    horizontal-stretch: 1;
+                                                    model: ["Tiny Det (1.7 MB · 极快)", "Small Det (9.4 MB · 精准)"];
+                                                    current-index <=> root.ocr-snip-det-idx;
+                                                    selected(_) => { root.ocr-config-changed(); }
+                                                }
+                                                Text { text: "识别"; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; }
+                                                ThemedCombo {
+                                                    horizontal-stretch: 1;
+                                                    model: ["Tiny Rec (4.3 MB · 无日语)", "Small Rec (20.2 MB · 含中日英)"];
+                                                    current-index <=> root.ocr-snip-rec-idx;
+                                                    selected(_) => { root.ocr-config-changed(); }
+                                                }
+                                            }
+                                            Text {
+                                                text: root.ocr-snip-ready
+                                                    ? "✓ 已就绪"
+                                                    : "⚠ 所需运行库或模型尚未下载，请在下方点击下载（未就绪前自动使用系统 OCR）";
+                                                font-size: Theme.fs-xxs;
+                                                color: root.ocr-snip-ready ? Theme.success : Theme.accent;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Scenario 3: Hover Lookup OCR
+                                Rectangle {
+                                    border-radius: 9px;
+                                    border-width: 1px;
+                                    border-color: Theme.border.transparentize(0.35);
+                                    background: Theme.surface-alt.transparentize(0.45);
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 8px;
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "悬停取词 OCR";
+                                                font-size: Theme.fs-sm;
+                                                font-weight: 600;
+                                                color: Theme.text;
+                                                vertical-alignment: center;
+                                                width: max(145px, Theme.font-size * 10.0);
+                                            }
+                                            ThemedCombo {
+                                                horizontal-stretch: 1;
+                                                model: ["系统默认 OCR（推荐）", "PP-OCRv6 (ONNX CPU)"];
+                                                current-index <=> root.ocr-hover-engine-idx;
+                                                selected(_) => { root.ocr-config-changed(); }
+                                            }
+                                        }
+                                        if root.ocr-hover-engine-idx == 1: VerticalLayout {
+                                            spacing: 6px;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text { text: "检测"; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; }
+                                                ThemedCombo {
+                                                    horizontal-stretch: 1;
+                                                    model: ["Tiny Det (1.7 MB · 极快)", "Small Det (9.4 MB · 精准)"];
+                                                    current-index <=> root.ocr-hover-det-idx;
+                                                    selected(_) => { root.ocr-config-changed(); }
+                                                }
+                                                Text { text: "识别"; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; }
+                                                ThemedCombo {
+                                                    horizontal-stretch: 1;
+                                                    model: ["Tiny Rec (4.3 MB · 无日语)", "Small Rec (20.2 MB · 含中日英)"];
+                                                    current-index <=> root.ocr-hover-rec-idx;
+                                                    selected(_) => { root.ocr-config-changed(); }
+                                                }
+                                            }
+                                            Text {
+                                                text: root.ocr-hover-ready
+                                                    ? "✓ 已就绪（悬停对延迟敏感，推荐 Tiny Det + Tiny Rec）"
+                                                    : "⚠ 所需运行库或模型尚未下载，请在下方点击下载（未就绪前自动使用系统 OCR）";
+                                                font-size: Theme.fs-xxs;
+                                                color: root.ocr-hover-ready ? Theme.success : Theme.accent;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            SectionCard {
+                                title: "ONNX CPU 性能与内存控制";
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "CPU 推理线程"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(110px, Theme.font-size * 7.5); }
+                                    ThemedCombo {
+                                        horizontal-stretch: 1;
+                                        model: ["自动（平衡功耗与速度）", "2 线程", "4 线程", "6 线程", "8 线程"];
+                                        current-index <=> root.ocr-cpu-threads-idx;
+                                        selected(_) => { root.ocr-config-changed(); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "闲置自动释放"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(110px, Theme.font-size * 7.5); }
+                                    ThemedCombo {
+                                        horizontal-stretch: 1;
+                                        model: ["5 分钟后释放内存（推荐）", "10 分钟后释放内存", "2 分钟后释放内存", "常驻内存不自动释放"];
+                                        current-index <=> root.ocr-idle-unload-idx;
+                                        selected(_) => { root.ocr-config-changed(); }
+                                    }
+                                    PillBtn {
+                                        label: "立即释放内存";
+                                        clicked => { root.ocr-unload-memory-clicked(); }
+                                    }
+                                }
+                            }
+
+                            SectionCard {
+                                title: "引擎与模型下载管理";
+                                badge: root.ocr-total-size-label;
+                                badge-active: root.ocr-total-size-label != "未下载";
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: "模型下载源"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; }
+                                    ThemedCombo {
+                                        horizontal-stretch: 1;
+                                        model: ["国内镜像 (hf-mirror)", "Hugging Face 官方"];
+                                        current-index <=> root.ocr-mirror-idx;
+                                        selected(_) => { root.ocr-config-changed(); }
+                                    }
+                                    PillBtn {
+                                        label: root.ocr-delete-all-confirm ? "确认一键清空？" : "一键删除全部";
+                                        danger: true;
+                                        enabled: !root.ocr-download-busy && root.ocr-total-size-label != "未下载";
+                                        clicked => { root.ocr-delete-all-clicked(); }
+                                    }
+                                }
+
+                                if root.ocr-download-busy || root.ocr-download-status != "": Rectangle {
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.surface-alt;
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 6px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: root.ocr-download-status;
+                                                font-size: Theme.fs-xs;
+                                                color: root.ocr-download-status-kind == 1 ? Theme.success
+                                                    : root.ocr-download-status-kind == 2 ? Theme.danger
+                                                    : Theme.text;
+                                                wrap: word-wrap;
+                                                vertical-alignment: center;
+                                            }
+                                            if root.ocr-download-busy: PillBtn {
+                                                label: "取消";
+                                                danger: true;
+                                                clicked => { root.ocr-download-cancel-clicked(); }
+                                            }
+                                        }
+                                        if root.ocr-download-busy: Rectangle {
+                                            height: 6px;
+                                            border-radius: 3px;
+                                            background: Theme.border.transparentize(0.25);
+                                            clip: true;
+                                            Rectangle {
+                                                x: 0px;
+                                                y: 0px;
+                                                height: 100%;
+                                                width: parent.width * clamp(root.ocr-download-progress, 0.02, 1.0);
+                                                border-radius: 3px;
+                                                background: Theme.primary;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                for comp in root.ocr-components: Rectangle {
+                                    border-radius: 9px;
+                                    border-width: 1px;
+                                    border-color: comp.installed ? Theme.success.transparentize(0.65) : Theme.border.transparentize(0.35);
+                                    background: Theme.surface;
+                                    HorizontalLayout {
+                                        padding: 10px;
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 3px;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text {
+                                                    text: comp.name;
+                                                    font-size: Theme.fs-sm;
+                                                    font-weight: 600;
+                                                    color: Theme.text;
+                                                    vertical-alignment: center;
+                                                }
+                                                Rectangle {
+                                                    border-radius: 99px;
+                                                    background: comp.installed ? Theme.success.transparentize(0.84)
+                                                        : comp.pending-delete ? Theme.badge-bg
+                                                        : Theme.surface-alt;
+                                                    HorizontalLayout {
+                                                        padding-left: 7px;
+                                                        padding-right: 7px;
+                                                        padding-top: 2px;
+                                                        padding-bottom: 2px;
+                                                        Text {
+                                                            text: comp.installed ? comp.size-label
+                                                                : comp.pending-delete ? "待重启移除"
+                                                                : comp.approx-size;
+                                                            font-size: Theme.fs-xxs;
+                                                            color: comp.installed ? Theme.success
+                                                                : comp.pending-delete ? Theme.accent
+                                                                : Theme.muted;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Text {
+                                                text: comp.desc;
+                                                font-size: Theme.fs-xxs;
+                                                color: Theme.muted;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            alignment: end;
+                                            if !comp.installed: PillBtn {
+                                                label: comp.downloading ? "下载中…" : "下载";
+                                                primary: true;
+                                                enabled: !root.ocr-download-busy;
+                                                clicked => { root.ocr-download-clicked(comp.id); }
+                                            }
+                                            if comp.installed: PillBtn {
+                                                label: "删除";
+                                                danger: true;
+                                                enabled: !root.ocr-download-busy;
+                                                clicked => { root.ocr-delete-component-clicked(comp.id); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if root.ocr-storage-dir != "": Text {
+                                    text: "存储路径：" + root.ocr-storage-dir;
+                                    font-size: Theme.fs-xxs;
+                                    color: Theme.muted;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // ===== TAB 4: HOTKEYS =====
+                        if root.active-tab == 4: Rectangle {
                             background: Theme.surface;
                             border-radius: 12px;
                             border-width: 1px;
@@ -1118,8 +1510,8 @@ export component SettingsWindow inherits Window {
                             }
                         }
 
-                        // ===== TAB 4: VOCAB & HISTORY =====
-                        if root.active-tab == 4: Rectangle {
+                        // ===== TAB 5: VOCAB & HISTORY =====
+                        if root.active-tab == 5: Rectangle {
                             background: Theme.surface;
                             border-radius: 12px;
                             border-width: 1px;
@@ -1463,8 +1855,8 @@ export component SettingsWindow inherits Window {
                             }
                         }
 
-                        // ===== TAB 5: NETWORK & ABOUT =====
-                        if root.active-tab == 5: VerticalLayout {
+                        // ===== TAB 6: NETWORK & ABOUT =====
+                        if root.active-tab == 6: VerticalLayout {
                             spacing: 12px;
 
                             SectionCard {

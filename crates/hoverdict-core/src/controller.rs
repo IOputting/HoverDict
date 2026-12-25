@@ -638,3 +638,47 @@ pub async fn clear_query_history(ctx: &AppContext) {
     let _ = tokio::task::spawn_blocking(crate::core::vocab::clear_history).await;
     ctx.ui.emit(UiEvent::HistoryUpdated);
 }
+
+pub fn get_ocr_storage_status() -> crate::platform::ocr::ppocr::OcrStorageStatus {
+    crate::platform::ocr::ppocr::get_storage_status()
+}
+
+pub async fn download_ocr_component(
+    ctx: &AppContext,
+    component_id: String,
+    mirror: String,
+) -> Result<String, String> {
+    let http = ctx.state.engine.http_client();
+    crate::platform::ocr::ppocr::download_component(&http, &component_id, &mirror).await
+}
+
+pub fn cancel_ocr_download() {
+    crate::platform::ocr::ppocr::cancel_active_download();
+}
+
+pub async fn delete_ocr_component(component_id: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || crate::platform::ocr::ppocr::delete_component(&component_id))
+        .await
+        .map_err(|e| format!("清理线程异常: {e}"))?
+}
+
+pub async fn delete_all_ppocr(ctx: &AppContext) -> Result<String, String> {
+    let msg = tokio::task::spawn_blocking(crate::platform::ocr::ppocr::delete_all_ppocr)
+        .await
+        .map_err(|e| format!("清理线程异常: {e}"))??;
+    // Automatically reset all scenario OCR routes back to system default after full removal.
+    let _save_guard = ctx.state.config_save_lock.lock().await;
+    let (_prev, next) = ctx.state.replace_config(|cfg| {
+        let mut updated = cfg.clone();
+        updated.ocr.overlay.engine = crate::core::config::OCR_ENGINE_SYSTEM.into();
+        updated.ocr.snip_text.engine = crate::core::config::OCR_ENGINE_SYSTEM.into();
+        updated.ocr.hover.engine = crate::core::config::OCR_ENGINE_SYSTEM.into();
+        updated
+    });
+    let _ = tokio::task::spawn_blocking(move || next.save()).await;
+    Ok(msg)
+}
+
+pub fn unload_ppocr_sessions() {
+    crate::platform::ocr::ppocr::unload_all_sessions();
+}

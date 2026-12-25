@@ -220,6 +220,8 @@ fn spawn_periodic_janitor(ctx: Arc<AppContext>) {
             ticker.tick().await;
             ctx.state.engine.purge_expired_cache();
             hoverdict_core::services::bing::purge_expired_creds().await;
+            let idle_ocr_secs = ctx.state.config_snapshot().ocr.idle_unload_secs;
+            hoverdict_core::platform::ocr::ppocr::unload_if_idle(idle_ocr_secs);
             ctx.state.capturer.purge_stale_frame();
             ctx.state.purge_expired_internal_clicks(INTERNAL_CLICK_TTL);
             ctx.state.selection.purge_expired_pending();
@@ -267,6 +269,7 @@ fn handle_post_update_launch(
 }
 
 fn main() {
+    hoverdict_core::platform::ocr::ppocr::cleanup_pending_deletes();
     install_panic_hook();
 
     if let Some(code) = try_handle_cli() {

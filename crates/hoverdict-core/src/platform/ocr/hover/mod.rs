@@ -20,7 +20,8 @@ use windows_passes::run_windows_hover_passes;
 
 use super::tesseract::tesseract_available;
 use super::word_hit::{
-    has_consensus_early_return, select_best_candidate, HitCandidate, HoverOcrHints,
+    has_consensus_early_return, hit_test_candidate, select_best_candidate, HitCandidate, HitTier,
+    HoverOcrHints,
 };
 const HOVER_CROP_CACHE_CAP: usize = 16;
 const HOVER_CROP_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -109,7 +110,19 @@ pub fn ocr_word_at_crop_cancellable(
     }
 
     let cache_fp = if hints.uia_words.is_empty() {
-        let fp = crop_hover_fingerprint(crop, rel_x, rel_y, hints.dpi_scale);
+        let mut fp = crop_hover_fingerprint(crop, rel_x, rel_y, hints.dpi_scale);
+        if hints.ocr_route.uses_ppocr() {
+            for b in hints
+                .ocr_route
+                .det_model
+                .bytes()
+                .chain(std::iter::once(b':'))
+                .chain(hints.ocr_route.rec_model.bytes())
+            {
+                fp ^= u64::from(b);
+                fp = fp.wrapping_mul(0x100000001b3);
+            }
+        }
         if let Some(hit) = hover_crop_cache_get(fp) {
             return hit;
         }
@@ -206,6 +219,31 @@ fn ocr_word_at_crop_inner(
     let tuning = HoverOcrTuning::from_crop_and_hints(crop, hints);
     let strip_opt = extract_cursor_strip(crop, rel_y, &tuning);
     let mut candidates: Vec<HitCandidate> = Vec::new();
+
+    if hints.ocr_route.uses_ppocr() {
+        match super::ppocr::recognize_hover_boxes(
+            crop,
+            &hints.ocr_route.det_model,
+            &hints.ocr_route.rec_model,
+            hints.ocr_cpu_threads,
+        ) {
+            Ok(boxes) => {
+                if let Some(cand) = hit_test_candidate(&boxes, rel_x, rel_y, tuning.full_hit_tol, 24, 90) {
+                    if cand.tier == HitTier::Inside {
+                        candidates.push(cand);
+                        return select_best_candidate(&candidates, hints);
+                    }
+                    candidates.push(cand);
+                }
+                if !candidates.is_empty() {
+                    return select_best_candidate(&candidates, hints);
+                }
+            }
+            Err(e) => {
+                crate::core::log::warn("ocr", &format!("ppocr hover fallback to system OCR: {e}"));
+            }
+        }
+    }
 
     #[cfg(target_os = "windows")]
     if let Some(early) = run_windows_hover_passes(
