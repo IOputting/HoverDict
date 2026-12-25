@@ -151,7 +151,7 @@ pub(super) async fn run_ocr_blocks_overlay(
     let mut raw_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
     let mut orig_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
     let mut clear_px_list: Vec<[i32; 4]> = Vec::new();
-    let mut block_meta: Vec<(usize, String, String, bool, String, usize)> = Vec::new();
+    let mut block_meta: Vec<(usize, String, String, bool, usize)> = Vec::new();
     let mut work_items: Vec<(usize, String, String, String, usize)> = Vec::new();
     let mut first_dark: Option<bool> = None;
 

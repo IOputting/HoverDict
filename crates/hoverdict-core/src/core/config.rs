@@ -571,7 +571,6 @@ impl AppConfig {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        use std::io::Write;
         static CONFIG_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = CONFIG_SAVE_LOCK
             .lock()
@@ -595,6 +594,7 @@ pub(crate) fn atomic_write_bytes(
     bytes: &[u8],
     restricted_mode: bool,
 ) -> std::io::Result<()> {
+    use std::io::Write;
     let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
     let write_res = (|| -> std::io::Result<()> {
         #[cfg(unix)]
