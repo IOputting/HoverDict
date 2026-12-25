@@ -119,37 +119,70 @@ pub fn ocr_rgb_lines(rgb: &image::RgbImage) -> WinOcrLinesOutcome {
         let overlap = 80u32;
         let cols = ow.div_ceil(step);
         let rows = oh.div_ceil(step);
-        let mut merged: Vec<OcrBlock> = Vec::new();
-        let mut any_filtered_all = false;
+        let mut tile_specs: Vec<(u32, u32, u32, u32)> = Vec::with_capacity((rows * cols) as usize);
         for r in 0..rows {
             let ty = (r * step).saturating_sub(if r > 0 { overlap } else { 0 });
             let th = (oh - ty).min(max_dim);
             for c in 0..cols {
                 let tx = (c * step).saturating_sub(if c > 0 { overlap } else { 0 });
                 let tw = (ow - tx).min(max_dim);
-                let tile = image::imageops::crop_imm(rgb, tx, ty, tw, th).to_image();
-                let (tile_lines, tile_filtered_all) =
-                    recognize_tile_lines(&tile, tx as i32, ty as i32, 1.0, 1.0);
-                if tile_filtered_all {
-                    any_filtered_all = true;
-                }
-                for cand in tile_lines {
-                    let dup = merged.iter().any(|existing| {
-                        let ox = (existing.x + existing.w).min(cand.x + cand.w)
-                            - existing.x.max(cand.x);
-                        let oy = (existing.y + existing.h).min(cand.y + cand.h)
-                            - existing.y.max(cand.y);
-                        if ox <= 0 || oy <= 0 {
-                            return false;
-                        }
-                        let min_area = (existing.w.max(1) as i64 * existing.h.max(1) as i64)
-                            .min(cand.w.max(1) as i64 * cand.h.max(1) as i64)
-                            .max(1);
-                        (ox as i64 * oy as i64) * 100 >= min_area * 45
-                    });
-                    if !dup {
-                        merged.push(cand);
+                tile_specs.push((tx, ty, tw, th));
+            }
+        }
+        let tile_results: Vec<(Vec<OcrBlock>, bool)> = if tile_specs.len() <= 1 {
+            tile_specs
+                .into_iter()
+                .map(|(tx, ty, tw, th)| {
+                    let tile = image::imageops::crop_imm(rgb, tx, ty, tw, th).to_image();
+                    recognize_tile_lines(&tile, tx as i32, ty as i32, 1.0, 1.0)
+                })
+                .collect()
+        } else {
+            // Run independent tiles concurrently (up to 4 at a time) and merge in deterministic order.
+            let mut all_res = Vec::with_capacity(tile_specs.len());
+            for chunk in tile_specs.chunks(4) {
+                let chunk_res: Vec<(Vec<OcrBlock>, bool)> = std::thread::scope(|s| {
+                    let handles: Vec<_> = chunk
+                        .iter()
+                        .map(|&(tx, ty, tw, th)| {
+                            s.spawn(move || {
+                                let tile =
+                                    image::imageops::crop_imm(rgb, tx, ty, tw, th).to_image();
+                                recognize_tile_lines(&tile, tx as i32, ty as i32, 1.0, 1.0)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or_else(|_| (Vec::new(), false)))
+                        .collect()
+                });
+                all_res.extend(chunk_res);
+            }
+            all_res
+        };
+        let mut merged: Vec<OcrBlock> = Vec::new();
+        let mut any_filtered_all = false;
+        for (tile_lines, tile_filtered_all) in tile_results {
+            if tile_filtered_all {
+                any_filtered_all = true;
+            }
+            for cand in tile_lines {
+                let dup = merged.iter().any(|existing| {
+                    let ox = (existing.x + existing.w).min(cand.x + cand.w)
+                        - existing.x.max(cand.x);
+                    let oy = (existing.y + existing.h).min(cand.y + cand.h)
+                        - existing.y.max(cand.y);
+                    if ox <= 0 || oy <= 0 {
+                        return false;
                     }
+                    let min_area = (existing.w.max(1) as i64 * existing.h.max(1) as i64)
+                        .min(cand.w.max(1) as i64 * cand.h.max(1) as i64)
+                        .max(1);
+                    (ox as i64 * oy as i64) * 100 >= min_area * 45
+                });
+                if !dup {
+                    merged.push(cand);
                 }
             }
         }

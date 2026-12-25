@@ -157,17 +157,52 @@ fn recognize_bitmap(bitmap: &SoftwareBitmap, try_all_langs: bool) -> Option<OcrR
     let engines = get_engines();
     let primary = engines.primary.as_ref()?;
 
+    if try_all_langs {
+        // Launch all installed language engines concurrently on the shared immutable SoftwareBitmap.
+        let primary_op = primary.RecognizeAsync(bitmap).ok()?;
+        let en_op = engines
+            .english
+            .as_ref()
+            .and_then(|eng| eng.RecognizeAsync(bitmap).ok());
+        let zh_op = engines
+            .chinese
+            .as_ref()
+            .and_then(|eng| eng.RecognizeAsync(bitmap).ok());
+
+        let mut best_res = primary_op.join().ok()?;
+        let mut best_score = score_ocr_text(&ocr_result_text(&best_res));
+
+        if let Some(op) = en_op {
+            if let Ok(en_res) = op.join() {
+                let en_txt = ocr_result_text(&en_res);
+                let en_score = score_ocr_text(&en_txt);
+                if !en_txt.is_empty() && en_score >= best_score {
+                    best_res = en_res;
+                    best_score = en_score;
+                }
+            }
+        }
+
+        if let Some(op) = zh_op {
+            if let Ok(zh_res) = op.join() {
+                let zh_txt = ocr_result_text(&zh_res);
+                let zh_score = score_ocr_text(&zh_txt);
+                if !zh_txt.is_empty() && zh_score > best_score {
+                    best_res = zh_res;
+                }
+            }
+        }
+
+        return Some(best_res);
+    }
+
     let mut best_res = primary.RecognizeAsync(bitmap).ok()?.join().ok()?;
     let mut best_text = ocr_result_text(&best_res);
     let mut best_score = score_ocr_text(&best_text);
 
     let cjk_count = best_text.chars().filter(|&c| is_cjk(c)).count();
     let latin_count = best_text.chars().filter(|c| c.is_ascii_alphabetic()).count();
-    if try_all_langs
-        || cjk_count == 0
-        || latin_count >= cjk_count
-        || looks_garbled_latin(&best_text)
-    {
+    if cjk_count == 0 || latin_count >= cjk_count || looks_garbled_latin(&best_text) {
         if let Some(ref en_eng) = engines.english {
             if let Ok(op) = en_eng.RecognizeAsync(bitmap) {
                 if let Ok(en_res) = op.join() {
@@ -184,9 +219,9 @@ fn recognize_bitmap(bitmap: &SoftwareBitmap, try_all_langs: bool) -> Option<OcrR
     }
 
     // If profile language is non-Chinese (e.g. en-GB) and zh-Hans is installed,
-    // also try Chinese when doing full screenshot OCR or when Latin output looks garbled.
+    // also try Chinese when primary output is empty or looks garbled.
     if let Some(ref zh_eng) = engines.chinese {
-        if try_all_langs || best_text.is_empty() || looks_garbled_latin(&best_text) {
+        if best_text.is_empty() || looks_garbled_latin(&best_text) {
             if let Ok(op) = zh_eng.RecognizeAsync(bitmap) {
                 if let Ok(zh_res) = op.join() {
                     let zh_txt = ocr_result_text(&zh_res);
