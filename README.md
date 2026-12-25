@@ -12,6 +12,8 @@
 > 本意是想在Ubuntu上实现类似[Easydict](https://github.com/tisfeng/easydict)的鼠标悬停翻译、划词翻译等功能。后来ai神力，rust改写，干脆就适配了三个系统，目前测试了运行还不错的有Ubuntu24.04和Windows11。这段话应该是这个项目唯一我手敲的了吧 [&](docs/叽叽喳喳.md)
 
 > /眩晕瘫坐，让[爱](https://zh.wikipedia.org/wiki/%E4%BA%BA%E5%B7%A5%E6%99%BA%E8%83%BD)重构了下，不用tauri2了 于是发布0.2 ([纯 RRRRust 开发，原生 UI。没有 Java，没有 Electron，没有 Tauri，没有 .NET。](https://b.cubk.cn/))
+>
+> 0.4来喽，支持更换OCR引擎为PP-OCRv6 tiny/small `可能`带来更高的覆盖准确率
 
 > **兼容说明**：目前已在 **Windows 11** 与 **Ubuntu 24.04（Wayland）** 实机测试；macOS 及其他 Linux 发行版已提供适配与构建产物，暂未实机验证，欢迎反馈。
 
@@ -101,16 +103,24 @@
       <img src="docs/theme-dark.png" alt="深色模式预览" width="100%" />
     </td>
   </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <b>OCR 设置 · 引擎与模型按需混搭</b><br/>
+      <sub>支持系统 OCR 与本地 PP-OCRv6（ONNX Runtime CPU）按需下载、一键删除，三大场景各自独立配置 Tiny / Small 组合</sub><br/><br/>
+      <img src="docs/settings-ocr.png" alt="OCR 设置界面预览" width="76%" />
+    </td>
+  </tr>
 </table>
 
 ---
 
 ## 核心特性
 
-- **全场景原地覆盖**：网页、PDF 论文/数据手册、英文软件界面、图片、电子书等任意屏幕区域均可框选（或划词）翻译；自动按段落、分栏与表格切块，采样局部底色与对比字色，支持多屏精确定位、电路/孔阵图形保护，按住 `Space` 或眼睛按钮可随时透视原文。
+- **全场景原地覆盖**：网页、PDF 论文/数据手册、英文软件界面、图片、电子书等任意屏幕区域均可框选（或划词）翻译；自动按段落、分栏与表格切块，采样局部底色与对比字色，支持多屏精确定位、电路/孔阵图形保护；对于框体过窄而保留原图的块，默认保留极淡下划线与角点提示，**单击即可展开清晰译文、再单击关闭**（状态栏亦支持一键全部展开/收起），按住 `Space` 或眼睛按钮随时透视原文。
+- **系统 OCR + 可选 PP-OCRv6（ONNX Runtime CPU）**：开箱即用系统原生 OCR，同时支持在 **设置 → OCR 设置** 按需下载 **PP-OCRv6**（`Tiny / Small` 检测与识别模型支持并发下载与自由混搭，例如 `Tiny Det + Small Rec`，覆盖 50 语种、显著增强中文与多语种识别）；**截图覆盖翻译、截图提取文字、悬停取词**三大场景可各自独立指定 OCR 引擎与模型组合；动态加载运行库零静态体积膨胀，支持闲置自动释放内存与一键清空删除。
 - **本地离线悬浮 OCR 取词**：悬停单词（可配 `Ctrl` / `Alt` / `Shift` 或免修饰键）即可本地取词；针对中英混排、代码驼峰/下划线标识符、桌面图标与高分屏缩放专项优化，支持点击词头编辑重查、本地缓存及可选多源拼写纠错。
 - **灵活的划词触发**：提供 4 种触发方式（图标 + 快捷键 / 仅「译」图标 / 仅快捷键 / 关闭），支持单修饰键触发、防组合键误触及应用黑名单。
-- **多引擎对照 & 自定义 AI**：内置 Bing 词典、有道词典、Google / Bing 翻译、Free Dictionary、MyMemory、DeepL / DeepLX，并支持接入任意 OpenAI 兼容模型（DeepSeek、OpenAI、Gemini、Ollama 等）流式输出；各服务支持独立开关、词/句分流、拖拽排序与测速。
+- **多引擎对照 & 自定义 AI**：内置 Bing 词典、有道词典、Google / Bing 翻译、Free Dictionary、MyMemory、DeepL / DeepLX，并支持接入任意 OpenAI 兼容模型（DeepSeek、OpenAI、Gemini、Ollama 等）流式输出；各服务支持独立开关、词/句分流、拖拽排序与测速，批量覆盖翻译支持单条缓存与自适应延迟对冲加速。
 - **生词本、历史与刷词复习**：跨窗口实时同步 `★` 收藏与持久化查词历史；内置卡片刷词（筛选、薄弱优先/乱序、正反向记忆、揭晓朗读、不熟词重现），支持一键导出 **Anki (`.tsv`) / CSV / Markdown**。
 - **日常细节**：PDF 去句中断行、代码标识符拆分、翻译后自动复制、跟随鼠标弹出、浅/深色/跟随系统主题、网络代理、系统朗读，以及带 **Minisign Ed25519 签名验证** + SHA-256 校验的应用内更新。
 
@@ -118,7 +128,7 @@
 
 ## 安装与卸载
 
-可在 [Releases](https://github.com/IOputting/HoverDict/releases) 手动下载压缩包，或使用下方统一入口脚本（Windows / Linux / macOS 共用同一套 `scripts/install` 与 `scripts/uninstall` 链接，卸载会同时清理程序、配置与缓存）。
+可在 [Releases](https://github.com/IOputting/HoverDict/releases) 手动下载压缩包，或直接运行下方一键命令安装 / 卸载（卸载会一并清理程序、配置与缓存）。
 
 ### Windows（PowerShell）
 
@@ -172,6 +182,7 @@ curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/un
 | 全局 | `Ctrl + Alt + Z` | 静默 OCR 截图并复制文字 |
 | 全局 | 悬停 + `Ctrl`（或设为「无」） | 鼠标悬浮 OCR 取词 |
 | 覆盖层 | `Space`（按住） | 暂时隐去译文与工具栏，对照原文 |
+| 覆盖层 | 左键单击保留原图块 / 状态栏 | 展开或收起保留原图处的清晰译文浮层 |
 | 主翻译窗 | `Ctrl + 1..9` | 复制第 1..9 个译文并收起 |
 | 主翻译窗 | `← / →` 或 `Alt + ← / →` | 切换上一条 / 下一条查词历史 |
 | 刷词复习 | `Space` / `R` / `S` | 揭晓并朗读（再按重听）/ 重听 / 跳过 |
@@ -184,8 +195,8 @@ curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/un
 
 ## 隐私与安全说明
 
-- **本地优先、无账号、无遥测**：OCR 识别（Windows `Windows.Media.Ocr` + UIA / macOS Apple Vision / Linux Tesseract）、生词本、查词历史、配置与缓存均在本地完成。
-- **外部网络请求**：仅在查词翻译（可关闭在线服务仅用本地 Ollama）、手动开启试验性拼写纠错、获取自定义 AI 站点图标，以及在 **设置 → 网络与关于** 点击检查更新（启动静默更新默认关闭，更新包经 Minisign Ed25519 + SHA-256 校验）时发起。
+- **本地优先、无账号、无遥测**：OCR 识别（系统原生 Windows `Windows.Media.Ocr` + UIA / macOS Apple Vision / Linux Tesseract，以及可选本地运行的 ONNX Runtime CPU + PP-OCRv6）、生词本、查词历史、配置与缓存均在本地完成。
+- **外部网络请求**：仅在查词翻译（可关闭在线服务仅用本地 Ollama）、手动下载可选的 ONNX Runtime / PP-OCRv6 模型、手动开启试验性拼写纠错、获取自定义 AI 站点图标，以及在 **设置 → 网络与关于** 点击检查更新（启动静默更新默认关闭，更新包经 Minisign Ed25519 + SHA-256 校验）时发起。
 - **API Key 存储**：Windows 使用 Win32 DPAPI 加密；Linux / macOS 优先存入系统钥匙串（Secret Service / Keychain），不可用时回退至 `0600` 权限文件并在设置页标明。
 
 ---
@@ -206,6 +217,15 @@ curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/un
   cargo test --workspace
   cargo build --release -p hoverdict
   ```
+
+---
+
+## 致谢与第三方组件声明
+
+- **[PaddleOCR / PP-OCRv6](https://github.com/PaddlePaddle/PaddleOCR)**（Apache-2.0）：提供可选按需下载的 PP-OCRv6 Tiny / Small ONNX 多语种文字检测与识别模型（来自 [PaddlePaddle Hugging Face](https://huggingface.co/PaddlePaddle) 官方仓库）。
+- **[ONNX Runtime](https://github.com/microsoft/onnxruntime)**（MIT）与 **[ort](https://github.com/pykeio/ort)**（MIT / Apache-2.0）：提供可选动态加载的本地 CPU 推理运行库与 Rust 绑定。
+- **[Slint](https://slint.dev/)**（GPL-3.0）：提供原生跨平台 GUI 界面框架。
+- **[Tesseract OCR](https://github.com/tesseract-ocr/tesseract)**（Apache-2.0）：Linux 平台默认本地 OCR 引擎支持。
 
 ---
 
