@@ -189,7 +189,14 @@ fn spawn_background_prewarm(ctx: Arc<AppContext>) {
                 });
             }
         }
-        if ctx.state.config_snapshot().enable_hover_lookup {
+        let cfg_warm = ctx.state.config_snapshot();
+        if cfg_warm.keep_hover_cache {
+            let _ = tokio::task::spawn_blocking(
+                hoverdict_core::core::cache::prewarm_hover_word_cache,
+            )
+            .await;
+        }
+        if cfg_warm.enable_hover_lookup {
             let _ = tokio::task::spawn_blocking(hoverdict_core::platform::ocr::prewarm_ocr).await;
         }
     });
@@ -326,9 +333,18 @@ fn main() {
         .ok();
 
     let ctx_ipc = Arc::clone(&ctx);
-    ipc::start_server(move |action, payload| {
+    if !ipc::start_server(move |action, payload| {
         handle_action(&ctx_ipc, &action, payload);
-    });
+    }) {
+        hoverdict_core::core::log::warn(
+            "ipc",
+            "another HoverDict instance already owns the IPC endpoint; exiting duplicate instance",
+        );
+        if !start_hidden {
+            let _ = ipc::send_command("show_mini", None);
+        }
+        return;
+    }
 
     spawn_input_listener(Arc::clone(&ctx), listener_cfg);
     spawn_background_prewarm(Arc::clone(&ctx));
@@ -343,4 +359,5 @@ fn main() {
     if let Err(e) = run_event_loop_until_quit() {
         hoverdict_core::core::log::error("slint", &format!("event loop error: {e}"));
     }
+    ctx.cleanup_on_exit();
 }

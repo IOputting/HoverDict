@@ -1,6 +1,7 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::platform::clipboard::{read_clipboard, write_clipboard};
@@ -213,6 +214,11 @@ pub fn read_passive_status(_ctx: Option<&TargetCtx>) -> PassiveSelection {
 }
 
 pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
+    static COPY_FALLBACK_LOCK: Mutex<()> = Mutex::new(());
+    let _copy_guard = COPY_FALLBACK_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
     if let Some(c) = ctx {
         if c.pid != 0 {
             let mut matched = false;
@@ -239,20 +245,25 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
         ])
         .output();
 
-    let mut copied = String::new();
+    let mut copied_raw = String::new();
     for _ in 0..10 {
         std::thread::sleep(Duration::from_millis(20));
         let now = read_clipboard();
-        if !now.is_empty() && now != prev {
-            copied = now;
+        if !now.trim().is_empty() && now != prev {
+            copied_raw = now;
             break;
         }
     }
-    if copied.is_empty() {
+    if copied_raw.is_empty() {
         return None;
     }
-    if !prev.is_empty() && prev != copied {
+    if !prev.is_empty() && prev != copied_raw {
         let _ = write_clipboard(&prev);
     }
-    Some(copied)
+    let trimmed = copied_raw.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
 }

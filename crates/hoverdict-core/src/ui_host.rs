@@ -217,11 +217,15 @@ impl AppContext {
         hid_any
     }
 
-    pub fn shutdown_and_quit(&self) {
+    pub fn cleanup_on_exit(&self) {
         crate::core::cache::flush_hover_word_cache();
         crate::core::vocab::flush_pending_writes();
         self.state.capturer.stop();
         crate::platform::ipc::cleanup_runtime();
+    }
+
+    pub fn shutdown_and_quit(&self) {
+        self.cleanup_on_exit();
         self.ui.quit();
     }
 }

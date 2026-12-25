@@ -1,4 +1,4 @@
-use std::sync::{mpsc, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::Interface;
@@ -22,7 +22,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, WindowFromPoint, CURSORINFO, CURSOR_SHOWING, GA_ROOT, IDC_IBEAM,
 };
 
-use crate::platform::clipboard::{read_clipboard, write_clipboard_private};
+use crate::platform::clipboard::{
+    read_clipboard, win_clipboard_has_non_text_content, write_clipboard_private,
+};
 
 use super::{HoverUiaResult, PassiveSelection, TargetCtx};
 
@@ -479,15 +481,32 @@ fn send_ctrl_insert() {
 }
 
 pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
-    let fg = unsafe { GetForegroundWindow() };
-    if let Some(c) = ctx {
-        if c.hwnd != 0 && (fg as isize) != c.hwnd {
-            // Focus moved away from the original window; do not send keys elsewhere.
-            return None;
+    static COPY_FALLBACK_LOCK: Mutex<()> = Mutex::new(());
+    let _copy_guard = COPY_FALLBACK_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let target_matches = || {
+        let fg = unsafe { GetForegroundWindow() };
+        match ctx {
+            Some(c) if c.hwnd != 0 => (fg as isize) == c.hwnd,
+            _ => true,
         }
+    };
+    if !target_matches() {
+        return None;
     }
 
     wait_modifiers_released(Duration::from_millis(300));
+    if !target_matches() {
+        // Focus moved away while waiting for modifiers to release; do not send keys elsewhere.
+        return None;
+    }
+
+    // Never destroy non-text clipboard contents (images, copied files, etc.) via synthetic copy.
+    if win_clipboard_has_non_text_content() {
+        return None;
+    }
 
     let prev_clip = read_clipboard();
     let seq_before = unsafe { GetClipboardSequenceNumber() };
@@ -498,25 +517,30 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
     crate::platform::hotkeys::suppress_synthetic_input(260);
     send_ctrl_insert();
 
-    let mut changed = false;
+    let mut seq_after = seq_before;
     for _ in 0..12 {
         std::thread::sleep(Duration::from_millis(12));
-        if unsafe { GetClipboardSequenceNumber() } != seq_before {
-            changed = true;
+        let cur = unsafe { GetClipboardSequenceNumber() };
+        if cur != seq_before {
+            seq_after = cur;
             break;
         }
     }
-    if !changed {
+    if seq_after == seq_before {
         return None;
     }
 
-    let copied = read_clipboard();
-    if !prev_clip.is_empty() && prev_clip != copied {
+    let copied_raw = read_clipboard();
+    if !prev_clip.is_empty()
+        && prev_clip != copied_raw
+        && unsafe { GetClipboardSequenceNumber() } == seq_after
+    {
         let _ = write_clipboard_private(&prev_clip);
     }
-    if copied.is_empty() {
+    let trimmed = copied_raw.trim().to_string();
+    if trimmed.is_empty() {
         None
     } else {
-        Some(copied)
+        Some(trimmed)
     }
 }

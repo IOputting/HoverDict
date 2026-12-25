@@ -46,19 +46,26 @@ pub async fn clear_service_api_key(
     ctx: &AppContext,
     service_id: String,
 ) -> Result<SecretStatus, String> {
+    let _save_guard = ctx.state.config_save_lock.lock().await;
     crate::core::secrets::clear_undecryptable(&service_id);
-    let cfg_to_persist = ctx.state.update_config(|cfg| {
-        if let Some(svc) = cfg.services.get_mut(&service_id) {
+    let (prev_cfg, cfg_to_persist) = ctx.state.replace_config(|cfg| {
+        let mut next = cfg.clone();
+        if let Some(svc) = next.services.get_mut(&service_id) {
             svc.api_key.clear();
         }
+        next
     });
-    tokio::task::spawn_blocking(move || {
+    let save_res = tokio::task::spawn_blocking(move || {
         cfg_to_persist
             .save()
             .map_err(|e| format!("保存配置文件失败: {e}"))
     })
     .await
-    .map_err(|e| format!("保存配置线程异常: {e}"))??;
+    .map_err(|e| format!("保存配置线程异常: {e}"))?;
+    if let Err(e) = save_res {
+        ctx.state.replace_config(|_| (*prev_cfg).clone());
+        return Err(e);
+    }
     Ok(get_secret_status())
 }
 
@@ -104,6 +111,8 @@ pub async fn save_config(
         });
     }
 
+    let _save_guard = ctx.state.config_save_lock.lock().await;
+
     let live_tok = ctx.state.capturer.restore_token();
     let (prev_cfg, cfg_to_persist) = ctx.state.replace_config(|cfg| {
         if !live_tok.is_empty() {
@@ -123,11 +132,35 @@ pub async fn save_config(
         font_size: cfg_to_persist.font_size,
     };
 
+    let exe_path = ctx.state.exe_path.clone();
+    let keep_hover = cfg_to_persist.enable_hover_lookup;
+    let keep_pop = cfg_to_persist.selection_popup_enabled();
+    let cfg_for_disk = Arc::clone(&cfg_to_persist);
+    let save_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        cfg_for_disk
+            .save()
+            .map_err(|e| format!("保存配置文件失败: {e}"))?;
+        if desktop_env() == "gnome" {
+            let _ = sync_gnome_hotkeys(&cfg_for_disk.effective_hotkeys(), &exe_path);
+        }
+        sync_autostart(
+            cfg_for_disk.auto_start,
+            &exe_path,
+            cfg_for_disk.start_hidden,
+        );
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("保存配置线程异常: {e}"))?;
+    if let Err(e) = save_res {
+        ctx.state.replace_config(|_| (*prev_cfg).clone());
+        return Err(e);
+    }
+
     ctx.state.sync_listener_config(&cfg_to_persist);
     notify_listener_config_changed();
     crate::core::log::set_enabled(cfg_to_persist.enable_debug_log);
 
-    let exe_path = ctx.state.exe_path.clone();
     if proxy_changed {
         let eng = ctx.state.engine.clone();
         let pm = cfg_to_persist.proxy_mode.clone();
@@ -138,26 +171,6 @@ pub async fn save_config(
         })
         .await;
     }
-
-    let keep_hover = cfg_to_persist.enable_hover_lookup;
-    let keep_pop = cfg_to_persist.selection_popup_enabled();
-    let save_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
-        cfg_to_persist
-            .save()
-            .map_err(|e| format!("保存配置文件失败: {e}"))?;
-        if desktop_env() == "gnome" {
-            let _ = sync_gnome_hotkeys(&cfg_to_persist.effective_hotkeys(), &exe_path);
-        }
-        sync_autostart(
-            cfg_to_persist.auto_start,
-            &exe_path,
-            cfg_to_persist.start_hidden,
-        );
-        Ok(())
-    })
-    .await
-    .map_err(|e| format!("保存配置线程异常: {e}"))?;
-    save_res?;
 
     if !keep_hover {
         ctx.destroy_window(WindowId::Hover);

@@ -173,12 +173,12 @@ pub fn configure_popup_window(win: &slint::Window, is_overlay: bool) {
                     SetWindowLongPtrW(raw, GWL_STYLE, (style & !strip) | (WS_POPUP as isize));
 
                     let ex = GetWindowLongPtrW(raw, GWL_EXSTYLE);
-                    let extra = if is_overlay {
-                        WS_EX_TOOLWINDOW as isize
+                    let next_ex = if is_overlay {
+                        (ex & !(WS_EX_NOACTIVATE as isize)) | (WS_EX_TOOLWINDOW as isize)
                     } else {
-                        (WS_EX_NOACTIVATE as isize) | (WS_EX_TOOLWINDOW as isize)
+                        ex | (WS_EX_NOACTIVATE as isize) | (WS_EX_TOOLWINDOW as isize)
                     };
-                    SetWindowLongPtrW(raw, GWL_EXSTYLE, ex | extra);
+                    SetWindowLongPtrW(raw, GWL_EXSTYLE, next_ex);
 
                     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
                     const DWMWCP_DONOTROUND: u32 = 1;

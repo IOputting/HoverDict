@@ -407,7 +407,7 @@ struct CacheKey {
     to_lang: String,
 }
 
-fn service_config_fingerprint(scfg: &ServiceConfig) -> u64 {
+pub(crate) fn service_config_fingerprint(scfg: &ServiceConfig) -> u64 {
     let mut h: u64 = 14695981039346656037;
     for part in [
         scfg.endpoint.trim(),

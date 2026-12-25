@@ -470,6 +470,7 @@ impl Default for SnipState {
 
 pub struct AppState {
     config: RwLock<Arc<AppConfig>>,
+    pub config_save_lock: tokio::sync::Mutex<()>,
     pub engine: Arc<ServiceEngine>,
     pub capturer: Arc<SilentCapturer>,
     listener_cfg: Arc<Mutex<ListenerConfig>>,
@@ -494,6 +495,7 @@ impl AppState {
     ) -> Self {
         Self {
             config: RwLock::new(Arc::new(cfg)),
+            config_save_lock: tokio::sync::Mutex::new(()),
             engine,
             capturer,
             listener_cfg,

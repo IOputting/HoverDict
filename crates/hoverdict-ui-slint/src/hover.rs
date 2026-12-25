@@ -152,9 +152,13 @@ impl HoverController {
         }
         {
             let ctx_c = Arc::clone(&ctx);
+            let weak = win.as_weak();
             win.on_editing_ended(move || {
                 controller::mark_internal_click(&ctx_c, "hover");
                 controller::set_hover_editing(&ctx_c, false);
+                if let Some(w) = weak.upgrade() {
+                    crate::win_native::configure_popup_window(w.window(), false);
+                }
             });
         }
 

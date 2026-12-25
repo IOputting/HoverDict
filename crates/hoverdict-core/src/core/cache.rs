@@ -212,8 +212,15 @@ fn hover_cache_path() -> PathBuf {
     cache_dir().join("hover_words.json")
 }
 
-fn hover_cache_key(service_id: &str, target_lang: &str, word: &str) -> String {
-    format!("{service_id}\t{target_lang}\t{}", word.trim().to_lowercase())
+fn hover_cache_key(service_id: &str, config_fp: u64, target_lang: &str, word: &str) -> String {
+    format!(
+        "{service_id}\t{config_fp:016x}\t{target_lang}\t{}",
+        word.trim().to_lowercase()
+    )
+}
+
+pub fn prewarm_hover_word_cache() {
+    let _ = hover_word_store();
 }
 
 fn hover_word_store() -> &'static Mutex<HoverWordStore> {
@@ -243,10 +250,11 @@ const HOVER_WORD_CACHE_CAP: usize = 20000;
 
 pub fn get_hover_word_cache(
     service_id: &str,
+    config_fp: u64,
     target_lang: &str,
     word: &str,
 ) -> Option<TranslationResult> {
-    let key = hover_cache_key(service_id, target_lang, word);
+    let key = hover_cache_key(service_id, config_fp, target_lang, word);
     let mut needs_flush = false;
     let result = {
         let mut guard = hover_word_store().lock_safe();
@@ -369,6 +377,7 @@ fn schedule_hover_cache_flush() {
 
 pub fn put_hover_word_cache(
     service_id: &str,
+    config_fp: u64,
     target_lang: &str,
     word: &str,
     res: &TranslationResult,
@@ -376,7 +385,7 @@ pub fn put_hover_word_cache(
     if res.service_id != service_id || !hover_result_has_valid_meaning(word, target_lang, res) {
         return;
     }
-    let key = hover_cache_key(service_id, target_lang, word);
+    let key = hover_cache_key(service_id, config_fp, target_lang, word);
     {
         let mut guard = hover_word_store().lock_safe();
         if guard.entries.len() >= HOVER_WORD_CACHE_CAP && !guard.entries.contains_key(&key) {
@@ -677,5 +686,14 @@ mod tests {
         let mut valid_zh = crate::services::empty_result("youdao", "offer", "zh-CN");
         valid_zh.translated_text = "提供".into();
         assert!(hover_result_has_valid_meaning("offer", "zh-CN", &valid_zh));
+    }
+
+    #[test]
+    fn hover_cache_key_separates_service_config_fingerprints() {
+        let k1 = hover_cache_key("openai", 0x1111, "zh-CN", "Hello");
+        let k2 = hover_cache_key("openai", 0x2222, "zh-CN", "Hello");
+        let k3 = hover_cache_key("openai", 0x1111, "zh-CN", " hello ");
+        assert_ne!(k1, k2);
+        assert_eq!(k1, k3);
     }
 }

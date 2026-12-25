@@ -472,12 +472,23 @@ async fn lookup_and_emit_hover(
         }
     };
 
+    let service_fp = |cfg_ref: &crate::core::config::AppConfig, sid: &str| -> u64 {
+        cfg_ref
+            .services
+            .get(sid)
+            .map(crate::services::service_config_fingerprint)
+            .unwrap_or(0)
+    };
+
     let primary_svc = candidates[0].clone();
+    let primary_fp = service_fp(&cfg, &primary_svc);
     let primary_cached = if cfg.keep_hover_cache {
-        crate::core::cache::get_hover_word_cache(&primary_svc, &target, &word).map(|mut c| {
-            c.query_id = gen;
-            c
-        })
+        crate::core::cache::get_hover_word_cache(&primary_svc, primary_fp, &target, &word).map(
+            |mut c| {
+                c.query_id = gen;
+                c
+            },
+        )
     } else {
         None
     };
@@ -508,8 +519,9 @@ async fn lookup_and_emit_hover(
                 }
                 // Check disk cache per candidate service
                 if cfg_c.keep_hover_cache && !(idx == 0 && skip_primary_cache) {
+                    let fp = service_fp(&cfg_c, svc_id);
                     if let Some(mut hit) =
-                        crate::core::cache::get_hover_word_cache(svc_id, &tgt, &q)
+                        crate::core::cache::get_hover_word_cache(svc_id, fp, &tgt, &q)
                     {
                         hit.query_id = gen;
                         if idx > 0 {
@@ -636,8 +648,11 @@ async fn lookup_and_emit_hover(
                 res_save.service_name = scfg.name.clone();
             }
         }
+        let fp_save = service_fp(&cfg, &svc_save);
         drop(tokio::task::spawn_blocking(move || {
-            crate::core::cache::put_hover_word_cache(&svc_save, &tgt_save, &word_save, &res_save);
+            crate::core::cache::put_hover_word_cache(
+                &svc_save, fp_save, &tgt_save, &word_save, &res_save,
+            );
         }));
     }
     if cfg.hover_auto_speak && !hover_result_lacks_meaning(&word, &target, &res) {

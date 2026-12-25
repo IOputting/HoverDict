@@ -172,11 +172,10 @@ impl SilentCapturer {
                 match self.start_portal_session().await {
                     Ok(new_tok) => {
                         if !new_tok.is_empty() {
-                            let mut cfg = crate::core::config::AppConfig::load();
-                            if cfg.screencast_restore_token != new_tok {
-                                cfg.screencast_restore_token = new_tok;
-                                let _ = cfg.save();
-                            }
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = crate::core::config::save_screencast_token(&new_tok);
+                            })
+                            .await;
                         }
                         return Some(());
                     }

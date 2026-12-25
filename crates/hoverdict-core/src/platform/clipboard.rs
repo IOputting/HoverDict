@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use super::is_wayland;
 
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn run_read(cmd: &str, args: &[&str]) -> String {
+fn run_read_raw(cmd: &str, args: &[&str]) -> String {
     use std::io::Read;
     let Ok(mut child) = Command::new(cmd)
         .args(args)
@@ -54,19 +54,51 @@ pub(crate) fn run_read(cmd: &str, args: &[&str]) -> String {
     let buf = reader_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
-    String::from_utf8_lossy(&buf).trim().to_string()
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_read(cmd: &str, args: &[&str]) -> String {
+    run_read_raw(cmd, args).trim().to_string()
 }
 
 #[cfg(not(target_os = "linux"))]
 pub fn read_clipboard() -> String {
     #[cfg(target_os = "macos")]
     {
-        run_read("pbpaste", &[])
+        run_read_raw("pbpaste", &[])
     }
 
     #[cfg(target_os = "windows")]
     {
         win_read_clipboard()
+    }
+}
+
+/// Returns true when the Windows clipboard currently holds non-text data (such as an image,
+/// copied files, or any non-Unicode format) that would be permanently lost if overwritten by
+/// a synthetic copy fallback.
+#[cfg(target_os = "windows")]
+pub fn win_clipboard_has_non_text_content() -> bool {
+    use windows_sys::Win32::System::DataExchange::{
+        CountClipboardFormats, IsClipboardFormatAvailable,
+    };
+    const CF_BITMAP: u32 = 2;
+    const CF_DIB: u32 = 8;
+    const CF_UNICODETEXT: u32 = 13;
+    const CF_ENHMETAFILE: u32 = 14;
+    const CF_HDROP: u32 = 15;
+    const CF_DIBV5: u32 = 17;
+    unsafe {
+        if IsClipboardFormatAvailable(CF_BITMAP) != 0
+            || IsClipboardFormatAvailable(CF_DIB) != 0
+            || IsClipboardFormatAvailable(CF_DIBV5) != 0
+            || IsClipboardFormatAvailable(CF_HDROP) != 0
+            || IsClipboardFormatAvailable(CF_ENHMETAFILE) != 0
+        {
+            return true;
+        }
+        CountClipboardFormats() > 0 && IsClipboardFormatAvailable(CF_UNICODETEXT) == 0
     }
 }
 
@@ -165,9 +197,7 @@ fn win_read_clipboard() -> String {
                 while *ptr.add(len) != 0 {
                     len += 1;
                 }
-                out = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
-                    .trim()
-                    .to_string();
+                out = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
                 GlobalUnlock(handle);
             }
         }

@@ -637,12 +637,17 @@ impl SlintUiRegistry {
         let ctrl = SettingsController::attach(&win, Arc::clone(&self.ctx));
         {
             let cache_c = Arc::clone(&self.cache);
+            let ctx_close = Arc::clone(&self.ctx);
             win.window().on_close_requested(move || {
                 hoverdict_core::controller::set_hotkey_recording(false);
                 cache_c.set_visible(WindowId::Settings, false);
-                let _ = slint::invoke_from_event_loop(|| {
+                let ctx_flush = Arc::clone(&ctx_close);
+                let _ = slint::invoke_from_event_loop(move || {
                     UI_REG.with(|cell| {
                         if let Some(reg) = cell.borrow_mut().as_mut() {
+                            if let Some((_, ref ctrl)) = reg.settings {
+                                ctrl.flush_pending_save(&ctx_flush);
+                            }
                             reg.settings = None;
                             trim_process_working_set();
                         }

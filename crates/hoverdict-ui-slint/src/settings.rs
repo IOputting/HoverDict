@@ -35,6 +35,7 @@ struct SettingsInner {
     undecryptable: Vec<String>,
     selected_svc: String,
     delete_confirm_gen: u64,
+    saved_gen: u64,
     vocab: Vec<VocabEntry>,
     history: Vec<HistoryEntry>,
     review: ReviewState,
@@ -46,6 +47,26 @@ pub struct SettingsController {
 }
 
 impl SettingsController {
+    /// Immediately flush any pending debounced settings edit when closing SettingsWindow.
+    pub fn flush_pending_save(&self, ctx: &Arc<AppContext>) {
+        let cur_gen = self.save_gen.load(Ordering::SeqCst);
+        let cfg_to_save = self.inner.lock().ok().and_then(|g| {
+            if cur_gen > g.saved_gen {
+                Some(g.cfg.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(cfg) = cfg_to_save {
+            // Cancel the pending debounced timer so it does not double-save after close.
+            self.save_gen.fetch_add(1, Ordering::SeqCst);
+            let ctx_c = Arc::clone(ctx);
+            hoverdict_core::runtime::spawn(async move {
+                let _ = controller::save_config(&ctx_c, cfg).await;
+            });
+        }
+    }
+
     pub fn attach(win: &SettingsWindow, ctx: Arc<AppContext>) -> Self {
         let cfg = controller::get_config(&ctx);
         let last_saved_hotkeys = cfg.hotkeys.clone();
@@ -66,6 +87,7 @@ impl SettingsController {
             undecryptable: secret_status.undecryptable_services,
             selected_svc,
             delete_confirm_gen: 0,
+            saved_gen: 0,
             vocab: Vec::new(),
             history: Vec::new(),
             review: ReviewState::default(),
@@ -273,6 +295,7 @@ impl SettingsController {
             let weak = win.as_weak();
             win.on_service_reorder_commit(move || {
                 if let Some(w) = weak.upgrade() {
+                    sync_services_ui(&w, &inner_c);
                     sync_hover_service_list(&w, &inner_c);
                 }
                 schedule_save(
@@ -359,6 +382,7 @@ impl SettingsController {
         {
             let inner_c = Arc::clone(&inner);
             let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
             let weak = win.as_weak();
             win.on_service_test_clicked(move || {
                 let Some(w) = weak.upgrade() else { return };
@@ -378,6 +402,7 @@ impl SettingsController {
                     let ctx_ic = Arc::clone(&ctx_c);
                     let inner_ic = Arc::clone(&inner_c);
                     let weak_ic = weak.clone();
+                    let sg_ic = Arc::clone(&sg);
                     let sid_ic = sid.clone();
                     let ep_ic = scfg.endpoint.clone();
                     let name_ic = scfg.name.clone();
@@ -391,11 +416,14 @@ impl SettingsController {
                                 }
                                 g.icons.insert(sid_ic, fetched.display);
                             }
+                            let weak_ui = weak_ic.clone();
+                            let inner_ui = Arc::clone(&inner_ic);
                             let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(w) = weak_ic.upgrade() {
-                                    sync_services_ui(&w, &inner_ic);
+                                if let Some(w) = weak_ui.upgrade() {
+                                    sync_services_ui(&w, &inner_ui);
                                 }
                             });
+                            schedule_save(weak_ic, ctx_ic, inner_ic, sg_ic, 120);
                         }
                     });
                 }
@@ -514,14 +542,18 @@ impl SettingsController {
         {
             let inner_c = Arc::clone(&inner);
             let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
             let weak = win.as_weak();
             win.on_service_clear_key_clicked(move || {
                 let sid = inner_c.lock().map(|g| g.selected_svc.clone()).unwrap_or_default();
                 if sid.is_empty() {
                     return;
                 }
+                // Invalidate any pending debounced save so an older snapshot cannot resurrect the cleared key.
+                let gen = sg.fetch_add(1, Ordering::SeqCst) + 1;
                 let ctx_run = Arc::clone(&ctx_c);
                 let inner_run = Arc::clone(&inner_c);
+                let sg_run = Arc::clone(&sg);
                 let weak_c = weak.clone();
                 hoverdict_core::runtime::spawn(async move {
                     if let Ok(st) = controller::clear_service_api_key(&ctx_run, sid.clone()).await {
@@ -530,6 +562,9 @@ impl SettingsController {
                                 svc.api_key.clear();
                             }
                             g.undecryptable = st.undecryptable_services;
+                            if sg_run.load(Ordering::SeqCst) == gen {
+                                g.saved_gen = g.saved_gen.max(gen);
+                            }
                         }
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(w) = weak_c.upgrade() {
@@ -1304,15 +1339,21 @@ fn schedule_save(
             Ok(g) => g.cfg.clone(),
             Err(_) => return,
         };
+        let submitted_hotkeys = new_cfg.hotkeys.clone();
         let res = controller::save_config(&ctx, new_cfg).await;
         let secret_st = controller::get_secret_status();
+        let sg_ui = Arc::clone(&save_gen);
         let _ = slint::invoke_from_event_loop(move || {
+            if sg_ui.load(Ordering::SeqCst) != gen {
+                return;
+            }
             let Some(w) = weak.upgrade() else { return };
             match res {
                 Ok(r) if r.ok => {
                     if let Ok(mut g) = inner.lock() {
-                        g.last_saved_hotkeys = g.cfg.hotkeys.clone();
+                        g.last_saved_hotkeys = submitted_hotkeys;
                         g.undecryptable = secret_st.undecryptable_services;
+                        g.saved_gen = g.saved_gen.max(gen);
                     }
                     w.set_footer_status("✓ 已自动保存并生效".into());
                     w.set_footer_status_kind(1);
@@ -1320,6 +1361,7 @@ fn schedule_save(
                 Ok(r) => {
                     if let Ok(mut g) = inner.lock() {
                         g.cfg.hotkeys = g.last_saved_hotkeys.clone();
+                        g.saved_gen = g.saved_gen.max(gen);
                     }
                     sync_hotkeys_ui(&w, &inner);
                     w.set_footer_status(

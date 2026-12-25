@@ -264,7 +264,9 @@ pub fn handle_selection_gesture(
             let delay = if is_multi_click { 40 } else { 38 };
             tokio::time::sleep(Duration::from_millis(delay)).await;
 
-            if st.snip.ocr_capturing.load(Ordering::SeqCst) {
+            if st.selection.current_gesture_id() != gesture_id
+                || st.snip.ocr_capturing.load(Ordering::SeqCst)
+            {
                 return;
             }
 
@@ -274,7 +276,7 @@ pub fn handle_selection_gesture(
             .await
             .unwrap_or((None, false));
 
-            if non_text_fg {
+            if non_text_fg || st.selection.current_gesture_id() != gesture_id {
                 return;
             }
             let Some((x, y, sw, sh)) = pos else {
@@ -289,6 +291,10 @@ pub fn handle_selection_gesture(
             .await
             .unwrap_or_else(|_| (TargetCtx::empty(Some((x, y))), false));
 
+            if st.selection.current_gesture_id() != gesture_id {
+                return;
+            }
+
             let ctx_probe = tctx.clone();
             let mut passive = tokio::task::spawn_blocking(move || {
                 selection::read_passive_status(Some(&ctx_probe))
@@ -296,14 +302,24 @@ pub fn handle_selection_gesture(
             .await
             .unwrap_or(selection::PassiveSelection::Unavailable);
 
+            if st.selection.current_gesture_id() != gesture_id {
+                return;
+            }
+
             if is_multi_click && !matches!(passive, selection::PassiveSelection::Selected(_)) {
                 tokio::time::sleep(Duration::from_millis(45)).await;
+                if st.selection.current_gesture_id() != gesture_id {
+                    return;
+                }
                 let ctx_retry = tctx.clone();
                 passive = tokio::task::spawn_blocking(move || {
                     selection::read_passive_status(Some(&ctx_retry))
                 })
                 .await
                 .unwrap_or(selection::PassiveSelection::Unavailable);
+                if st.selection.current_gesture_id() != gesture_id {
+                    return;
+                }
             }
 
             match passive {
@@ -324,14 +340,24 @@ pub fn handle_selection_gesture(
                     };
                     let sel_rect =
                         compute_selection_rect(drag_span, Some((x, y)), container_rect, &text);
-                    st.selection.set_pending(text, sel_rect);
+                    if !st
+                        .selection
+                        .finish_probe_ready(gesture_id, text, sel_rect, true)
+                    {
+                        return;
+                    }
                 }
                 selection::PassiveSelection::Empty => {
-                    st.selection.clear_last_primary_text();
+                    if st.selection.current_gesture_id() == gesture_id {
+                        st.selection.clear_last_primary_text();
+                    }
                     return;
                 }
                 selection::PassiveSelection::Unavailable => {
                     if started_on_text || likely_text {
+                        if st.selection.current_gesture_id() != gesture_id {
+                            return;
+                        }
                         let ctx_copy = tctx.clone();
                         let probed = tokio::task::spawn_blocking(move || {
                             selection::probe_copy_fallback(Some(&ctx_copy))
@@ -339,6 +365,9 @@ pub fn handle_selection_gesture(
                         .await
                         .ok()
                         .flatten();
+                        if st.selection.current_gesture_id() != gesture_id {
+                            return;
+                        }
                         if let Some(raw_text) = probed.filter(|t| !t.is_empty()) {
                             let text = truncate_chars(&raw_text, MAX_SELECTION_CHARS);
                             st.selection.set_last_primary_text(text.clone());
@@ -357,7 +386,12 @@ pub fn handle_selection_gesture(
                                 container_rect,
                                 &text,
                             );
-                            st.selection.set_pending(text, sel_rect);
+                            if !st
+                                .selection
+                                .finish_probe_ready(gesture_id, text, sel_rect, true)
+                            {
+                                return;
+                            }
                         } else {
                             st.selection.clear_last_primary_text();
                             return;
@@ -368,6 +402,9 @@ pub fn handle_selection_gesture(
                 }
             }
 
+            if st.selection.current_gesture_id() != gesture_id {
+                return;
+            }
             if st.config_snapshot().selection_popup_enabled() {
                 let (mut px, mut py) =
                     clamp_pos_for_host(ctx.ui.as_ref(), x + 6, y + 8, 36, 36, sw, sh);
