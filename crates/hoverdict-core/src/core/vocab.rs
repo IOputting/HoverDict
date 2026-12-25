@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -146,8 +146,10 @@ struct HistoryStore {
 
 static VOCAB_STORE: OnceLock<Mutex<VocabStore>> = OnceLock::new();
 static HISTORY_STORE: OnceLock<Mutex<HistoryStore>> = OnceLock::new();
-static VOCAB_FLUSH_GEN: AtomicU64 = AtomicU64::new(0);
-static HISTORY_FLUSH_GEN: AtomicU64 = AtomicU64::new(0);
+static VOCAB_FLUSH_LOCK: Mutex<()> = Mutex::new(());
+static HISTORY_FLUSH_LOCK: Mutex<()> = Mutex::new(());
+static VOCAB_FLUSH_SCHEDULED: AtomicBool = AtomicBool::new(false);
+static HISTORY_FLUSH_SCHEDULED: AtomicBool = AtomicBool::new(false);
 
 fn vocab_store() -> &'static Mutex<VocabStore> {
     VOCAB_STORE.get_or_init(|| {
@@ -179,6 +181,7 @@ fn flush_vocab_now() {
     let Some(store) = VOCAB_STORE.get() else {
         return;
     };
+    let _flush_guard = VOCAB_FLUSH_LOCK.lock_safe();
     let snapshot = {
         let guard = store.lock_safe();
         if guard.write_blocked || guard.flushed_version >= guard.version {
@@ -204,6 +207,7 @@ fn flush_history_now() {
     let Some(store) = HISTORY_STORE.get() else {
         return;
     };
+    let _flush_guard = HISTORY_FLUSH_LOCK.lock_safe();
     let snapshot = {
         let guard = store.lock_safe();
         if guard.write_blocked || guard.flushed_version >= guard.version {
@@ -231,27 +235,71 @@ pub fn flush_pending_writes() {
 }
 
 fn schedule_vocab_flush() {
-    let gen = VOCAB_FLUSH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    let _ = std::thread::Builder::new()
+    if VOCAB_FLUSH_SCHEDULED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    if std::thread::Builder::new()
         .name("hoverdict-vocab-flush".into())
-        .spawn(move || {
+        .spawn(move || loop {
             std::thread::sleep(Duration::from_secs(2));
-            if VOCAB_FLUSH_GEN.load(Ordering::SeqCst) == gen {
-                flush_vocab_now();
+            flush_vocab_now();
+            VOCAB_FLUSH_SCHEDULED.store(false, Ordering::SeqCst);
+            let still_dirty = VOCAB_STORE
+                .get()
+                .map(|s| {
+                    let g = s.lock_safe();
+                    !g.write_blocked && g.flushed_version < g.version
+                })
+                .unwrap_or(false);
+            if !still_dirty
+                || VOCAB_FLUSH_SCHEDULED
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+            {
+                break;
             }
-        });
+        })
+        .is_err()
+    {
+        VOCAB_FLUSH_SCHEDULED.store(false, Ordering::SeqCst);
+    }
 }
 
 fn schedule_history_flush() {
-    let gen = HISTORY_FLUSH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    let _ = std::thread::Builder::new()
+    if HISTORY_FLUSH_SCHEDULED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    if std::thread::Builder::new()
         .name("hoverdict-hist-flush".into())
-        .spawn(move || {
+        .spawn(move || loop {
             std::thread::sleep(Duration::from_secs(2));
-            if HISTORY_FLUSH_GEN.load(Ordering::SeqCst) == gen {
-                flush_history_now();
+            flush_history_now();
+            HISTORY_FLUSH_SCHEDULED.store(false, Ordering::SeqCst);
+            let still_dirty = HISTORY_STORE
+                .get()
+                .map(|s| {
+                    let g = s.lock_safe();
+                    !g.write_blocked && g.flushed_version < g.version
+                })
+                .unwrap_or(false);
+            if !still_dirty
+                || HISTORY_FLUSH_SCHEDULED
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+            {
+                break;
             }
-        });
+        })
+        .is_err()
+    {
+        HISTORY_FLUSH_SCHEDULED.store(false, Ordering::SeqCst);
+    }
 }
 
 fn norm_key(s: &str) -> String {

@@ -157,6 +157,15 @@ fn choose_tesseract_scale(cw: u32, ch: u32, median_line_h: Option<u32>) -> f32 {
     }
 }
 
+fn choose_tesseract_scale_for_image(img: &RgbImage) -> f32 {
+    let (cw, ch) = img.dimensions();
+    // Short-circuit before scanning pixels when the pixel budget already caps scale to 1.0.
+    if choose_tesseract_scale(cw, ch, None) <= 1.0 {
+        return 1.0;
+    }
+    choose_tesseract_scale(cw, ch, estimate_median_line_height(img))
+}
+
 /// Refine a single-line OCR block's bounding box against original RGB ink when the local
 /// border background is uniform. Eliminates Tesseract's generous CJK vertical padding
 /// (e.g. 26px box on a 13px glyph) while preserving punctuation, ascenders, and descenders,
@@ -285,8 +294,7 @@ fn ocr_rgb_tesseract_blocks(img: &RgbImage) -> Result<OcrBlocksOutcome, String> 
         Some((ox, oy, ref sub)) => (ox as i32, oy as i32, sub),
         None => (0, 0, img),
     };
-    let (cw, ch) = work_img.dimensions();
-    let scale = choose_tesseract_scale(cw, ch, estimate_median_line_height(work_img));
+    let scale = choose_tesseract_scale_for_image(work_img);
     let gray = pad_white(&preprocess_crop_f32(work_img, scale), 12);
     let pgm = encode_pgm(&gray);
     drop(gray);
@@ -342,8 +350,7 @@ fn ocr_rgb_tesseract_text(img: &RgbImage) -> Result<String, String> {
         Some((_, _, ref sub)) => sub,
         None => img,
     };
-    let (cw, ch) = work_img.dimensions();
-    let scale = choose_tesseract_scale(cw, ch, estimate_median_line_height(work_img));
+    let scale = choose_tesseract_scale_for_image(work_img);
     let gray = pad_white(&preprocess_crop_f32(work_img, scale), 12);
     let pgm = encode_pgm(&gray);
     drop(gray);

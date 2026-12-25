@@ -510,13 +510,13 @@ pub(super) fn estimate_median_line_height(img: &RgbImage) -> Option<u32> {
         if edges >= 6 {
             height += 1;
         } else {
-            if (6..=100).contains(&height) {
+            if (6..=160).contains(&height) {
                 runs.push(height);
             }
             height = 0;
         }
     }
-    if (6..=100).contains(&height) {
+    if (6..=160).contains(&height) {
         runs.push(height);
     }
     if runs.is_empty() {

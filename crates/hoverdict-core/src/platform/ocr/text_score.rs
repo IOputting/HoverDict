@@ -9,29 +9,35 @@ pub(super) fn is_han(c: char) -> bool {
 }
 
 /// Remove single horizontal spaces (` `, NBSP, ideographic space) adjacent to Chinese
-/// full-width punctuation in lines containing Han characters, while preserving multi-space
-/// runs, newlines, tabs, ASCII punctuation, Latin words, and numbers.
+/// full-width punctuation on lines containing Han characters, while preserving multi-space
+/// runs, newlines, tabs, ASCII punctuation, Latin words, numbers, and non-Han lines.
 pub(super) fn clean_cjk_punctuation_spaces(s: &str) -> String {
     const CJK_PUNCT: &str = "，。！？：；、（）【】《》“”‘’「」『』";
     if !s.chars().any(is_han) {
         return s.to_owned();
     }
     let mut out = String::with_capacity(s.len());
-    let mut prev: Option<char> = None;
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        let mut drop_space = false;
-        if matches!(c, ' ' | '\u{a0}' | '\u{3000}') {
-            if let (Some(a), Some(&b)) = (prev, it.peek()) {
-                let is_punct = |x: char| CJK_PUNCT.contains(x);
-                let glue = |x: char| is_han(x) || is_punct(x);
-                drop_space = glue(a) && glue(b) && (is_punct(a) || is_punct(b));
+    for line in s.split_inclusive('\n') {
+        if !line.chars().any(is_han) {
+            out.push_str(line);
+            continue;
+        }
+        let mut prev: Option<char> = None;
+        let mut it = line.chars().peekable();
+        while let Some(c) = it.next() {
+            let mut drop_space = false;
+            if matches!(c, ' ' | '\u{a0}' | '\u{3000}') {
+                if let (Some(a), Some(&b)) = (prev, it.peek()) {
+                    let is_punct = |x: char| CJK_PUNCT.contains(x);
+                    let glue = |x: char| is_han(x) || is_punct(x);
+                    drop_space = glue(a) && glue(b) && (is_punct(a) || is_punct(b));
+                }
             }
+            if !drop_space {
+                out.push(c);
+            }
+            prev = Some(c);
         }
-        if !drop_space {
-            out.push(c);
-        }
-        prev = Some(c);
     }
     out
 }

@@ -1299,10 +1299,13 @@ fn clean_cjk_punctuation_spaces_trims_only_single_cjk_punct_gaps() {
         "甲  ，  乙",
         "甲\n。\t乙",
         "Hi, world!",
+        "“A” “B”",
+        "中文\n“A” “B”",
     ] {
         assert_eq!(clean_cjk_punctuation_spaces(unchanged), unchanged);
     }
     assert_eq!(clean_ocr_text("中 文 ， 测 试 。"), "中文，测试。");
+    assert_eq!(clean_ocr_text("中文 ， 标题\n“A” “B”"), "中文，标题\n“A” “B”");
 }
 
 #[test]
@@ -1310,21 +1313,37 @@ fn estimate_median_line_height_distinguishes_small_and_large_text_bands() {
     let blank = RgbImage::from_pixel(120, 80, image::Rgb([255, 255, 255]));
     assert_eq!(estimate_median_line_height(&blank), None);
 
-    let mut small = RgbImage::from_pixel(120, 80, image::Rgb([255, 255, 255]));
-    for y in 10..22 {
-        for x in (10..90).step_by(6) {
-            small.put_pixel(x, y, image::Rgb([0, 0, 0]));
+    let make_band = |h: u32, band_h: u32, transitions: u32, diff: u8| -> RgbImage {
+        let mut img = RgbImage::from_pixel(120, h, image::Rgb([255, 255, 255]));
+        let lo = 255u8.saturating_sub(diff);
+        for y in (h - band_h)..h {
+            let mut cur = 255u8;
+            for i in 0..transitions {
+                cur = if cur == 255 { lo } else { 255 };
+                img.put_pixel(10 + i, y, image::Rgb([cur, cur, cur]));
+            }
+            for x in (10 + transitions)..120 {
+                img.put_pixel(x, y, image::Rgb([cur, cur, cur]));
+            }
         }
-    }
-    assert_eq!(estimate_median_line_height(&small), Some(12));
+        img
+    };
 
-    let mut large = RgbImage::from_pixel(120, 100, image::Rgb([255, 255, 255]));
-    for y in 20..60 {
-        for x in (10..90).step_by(6) {
-            large.put_pixel(x, y, image::Rgb([0, 0, 0]));
-        }
-    }
-    assert_eq!(estimate_median_line_height(&large), Some(40));
-    assert_eq!(choose_tesseract_scale(400, 100, Some(40)), 1.0);
-    assert_eq!(choose_tesseract_scale(400, 100, Some(14)), 3.0);
+    // Edge threshold (5 vs 6 transitions) and luma threshold (28 vs 29) + last-row without white margin
+    assert_eq!(estimate_median_line_height(&make_band(30, 12, 5, 255)), None);
+    assert_eq!(estimate_median_line_height(&make_band(30, 12, 6, 28)), None);
+    assert_eq!(
+        estimate_median_line_height(&make_band(30, 12, 6, 29)),
+        Some(12)
+    );
+
+    // Height boundary checks: 17/18, 35/36, 100/120/160
+    assert_eq!(estimate_median_line_height(&make_band(40, 17, 6, 255)), Some(17));
+    assert_eq!(estimate_median_line_height(&make_band(40, 18, 6, 255)), Some(18));
+    assert_eq!(estimate_median_line_height(&make_band(60, 35, 6, 255)), Some(35));
+    assert_eq!(estimate_median_line_height(&make_band(60, 36, 6, 255)), Some(36));
+    assert_eq!(estimate_median_line_height(&make_band(150, 120, 6, 255)), Some(120));
+    assert_eq!(choose_tesseract_scale(400, 100, Some(35)), 3.0);
+    assert_eq!(choose_tesseract_scale(400, 100, Some(36)), 1.0);
+    assert_eq!(choose_tesseract_scale(400, 100, Some(120)), 1.0);
 }

@@ -281,10 +281,13 @@ pub fn get_hover_word_cache(
     result
 }
 
+static HOVER_FLUSH_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn flush_hover_word_cache() {
     let Some(store) = HOVER_WORD_CACHE.get() else {
         return;
     };
+    let _flush_guard = HOVER_FLUSH_LOCK.lock_safe();
     let snapshot: Option<(u64, HashMap<String, TranslationResult>)> = {
         let guard = store.lock_safe();
         if guard.write_version <= guard.flushed_version {
@@ -325,9 +328,9 @@ fn schedule_hover_cache_flush() {
     {
         return;
     }
-    let _ = std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name("hoverdict-cache-flush".into())
-        .spawn(move || {
+        .spawn(move || loop {
             for _ in 0..4 {
                 std::thread::sleep(Duration::from_secs(5));
                 flush_hover_word_cache();
@@ -343,7 +346,25 @@ fn schedule_hover_cache_flush() {
                 }
             }
             HOVER_FLUSH_SCHEDULED.store(false, Ordering::SeqCst);
-        });
+            let still_dirty = HOVER_WORD_CACHE
+                .get()
+                .map(|s| {
+                    let g = s.lock_safe();
+                    g.write_version > g.flushed_version
+                })
+                .unwrap_or(false);
+            if !still_dirty
+                || HOVER_FLUSH_SCHEDULED
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+            {
+                break;
+            }
+        })
+        .is_err()
+    {
+        HOVER_FLUSH_SCHEDULED.store(false, Ordering::SeqCst);
+    }
 }
 
 pub fn put_hover_word_cache(

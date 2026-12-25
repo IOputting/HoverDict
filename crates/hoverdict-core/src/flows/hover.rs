@@ -581,6 +581,7 @@ async fn lookup_and_emit_hover(
         }
     };
 
+    let hit_primary_cache = primary_cached.is_some();
     let mut res = match primary_cached {
         Some(cached) => cached,
         None => query_candidates(word.clone(), target.clone(), true).await,
@@ -619,8 +620,12 @@ async fn lookup_and_emit_hover(
         }
     }
 
-    // Persist ONLY under the actual responding service_id, and ONLY when valid.
-    if cfg.keep_hover_cache && !hover_result_lacks_meaning(&word, &target, &res) {
+    // Persist ONLY under the actual responding service_id, and ONLY when valid and not
+    // already served unchanged from the primary cache.
+    if cfg.keep_hover_cache
+        && (!hit_primary_cache || corrected_from.is_some())
+        && !hover_result_lacks_meaning(&word, &target, &res)
+    {
         let svc_save = res.service_id.clone();
         let tgt_save = target.clone();
         let word_save = word.clone();
