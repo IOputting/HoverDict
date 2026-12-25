@@ -228,7 +228,10 @@ fn ocr_word_at_crop_inner(
             hints.ocr_cpu_threads,
         ) {
             Ok(boxes) => {
-                if let Some(cand) = hit_test_candidate(&boxes, rel_x, rel_y, tuning.full_hit_tol, 24, 90) {
+                if let Some(mut cand) =
+                    hit_test_candidate(&boxes, rel_x, rel_y, tuning.full_hit_tol, 24)
+                {
+                    cand.pass_id = 90;
                     if cand.tier == HitTier::Inside {
                         candidates.push(cand);
                         return select_best_candidate(&candidates, hints);
