@@ -1,7 +1,10 @@
 //! Overlay translation formatting and fastest-service racing.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use crate::core::sync::LockExt;
 use crate::core::text::is_single_word_query;
 
 /// Match only genuine lowercase dictionary part-of-speech tags (e.g. `n. `, `v. `, `adj. `).
@@ -76,7 +79,10 @@ pub(super) fn format_overlay_line(source: &str, raw: &str) -> String {
     trimmed.to_string()
 }
 
-fn format_translation_text(source: &str, res: &crate::services::TranslationResult) -> Option<String> {
+pub(super) fn format_translation_text(
+    source: &str,
+    res: &crate::services::TranslationResult,
+) -> Option<String> {
     if res.error.is_some() {
         return None;
     }
@@ -193,6 +199,81 @@ pub(super) fn select_overlay_candidates(
     candidates
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ServiceLatency {
+    ewma_ms: f64,
+    consecutive_failures: u32,
+}
+
+static SERVICE_STATS: OnceLock<Mutex<HashMap<String, ServiceLatency>>> = OnceLock::new();
+
+fn service_stats() -> &'static Mutex<HashMap<String, ServiceLatency>> {
+    SERVICE_STATS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_service_success(service_id: &str, elapsed_ms: u64) {
+    let mut guard = service_stats().lock_safe();
+    let sample = elapsed_ms.max(1) as f64;
+    guard
+        .entry(service_id.to_string())
+        .and_modify(|st| {
+            st.ewma_ms = st.ewma_ms * 0.7 + sample * 0.3;
+            st.consecutive_failures = 0;
+        })
+        .or_insert(ServiceLatency {
+            ewma_ms: sample,
+            consecutive_failures: 0,
+        });
+}
+
+fn record_service_failure(service_id: &str) {
+    let mut guard = service_stats().lock_safe();
+    guard
+        .entry(service_id.to_string())
+        .and_modify(|st| {
+            st.consecutive_failures = st.consecutive_failures.saturating_add(1).min(6);
+        })
+        .or_insert(ServiceLatency {
+            ewma_ms: 800.0,
+            consecutive_failures: 1,
+        });
+}
+
+fn rank_overlay_candidates(candidates: &[String]) -> Vec<String> {
+    if candidates.len() <= 1 {
+        return candidates.to_vec();
+    }
+    let guard = service_stats().lock_safe();
+    let mut scored: Vec<(f64, usize, String)> = candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, sid)| {
+            let score = match guard.get(sid) {
+                Some(st) => st.ewma_ms + f64::from(st.consecutive_failures) * 1500.0,
+                None => 600.0 + (idx as f64),
+            };
+            (score, idx, sid.clone())
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, sid)| sid).collect()
+}
+
+fn hedge_delay_for(service_id: &str) -> Duration {
+    let guard = service_stats().lock_safe();
+    let ms = match guard.get(service_id) {
+        Some(st) => (st.ewma_ms * 1.5).round().clamp(250.0, 650.0) as u64,
+        None => 350,
+    };
+    Duration::from_millis(ms)
+}
+
+pub(super) struct RaceOutcome {
+    pub text: String,
+    pub error: Option<String>,
+    pub service_id: Option<String>,
+}
+
 pub(super) async fn translate_fastest_race(
     engine: std::sync::Arc<crate::services::ServiceEngine>,
     cfg: std::sync::Arc<crate::core::config::AppConfig>,
@@ -201,61 +282,120 @@ pub(super) async fn translate_fastest_race(
     from_lang: String,
     target: String,
     expected_lines: Option<usize>,
-) -> (String, Option<String>) {
-    let candidates = select_overlay_candidates(&cfg, &text);
-    if candidates.is_empty() {
+) -> RaceOutcome {
+    let raw_candidates = select_overlay_candidates(&cfg, &text);
+    if raw_candidates.is_empty() {
         let msg = "未启用翻译服务，请在设置中开启".to_string();
-        return (msg.clone(), Some(msg));
+        return RaceOutcome {
+            text: msg.clone(),
+            error: Some(msg),
+            service_id: None,
+        };
     }
+    let candidates = rank_overlay_candidates(&raw_candidates);
 
     let (tx, mut rx) =
-        tokio::sync::mpsc::channel::<Result<String, String>>(candidates.len().max(1));
-    let total = candidates.len();
-    let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::with_capacity(total);
-    for sid in candidates {
+        tokio::sync::mpsc::channel::<(String, u64, Result<String, String>)>(candidates.len().max(1));
+    let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::with_capacity(candidates.len());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    let mut next_idx = 0usize;
+    let mut in_flight = 0usize;
+    let mut next_hedge_at = deadline;
+    let mut last_err: Option<String> = None;
+
+    let launch_next = |next_idx: &mut usize,
+                       in_flight: &mut usize,
+                       next_hedge_at: &mut tokio::time::Instant,
+                       handles: &mut Vec<tokio::task::JoinHandle<()>>| {
+        if *next_idx >= candidates.len() {
+            return;
+        }
+        let sid = candidates[*next_idx].clone();
         let eng = engine.clone();
         let c = cfg.clone();
         let t = text.clone();
         let src_lang = from_lang.clone();
         let tgt = target.clone();
         let tx_c = tx.clone();
+        let sid_task = sid.clone();
         handles.push(crate::runtime::spawn(async move {
+            let t0 = Instant::now();
             let res = eng
-                .translate_one(seq, &sid, &c, &t, &src_lang, &tgt, false, |_| {})
+                .translate_one(seq, &sid_task, &c, &t, &src_lang, &tgt, false, |_| {})
                 .await;
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
             let msg = match format_translation_text(&t, &res) {
                 Some(ok) => Ok(ok),
                 None => Err(res.error.unwrap_or_else(|| "翻译失败".into())),
             };
-            let _ = tx_c.send(msg).await;
+            let _ = tx_c.send((sid_task, elapsed_ms, msg)).await;
         }));
-    }
-    drop(tx);
+        *next_idx += 1;
+        *in_flight += 1;
+        *next_hedge_at = if *next_idx < candidates.len() {
+            tokio::time::Instant::now() + hedge_delay_for(&sid)
+        } else {
+            deadline
+        };
+    };
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
-    let mut last_err: Option<String> = None;
-    for _ in 0..total {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(Ok(translated))) => {
+    // Launch the fastest-ranked candidate immediately; hedge into backup candidates only if
+    // it stalls past its adaptive hedge delay or returns an error / line-count mismatch.
+    launch_next(&mut next_idx, &mut in_flight, &mut next_hedge_at, &mut handles);
+
+    while in_flight > 0 || next_idx < candidates.len() {
+        if in_flight == 0 {
+            launch_next(&mut next_idx, &mut in_flight, &mut next_hedge_at, &mut handles);
+        }
+
+        let wait_until = if next_idx < candidates.len() {
+            deadline.min(next_hedge_at)
+        } else {
+            deadline
+        };
+
+        match tokio::time::timeout_at(wait_until, rx.recv()).await {
+            Ok(Some((sid, elapsed_ms, Ok(translated)))) => {
+                in_flight = in_flight.saturating_sub(1);
                 if response_matches_expected_lines(&translated, expected_lines) {
+                    record_service_success(&sid, elapsed_ms);
                     for h in handles {
                         h.abort();
                     }
-                    return (translated, None);
+                    return RaceOutcome {
+                        text: translated,
+                        error: None,
+                        service_id: Some(sid),
+                    };
                 }
+                record_service_failure(&sid);
                 last_err = Some("批量翻译行数不匹配".into());
+                launch_next(&mut next_idx, &mut in_flight, &mut next_hedge_at, &mut handles);
             }
-            Ok(Some(Err(e))) => last_err = Some(e),
-            _ => break,
+            Ok(Some((sid, _elapsed_ms, Err(e)))) => {
+                in_flight = in_flight.saturating_sub(1);
+                record_service_failure(&sid);
+                last_err = Some(e);
+                launch_next(&mut next_idx, &mut in_flight, &mut next_hedge_at, &mut handles);
+            }
+            Ok(None) => break,
+            Err(_) => {
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                launch_next(&mut next_idx, &mut in_flight, &mut next_hedge_at, &mut handles);
+            }
         }
     }
+
     for h in handles {
         h.abort();
     }
-    (
-        last_err.clone().unwrap_or_else(|| "翻译超时".into()),
-        last_err.or_else(|| Some("翻译超时".into())),
-    )
+    RaceOutcome {
+        text: last_err.clone().unwrap_or_else(|| "翻译超时".into()),
+        error: last_err.or_else(|| Some("翻译超时".into())),
+        service_id: None,
+    }
 }
 
 pub(super) fn has_translatable_chars(s: &str) -> bool {
@@ -316,5 +456,20 @@ mod tests {
             select_overlay_candidates(&cfg, "hello world"),
             vec!["ollama".to_string()]
         );
+    }
+
+    #[test]
+    fn latency_ranking_promotes_fast_service_and_demotes_failures() {
+        let fast = "__test_fast_svc".to_string();
+        let slow = "__test_slow_svc".to_string();
+        let fail = "__test_fail_svc".to_string();
+        record_service_success(&slow, 900);
+        record_service_success(&fast, 140);
+        record_service_failure(&fail);
+
+        let ranked = rank_overlay_candidates(&[fail.clone(), slow.clone(), fast.clone()]);
+        assert_eq!(ranked, vec![fast.clone(), slow.clone(), fail]);
+        assert!(hedge_delay_for(&fast) >= Duration::from_millis(250));
+        assert!(hedge_delay_for(&slow) <= Duration::from_millis(650));
     }
 }

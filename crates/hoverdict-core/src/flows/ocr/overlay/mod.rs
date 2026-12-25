@@ -24,7 +24,10 @@ use layout::{
     clamp_overlay_rects, compute_padded_block_rects, count_cjk_and_latin,
     resolve_overlay_block_langs, strip_ui_bullet_ocr_artifacts,
 };
-use translate::{format_overlay_line, has_translatable_chars, translate_fastest_race};
+use translate::{
+    format_overlay_line, format_translation_text, has_translatable_chars,
+    select_overlay_candidates, translate_fastest_race,
+};
 
 struct UniqueWorkItem {
     indices: Vec<usize>,
@@ -63,43 +66,51 @@ fn deduplicate_work_items(
 struct BatchGroup {
     from_lang: String,
     target: String,
-    appendable_short: bool,
     items: Vec<(Vec<usize>, String)>,
 }
 
+const MAX_SHORT_ITEM_CHARS: usize = 100;
+const MAX_BATCH_ITEMS: usize = 12;
+const MAX_BATCH_CHARS: usize = 1400;
+
 fn build_translation_batches(unique_items: Vec<UniqueWorkItem>) -> Vec<BatchGroup> {
     let mut batches: Vec<BatchGroup> = Vec::new();
+    let mut open_short_by_lang: HashMap<(String, String), (usize, usize)> = HashMap::new();
     for item in unique_items {
-        let is_short_single = item.est_lines <= 1 && item.text.chars().count() <= 100;
-        let need_new = if !is_short_single {
-            true
-        } else {
-            match batches.last() {
-                None => true,
-                Some(last) => {
-                    !last.appendable_short
-                        || last.from_lang != item.from_lang
-                        || last.target != item.target
-                        || last.items.len() >= 8
-                        || last
-                            .items
-                            .iter()
-                            .map(|(_, s)| s.chars().count() + 1)
-                            .sum::<usize>()
-                            + item.text.chars().count()
-                            > 900
-                }
-            }
-        };
-        if need_new {
+        let item_chars = item.text.chars().count();
+        let is_short_single = item.est_lines <= 1 && item_chars <= MAX_SHORT_ITEM_CHARS;
+        if !is_short_single {
             batches.push(BatchGroup {
                 from_lang: item.from_lang,
                 target: item.target,
-                appendable_short: is_short_single,
                 items: vec![(item.indices, item.text)],
             });
-        } else if let Some(last) = batches.last_mut() {
-            last.items.push((item.indices, item.text));
+            continue;
+        }
+        let lang_key = (item.from_lang.clone(), item.target.clone());
+        let appended = if let Some(&mut (batch_idx, ref mut total_chars)) =
+            open_short_by_lang.get_mut(&lang_key)
+        {
+            if batches[batch_idx].items.len() < MAX_BATCH_ITEMS
+                && *total_chars + 1 + item_chars <= MAX_BATCH_CHARS
+            {
+                batches[batch_idx].items.push((item.indices, item.text));
+                *total_chars += 1 + item_chars;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !appended {
+            let batch_idx = batches.len();
+            batches.push(BatchGroup {
+                from_lang: item.from_lang,
+                target: item.target,
+                items: vec![(item.indices, item.text)],
+            });
+            open_short_by_lang.insert(lang_key, (batch_idx, item_chars));
         }
     }
     batches
@@ -313,9 +324,39 @@ pub(super) async fn run_ocr_blocks_overlay(
     // Deduplicate identical (text, from_lang, target) blocks within the same overlay page
     // so repeated labels/headers are translated once and fanned out to every matching block.
     let unique_items = deduplicate_work_items(work_items);
-    let batches = build_translation_batches(unique_items);
 
-    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    // Resolve per-item cache hits BEFORE batching so already-translated blocks render in 0ms
+    // and never force an entire batch to miss cache when only one line changed.
+    let mut cached_done: Vec<(usize, String)> = Vec::new();
+    let mut uncached_items: Vec<UniqueWorkItem> = Vec::with_capacity(unique_items.len());
+    for item in unique_items {
+        let candidates = select_overlay_candidates(&cfg, &item.text);
+        if let Some(hit) = st.engine.lookup_cached_any(
+            &candidates,
+            &cfg,
+            &item.text,
+            &item.from_lang,
+            &item.target,
+        ) {
+            if let Some(formatted) = format_translation_text(&item.text, &hit) {
+                for idx in item.indices {
+                    ctx.emit_overlay_block_update(OverlayBlockUpdate {
+                        seq,
+                        idx,
+                        text: formatted.clone(),
+                        error: None,
+                    });
+                    cached_done.push((idx, formatted.clone()));
+                }
+                continue;
+            }
+        }
+        uncached_items.push(item);
+    }
+
+    let batches = build_translation_batches(uncached_items);
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(6));
     let mut futs = Vec::with_capacity(batches.len());
     for batch in batches {
         let from_lang = batch.from_lang;
@@ -333,7 +374,7 @@ pub(super) async fn run_ocr_blocks_overlay(
                     return results;
                 }
                 let (indices, text) = items.into_iter().next().unwrap();
-                let (translated, err) =
+                let outcome =
                     translate_fastest_race(eng, c, seq, text, from_lang, target, None).await;
                 if ctx_c.state.overlay.seq.load(Ordering::SeqCst) != seq {
                     return results;
@@ -342,11 +383,11 @@ pub(super) async fn run_ocr_blocks_overlay(
                     ctx_c.emit_overlay_block_update(OverlayBlockUpdate {
                         seq,
                         idx,
-                        text: translated.clone(),
-                        error: err.clone(),
+                        text: outcome.text.clone(),
+                        error: outcome.error.clone(),
                     });
-                    if err.is_none() {
-                        results.push((idx, translated.clone()));
+                    if outcome.error.is_none() {
+                        results.push((idx, outcome.text.clone()));
                     }
                 }
                 return results;
@@ -378,9 +419,9 @@ pub(super) async fn run_ocr_blocks_overlay(
                 return results;
             }
 
-            if batch_res.1.is_none() {
+            if batch_res.error.is_none() {
                 let lines: Vec<&str> = batch_res
-                    .0
+                    .text
                     .lines()
                     .map(str::trim)
                     .filter(|l| !l.is_empty())
@@ -392,6 +433,11 @@ pub(super) async fn run_ocr_blocks_overlay(
                         if is_suspicious_batch_echo(&src, &line_s, &from_lang, &target) {
                             retry_items.push((indices, src));
                             continue;
+                        }
+                        if let Some(ref winner_sid) = batch_res.service_id {
+                            eng.cache_translation_text(
+                                winner_sid, &c, &src, &from_lang, &target, &line_s,
+                            );
                         }
                         for idx in indices {
                             ctx_c.emit_overlay_block_update(OverlayBlockUpdate {
@@ -417,7 +463,7 @@ pub(super) async fn run_ocr_blocks_overlay(
                                 if ctx_i.state.overlay.seq.load(Ordering::SeqCst) != seq {
                                     return item_res;
                                 }
-                                let (translated, err) =
+                                let outcome =
                                     translate_fastest_race(eng_i, c_i, seq, text, fl, tg, None)
                                         .await;
                                 if ctx_i.state.overlay.seq.load(Ordering::SeqCst) != seq {
@@ -427,11 +473,11 @@ pub(super) async fn run_ocr_blocks_overlay(
                                     ctx_i.emit_overlay_block_update(OverlayBlockUpdate {
                                         seq,
                                         idx,
-                                        text: translated.clone(),
-                                        error: err.clone(),
+                                        text: outcome.text.clone(),
+                                        error: outcome.error.clone(),
                                     });
-                                    if err.is_none() {
-                                        item_res.push((idx, translated.clone()));
+                                    if outcome.error.is_none() {
+                                        item_res.push((idx, outcome.text.clone()));
                                     }
                                 }
                                 item_res
@@ -462,7 +508,7 @@ pub(super) async fn run_ocr_blocks_overlay(
                     if ctx_i.state.overlay.seq.load(Ordering::SeqCst) != seq {
                         return item_res;
                     }
-                    let (translated, err) =
+                    let outcome =
                         translate_fastest_race(eng_i, c_i, seq, text, fl, tg, None).await;
                     if ctx_i.state.overlay.seq.load(Ordering::SeqCst) != seq {
                         return item_res;
@@ -471,11 +517,11 @@ pub(super) async fn run_ocr_blocks_overlay(
                         ctx_i.emit_overlay_block_update(OverlayBlockUpdate {
                             seq,
                             idx,
-                            text: translated.clone(),
-                            error: err.clone(),
+                            text: outcome.text.clone(),
+                            error: outcome.error.clone(),
                         });
-                        if err.is_none() {
-                            item_res.push((idx, translated.clone()));
+                        if outcome.error.is_none() {
+                            item_res.push((idx, outcome.text.clone()));
                         }
                     }
                     item_res
@@ -490,11 +536,12 @@ pub(super) async fn run_ocr_blocks_overlay(
             results
         });
     }
-    let done: Vec<(usize, String)> = futures_util::future::join_all(futs)
+    let mut done: Vec<(usize, String)> = futures_util::future::join_all(futs)
         .await
         .into_iter()
         .flatten()
         .collect();
+    done.extend(cached_done);
     if cfg.auto_copy_translation && st.overlay.seq.load(Ordering::SeqCst) == seq {
         let mut sorted = done;
         sorted.sort_by_key(|(idx, _)| *idx);
@@ -612,7 +659,7 @@ pub async fn show_selection_overlay(
 
     let detected = detect_language(&cleaned);
     let target = resolve_target_language(detected, "auto");
-    let (translated, err) = translate_fastest_race(
+    let outcome = translate_fastest_race(
         st.engine.clone(),
         cfg.clone(),
         seq,
@@ -625,15 +672,15 @@ pub async fn show_selection_overlay(
     if st.overlay.seq.load(Ordering::SeqCst) != seq {
         return;
     }
-    if cfg.auto_copy_translation && err.is_none() && !translated.is_empty() {
-        let cp = translated.clone();
+    if cfg.auto_copy_translation && outcome.error.is_none() && !outcome.text.is_empty() {
+        let cp = outcome.text.clone();
         drop(tokio::task::spawn_blocking(move || write_clipboard(&cp)));
     }
     ctx.emit_overlay_block_update(OverlayBlockUpdate {
         seq,
         idx: 0,
-        text: translated,
-        error: err,
+        text: outcome.text,
+        error: outcome.error,
     });
 }
 
@@ -686,6 +733,39 @@ mod tests {
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].items.len(), 1);
         assert_eq!(batches[1].items.len(), 2);
+    }
+
+    #[test]
+    fn short_items_grouped_across_interleaved_multiline_paragraphs() {
+        let items = vec![
+            UniqueWorkItem {
+                indices: vec![0],
+                text: "Overview".into(),
+                from_lang: "en".into(),
+                target: "zh-CN".into(),
+                est_lines: 1,
+            },
+            UniqueWorkItem {
+                indices: vec![1],
+                text: "A multi-line paragraph describing the architecture.".into(),
+                from_lang: "en".into(),
+                target: "zh-CN".into(),
+                est_lines: 3,
+            },
+            UniqueWorkItem {
+                indices: vec![2],
+                text: "Settings".into(),
+                from_lang: "en".into(),
+                target: "zh-CN".into(),
+                est_lines: 1,
+            },
+        ];
+        let batches = build_translation_batches(items);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].items.len(), 2);
+        assert_eq!(batches[0].items[0].1, "Overview");
+        assert_eq!(batches[0].items[1].1, "Settings");
+        assert_eq!(batches[1].items.len(), 1);
     }
 
     #[test]

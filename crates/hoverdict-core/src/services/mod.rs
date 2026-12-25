@@ -560,6 +560,69 @@ impl ServiceEngine {
         self.cache.lock_safe().remove(&key);
     }
 
+    /// Look up a cached translation across candidate services in order without network I/O.
+    pub fn lookup_cached_any(
+        &self,
+        service_ids: &[String],
+        cfg: &AppConfig,
+        text: &str,
+        from_lang: &str,
+        to_lang: &str,
+    ) -> Option<TranslationResult> {
+        let mut cache = self.cache.lock_safe();
+        for service_id in service_ids {
+            let scfg = cfg.services.get(service_id).cloned().unwrap_or_default();
+            let key = CacheKey {
+                service_id: service_id.clone(),
+                config_fingerprint: service_config_fingerprint(&scfg),
+                text: text.to_string(),
+                from_lang: from_lang.to_string(),
+                to_lang: to_lang.to_string(),
+            };
+            if let Some(hit) = cache.get(&key) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    /// Store an individual translated item into the in-memory TTL cache so subsequent
+    /// overlay captures or overlapping regions hit cache immediately.
+    pub fn cache_translation_text(
+        &self,
+        service_id: &str,
+        cfg: &AppConfig,
+        text: &str,
+        from_lang: &str,
+        to_lang: &str,
+        translated: &str,
+    ) {
+        let trimmed = translated.trim();
+        if service_id.is_empty() || trimmed.is_empty() {
+            return;
+        }
+        let scfg = cfg.services.get(service_id).cloned().unwrap_or_default();
+        let name = if scfg.name.is_empty() {
+            service_id.to_string()
+        } else {
+            scfg.name.clone()
+        };
+        let icon = resolve_service_icon(service_id, &scfg);
+        let key = CacheKey {
+            service_id: service_id.to_string(),
+            config_fingerprint: service_config_fingerprint(&scfg),
+            text: text.to_string(),
+            from_lang: from_lang.to_string(),
+            to_lang: to_lang.to_string(),
+        };
+        let mut res = empty_result(service_id, text, to_lang);
+        res.service_name = name;
+        res.icon = icon;
+        res.translated_text = trimmed.to_string();
+        res.detected_lang = from_lang.to_string();
+        self.cache.lock_safe().insert(key, res);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn translate_one<F>(
         &self,
