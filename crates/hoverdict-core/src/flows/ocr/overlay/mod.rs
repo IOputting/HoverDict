@@ -306,6 +306,7 @@ pub(super) async fn run_ocr_blocks_overlay(
         content_w: layout.content_w,
         content_h: layout.content_h,
         tools_pos: layout.tools_pos,
+        is_selection: false,
         blocks: styled_blocks,
     });
 
@@ -592,6 +593,7 @@ pub async fn show_selection_overlay(
         content_w: layout.content_w,
         content_h: layout.content_h,
         tools_pos: layout.tools_pos,
+        is_selection: true,
         blocks: vec![OverlayBlockData {
             idx: 0,
             x: 0.0,

@@ -24,6 +24,7 @@ struct OverlayInner {
     content_w: f64,
     content_h: f64,
     tools_pos: i32,
+    is_selection: bool,
     pinned: bool,
     /// `(block, error, visible_fit, effective_rect_norm)`
     blocks: Vec<BlockEntry>,
@@ -40,6 +41,7 @@ impl Default for OverlayInner {
             content_w: 320.0,
             content_h: 120.0,
             tools_pos: 0,
+            is_selection: false,
             pinned: false,
             blocks: Vec::new(),
         }
@@ -170,7 +172,11 @@ impl OverlayController {
         let status_text = if !payload.status_text.is_empty() {
             payload.status_text
         } else if !payload.blocks.is_empty() && payload.blocks.iter().any(|b| b.loading) {
-            format!("正在翻译 0/{}", payload.blocks.len())
+            if payload.is_selection {
+                "正在翻译…".into()
+            } else {
+                format!("正在翻译 0/{}", payload.blocks.len())
+            }
         } else {
             String::new()
         };
@@ -184,6 +190,7 @@ impl OverlayController {
             g.content_w = payload.content_w.max(1.0);
             g.content_h = payload.content_h.max(1.0);
             g.tools_pos = tools_pos;
+            g.is_selection = payload.is_selection;
             g.pinned = false;
             g.blocks = payload
                 .blocks
@@ -217,6 +224,7 @@ impl OverlayController {
             }
             let content_w = g.content_w;
             let content_h = g.content_h;
+            let is_selection = g.is_selection;
             let found = g
                 .blocks
                 .iter_mut()
@@ -227,7 +235,7 @@ impl OverlayController {
                     blk.text = upd.text;
                     *err_slot = upd.error;
                     let (item, eff) =
-                        build_block_item(blk, err_slot.as_deref(), content_w, content_h);
+                        build_block_item(blk, err_slot.as_deref(), content_w, content_h, is_selection);
                     *vis_slot = item.visible;
                     *eff_rect = eff;
                     (row_idx, item)
@@ -266,8 +274,12 @@ impl OverlayController {
                     );
                 }
                 let next_status = if done < total {
-                    format!("正在翻译 {done}/{total}")
-                } else if hidden > 0 {
+                    if is_selection {
+                        "正在翻译…".into()
+                    } else {
+                        format!("正在翻译 {done}/{total}")
+                    }
+                } else if hidden > 0 && !is_selection {
                     format!("另有 {hidden} 处保留原图")
                 } else {
                     String::new()
@@ -359,11 +371,12 @@ impl OverlayController {
         let Ok(mut g) = self.inner.lock() else { return };
         let cw = g.content_w;
         let ch = g.content_h;
+        let is_selection = g.is_selection;
         let items: Vec<OverlayBlockItem> = g
             .blocks
             .iter_mut()
             .map(|(b, err, vis, eff_rect)| {
-                let (item, eff) = build_block_item(b, err.as_deref(), cw, ch);
+                let (item, eff) = build_block_item(b, err.as_deref(), cw, ch, is_selection);
                 *vis = item.visible;
                 *eff_rect = eff;
                 item
@@ -457,6 +470,7 @@ fn build_block_item(
     err: Option<&str>,
     content_w: f64,
     content_h: f64,
+    is_selection: bool,
 ) -> (OverlayBlockItem, (f64, f64, f64, f64)) {
     let suppressed = b.w <= 1e-4 || b.h <= 1e-4;
     let has_error = err.is_some() && b.text.trim().is_empty();
@@ -467,9 +481,14 @@ fn build_block_item(
     };
     let (eff_rect, font_px, center_v, fits, compact) =
         fit_or_expand_block(b, &display_text, content_w, content_h);
-    // Preserve original pixels when a block was suppressed due to overlap, failed to translate,
+    // Selection overlays always display the translation (or error) over the selected text;
+    // multi-block OCR overlays preserve original pixels when a block is suppressed, failed,
     // or cannot fit even the minimum readable font size within safe margins.
-    let visible = !suppressed && !has_error && !b.loading && !display_text.trim().is_empty() && fits;
+    let visible = if is_selection {
+        !suppressed && !b.loading && !display_text.trim().is_empty()
+    } else {
+        !suppressed && !has_error && !b.loading && !display_text.trim().is_empty() && fits
+    };
     let raw_bg = parse_css_color(
         &b.bg,
         if b.dark {
@@ -530,10 +549,13 @@ fn sync_overlay_region(win: &OverlayWindow, inner: &Arc<Mutex<OverlayInner>>) {
     rects.push((tb_x, tb_y, tb_w, tb_h, 7.0));
 
     if !g.status_text.is_empty() {
-        let est_w = (g.status_text.chars().count() as f64 * 11.0 + 24.0)
-            .clamp(132.0, (win_w - tb_w - 14.0).max(132.0));
-        let sp_x = (tb_x - est_w - 6.0).max(4.0);
-        rects.push((sp_x, tb_y + 1.0, est_w, 26.0, 7.0));
+        let avail_w = (tb_x - 10.0).max(0.0);
+        if avail_w >= 56.0 {
+            let pref_w = g.status_text.chars().count() as f64 * 11.0 + 24.0;
+            let sp_w = pref_w.min(avail_w);
+            let sp_x = (tb_x - sp_w - 6.0).max(4.0);
+            rects.push((sp_x, tb_y + 1.0, sp_w, 26.0, 7.0));
+        }
     }
 
     if !eye_only {
@@ -698,5 +720,34 @@ mod tests {
         let (eff4, _, _, fits4, _) = fit_or_expand_block(&clear, "系统设置", 740.0, 190.0);
         assert!(fits4);
         assert!(eff4.2 * 740.0 >= 39.0 && eff4.2 * 740.0 <= 49.0);
+    }
+
+    #[test]
+    fn selection_overlay_always_renders_tight_or_error_blocks() {
+        let tight = OverlayBlockData {
+            idx: 0,
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            safe_expand: [0.0; 4],
+            lines: 1,
+            bg: "#ffffff".into(),
+            fg: "#211f1c".into(),
+            dark: false,
+            text: "这是一段比选框更长的中文译文".into(),
+            loading: false,
+        };
+        let (ocr_item, _) = build_block_item(&tight, None, 60.0, 20.0, false);
+        assert!(!ocr_item.visible, "OCR overlay preserves original pixels on tight overflow");
+
+        let (sel_item, _) = build_block_item(&tight, None, 60.0, 20.0, true);
+        assert!(sel_item.visible, "selection overlay must always show translation");
+
+        let mut err_blk = tight.clone();
+        err_blk.text.clear();
+        let (sel_err, _) = build_block_item(&err_blk, Some("网络超时"), 60.0, 20.0, true);
+        assert!(sel_err.visible);
+        assert!(sel_err.has_error);
     }
 }

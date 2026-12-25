@@ -130,6 +130,7 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                     content_w: layout.content_w,
                     content_h: layout.content_h,
                     tools_pos: layout.tools_pos,
+                    is_selection: false,
                     blocks: Vec::new(),
                 });
             }

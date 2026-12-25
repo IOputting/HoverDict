@@ -91,6 +91,7 @@ pub struct OverlayStatePayload {
     pub content_w: f64,
     pub content_h: f64,
     pub tools_pos: &'static str,
+    pub is_selection: bool,
     pub blocks: Vec<OverlayBlockData>,
 }
 
@@ -259,7 +260,9 @@ pub fn compute_overlay_layout(
     let ry = ry.clamp(mon_y, (mon_y + mon_h - ch).max(mon_y));
 
     let gutter_h = (32.0 * coord_scale).round() as i32;
-    let min_win_w = (156.0 * coord_scale).round() as i32;
+    // Reserve enough width for status pill + 6px gap + 146px toolbar + margins so they never overlap;
+    // unused transparent area is clipped away by `apply_overlay_region`.
+    let min_win_w = (286.0 * coord_scale).round() as i32;
     let top_safe = if cfg!(target_os = "linux") && is_primary {
         mon_y + (36.0 * coord_scale).round() as i32
     } else {

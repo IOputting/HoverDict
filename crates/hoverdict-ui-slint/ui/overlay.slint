@@ -121,11 +121,13 @@ export component OverlayWindow inherits Window {
             }
         }
 
-        // Lightweight progress/status pill shown during OCR and translation
+        // Lightweight progress/status pill shown during OCR and translation.
+        // Strictly capped to `toolbar.x - 10px` so it can never overlap the toolbar on narrow selections.
         status-pill := Rectangle {
-            visible: !root.space-peeking && root.status-text != "";
+            property <length> avail-w: max(0px, toolbar.x - 10px);
+            visible: !root.space-peeking && root.status-text != "" && self.avail-w >= 56px;
             height: 26px;
-            width: min(max(132px, status-lbl.preferred-width + 20px), max(132px, root.width - toolbar.width - 14px));
+            width: min(status-lbl.preferred-width + 20px, self.avail-w);
             x: max(4px, toolbar.x - self.width - 6px);
             y: toolbar.y + 1px;
             border-radius: 7px;
