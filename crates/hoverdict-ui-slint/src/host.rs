@@ -386,11 +386,11 @@ impl SlintUiRegistry {
                             }
                         }
                     }
-                    winit::event::WindowEvent::ThemeChanged(_) => {
+                    winit::event::WindowEvent::ThemeChanged(theme) => {
                         let cfg = ctx_c.state.config_snapshot();
                         if cfg.theme == "auto" {
                             ctx_c.ui.emit(UiEvent::ThemeChanged(ThemeInfo {
-                                dark: resolve_dark(&cfg),
+                                dark: matches!(theme, winit::window::Theme::Dark),
                                 font_size: cfg.font_size,
                             }));
                         }
@@ -1590,15 +1590,23 @@ impl UiHost for SlintHost {
     }
 
     fn available_monitors(&self) -> Vec<MonitorRect> {
-        let os_mons = enumerate_monitors_os();
-        if !os_mons.is_empty() {
-            return os_mons;
+        #[cfg(target_os = "windows")]
+        {
+            let os_mons = enumerate_monitors_os();
+            if !os_mons.is_empty() {
+                return os_mons;
+            }
         }
-        self.cache
+        let cached = self
+            .cache
             .monitors
             .lock()
             .map(|g| g.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if !cached.is_empty() {
+            return cached;
+        }
+        enumerate_monitors_os()
     }
 
     fn emit(&self, event: UiEvent) {

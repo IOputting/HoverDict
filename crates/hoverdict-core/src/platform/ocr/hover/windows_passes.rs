@@ -64,7 +64,11 @@ fn run_windows_desktop_passes(
     win_p1_scale: u32,
     win_p2_scale: u32,
     candidates: &mut Vec<HitCandidate>,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) {
+    if is_cancelled() {
+        return;
+    }
     std::thread::scope(|s| {
         let h_full = s.spawn(|| {
             collect_win_hits(
@@ -447,6 +451,7 @@ pub(super) fn run_windows_hover_passes(
             win_p1_scale,
             win_p2_scale,
             candidates,
+            is_cancelled,
         );
     } else {
         // Phase 1: full RGB + strip RGB in parallel across installed languages, preserving

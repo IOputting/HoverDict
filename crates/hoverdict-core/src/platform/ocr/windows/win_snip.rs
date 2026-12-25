@@ -269,32 +269,35 @@ pub fn capture_area() -> Option<(RgbImage, [i32; 4])> {
         bmi.bmiHeader.biCompression = BI_RGB;
 
         let pixel_bytes = (vw as usize) * (vh as usize) * 4;
-        let mut orig_bgra = vec![0u8; pixel_bytes];
+        let mut dim_bgra = vec![0u8; pixel_bytes];
         let got = GetDIBits(
             orig_dc,
             orig_bmp,
             0,
             vh as u32,
-            orig_bgra.as_mut_ptr() as *mut _,
+            dim_bgra.as_mut_ptr() as *mut _,
             &mut bmi,
             DIB_RGB_COLORS,
         );
 
-        let mut dim_bgra = orig_bgra.clone();
-        for px in dim_bgra.as_chunks_mut::<4>().0 {
-            px[0] = ((px[0] as u16 * 165) >> 8) as u8;
-            px[1] = ((px[1] as u16 * 165) >> 8) as u8;
-            px[2] = ((px[2] as u16 * 165) >> 8) as u8;
+        if got != 0 {
+            for px in dim_bgra.as_chunks_mut::<4>().0 {
+                px[0] = ((px[0] as u16 * 165) >> 8) as u8;
+                px[1] = ((px[1] as u16 * 165) >> 8) as u8;
+                px[2] = ((px[2] as u16 * 165) >> 8) as u8;
+            }
+            SetDIBits(
+                dim_dc,
+                dim_bmp,
+                0,
+                vh as u32,
+                dim_bgra.as_ptr() as *const _,
+                &bmi,
+                DIB_RGB_COLORS,
+            );
         }
-        SetDIBits(
-            dim_dc,
-            dim_bmp,
-            0,
-            vh as u32,
-            dim_bgra.as_ptr() as *const _,
-            &bmi,
-            DIB_RGB_COLORS,
-        );
+        // Release full-screen heap buffer before entering the modal message loop.
+        drop(dim_bgra);
 
         let mut state = SnipState {
             vw,
@@ -342,6 +345,60 @@ pub fn capture_area() -> Option<(RgbImage, [i32; 4])> {
             }
         }
 
+        // Extract only the selected sub-region directly from `orig_dc` so we never hold
+        // a full virtual-screen heap copy during selection.
+        let cropped = state.selected.and_then(|(x0, y0, x1, y1)| {
+            let cw_i = x1 - x0;
+            let ch_i = y1 - y0;
+            if cw_i <= 0 || ch_i <= 0 {
+                return None;
+            }
+            let crop_dc = CreateCompatibleDC(hdc_screen);
+            let crop_bmp = CreateCompatibleBitmap(hdc_screen, cw_i, ch_i);
+            if crop_dc.is_null() || crop_bmp.is_null() {
+                if !crop_bmp.is_null() {
+                    DeleteObject(crop_bmp as _);
+                }
+                if !crop_dc.is_null() {
+                    DeleteDC(crop_dc);
+                }
+                return None;
+            }
+            let old_crop = SelectObject(crop_dc, crop_bmp as _);
+            BitBlt(crop_dc, 0, 0, cw_i, ch_i, orig_dc, x0, y0, SRCCOPY);
+            let mut crop_bmi: BITMAPINFO = std::mem::zeroed();
+            crop_bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            crop_bmi.bmiHeader.biWidth = cw_i;
+            crop_bmi.bmiHeader.biHeight = -ch_i;
+            crop_bmi.bmiHeader.biPlanes = 1;
+            crop_bmi.bmiHeader.biBitCount = 32;
+            crop_bmi.bmiHeader.biCompression = BI_RGB;
+            let mut crop_bgra = vec![0u8; (cw_i as usize) * (ch_i as usize) * 4];
+            let crop_got = GetDIBits(
+                crop_dc,
+                crop_bmp,
+                0,
+                ch_i as u32,
+                crop_bgra.as_mut_ptr() as *mut _,
+                &mut crop_bmi,
+                DIB_RGB_COLORS,
+            );
+            SelectObject(crop_dc, old_crop);
+            DeleteObject(crop_bmp as _);
+            DeleteDC(crop_dc);
+            if crop_got == 0 {
+                return None;
+            }
+            let mut rgb = Vec::with_capacity((cw_i as usize) * (ch_i as usize) * 3);
+            for px in crop_bgra.chunks_exact(4) {
+                rgb.push(px[2]);
+                rgb.push(px[1]);
+                rgb.push(px[0]);
+            }
+            let img = RgbImage::from_raw(cw_i as u32, ch_i as u32, rgb)?;
+            Some((img, [vx + x0, vy + y0, cw_i, ch_i]))
+        });
+
         SelectObject(orig_dc, old_orig);
         SelectObject(dim_dc, old_dim);
         SelectObject(back_dc, old_back);
@@ -353,21 +410,6 @@ pub fn capture_area() -> Option<(RgbImage, [i32; 4])> {
         DeleteDC(back_dc);
         ReleaseDC(std::ptr::null_mut(), hdc_screen);
 
-        let (x0, y0, x1, y1) = state.selected?;
-        let cw = (x1 - x0) as u32;
-        let ch = (y1 - y0) as u32;
-        let mut rgb = Vec::with_capacity((cw as usize) * (ch as usize) * 3);
-        let stride = (vw as usize) * 4;
-        for y in y0..y1 {
-            let row = (y as usize) * stride;
-            for x in x0..x1 {
-                let off = row + (x as usize) * 4;
-                rgb.push(orig_bgra[off + 2]);
-                rgb.push(orig_bgra[off + 1]);
-                rgb.push(orig_bgra[off]);
-            }
-        }
-        let img = RgbImage::from_raw(cw, ch, rgb)?;
-        Some((img, [vx + x0, vy + y0, x1 - x0, y1 - y0]))
+        cropped
     }
 }

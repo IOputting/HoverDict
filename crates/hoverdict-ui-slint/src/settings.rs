@@ -376,6 +376,7 @@ impl SettingsController {
                     }
                 }
                 sync_services_list_only(&w, &inner_c);
+                sync_hover_service_list(&w, &inner_c);
                 schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 350);
             });
         }
@@ -953,11 +954,25 @@ impl SettingsController {
             let weak = win.as_weak();
             win.on_review_option_changed(move || {
                 let Some(w) = weak.upgrade() else { return };
-                if let Ok(mut g) = inner_c.lock() {
-                    g.cfg.review_auto_speak = w.get_review_auto_speak();
-                }
+                let changed = inner_c
+                    .lock()
+                    .map(|mut g| {
+                        let next = w.get_review_auto_speak();
+                        let diff = g.cfg.review_auto_speak != next;
+                        g.cfg.review_auto_speak = next;
+                        diff
+                    })
+                    .unwrap_or(false);
                 rebuild_review_queue(&w, &inner_c, false);
-                schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 200);
+                if changed {
+                    schedule_save(
+                        weak.clone(),
+                        Arc::clone(&ctx_c),
+                        Arc::clone(&inner_c),
+                        Arc::clone(&sg),
+                        200,
+                    );
+                }
             });
         }
         {
@@ -967,11 +982,25 @@ impl SettingsController {
             let weak = win.as_weak();
             win.on_review_display_changed(move || {
                 let Some(w) = weak.upgrade() else { return };
-                if let Ok(mut g) = inner_c.lock() {
-                    g.cfg.review_auto_speak = w.get_review_auto_speak();
-                }
+                let changed = inner_c
+                    .lock()
+                    .map(|mut g| {
+                        let next = w.get_review_auto_speak();
+                        let diff = g.cfg.review_auto_speak != next;
+                        g.cfg.review_auto_speak = next;
+                        diff
+                    })
+                    .unwrap_or(false);
                 sync_review_ui(&w, &inner_c);
-                schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 200);
+                if changed {
+                    schedule_save(
+                        weak.clone(),
+                        Arc::clone(&ctx_c),
+                        Arc::clone(&inner_c),
+                        Arc::clone(&sg),
+                        200,
+                    );
+                }
             });
         }
         {
@@ -1525,14 +1554,17 @@ fn sync_hover_service_list(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner
     let mut labels = vec![SharedString::from("自动（首个启用服务）")];
     let mut cur_idx = 0i32;
     for (i, sid) in g.cfg.service_order.iter().enumerate() {
-        let name = g
-            .cfg
-            .services
-            .get(sid)
+        let scfg = g.cfg.services.get(sid);
+        let name = scfg
             .map(|s| s.name.as_str())
             .filter(|n| !n.is_empty())
             .unwrap_or(sid.as_str());
-        labels.push(SharedString::from(name));
+        let label = if scfg.map(|s| s.enabled).unwrap_or(false) {
+            name.to_string()
+        } else {
+            format!("{name}（已禁用）")
+        };
+        labels.push(SharedString::from(label));
         if g.cfg.hover_service == *sid {
             cur_idx = (i + 1) as i32;
         }

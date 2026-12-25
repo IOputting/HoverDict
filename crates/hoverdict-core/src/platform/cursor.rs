@@ -216,33 +216,64 @@ unsafe fn load_sym<T>(handle: *mut c_void, name: &[u8]) -> Option<T> {
 }
 
 /// Fast 0ms XQueryPointer without mapping any probe window.
-/// Reliable whenever the cursor is over an XWayland window (such as HoverDict's own MiniWindow).
+/// Reuses a persistent X11 Display connection instead of opening/closing per call.
 pub fn query_pointer_fast() -> Option<(i32, i32)> {
-    unsafe {
-        let lib = x11_lib();
-        if lib.is_null() {
-            return None;
+    struct FastX11 {
+        dpy: *mut c_void,
+        root: c_ulong,
+        close_display: XCloseDisplayFn,
+        query_ptr: XQueryPointerFn,
+    }
+    unsafe impl Send for FastX11 {}
+    impl Drop for FastX11 {
+        fn drop(&mut self) {
+            if !self.dpy.is_null() {
+                unsafe {
+                    (self.close_display)(self.dpy);
+                }
+            }
         }
-        let open_display: XOpenDisplayFn = load_sym(lib, b"XOpenDisplay\0")?;
-        let close_display: XCloseDisplayFn = load_sym(lib, b"XCloseDisplay\0")?;
-        let default_root: XDefaultRootWindowFn = load_sym(lib, b"XDefaultRootWindow\0")?;
-        let query_ptr: XQueryPointerFn = load_sym(lib, b"XQueryPointer\0")?;
+    }
 
-        let dpy = open_display(ptr::null());
-        if dpy.is_null() {
-            return None;
+    static FAST_X11: std::sync::OnceLock<std::sync::Mutex<Option<FastX11>>> =
+        std::sync::OnceLock::new();
+    let slot = FAST_X11.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+
+    unsafe {
+        if guard.is_none() {
+            let lib = x11_lib();
+            if lib.is_null() {
+                return None;
+            }
+            let open_display: XOpenDisplayFn = load_sym(lib, b"XOpenDisplay\0")?;
+            let close_display: XCloseDisplayFn = load_sym(lib, b"XCloseDisplay\0")?;
+            let default_root: XDefaultRootWindowFn = load_sym(lib, b"XDefaultRootWindow\0")?;
+            let query_ptr: XQueryPointerFn = load_sym(lib, b"XQueryPointer\0")?;
+            let dpy = open_display(ptr::null());
+            if dpy.is_null() {
+                return None;
+            }
+            let root = default_root(dpy);
+            *guard = Some(FastX11 {
+                dpy,
+                root,
+                close_display,
+                query_ptr,
+            });
         }
-        let root = default_root(dpy);
+        let conn = guard.as_ref()?;
         let (mut rw, mut cw) = (0 as c_ulong, 0 as c_ulong);
         let (mut rx, mut ry, mut wx, mut wy) = (0, 0, 0, 0);
         let mut mask: c_uint = 0;
-        let ok = query_ptr(
-            dpy, root, &mut rw, &mut cw, &mut rx, &mut ry, &mut wx, &mut wy, &mut mask,
+        let ok = (conn.query_ptr)(
+            conn.dpy, conn.root, &mut rw, &mut cw, &mut rx, &mut ry, &mut wx, &mut wy, &mut mask,
         );
-        close_display(dpy);
         if ok != 0 {
             Some((rx, ry))
         } else {
+            // Re-open on next call if the X11 connection dropped.
+            *guard = None;
             None
         }
     }

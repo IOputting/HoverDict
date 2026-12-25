@@ -19,7 +19,11 @@ pub(super) fn run_macos_hover_passes(
     tuning: &HoverOcrTuning,
     hints: &HoverOcrHints,
     candidates: &mut Vec<HitCandidate>,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<String> {
+    if is_cancelled() {
+        return None;
+    }
     let mac_scale: u32 = if tuning.dpi_mult >= 2 { 1 } else { 2 };
     let mac_scale_i = mac_scale as i32;
     std::thread::scope(|s| {
@@ -49,6 +53,9 @@ pub(super) fn run_macos_hover_passes(
         }
     });
 
+    if is_cancelled() {
+        return None;
+    }
     if let Some(early) = has_consensus_early_return(candidates) {
         return select_best_candidate(candidates, hints).or(Some(early));
     }

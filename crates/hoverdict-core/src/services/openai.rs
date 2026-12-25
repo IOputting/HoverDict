@@ -21,6 +21,8 @@ struct SseLineParser {
     buf: Vec<u8>,
 }
 
+const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
+
 impl SseLineParser {
     fn feed(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
         self.buf.extend_from_slice(bytes);
@@ -36,6 +38,10 @@ impl SseLineParser {
                     break;
                 }
             }
+        }
+        if self.buf.len() > MAX_SSE_LINE_BYTES {
+            self.buf.clear();
+            events.push(SseEvent::Error("流式响应单行过长".into()));
         }
         events
     }

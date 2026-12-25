@@ -18,8 +18,12 @@ pub async fn translate(
         return res;
     }
 
-    let encoded: String = url::form_urlencoded::byte_serialize(word.as_bytes()).collect();
-    let url = format!("https://api.dictionaryapi.dev/api/v2/entries/en/{encoded}");
+    let mut parsed =
+        url::Url::parse("https://api.dictionaryapi.dev/api/v2/entries/en/").expect("static url");
+    if let Ok(mut segs) = parsed.path_segments_mut() {
+        segs.pop_if_empty().push(word);
+    }
+    let url = parsed.to_string();
     let resp = match http.get(&url).timeout(Duration::from_secs(25)).send().await {
         Ok(r) => r,
         Err(e) => {

@@ -113,38 +113,51 @@ fn ocr_result_text(res: &OcrResult) -> String {
         .unwrap_or_default()
 }
 
-fn recognize_rgba(rgba: &image::RgbaImage, try_all_langs: bool) -> Option<OcrResult> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-    let engines = get_engines();
-    let primary = engines.primary.as_ref()?;
-
-    let (w, h) = rgba.dimensions();
+fn bitmap_from_rgb(rgb: &image::RgbImage) -> Option<SoftwareBitmap> {
+    let (w, h) = rgb.dimensions();
     if w == 0 || h == 0 {
         return None;
     }
+    let raw = rgb.as_raw();
     let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    for px in rgba.pixels() {
+    for px in raw.chunks_exact(3) {
         bgra.push(px[2]);
         bgra.push(px[1]);
         bgra.push(px[0]);
-        bgra.push(px[3]);
+        bgra.push(255);
     }
-
     let writer = DataWriter::new().ok()?;
     writer.WriteBytes(&bgra).ok()?;
     let ibuf = writer.DetachBuffer().ok()?;
-    let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+    SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
         &ibuf,
         BitmapPixelFormat::Bgra8,
         w as i32,
         h as i32,
         BitmapAlphaMode::Premultiplied,
     )
-    .ok()?;
+    .ok()
+}
 
-    let mut best_res = primary.RecognizeAsync(&bitmap).ok()?.join().ok()?;
+fn bitmap_from_gray(gray: &image::GrayImage) -> Option<SoftwareBitmap> {
+    let (w, h) = gray.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let writer = DataWriter::new().ok()?;
+    writer.WriteBytes(gray.as_raw()).ok()?;
+    let ibuf = writer.DetachBuffer().ok()?;
+    SoftwareBitmap::CreateCopyFromBuffer(&ibuf, BitmapPixelFormat::Gray8, w as i32, h as i32).ok()
+}
+
+fn recognize_bitmap(bitmap: &SoftwareBitmap, try_all_langs: bool) -> Option<OcrResult> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let engines = get_engines();
+    let primary = engines.primary.as_ref()?;
+
+    let mut best_res = primary.RecognizeAsync(bitmap).ok()?.join().ok()?;
     let mut best_text = ocr_result_text(&best_res);
     let mut best_score = score_ocr_text(&best_text);
 
@@ -156,7 +169,7 @@ fn recognize_rgba(rgba: &image::RgbaImage, try_all_langs: bool) -> Option<OcrRes
         || looks_garbled_latin(&best_text)
     {
         if let Some(ref en_eng) = engines.english {
-            if let Ok(op) = en_eng.RecognizeAsync(&bitmap) {
+            if let Ok(op) = en_eng.RecognizeAsync(bitmap) {
                 if let Ok(en_res) = op.join() {
                     let en_txt = ocr_result_text(&en_res);
                     let en_score = score_ocr_text(&en_txt);
@@ -174,7 +187,7 @@ fn recognize_rgba(rgba: &image::RgbaImage, try_all_langs: bool) -> Option<OcrRes
     // also try Chinese when doing full screenshot OCR or when Latin output looks garbled.
     if let Some(ref zh_eng) = engines.chinese {
         if try_all_langs || best_text.is_empty() || looks_garbled_latin(&best_text) {
-            if let Ok(op) = zh_eng.RecognizeAsync(&bitmap) {
+            if let Ok(op) = zh_eng.RecognizeAsync(bitmap) {
                 if let Ok(zh_res) = op.join() {
                     let zh_txt = ocr_result_text(&zh_res);
                     let zh_score = score_ocr_text(&zh_txt);
@@ -187,6 +200,16 @@ fn recognize_rgba(rgba: &image::RgbaImage, try_all_langs: bool) -> Option<OcrRes
     }
 
     Some(best_res)
+}
+
+fn recognize_rgb(rgb: &image::RgbImage, try_all_langs: bool) -> Option<OcrResult> {
+    let bitmap = bitmap_from_rgb(rgb)?;
+    recognize_bitmap(&bitmap, try_all_langs)
+}
+
+fn recognize_gray(gray: &image::GrayImage, try_all_langs: bool) -> Option<OcrResult> {
+    let bitmap = bitmap_from_gray(gray)?;
+    recognize_bitmap(&bitmap, try_all_langs)
 }
 
 pub fn ocr_rgb(rgb_in: &image::RgbImage) -> Option<String> {
@@ -219,8 +242,7 @@ pub fn ocr_rgb(rgb_in: &image::RgbImage) -> Option<String> {
         rgb_in
     };
 
-    let rgba = image::DynamicImage::ImageRgb8(rgb.clone()).to_rgba8();
-    let mut best_text = recognize_rgba(&rgba, true)
+    let mut best_text = recognize_rgb(rgb, true)
         .map(|r| ocr_result_text(&r))
         .unwrap_or_default();
     let mut best_score = score_ocr_text(&best_text);
@@ -232,8 +254,7 @@ pub fn ocr_rgb(rgb_in: &image::RgbImage) -> Option<String> {
             extract_white_text_mask(rgb, 1),
             binarize_crop_adaptive(rgb, 1),
         ] {
-            let c_rgba = image::DynamicImage::ImageLuma8(candidate_gray).to_rgba8();
-            if let Some(res) = recognize_rgba(&c_rgba, true) {
+            if let Some(res) = recognize_gray(&candidate_gray, true) {
                 let txt = ocr_result_text(&res);
                 let sc = score_ocr_text(&txt);
                 if !txt.is_empty() && sc > best_score {
@@ -256,59 +277,44 @@ pub fn ocr_file(path: &PathBuf) -> Option<String> {
     ocr_rgb(&rgb)
 }
 
-fn recognize_all_langs_rgba(rgba: &image::RgbaImage) -> Vec<(OcrResult, bool)> {
+fn recognize_all_langs_bitmap(bitmap: &SoftwareBitmap) -> Vec<(OcrResult, bool)> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let engines = get_engines();
-    let (w, h) = rgba.dimensions();
-    if w == 0 || h == 0 {
-        return Vec::new();
-    }
-    let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    for px in rgba.pixels() {
-        bgra.push(px[2]);
-        bgra.push(px[1]);
-        bgra.push(px[0]);
-        bgra.push(px[3]);
-    }
-    let Ok(writer) = DataWriter::new() else {
-        return Vec::new();
-    };
-    if writer.WriteBytes(&bgra).is_err() {
-        return Vec::new();
-    }
-    let Ok(ibuf) = writer.DetachBuffer() else {
-        return Vec::new();
-    };
-    let Ok(bitmap) = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
-        &ibuf,
-        BitmapPixelFormat::Bgra8,
-        w as i32,
-        h as i32,
-        BitmapAlphaMode::Premultiplied,
-    ) else {
-        return Vec::new();
-    };
-
-    let mut results = Vec::new();
+    // Launch all installed language engines concurrently on the shared immutable SoftwareBitmap.
+    let mut ops = Vec::with_capacity(3);
     for (eng_opt, is_en_only) in [
         (&engines.primary, engines.primary_is_english),
         (&engines.english, true),
         (&engines.chinese, false),
     ] {
         if let Some(ref eng) = eng_opt {
-            if let Ok(op) = eng.RecognizeAsync(&bitmap) {
-                if let Ok(r) = op.join() {
-                    results.push((r, is_en_only));
-                }
+            if let Ok(op) = eng.RecognizeAsync(bitmap) {
+                ops.push((op, is_en_only));
             }
         }
     }
-    results
+    ops.into_iter()
+        .filter_map(|(op, is_en_only)| op.join().ok().map(|r| (r, is_en_only)))
+        .collect()
 }
 
-fn recognize_en_only_rgba(rgba: &image::RgbaImage) -> Option<OcrResult> {
+fn recognize_all_langs_rgb(rgb: &image::RgbImage) -> Vec<(OcrResult, bool)> {
+    let Some(bitmap) = bitmap_from_rgb(rgb) else {
+        return Vec::new();
+    };
+    recognize_all_langs_bitmap(&bitmap)
+}
+
+fn recognize_all_langs_gray(gray: &image::GrayImage) -> Vec<(OcrResult, bool)> {
+    let Some(bitmap) = bitmap_from_gray(gray) else {
+        return Vec::new();
+    };
+    recognize_all_langs_bitmap(&bitmap)
+}
+
+fn recognize_en_only_rgb(rgb: &image::RgbImage) -> Option<OcrResult> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -318,29 +324,7 @@ fn recognize_en_only_rgba(rgba: &image::RgbaImage) -> Option<OcrResult> {
     } else {
         None
     })?;
-
-    let (w, h) = rgba.dimensions();
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    for px in rgba.pixels() {
-        bgra.push(px[2]);
-        bgra.push(px[1]);
-        bgra.push(px[0]);
-        bgra.push(px[3]);
-    }
-    let writer = DataWriter::new().ok()?;
-    writer.WriteBytes(&bgra).ok()?;
-    let ibuf = writer.DetachBuffer().ok()?;
-    let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
-        &ibuf,
-        BitmapPixelFormat::Bgra8,
-        w as i32,
-        h as i32,
-        BitmapAlphaMode::Premultiplied,
-    )
-    .ok()?;
+    let bitmap = bitmap_from_rgb(rgb)?;
     en_eng.RecognizeAsync(&bitmap).ok()?.join().ok()
 }
 

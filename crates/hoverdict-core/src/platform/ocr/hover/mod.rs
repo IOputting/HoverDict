@@ -230,6 +230,7 @@ fn ocr_word_at_crop_inner(
         &tuning,
         hints,
         &mut candidates,
+        is_cancelled,
     ) {
         return Some(early);
     }

@@ -81,6 +81,8 @@ where
                 let esc = key_state(COMBINED, 53);
                 let space = key_state(COMBINED, 49);
                 let recording = is_hotkey_recording();
+                let flags = flags_state(COMBINED);
+                let ctrl_or_alt_held = (flags & ((1 << 18) | (1 << 19) | (1 << 20))) != 0;
 
                 let cur = crate::platform::cursor::query_pointer_fast().unwrap_or((0, 0));
                 if !recording {
@@ -90,7 +92,7 @@ where
                 if lbtn && !prev_lbtn {
                     emit_all(sm.on_lbutton_down(cur, false, recording));
                 } else if !lbtn && prev_lbtn {
-                    emit_all(sm.on_lbutton_up(cur, now, false, false, false, recording));
+                    emit_all(sm.on_lbutton_up(cur, now, false, false, ctrl_or_alt_held, recording));
                 }
                 if rbtn && !prev_rbtn {
                     emit_all(sm.on_rbutton_down(cur, recording));
@@ -100,7 +102,6 @@ where
                 prev_lbtn = lbtn;
                 prev_rbtn = rbtn;
 
-                let flags = flags_state(COMBINED);
                 let mut mods: Vec<&'static str> = Vec::new();
                 if (flags & (1 << 17)) != 0 {
                     mods.push("shift");
@@ -116,10 +117,16 @@ where
                 }
                 mods.sort_unstable();
 
-                let any_other_key = (0u16..=53).any(|kc| key_state(COMBINED, kc))
-                    || [96u16, 97, 98, 99, 100, 101, 103, 109, 111, 118, 120, 122]
-                        .iter()
-                        .any(|&kc| key_state(COMBINED, kc));
+                // Avoid scanning 66 CGEventSourceKeyState IPC calls every 16ms at idle;
+                // `any_other_key` is only needed to cancel modifier-only tap detection.
+                let any_other_key = if mods.is_empty() {
+                    false
+                } else {
+                    (0u16..=53).any(|kc| key_state(COMBINED, kc))
+                        || [96u16, 97, 98, 99, 100, 101, 103, 109, 111, 118, 120, 122]
+                            .iter()
+                            .any(|&kc| key_state(COMBINED, kc))
+                };
 
                 let suppressed = recording || is_synthetic_input_suppressed();
                 let acts = sm.on_poll_keys(

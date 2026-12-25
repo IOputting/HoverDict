@@ -390,6 +390,33 @@ pub fn ocr_rgb_blocks(rgb: &RgbImage) -> Result<OcrBlocksOutcome, String> {
         WinOcrLinesOutcome::Empty => {}
     }
 
+    #[cfg(target_os = "macos")]
+    if let Ok(tmp) = crate::core::cache::create_owned_temp_path("hd_macblk", "png") {
+        let saved = rgb.save(&tmp).is_ok();
+        let res = if saved {
+            run_macos_ocr_lines(&tmp)
+        } else {
+            None
+        };
+        let _ = std::fs::remove_file(&tmp);
+        if let Some((lines, w, h)) = res {
+            let blocks = group_lines_into_blocks(lines);
+            if !blocks.is_empty() {
+                let full_text = blocks
+                    .iter()
+                    .map(|b| b.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Ok(OcrBlocksOutcome::Blocks {
+                    full_text,
+                    blocks,
+                    img_w: w,
+                    img_h: h,
+                });
+            }
+        }
+    }
+
     ocr_rgb_tesseract_blocks(rgb)
 }
 

@@ -7,6 +7,7 @@ pub mod screencast;
 pub mod selection;
 pub mod tts;
 
+#[cfg(not(target_os = "windows"))]
 use std::process::Command;
 
 #[cfg(target_os = "linux")]
@@ -154,9 +155,16 @@ fn write_wide_buf(dst: &mut [u16], text: &str) {
 pub fn send_notification(title: &str, body: &str) {
     #[cfg(target_os = "linux")]
     {
-        let _ = Command::new("notify-send")
+        if let Ok(mut child) = Command::new("notify-send")
             .args(["-a", "HoverDict", title, body])
-            .spawn();
+            .spawn()
+        {
+            let _ = std::thread::Builder::new()
+                .name("hd-notify-reap".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -166,7 +174,13 @@ pub fn send_notification(title: &str, body: &str) {
             esc(body),
             esc(title)
         );
-        let _ = Command::new("osascript").args(["-e", &script]).spawn();
+        if let Ok(mut child) = Command::new("osascript").args(["-e", &script]).spawn() {
+            let _ = std::thread::Builder::new()
+                .name("hd-notify-reap".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
     }
     #[cfg(target_os = "windows")]
     {
@@ -229,25 +243,88 @@ pub fn send_notification(title: &str, body: &str) {
 
 #[cfg(not(target_os = "macos"))]
 pub fn which(bin: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static WHICH_CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let cache = WHICH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(bin) {
+        return hit;
+    }
+
+    let found = which_uncached(bin);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(bin.to_string(), found);
+    found
+}
+
+#[cfg(not(target_os = "macos"))]
+fn which_uncached(bin: &str) -> bool {
+    let is_exec = |p: &std::path::Path| -> bool {
+        let Ok(meta) = std::fs::metadata(p) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    };
+
+    let candidate = std::path::Path::new(bin);
+    if candidate.components().count() > 1 {
+        return is_exec(candidate);
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+
     #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        Command::new("where")
-            .arg(bin)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+    let exts: Vec<String> = {
+        let has_ext = candidate.extension().is_some();
+        if has_ext {
+            vec![String::new()]
+        } else {
+            std::env::var("PATHEXT")
+                .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
+                .split(';')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect()
+        }
+    };
+
+    for dir in std::env::split_paths(&path_var) {
+        #[cfg(target_os = "windows")]
+        {
+            for ext in &exts {
+                let p = if ext.is_empty() {
+                    dir.join(bin)
+                } else {
+                    dir.join(format!("{bin}{ext}"))
+                };
+                if is_exec(&p) {
+                    return true;
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if is_exec(&dir.join(bin)) {
+                return true;
+            }
+        }
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Command::new("which")
-            .arg(bin)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
+    false
 }
 
 /// Cross-platform login auto-start registration (Linux XDG autostart, Windows HKCU Run, macOS LaunchAgent).

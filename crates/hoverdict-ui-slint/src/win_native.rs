@@ -741,103 +741,200 @@ pub fn enumerate_monitors_os() -> Vec<MonitorRect> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn enumerate_monitors_os() -> Vec<MonitorRect> {
-    use std::ffi::{c_char, c_int, c_ulong, c_void};
+mod linux_x11 {
+    use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CStr};
+    use std::sync::OnceLock;
 
+    #[allow(dead_code)]
     #[repr(C)]
-    struct XRRMonitorInfo {
-        name: c_ulong,
-        primary: c_int,
-        automatic: c_int,
-        noutput: c_int,
-        x: c_int,
-        y: c_int,
-        width: c_int,
-        height: c_int,
-        mwidth: c_int,
-        mheight: c_int,
-        outputs: *mut c_ulong,
+    pub(super) struct XRRMonitorInfo {
+        pub name: c_ulong,
+        pub primary: c_int,
+        pub automatic: c_int,
+        pub noutput: c_int,
+        pub x: c_int,
+        pub y: c_int,
+        pub width: c_int,
+        pub height: c_int,
+        pub mwidth: c_int,
+        pub mheight: c_int,
+        pub outputs: *mut c_ulong,
     }
 
+    #[allow(dead_code)]
+    #[repr(C)]
+    pub(super) struct XWindowAttributes {
+        pub x: c_int,
+        pub y: c_int,
+        pub width: c_int,
+        pub height: c_int,
+        pub border_width: c_int,
+        pub depth: c_int,
+        pub visual: *mut c_void,
+        pub root: c_ulong,
+        pub class: c_int,
+        pub bit_gravity: c_int,
+        pub win_gravity: c_int,
+        pub backing_store: c_int,
+        pub backing_planes: c_ulong,
+        pub backing_pixel: c_ulong,
+        pub save_under: c_int,
+        pub colormap: c_ulong,
+        pub map_installed: c_int,
+        pub map_state: c_int,
+        pub all_event_masks: c_long,
+        pub your_event_mask: c_long,
+        pub do_not_propagate_mask: c_long,
+        pub override_redirect: c_int,
+        pub screen: *mut c_void,
+    }
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    pub(super) struct XSizeHints {
+        pub flags: c_long,
+        pub x: c_int,
+        pub y: c_int,
+        pub width: c_int,
+        pub height: c_int,
+        pub min_width: c_int,
+        pub min_height: c_int,
+        pub max_width: c_int,
+        pub max_height: c_int,
+        pub width_inc: c_int,
+        pub height_inc: c_int,
+        pub min_aspect_x: c_int,
+        pub min_aspect_y: c_int,
+        pub max_aspect_x: c_int,
+        pub max_aspect_y: c_int,
+        pub base_width: c_int,
+        pub base_height: c_int,
+        pub win_gravity: c_int,
+    }
+
+    pub(super) struct X11Fns {
+        pub open_display: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+        pub close_display: unsafe extern "C" fn(*mut c_void) -> c_int,
+        pub default_screen: unsafe extern "C" fn(*mut c_void) -> c_int,
+        pub default_root: unsafe extern "C" fn(*mut c_void) -> c_ulong,
+        pub display_width: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+        pub display_height: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+        pub intern_atom: unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_ulong,
+        pub change_property: unsafe extern "C" fn(
+            *mut c_void,
+            c_ulong,
+            c_ulong,
+            c_ulong,
+            c_int,
+            c_int,
+            *const u8,
+            c_int,
+        ) -> c_int,
+        pub send_event:
+            unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_long, *mut c_void) -> c_int,
+        pub set_input_focus: unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_ulong) -> c_int,
+        pub get_window_attributes:
+            Option<unsafe extern "C" fn(*mut c_void, c_ulong, *mut XWindowAttributes) -> c_int>,
+        pub move_resize_window:
+            unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_int, c_uint, c_uint) -> c_int,
+        pub set_wm_normal_hints: Option<unsafe extern "C" fn(*mut c_void, c_ulong, *mut XSizeHints)>,
+        pub flush: unsafe extern "C" fn(*mut c_void) -> c_int,
+        pub xrr_get_monitors: Option<
+            unsafe extern "C" fn(*mut c_void, c_ulong, c_int, *mut c_int) -> *mut XRRMonitorInfo,
+        >,
+        pub xrr_free_monitors: Option<unsafe extern "C" fn(*mut XRRMonitorInfo)>,
+    }
+
+    unsafe impl Send for X11Fns {}
+    unsafe impl Sync for X11Fns {}
+
+    unsafe fn sym<T>(lib: *mut c_void, name: &CStr) -> Option<T> {
+        let p = libc::dlsym(lib, name.as_ptr());
+        if p.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute_copy(&p))
+        }
+    }
+
+    pub(super) fn load() -> Option<&'static X11Fns> {
+        static FNS: OnceLock<Option<X11Fns>> = OnceLock::new();
+        FNS.get_or_init(|| unsafe {
+            let x11 = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_LAZY);
+            if x11.is_null() {
+                return None;
+            }
+            let xrr = libc::dlopen(c"libXrandr.so.2".as_ptr(), libc::RTLD_LAZY);
+            let (xrr_get_monitors, xrr_free_monitors) = if !xrr.is_null() {
+                (sym(xrr, c"XRRGetMonitors"), sym(xrr, c"XRRFreeMonitors"))
+            } else {
+                (None, None)
+            };
+            Some(X11Fns {
+                open_display: sym(x11, c"XOpenDisplay")?,
+                close_display: sym(x11, c"XCloseDisplay")?,
+                default_screen: sym(x11, c"XDefaultScreen")?,
+                default_root: sym(x11, c"XDefaultRootWindow")?,
+                display_width: sym(x11, c"XDisplayWidth")?,
+                display_height: sym(x11, c"XDisplayHeight")?,
+                intern_atom: sym(x11, c"XInternAtom")?,
+                change_property: sym(x11, c"XChangeProperty")?,
+                send_event: sym(x11, c"XSendEvent")?,
+                set_input_focus: sym(x11, c"XSetInputFocus")?,
+                get_window_attributes: sym(x11, c"XGetWindowAttributes"),
+                move_resize_window: sym(x11, c"XMoveResizeWindow")?,
+                set_wm_normal_hints: sym(x11, c"XSetWMNormalHints"),
+                flush: sym(x11, c"XFlush")?,
+                xrr_get_monitors,
+                xrr_free_monitors,
+            })
+        })
+        .as_ref()
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn enumerate_monitors_os() -> Vec<MonitorRect> {
+    use std::ffi::c_int;
+    let Some(fns) = linux_x11::load() else {
+        return Vec::new();
+    };
     unsafe {
-        let x11 = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_LAZY);
-        if x11.is_null() {
-            return Vec::new();
-        }
-        type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
-        type XCloseDisplayFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-        type XDefaultScreenFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-        type XDefaultRootFn = unsafe extern "C" fn(*mut c_void) -> c_ulong;
-        type XDisplayWidthFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
-        type XDisplayHeightFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
-
-        let p_open = libc::dlsym(x11, c"XOpenDisplay".as_ptr());
-        let p_close = libc::dlsym(x11, c"XCloseDisplay".as_ptr());
-        let p_scr = libc::dlsym(x11, c"XDefaultScreen".as_ptr());
-        let p_root = libc::dlsym(x11, c"XDefaultRootWindow".as_ptr());
-        let p_dw = libc::dlsym(x11, c"XDisplayWidth".as_ptr());
-        let p_dh = libc::dlsym(x11, c"XDisplayHeight".as_ptr());
-        if p_open.is_null()
-            || p_close.is_null()
-            || p_scr.is_null()
-            || p_root.is_null()
-            || p_dw.is_null()
-            || p_dh.is_null()
-        {
-            return Vec::new();
-        }
-        let open = std::mem::transmute::<*mut c_void, XOpenDisplayFn>(p_open);
-        let close = std::mem::transmute::<*mut c_void, XCloseDisplayFn>(p_close);
-        let def_scr = std::mem::transmute::<*mut c_void, XDefaultScreenFn>(p_scr);
-        let def_root = std::mem::transmute::<*mut c_void, XDefaultRootFn>(p_root);
-        let disp_w = std::mem::transmute::<*mut c_void, XDisplayWidthFn>(p_dw);
-        let disp_h = std::mem::transmute::<*mut c_void, XDisplayHeightFn>(p_dh);
-
-        let dpy = open(std::ptr::null());
+        let dpy = (fns.open_display)(std::ptr::null());
         if dpy.is_null() {
             return Vec::new();
         }
-        let scr = def_scr(dpy);
-        let root = def_root(dpy);
+        let scr = (fns.default_screen)(dpy);
+        let root = (fns.default_root)(dpy);
 
         let mut out = Vec::new();
-        let xrr = libc::dlopen(c"libXrandr.so.2".as_ptr(), libc::RTLD_LAZY);
-        if !xrr.is_null() {
-            type XRRGetMonitorsFn =
-                unsafe extern "C" fn(*mut c_void, c_ulong, c_int, *mut c_int) -> *mut XRRMonitorInfo;
-            type XRRFreeMonitorsFn = unsafe extern "C" fn(*mut XRRMonitorInfo);
-            let p_get = libc::dlsym(xrr, c"XRRGetMonitors".as_ptr());
-            let p_free = libc::dlsym(xrr, c"XRRFreeMonitors".as_ptr());
-            if !p_get.is_null() && !p_free.is_null() {
-                let get_mons = std::mem::transmute::<*mut c_void, XRRGetMonitorsFn>(p_get);
-                let free_mons = std::mem::transmute::<*mut c_void, XRRFreeMonitorsFn>(p_free);
-                let mut count: c_int = 0;
-                let ptr = get_mons(dpy, root, 1, &mut count);
-                if !ptr.is_null() && count > 0 {
-                    let slice = std::slice::from_raw_parts(ptr, count as usize);
-                    for m in slice {
-                        if m.width > 0 && m.height > 0 {
-                            out.push(MonitorRect {
-                                x: m.x,
-                                y: m.y,
-                                w: m.width,
-                                h: m.height,
-                                work_x: m.x,
-                                work_y: m.y,
-                                work_w: m.width,
-                                work_h: m.height,
-                                scale: 1.0,
-                                is_primary: m.primary != 0,
-                            });
-                        }
+        if let (Some(get_mons), Some(free_mons)) = (fns.xrr_get_monitors, fns.xrr_free_monitors) {
+            let mut count: c_int = 0;
+            let ptr = get_mons(dpy, root, 1, &mut count);
+            if !ptr.is_null() && count > 0 {
+                let slice = std::slice::from_raw_parts(ptr, count as usize);
+                for m in slice {
+                    if m.width > 0 && m.height > 0 {
+                        out.push(MonitorRect {
+                            x: m.x,
+                            y: m.y,
+                            w: m.width,
+                            h: m.height,
+                            work_x: m.x,
+                            work_y: m.y,
+                            work_w: m.width,
+                            work_h: m.height,
+                            scale: 1.0,
+                            is_primary: m.primary != 0,
+                        });
                     }
-                    free_mons(ptr);
                 }
+                free_mons(ptr);
             }
         }
         if out.is_empty() {
-            let sw = disp_w(dpy, scr);
-            let sh = disp_h(dpy, scr);
+            let sw = (fns.display_width)(dpy, scr);
+            let sh = (fns.display_height)(dpy, scr);
             if sw > 0 && sh > 0 {
                 out.push(MonitorRect {
                     x: 0,
@@ -853,7 +950,7 @@ pub fn enumerate_monitors_os() -> Vec<MonitorRect> {
                 });
             }
         }
-        close(dpy);
+        (fns.close_display)(dpy);
         out
     }
 }
@@ -928,64 +1025,27 @@ fn x11_window_id(w: &winit::window::Window) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 fn configure_popup_x11(w: &winit::window::Window, is_overlay: bool) {
-    use std::ffi::{c_char, c_int, c_ulong, c_void};
+    use std::ffi::{c_int, c_ulong};
     let Some(xid) = x11_window_id(w) else {
         return;
     };
+    let Some(fns) = linux_x11::load() else {
+        return;
+    };
     unsafe {
-        let lib = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_LAZY);
-        if lib.is_null() {
-            return;
-        }
-        type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
-        type XCloseDisplayFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-        type XInternAtomFn = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_ulong;
-        type XChangePropertyFn = unsafe extern "C" fn(
-            *mut c_void,
-            c_ulong,
-            c_ulong,
-            c_ulong,
-            c_int,
-            c_int,
-            *const u8,
-            c_int,
-        ) -> c_int;
-        type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-
-        let open: XOpenDisplayFn = match libc::dlsym(lib, c"XOpenDisplay".as_ptr()) {
-            p if !p.is_null() => std::mem::transmute::<*mut c_void, XOpenDisplayFn>(p),
-            _ => return,
-        };
-        let close: XCloseDisplayFn = match libc::dlsym(lib, c"XCloseDisplay".as_ptr()) {
-            p if !p.is_null() => std::mem::transmute::<*mut c_void, XCloseDisplayFn>(p),
-            _ => return,
-        };
-        let intern: XInternAtomFn = match libc::dlsym(lib, c"XInternAtom".as_ptr()) {
-            p if !p.is_null() => std::mem::transmute::<*mut c_void, XInternAtomFn>(p),
-            _ => return,
-        };
-        let change: XChangePropertyFn = match libc::dlsym(lib, c"XChangeProperty".as_ptr()) {
-            p if !p.is_null() => std::mem::transmute::<*mut c_void, XChangePropertyFn>(p),
-            _ => return,
-        };
-        let flush: XFlushFn = match libc::dlsym(lib, c"XFlush".as_ptr()) {
-            p if !p.is_null() => std::mem::transmute::<*mut c_void, XFlushFn>(p),
-            _ => return,
-        };
-
-        let dpy = open(std::ptr::null());
+        let dpy = (fns.open_display)(std::ptr::null());
         if dpy.is_null() {
             return;
         }
         const XA_ATOM: c_ulong = 4;
         const PROP_MODE_REPLACE: c_int = 0;
 
-        let state_atom = intern(dpy, c"_NET_WM_STATE".as_ptr(), 0);
-        let above_atom = intern(dpy, c"_NET_WM_STATE_ABOVE".as_ptr(), 0);
-        let skip_tb = intern(dpy, c"_NET_WM_STATE_SKIP_TASKBAR".as_ptr(), 0);
-        let skip_pg = intern(dpy, c"_NET_WM_STATE_SKIP_PAGER".as_ptr(), 0);
+        let state_atom = (fns.intern_atom)(dpy, c"_NET_WM_STATE".as_ptr(), 0);
+        let above_atom = (fns.intern_atom)(dpy, c"_NET_WM_STATE_ABOVE".as_ptr(), 0);
+        let skip_tb = (fns.intern_atom)(dpy, c"_NET_WM_STATE_SKIP_TASKBAR".as_ptr(), 0);
+        let skip_pg = (fns.intern_atom)(dpy, c"_NET_WM_STATE_SKIP_PAGER".as_ptr(), 0);
         let states = [above_atom, skip_tb, skip_pg];
-        change(
+        (fns.change_property)(
             dpy,
             xid as c_ulong,
             state_atom,
@@ -996,13 +1056,13 @@ fn configure_popup_x11(w: &winit::window::Window, is_overlay: bool) {
             states.len() as c_int,
         );
 
-        let wt_atom = intern(dpy, c"_NET_WM_WINDOW_TYPE".as_ptr(), 0);
+        let wt_atom = (fns.intern_atom)(dpy, c"_NET_WM_WINDOW_TYPE".as_ptr(), 0);
         let wt_val = if !is_overlay {
-            intern(dpy, c"_NET_WM_WINDOW_TYPE_TOOLTIP".as_ptr(), 0)
+            (fns.intern_atom)(dpy, c"_NET_WM_WINDOW_TYPE_TOOLTIP".as_ptr(), 0)
         } else {
-            intern(dpy, c"_NET_WM_WINDOW_TYPE_NORMAL".as_ptr(), 0)
+            (fns.intern_atom)(dpy, c"_NET_WM_WINDOW_TYPE_NORMAL".as_ptr(), 0)
         };
-        change(
+        (fns.change_property)(
             dpy,
             xid as c_ulong,
             wt_atom,
@@ -1013,15 +1073,18 @@ fn configure_popup_x11(w: &winit::window::Window, is_overlay: bool) {
             1,
         );
 
-        flush(dpy);
-        close(dpy);
+        (fns.flush)(dpy);
+        (fns.close_display)(dpy);
     }
 }
 
 #[cfg(target_os = "linux")]
 fn force_activate_x11(w: &winit::window::Window) {
-    use std::ffi::{c_char, c_int, c_long, c_ulong, c_void};
+    use std::ffi::{c_int, c_long, c_ulong, c_void};
     let Some(xid) = x11_window_id(w) else {
+        return;
+    };
+    let Some(fns) = linux_x11::load() else {
         return;
     };
     #[repr(C)]
@@ -1036,79 +1099,12 @@ fn force_activate_x11(w: &winit::window::Window) {
         data: [c_long; 5],
     }
     unsafe {
-        let lib = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_LAZY);
-        if lib.is_null() {
-            return;
-        }
-        type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
-        type XCloseDisplayFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-        type XDefaultRootFn = unsafe extern "C" fn(*mut c_void) -> c_ulong;
-        type XInternAtomFn = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_ulong;
-        type XSendEventFn =
-            unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_long, *mut c_void) -> c_int;
-        type XSetInputFocusFn = unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_ulong) -> c_int;
-        type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-
-        let sym = |name: &std::ffi::CStr| -> Option<*mut c_void> {
-            let p = libc::dlsym(lib, name.as_ptr());
-            (!p.is_null()).then_some(p)
-        };
-        let (Some(p_open), Some(p_close), Some(p_root), Some(p_intern), Some(p_send), Some(p_focus), Some(p_flush)) = (
-            sym(c"XOpenDisplay"),
-            sym(c"XCloseDisplay"),
-            sym(c"XDefaultRootWindow"),
-            sym(c"XInternAtom"),
-            sym(c"XSendEvent"),
-            sym(c"XSetInputFocus"),
-            sym(c"XFlush"),
-        ) else {
-            return;
-        };
-        let open = std::mem::transmute::<*mut c_void, XOpenDisplayFn>(p_open);
-        let close = std::mem::transmute::<*mut c_void, XCloseDisplayFn>(p_close);
-        let def_root = std::mem::transmute::<*mut c_void, XDefaultRootFn>(p_root);
-        let intern = std::mem::transmute::<*mut c_void, XInternAtomFn>(p_intern);
-        let send = std::mem::transmute::<*mut c_void, XSendEventFn>(p_send);
-        let set_focus = std::mem::transmute::<*mut c_void, XSetInputFocusFn>(p_focus);
-        let flush = std::mem::transmute::<*mut c_void, XFlushFn>(p_flush);
-
-        #[repr(C)]
-        struct XWindowAttributes {
-            x: c_int,
-            y: c_int,
-            width: c_int,
-            height: c_int,
-            border_width: c_int,
-            depth: c_int,
-            visual: *mut c_void,
-            root: c_ulong,
-            class: c_int,
-            bit_gravity: c_int,
-            win_gravity: c_int,
-            backing_store: c_int,
-            backing_planes: c_ulong,
-            backing_pixel: c_ulong,
-            save_under: c_int,
-            colormap: c_ulong,
-            map_installed: c_int,
-            map_state: c_int,
-            all_event_masks: c_long,
-            your_event_mask: c_long,
-            do_not_propagate_mask: c_long,
-            override_redirect: c_int,
-            screen: *mut c_void,
-        }
-        type XGetWindowAttributesFn =
-            unsafe extern "C" fn(*mut c_void, c_ulong, *mut XWindowAttributes) -> c_int;
-        let get_attrs = sym(c"XGetWindowAttributes")
-            .map(|p| std::mem::transmute::<*mut c_void, XGetWindowAttributesFn>(p));
-
-        let dpy = open(std::ptr::null());
+        let dpy = (fns.open_display)(std::ptr::null());
         if dpy.is_null() {
             return;
         }
-        let root = def_root(dpy);
-        let active_atom = intern(dpy, c"_NET_ACTIVE_WINDOW".as_ptr(), 0);
+        let root = (fns.default_root)(dpy);
+        let active_atom = (fns.intern_atom)(dpy, c"_NET_ACTIVE_WINDOW".as_ptr(), 0);
         let mut ev = XClientMessageEvent {
             ev_type: 33,
             serial: 0,
@@ -1120,7 +1116,7 @@ fn force_activate_x11(w: &winit::window::Window) {
             data: [2, 0, 0, 0, 0],
         };
         const MASK: c_long = (1 << 19) | (1 << 20);
-        send(
+        (fns.send_event)(
             dpy,
             root,
             0,
@@ -1129,86 +1125,42 @@ fn force_activate_x11(w: &winit::window::Window) {
         );
         // Only call XSetInputFocus when the window is already IsViewable (2) so X11 never
         // emits a BadMatch error (opcode 42) while the window is still mapping.
-        if let Some(get_attrs_fn) = get_attrs {
-            let mut attr: XWindowAttributes = std::mem::zeroed();
+        if let Some(get_attrs_fn) = fns.get_window_attributes {
+            let mut attr: linux_x11::XWindowAttributes = std::mem::zeroed();
             if get_attrs_fn(dpy, xid as c_ulong, &mut attr) != 0 && attr.map_state == 2 {
-                set_focus(dpy, xid as c_ulong, 2, 0);
+                (fns.set_input_focus)(dpy, xid as c_ulong, 2, 0);
             }
         }
-        flush(dpy);
-        close(dpy);
+        (fns.flush)(dpy);
+        (fns.close_display)(dpy);
     }
 }
 
 #[cfg(target_os = "linux")]
 fn x11_move_resize_window(w: &winit::window::Window, x: i32, y: i32, width: u32, height: u32) {
-    use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
+    use std::ffi::c_ulong;
     let Some(xid) = x11_window_id(w) else {
         return;
     };
-    #[repr(C)]
-    struct XSizeHints {
-        flags: c_long,
-        x: c_int,
-        y: c_int,
-        width: c_int,
-        height: c_int,
-        min_width: c_int,
-        min_height: c_int,
-        max_width: c_int,
-        max_height: c_int,
-        width_inc: c_int,
-        height_inc: c_int,
-        min_aspect_x: c_int,
-        min_aspect_y: c_int,
-        max_aspect_x: c_int,
-        max_aspect_y: c_int,
-        base_width: c_int,
-        base_height: c_int,
-        win_gravity: c_int,
-    }
+    let Some(fns) = linux_x11::load() else {
+        return;
+    };
     unsafe {
-        let lib = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_LAZY);
-        if lib.is_null() {
-            return;
-        }
-        type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
-        type XCloseDisplayFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-        type XMoveResizeWindowFn =
-            unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_int, c_uint, c_uint) -> c_int;
-        type XSetWMNormalHintsFn =
-            unsafe extern "C" fn(*mut c_void, c_ulong, *mut XSizeHints);
-        type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-
-        let p_open = libc::dlsym(lib, c"XOpenDisplay".as_ptr());
-        let p_close = libc::dlsym(lib, c"XCloseDisplay".as_ptr());
-        let p_move = libc::dlsym(lib, c"XMoveResizeWindow".as_ptr());
-        let p_hints = libc::dlsym(lib, c"XSetWMNormalHints".as_ptr());
-        let p_flush = libc::dlsym(lib, c"XFlush".as_ptr());
-        if p_open.is_null() || p_close.is_null() || p_move.is_null() || p_flush.is_null() {
-            return;
-        }
-        let open = std::mem::transmute::<*mut c_void, XOpenDisplayFn>(p_open);
-        let close = std::mem::transmute::<*mut c_void, XCloseDisplayFn>(p_close);
-        let move_resize = std::mem::transmute::<*mut c_void, XMoveResizeWindowFn>(p_move);
-        let flush = std::mem::transmute::<*mut c_void, XFlushFn>(p_flush);
-
-        let dpy = open(std::ptr::null());
+        let dpy = (fns.open_display)(std::ptr::null());
         if dpy.is_null() {
             return;
         }
-        if !p_hints.is_null() {
-            let set_hints = std::mem::transmute::<*mut c_void, XSetWMNormalHintsFn>(p_hints);
-            let mut hints: XSizeHints = std::mem::zeroed();
+        if let Some(set_hints) = fns.set_wm_normal_hints {
+            let mut hints: linux_x11::XSizeHints = std::mem::zeroed();
             // USPosition (1<<0) | PPosition (1<<2) tells Mutter to honor exact (x, y).
             hints.flags = (1 << 0) | (1 << 2);
             hints.x = x;
             hints.y = y;
             set_hints(dpy, xid as c_ulong, &mut hints);
         }
-        move_resize(dpy, xid as c_ulong, x, y, width.max(1), height.max(1));
-        flush(dpy);
-        close(dpy);
+        (fns.move_resize_window)(dpy, xid as c_ulong, x, y, width.max(1), height.max(1));
+        (fns.flush)(dpy);
+        (fns.close_display)(dpy);
     }
 }
 

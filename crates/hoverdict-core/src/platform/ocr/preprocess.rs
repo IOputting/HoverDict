@@ -47,7 +47,7 @@ pub(super) fn preprocess_crop_around(rgb: &RgbImage, scale: u32, focus_x: i32, f
             &gray,
             gray.width() * scale,
             gray.height() * scale,
-            imageops::FilterType::Lanczos3,
+            imageops::FilterType::Triangle,
         );
         imageops::unsharpen(&scaled, 0.9, 2)
     } else {
@@ -128,7 +128,7 @@ pub(super) fn extract_color_contrast_crop(
             &out,
             w * scale,
             h * scale,
-            imageops::FilterType::Lanczos3,
+            imageops::FilterType::Triangle,
         );
         imageops::unsharpen(&scaled, 0.9, 2)
     } else {
@@ -312,15 +312,17 @@ pub(super) fn extract_white_text_mask(rgb: &RgbImage, scale: u32) -> GrayImage {
     let lum_high = (lum_low + 26).min(242);
 
     let scale_u = scale.max(1);
-    let scaled = if scale_u > 1 {
-        imageops::resize(
+    let owned_scaled;
+    let scaled: &RgbImage = if scale_u > 1 {
+        owned_scaled = imageops::resize(
             rgb,
             ow * scale_u,
             oh * scale_u,
-            imageops::FilterType::Lanczos3,
-        )
+            imageops::FilterType::Triangle,
+        );
+        &owned_scaled
     } else {
-        rgb.clone()
+        rgb
     };
     let (w, h) = scaled.dimensions();
     let mut out = GrayImage::new(w, h);
@@ -347,9 +349,10 @@ pub(super) fn extract_white_text_mask(rgb: &RgbImage, scale: u32) -> GrayImage {
     out
 }
 
-/// Fast local adaptive binarization using an integral image (summed-area table).
+/// Fast local adaptive binarization using an O(W) sliding-window box filter.
 /// Produces crisp black text on white background even on low-contrast or textured
-/// backgrounds (e.g. white desktop icon labels over a photo wallpaper).
+/// backgrounds (e.g. white desktop icon labels over a photo wallpaper) without
+/// allocating an O(W*H) integral image.
 pub(super) fn binarize_crop_adaptive(rgb: &RgbImage, scale: u32) -> GrayImage {
     let gray0 = imageops::grayscale(rgb);
     let gray = if scale > 1 {
@@ -357,7 +360,7 @@ pub(super) fn binarize_crop_adaptive(rgb: &RgbImage, scale: u32) -> GrayImage {
             &gray0,
             gray0.width() * scale,
             gray0.height() * scale,
-            imageops::FilterType::Lanczos3,
+            imageops::FilterType::Triangle,
         )
     } else {
         gray0
@@ -368,39 +371,55 @@ pub(super) fn binarize_crop_adaptive(rgb: &RgbImage, scale: u32) -> GrayImage {
         return gray;
     }
 
-    // Build 1-padded integral image of size (w + 1) x (h + 1)
-    let stride = w + 1;
-    let mut sat = vec![0u64; stride * (h + 1)];
-    for y in 0..h {
-        let mut row_sum = 0u64;
-        for x in 0..w {
-            row_sum += gray.get_pixel(x as u32, y as u32).0[0] as u64;
-            sat[(y + 1) * stride + (x + 1)] = sat[y * stride + (x + 1)] + row_sum;
-        }
-    }
-
-    let radius = (8 * scale.max(1)) as isize;
+    let raw = gray.as_raw();
+    let r = (8 * scale.max(1)) as usize;
     let bias: i32 = 16;
+    let mut col_sum = vec![0u32; w];
+    let mut row_ps = vec![0u64; w + 1];
+    let mut cur_y0 = 0usize;
+    let mut cur_y1 = 0usize;
     let mut out = GrayImage::new(w as u32, h as u32);
+    let out_raw = out.as_mut();
+
     for y in 0..h {
-        let y0 = (y as isize - radius).max(0) as usize;
-        let y1 = (y as isize + radius + 1).min(h as isize) as usize;
+        let y0 = y.saturating_sub(r);
+        let y1 = (y + r + 1).min(h);
+        while cur_y1 < y1 {
+            let row = &raw[cur_y1 * w..(cur_y1 + 1) * w];
+            for (cs, &v) in col_sum.iter_mut().zip(row.iter()) {
+                *cs += v as u32;
+            }
+            cur_y1 += 1;
+        }
+        while cur_y0 < y0 {
+            let row = &raw[cur_y0 * w..(cur_y0 + 1) * w];
+            for (cs, &v) in col_sum.iter_mut().zip(row.iter()) {
+                *cs -= v as u32;
+            }
+            cur_y0 += 1;
+        }
+        row_ps[0] = 0;
+        let mut acc = 0u64;
         for x in 0..w {
-            let x0 = (x as isize - radius).max(0) as usize;
-            let x1 = (x as isize + radius + 1).min(w as isize) as usize;
-            let area = ((x1 - x0) * (y1 - y0)).max(1) as u64;
-            let sum = sat[y1 * stride + x1] + sat[y0 * stride + x0]
-                - sat[y0 * stride + x1]
-                - sat[y1 * stride + x0];
-            let local_mean = (sum / area) as i32;
-            let v = gray.get_pixel(x as u32, y as u32).0[0] as i32;
+            acc += col_sum[x] as u64;
+            row_ps[x + 1] = acc;
+        }
+        let h_span = y1 - y0;
+        let src_row = &raw[y * w..(y + 1) * w];
+        let dst_row = &mut out_raw[y * w..(y + 1) * w];
+        for x in 0..w {
+            let x0 = x.saturating_sub(r);
+            let x1 = (x + r + 1).min(w);
+            let area = ((x1 - x0) * h_span).max(1) as u64;
+            let local_mean = ((row_ps[x1] - row_ps[x0]) / area) as i32;
+            let v = src_row[x] as i32;
             // Local polarity: works for dark badges on light pages AND light inputs on dark pages.
             let is_ink = if local_mean < 128 {
                 v > local_mean + bias
             } else {
                 v < local_mean - bias
             };
-            out.put_pixel(x as u32, y as u32, Luma([if is_ink { 0 } else { 255 }]));
+            dst_row[x] = if is_ink { 0 } else { 255 };
         }
     }
     out

@@ -15,7 +15,8 @@ use super::super::super::word_hit::{
 use super::super::super::text_score::clean_cjk_punctuation_spaces;
 use super::super::super::{looks_garbled_latin, score_ocr_text, OcrBlock};
 use super::{
-    ocr_result_text, recognize_all_langs_rgba, recognize_en_only_rgba, recognize_rgba, screenshot,
+    ocr_result_text, recognize_all_langs_gray, recognize_all_langs_rgb, recognize_en_only_rgb,
+    recognize_gray, recognize_rgb, screenshot,
 };
 
 pub enum WinOcrLinesOutcome {
@@ -75,8 +76,7 @@ pub(super) fn recognize_tile_lines(
     sx: f32,
     sy: f32,
 ) -> (Vec<OcrBlock>, bool) {
-    let rgba = image::DynamicImage::ImageRgb8(rgb.clone()).to_rgba8();
-    let mut best_res = recognize_rgba(&rgba, true);
+    let mut best_res = recognize_rgb(rgb, true);
     let best_text = best_res.as_ref().map(ocr_result_text).unwrap_or_default();
     let mut best_score = score_ocr_text(&best_text);
 
@@ -85,8 +85,7 @@ pub(super) fn recognize_tile_lines(
             extract_white_text_mask(rgb, 1),
             binarize_crop_adaptive(rgb, 1),
         ] {
-            let c_rgba = image::DynamicImage::ImageLuma8(candidate_gray).to_rgba8();
-            if let Some(res) = recognize_rgba(&c_rgba, true) {
+            if let Some(res) = recognize_gray(&candidate_gray, true) {
                 let txt = ocr_result_text(&res);
                 let sc = score_ocr_text(&txt);
                 if !txt.is_empty() && sc > best_score {
@@ -288,46 +287,47 @@ fn extract_filtered_box_sets(
 }
 
 pub fn ocr_boxes_from_rgb(rgb: &image::RgbImage, scale: u32) -> Vec<Vec<OcrBox>> {
-    let scaled = if scale > 1 {
-        image::imageops::resize(
+    let owned_scaled;
+    let src = if scale > 1 {
+        owned_scaled = image::imageops::resize(
             rgb,
             rgb.width() * scale,
             rgb.height() * scale,
-            image::imageops::FilterType::Lanczos3,
-        )
+            image::imageops::FilterType::Triangle,
+        );
+        &owned_scaled
     } else {
-        rgb.clone()
+        rgb
     };
-    let padded = pad_border_rgb(&scaled, WIN_BOX_PAD);
-    let rgba = image::DynamicImage::ImageRgb8(padded).to_rgba8();
+    let padded = pad_border_rgb(src, WIN_BOX_PAD);
     let sc = scale.max(1) as i32;
-    let results = recognize_all_langs_rgba(&rgba);
+    let results = recognize_all_langs_rgb(&padded);
     extract_filtered_box_sets(&results, sc, WIN_BOX_PAD)
 }
 
 pub fn ocr_boxes_from_rgb_en(rgb: &image::RgbImage, scale: u32) -> Vec<OcrBox> {
-    let scaled = if scale > 1 {
-        image::imageops::resize(
+    let owned_scaled;
+    let src = if scale > 1 {
+        owned_scaled = image::imageops::resize(
             rgb,
             rgb.width() * scale,
             rgb.height() * scale,
-            image::imageops::FilterType::Lanczos3,
-        )
+            image::imageops::FilterType::Triangle,
+        );
+        &owned_scaled
     } else {
-        rgb.clone()
+        rgb
     };
-    let padded = pad_border_rgb(&scaled, WIN_BOX_PAD);
-    let rgba = image::DynamicImage::ImageRgb8(padded).to_rgba8();
+    let padded = pad_border_rgb(src, WIN_BOX_PAD);
     let sc = scale.max(1) as i32;
-    recognize_en_only_rgba(&rgba)
+    recognize_en_only_rgb(&padded)
         .and_then(|r| extract_boxes(&r, sc, WIN_BOX_PAD))
         .unwrap_or_default()
 }
 
 pub fn ocr_boxes_from_gray(gray: &image::GrayImage, scale: i32) -> Vec<Vec<OcrBox>> {
     let padded = pad_white(gray, WIN_BOX_PAD);
-    let rgba = image::DynamicImage::ImageLuma8(padded).to_rgba8();
     let sc = scale.max(1);
-    let results = recognize_all_langs_rgba(&rgba);
+    let results = recognize_all_langs_gray(&padded);
     extract_filtered_box_sets(&results, sc, WIN_BOX_PAD)
 }

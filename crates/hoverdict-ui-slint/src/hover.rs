@@ -221,15 +221,21 @@ impl HoverController {
                 request_hover_fit(win, ctx);
                 let gen = self.timer_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 let tg = Arc::clone(&self.timer_gen);
+                let meta_t = Arc::clone(&self.meta);
                 let ctx_c = Arc::clone(ctx);
                 let weak = win.as_weak();
                 hoverdict_core::runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(12)).await;
                     if tg.load(Ordering::SeqCst) == gen {
+                        let ctx_ui = Arc::clone(&ctx_c);
                         let _ = slint::invoke_from_event_loop(move || {
+                            if let Ok(mut g) = meta_t.lock() {
+                                g.state_kind = 2;
+                            }
                             if let Some(w) = weak.upgrade() {
                                 w.set_status_message("查询超时，请重试".into());
                                 w.set_card_state(2);
+                                request_hover_fit(&w, &ctx_ui);
                             }
                         });
                         schedule_hide(ctx_c, tg, 1400);
@@ -338,11 +344,14 @@ impl HoverController {
                 }
 
                 let weak = win.as_weak();
+                let word_cmp = word.clone();
                 hoverdict_core::runtime::spawn(async move {
                     let saved = controller::is_vocab_saved(word).await;
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak.upgrade() {
-                            w.set_starred(saved);
+                            if w.get_word().as_str() == word_cmp {
+                                w.set_starred(saved);
+                            }
                         }
                     });
                 });
@@ -379,11 +388,14 @@ impl HoverController {
             return;
         }
         let weak = win.as_weak();
+        let word_cmp = word.clone();
         hoverdict_core::runtime::spawn(async move {
             let saved = controller::is_vocab_saved(word).await;
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(w) = weak.upgrade() {
-                    w.set_starred(saved);
+                    if w.get_word().as_str() == word_cmp {
+                        w.set_starred(saved);
+                    }
                 }
             });
         });

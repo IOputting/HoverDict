@@ -510,6 +510,7 @@ async fn lookup_and_emit_hover(
         let cands = candidates.clone();
         let st_c = Arc::clone(&ctx.state);
         async move {
+            let mut primary_res: Option<crate::services::TranslationResult> = None;
             let mut last_res: Option<crate::services::TranslationResult> = None;
             let mut primary_fail_reason: Option<&'static str> = None;
 
@@ -538,7 +539,19 @@ async fn lookup_and_emit_hover(
                 if remaining.is_zero() {
                     break;
                 }
-                let step_budget = remaining.min(Duration::from_millis(4500));
+                let is_ai = matches!(
+                    svc_id.as_str(),
+                    "openai" | "deepseek" | "gemini" | "ollama"
+                ) || cfg_c
+                    .services
+                    .get(svc_id)
+                    .map(|s| !s.builtin)
+                    .unwrap_or(false);
+                let step_budget = remaining.min(Duration::from_millis(if is_ai {
+                    6500
+                } else {
+                    4500
+                }));
 
                 let res = match tokio::time::timeout(
                     step_budget,
@@ -578,10 +591,15 @@ async fn lookup_and_emit_hover(
                 } else if idx == 0 && primary_fail_reason.is_none() {
                     primary_fail_reason = Some("失败");
                 }
-                last_res = Some(res);
+                if idx == 0 {
+                    primary_res = Some(res);
+                } else {
+                    last_res = Some(res);
+                }
             }
 
-            let mut fallback = last_res
+            let mut fallback = primary_res
+                .or(last_res)
                 .unwrap_or_else(|| crate::services::empty_result(&cands[0], &q, &tgt));
             fallback.query_id = gen;
             if fallback.error.is_none() && hover_result_lacks_meaning(&q, &tgt, &fallback) {

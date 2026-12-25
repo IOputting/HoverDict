@@ -100,18 +100,23 @@ impl SilentCapturer {
 
         // 1. wlroots (Sway / Hyprland) — grim natively supports negative multi-monitor coordinates
         if is_wayland() && matches!(desktop_env().as_str(), "sway" | "hyprland") && which("grim") {
-            if let Ok(out) = Command::new("grim")
-                .args(["-g", &format!("{rx},{ry} {rw}x{rh}"), "-"])
-                .output()
-            {
-                if out.status.success() {
-                    if let Ok(img) = image::load_from_memory(&out.stdout) {
-                        let rgb = img.to_rgb8();
-                        let sx = rgb.width() as f32 / rw as f32;
-                        let sy = rgb.height() as f32 / rh as f32;
-                        return Some((rgb, rx, ry, sx, sy));
-                    }
+            let geom = format!("{rx},{ry} {rw}x{rh}");
+            let res = tokio::task::spawn_blocking(move || {
+                let out = Command::new("grim").args(["-g", &geom, "-"]).output().ok()?;
+                if !out.status.success() {
+                    return None;
                 }
+                let img = image::load_from_memory(&out.stdout).ok()?;
+                let rgb = img.to_rgb8();
+                let sx = rgb.width() as f32 / rw as f32;
+                let sy = rgb.height() as f32 / rh as f32;
+                Some((rgb, rx, ry, sx, sy))
+            })
+            .await
+            .ok()
+            .flatten();
+            if res.is_some() {
+                return res;
             }
         }
 
@@ -146,15 +151,23 @@ impl SilentCapturer {
         let crx = rx.max(0);
         let cry = ry.max(0);
         if which("import") {
-            if let Ok(out) = Command::new("import")
-                .args(["-window", "root", "-crop", &format!("{rw}x{rh}+{crx}+{cry}"), "png:-"])
-                .output()
-            {
-                if out.status.success() {
-                    if let Ok(img) = image::load_from_memory(&out.stdout) {
-                        return Some((img.to_rgb8(), crx, cry, 1.0, 1.0));
-                    }
+            let crop_arg = format!("{rw}x{rh}+{crx}+{cry}");
+            let res = tokio::task::spawn_blocking(move || {
+                let out = Command::new("import")
+                    .args(["-window", "root", "-crop", &crop_arg, "png:-"])
+                    .output()
+                    .ok()?;
+                if !out.status.success() {
+                    return None;
                 }
+                let img = image::load_from_memory(&out.stdout).ok()?;
+                Some((img.to_rgb8(), crx, cry, 1.0, 1.0))
+            })
+            .await
+            .ok()
+            .flatten();
+            if res.is_some() {
+                return res;
             }
         }
         None
@@ -173,7 +186,7 @@ impl SilentCapturer {
                     Ok(new_tok) => {
                         if !new_tok.is_empty() {
                             let _ = tokio::task::spawn_blocking(move || {
-                                let _ = crate::core::config::save_screencast_token(&new_tok);
+                                crate::core::config::save_screencast_token(&new_tok);
                             })
                             .await;
                         }

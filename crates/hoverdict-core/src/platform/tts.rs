@@ -35,8 +35,9 @@ fn replace_active_child(child: Child, key: String) {
 }
 
 /// Fire-and-forget stop (never blocks the caller, safe to call on UI thread).
-fn stop_current_async() {
-    PLAY_GEN.fetch_add(1, Ordering::SeqCst);
+/// Returns the new playback generation token.
+fn stop_current_async() -> u64 {
+    let gen = PLAY_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     #[cfg(target_os = "windows")]
     win_mci::stop_async();
 
@@ -50,12 +51,13 @@ fn stop_current_async() {
             let _ = active.child.wait();
         });
     }
+    gen
 }
 
-/// Returns true if we stopped an active playback matching `same_key` (toggle-off).
-/// Intended to run on a blocking worker thread, never the UI thread.
-fn stop_current(same_key: Option<&str>) -> bool {
-    PLAY_GEN.fetch_add(1, Ordering::SeqCst);
+/// Returns `(toggled_off, new_gen)` where `toggled_off` is true if we stopped an active
+/// playback matching `same_key`. Intended to run on a blocking worker thread, never UI thread.
+fn stop_current(same_key: Option<&str>) -> (bool, u64) {
+    let new_gen = PLAY_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     #[cfg(target_os = "windows")]
     let mci_matched = win_mci::stop_if_playing(same_key);
     #[cfg(not(target_os = "windows"))]
@@ -72,9 +74,9 @@ fn stop_current(same_key: Option<&str>) -> bool {
             let _ = active.child.kill();
             let _ = active.child.wait();
         });
-        return matched || mci_matched;
+        return (matched || mci_matched, new_gen);
     }
-    mci_matched
+    (mci_matched, new_gen)
 }
 
 #[cfg(target_os = "windows")]
@@ -371,27 +373,23 @@ fn speak_impl(
         .clone()
         .unwrap_or_else(|| format!("{lang}:{clean}"));
 
-    if !toggle {
-        stop_current_async();
-    }
-    let gen = if toggle {
-        PLAY_GEN.load(Ordering::SeqCst).wrapping_add(1)
+    let gen = if !toggle {
+        stop_current_async()
     } else {
-        PLAY_GEN.load(Ordering::SeqCst)
+        0
     };
 
     crate::runtime::spawn(async move {
-        if toggle {
+        let active_gen = if toggle {
             let k_cmp = key.clone();
-            let toggled_off = tokio::task::spawn_blocking(move || stop_current(Some(&k_cmp)))
-                .await
-                .unwrap_or(false);
+            let (toggled_off, new_gen) =
+                tokio::task::spawn_blocking(move || stop_current(Some(&k_cmp)))
+                    .await
+                    .unwrap_or((false, PLAY_GEN.load(Ordering::SeqCst)));
             if toggled_off {
                 return;
             }
-        }
-        let active_gen = if toggle {
-            PLAY_GEN.load(Ordering::SeqCst)
+            new_gen
         } else {
             gen
         };
