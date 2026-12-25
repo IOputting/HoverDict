@@ -188,6 +188,15 @@ fn spawn_background_prewarm(ctx: Arc<AppContext>) {
                     let _ = c.head(url).timeout(Duration::from_secs(4)).send().await;
                 });
             }
+            if let Some(bing_cfg) = cfg_snap.services.get("bing") {
+                if bing_cfg.enabled {
+                    let c = http.clone();
+                    let ep = bing_cfg.endpoint.clone();
+                    hoverdict_core::runtime::spawn(async move {
+                        hoverdict_core::services::bing::prewarm_creds(&c, &ep).await;
+                    });
+                }
+            }
         }
         let cfg_warm = ctx.state.config_snapshot();
         if cfg_warm.keep_hover_cache {

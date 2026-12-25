@@ -338,27 +338,32 @@ pub async fn translate(
     // Sentence / paragraph path: always return a clean sentence translation, never a
     // dictionary-word card (and never trust poisoned `jsonapi_s` responses where `input != q`).
     if is_sentence_query(q) {
-        if let Ok(resp) = http
-            .get("https://dict.youdao.com/jsonapi_s")
-            .timeout(Duration::from_secs(15))
-            .query(&[
-                ("doctype", "json"),
-                ("jsonversion", "4"),
-                ("q", q),
-                ("le", le),
-            ])
-            .header("Referer", "https://dict.youdao.com/")
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(data) = resp.json::<Value>().await {
-                    if response_matches_query(&data, q) {
-                        if let Some(tran) = data.pointer("/fanyi/tran").and_then(|v| v.as_str()) {
-                            let t = tran.trim();
-                            if !t.is_empty() {
-                                res.translated_text = t.to_string();
-                                return res;
+        // Multi-line inputs (e.g. batched OCR overlay lines) skip `jsonapi_s` and go straight
+        // to mobile web translation to preserve line breaks and avoid a wasted round-trip.
+        if !q.contains('\n') && !q.contains('\r') {
+            if let Ok(resp) = http
+                .get("https://dict.youdao.com/jsonapi_s")
+                .timeout(Duration::from_secs(15))
+                .query(&[
+                    ("doctype", "json"),
+                    ("jsonversion", "4"),
+                    ("q", q),
+                    ("le", le),
+                ])
+                .header("Referer", "https://dict.youdao.com/")
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(data) = resp.json::<Value>().await {
+                        if response_matches_query(&data, q) {
+                            if let Some(tran) = data.pointer("/fanyi/tran").and_then(|v| v.as_str())
+                            {
+                                let t = tran.trim();
+                                if !t.is_empty() {
+                                    res.translated_text = t.to_string();
+                                    return res;
+                                }
                             }
                         }
                     }

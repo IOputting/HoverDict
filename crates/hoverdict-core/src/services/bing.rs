@@ -105,6 +105,12 @@ pub async fn purge_expired_creds() {
     }
 }
 
+/// Background startup pre-warm for Bing translator credentials (`IG`, `key`, `token`) so the
+/// first OCR or sentence translation avoids a cold-start HTML fetch stall.
+pub async fn prewarm_creds(http: &reqwest::Client, endpoint: &str) {
+    let _ = get_creds(http, endpoint, false).await;
+}
+
 fn bing_code(code: &str) -> &str {
     match code {
         "auto" | "" => "auto-detect",
@@ -118,9 +124,9 @@ async fn fetch_creds(http: &reqwest::Client, endpoint: &str) -> Result<BingCreds
     let pref = normalize_host_pref(endpoint);
     let hosts = resolve_hosts(endpoint, HOST_WWW);
     let per_host_timeout = if hosts.len() > 1 {
-        Duration::from_secs(10)
+        Duration::from_secs(5)
     } else {
-        Duration::from_secs(15)
+        Duration::from_secs(12)
     };
     let mut last_err = String::new();
     for host in hosts {
