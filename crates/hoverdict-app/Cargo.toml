@@ -8,8 +8,7 @@ description = "HoverDict — minimalist, fast native Rust + Slint translator for
 [dependencies]
 hoverdict-core = { path = "../hoverdict-core" }
 hoverdict-ui-slint = { path = "../hoverdict-ui-slint" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = "0.21"

@@ -390,7 +390,7 @@ pub fn capture_area() -> Option<(RgbImage, [i32; 4])> {
                 return None;
             }
             let mut rgb = Vec::with_capacity((cw_i as usize) * (ch_i as usize) * 3);
-            for px in crop_bgra.chunks_exact(4) {
+            for px in crop_bgra.as_chunks::<4>().0 {
                 rgb.push(px[2]);
                 rgb.push(px[1]);
                 rgb.push(px[0]);

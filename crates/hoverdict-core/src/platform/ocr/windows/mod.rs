@@ -17,10 +17,6 @@ pub(super) fn run_windows_ocr_rgb(rgb: &RgbImage) -> Option<String> {
     win_ocr::ocr_rgb(rgb)
 }
 
-pub(super) fn run_windows_ocr_lines(path: &PathBuf) -> WinOcrLinesOutcome {
-    win_ocr::ocr_file_lines(path)
-}
-
 pub(super) fn run_windows_ocr_rgb_lines(rgb: &RgbImage) -> WinOcrLinesOutcome {
     win_ocr::ocr_rgb_lines(rgb)
 }

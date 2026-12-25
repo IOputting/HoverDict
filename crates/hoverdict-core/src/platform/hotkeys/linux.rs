@@ -378,7 +378,6 @@ where
                             if ev.value == KEY_PRESS {
                                 last_abs_x = None;
                                 last_abs_y = None;
-                                crate::platform::cursor::clear_evdev_drag_delta();
                                 drag_start_evdev =
                                     Some(crate::platform::cursor::evdev_motion_snapshot());
                                 drag_start_x11 = crate::platform::cursor::query_pointer_fast();

@@ -65,6 +65,17 @@ pub fn apply_native_win_icon(win: &slint::Window) {
     });
 }
 
+#[cfg(target_os = "windows")]
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: windows_sys::Win32::Foundation::HWND,
+        dw_attribute: u32,
+        pv_attribute: *const std::ffi::c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
 /// Match the native Windows 11 titlebar caption & text color to HoverDict's warm Ghost dark/light
 /// theme (`Theme.bg` / `Theme.text`) so the titlebar and client area look seamlessly unified.
 pub fn apply_window_titlebar_theme(win: &slint::Window, dark: bool) {
@@ -72,15 +83,6 @@ pub fn apply_window_titlebar_theme(win: &slint::Window, dark: bool) {
     {
         let _ = win.with_winit_window(|w| {
             if let Some(raw) = win32_hwnd(w) {
-                #[link(name = "dwmapi")]
-                extern "system" {
-                    fn DwmSetWindowAttribute(
-                        hwnd: windows_sys::Win32::Foundation::HWND,
-                        dw_attribute: u32,
-                        pv_attribute: *const std::ffi::c_void,
-                        cb_attribute: u32,
-                    ) -> i32;
-                }
                 const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
                 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
                 const DWMWA_CAPTION_COLOR: u32 = 35;
@@ -152,15 +154,6 @@ pub fn configure_popup_window(win: &slint::Window, is_overlay: bool) {
                     WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
                     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
                 };
-                #[link(name = "dwmapi")]
-                extern "system" {
-                    fn DwmSetWindowAttribute(
-                        hwnd: windows_sys::Win32::Foundation::HWND,
-                        dw_attribute: u32,
-                        pv_attribute: *const std::ffi::c_void,
-                        cb_attribute: u32,
-                    ) -> i32;
-                }
                 unsafe {
                     let style = GetWindowLongPtrW(raw, GWL_STYLE);
                     let strip = (WS_BORDER

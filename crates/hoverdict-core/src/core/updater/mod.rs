@@ -20,7 +20,6 @@ const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/IOputting/HoverDict/rele
 #[derive(Serialize, Clone, Debug)]
 pub struct CheckUpdateResult {
     pub has_update: bool,
-    pub current_version: String,
     pub latest_version: String,
     pub download_url: String,
     pub asset_name: String,
@@ -33,8 +32,6 @@ pub struct CheckUpdateResult {
 pub struct UpdateStatus {
     /// "up_to_date" | "updating"
     pub status: String,
-    pub current_version: String,
-    pub latest_version: String,
     pub message: String,
 }
 
@@ -141,7 +138,6 @@ pub async fn check_for_update(http: &reqwest::Client) -> Result<CheckUpdateResul
     if !version_newer && !version_same {
         return Ok(CheckUpdateResult {
             has_update: false,
-            current_version: CURRENT_VERSION.into(),
             latest_version,
             download_url: String::new(),
             asset_name: asset_name.into(),
@@ -240,7 +236,6 @@ pub async fn check_for_update(http: &reqwest::Client) -> Result<CheckUpdateResul
             };
             return Ok(CheckUpdateResult {
                 has_update: false,
-                current_version: CURRENT_VERSION.into(),
                 latest_version,
                 download_url: String::new(),
                 asset_name: asset_name.into(),
@@ -261,7 +256,6 @@ pub async fn check_for_update(http: &reqwest::Client) -> Result<CheckUpdateResul
 
     Ok(CheckUpdateResult {
         has_update: true,
-        current_version: CURRENT_VERSION.into(),
         latest_version: latest_version.clone(),
         download_url: asset.browser_download_url.clone(),
         asset_name: asset_name.into(),
@@ -296,8 +290,6 @@ pub async fn download_and_apply_update(
     if !info.has_update {
         return Ok(UpdateStatus {
             status: "up_to_date".into(),
-            current_version: info.current_version,
-            latest_version: info.latest_version,
             message: info.message,
         });
     }
@@ -432,8 +424,6 @@ pub async fn download_and_apply_update(
 
     Ok(UpdateStatus {
         status: "updating".into(),
-        current_version: info.current_version,
-        latest_version: info.latest_version.clone(),
         message: format!("已下载 v{}，正在替换并重启应用…", info.latest_version),
     })
 }

@@ -19,7 +19,6 @@ pub enum WindowId {
     Hover,
     Overlay,
     Settings,
-    Snip(usize),
 }
 
 impl WindowId {
@@ -30,7 +29,6 @@ impl WindowId {
             Self::Hover => "hover",
             Self::Overlay => "overlay",
             Self::Settings => "settings",
-            Self::Snip(_) => "snip",
         }
     }
 }
@@ -78,7 +76,6 @@ pub struct OverlayBlockData {
     pub bg: String,
     pub fg: String,
     pub dark: bool,
-    pub original: String,
     pub text: String,
     pub loading: bool,
 }

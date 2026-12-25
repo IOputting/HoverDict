@@ -688,7 +688,6 @@ impl MiniController {
                     w.set_no_services(false);
                     w.set_starred(false);
                     clear_selection_ui(&w);
-                    w.set_manual_pane_height(false);
                     w.set_input_pane_height(96.0);
                     w.set_cards(ModelRc::from(Rc::new(VecModel::<ServiceCardItem>::default())));
                 }
@@ -831,7 +830,6 @@ impl MiniController {
 
     pub fn set_query(&self, win: &MiniWindow, ctx: &Arc<AppContext>, text: String) {
         win.set_query_text(text.clone().into());
-        win.set_manual_pane_height(false);
         win.invoke_focus_root();
         do_translate(win, ctx, &self.inner, text, false, true);
     }
@@ -1310,7 +1308,6 @@ fn pack_raw_into_rows(
             };
             cur.push(LookupToken {
                 display: tok.display.into(),
-                query: tok.query.into(),
                 idx,
                 is_pos: tok.is_pos,
                 is_word: tok.is_word,

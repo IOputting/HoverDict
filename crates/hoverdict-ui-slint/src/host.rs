@@ -354,15 +354,8 @@ impl SlintUiRegistry {
                                     }
                                 }
                             }
-                            let is_resize = matches!(ev, winit::event::WindowEvent::Resized(_));
-                            let was_user_resize = is_resize
-                                && ctx_c.state.mini.shown_age() > Duration::from_millis(500)
-                                && ctx_c.state.mini.geom_age() > Duration::from_millis(250);
                             ctx_c.state.mini.mark_geom_changed();
                             if let Some(w) = weak.upgrade() {
-                                if was_user_resize {
-                                    w.set_manual_pane_height(true);
-                                }
                                 cache_c.set_outer_rect(
                                     WindowId::Mini,
                                     read_window_outer_rect(w.window()),
@@ -916,7 +909,6 @@ impl SlintUiRegistry {
                         }
                     } else if let Some(geom) = saved {
                         let (x, y, cw, ch) = resolve_saved_geometry(&mons, geom);
-                        win.set_manual_pane_height(true);
                         set_window_pos_and_size_phys(win.window(), x, y, Some(cw), Some(ch));
                     }
                     let _ = win.window().with_winit_window(|ww| {
@@ -988,10 +980,6 @@ impl SlintUiRegistry {
             WindowId::Settings => {
                 self.destroy_window_now(WindowId::Settings);
             }
-            WindowId::Snip(_) => {
-                #[cfg(target_os = "linux")]
-                self.close_snip_windows();
-            }
         }
     }
 
@@ -1027,10 +1015,6 @@ impl SlintUiRegistry {
                 }
                 self.cache.set_visible(WindowId::Settings, false);
                 trim_process_working_set();
-            }
-            WindowId::Snip(_) => {
-                #[cfg(target_os = "linux")]
-                self.close_snip_windows();
             }
             WindowId::Mini => self.hide_mini_now(),
         }

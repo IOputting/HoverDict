@@ -5,24 +5,13 @@ use std::sync::Arc;
 use hoverdict_core::flows::handle_action;
 use hoverdict_core::ui_host::AppContext;
 
-static TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
-
 #[cfg(not(target_os = "linux"))]
 pub struct TrayGuard {
     _tray: tray_icon::TrayIcon,
 }
 
 fn decode_tray_rgba_32() -> Result<(Vec<u8>, u32, u32), Box<dyn std::error::Error>> {
-    use image::imageops::FilterType;
-    let img = image::load_from_memory(TRAY_ICON_PNG)?;
-    let resized = if img.width() > 32 || img.height() > 32 {
-        img.resize(32, 32, FilterType::Triangle)
-    } else {
-        img
-    };
-    let rgba = resized.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    Ok((rgba.into_raw(), w, h))
+    hoverdict_ui_slint::app_icon_rgba_32().ok_or_else(|| "failed to decode tray icon".into())
 }
 
 #[cfg(not(target_os = "linux"))]

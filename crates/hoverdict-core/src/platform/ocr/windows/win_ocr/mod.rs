@@ -4,7 +4,7 @@ mod boxes;
 mod screenshot;
 
 pub use boxes::{
-    ocr_boxes_from_gray, ocr_boxes_from_rgb, ocr_boxes_from_rgb_en, ocr_file_lines, ocr_rgb_lines,
+    ocr_boxes_from_gray, ocr_boxes_from_rgb, ocr_boxes_from_rgb_en, ocr_rgb_lines,
     WinOcrLinesOutcome,
 };
 
@@ -120,7 +120,7 @@ fn bitmap_from_rgb(rgb: &image::RgbImage) -> Option<SoftwareBitmap> {
     }
     let raw = rgb.as_raw();
     let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    for px in raw.chunks_exact(3) {
+    for px in raw.as_chunks::<3>().0 {
         bgra.push(px[2]);
         bgra.push(px[1]);
         bgra.push(px[0]);

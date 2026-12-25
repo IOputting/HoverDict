@@ -37,7 +37,6 @@ export global Theme {
 
 export struct LookupToken {
     display: string,
-    query: string,
     idx: int,
     is-pos: bool,
     is-word: bool,
@@ -185,7 +184,6 @@ export component PillBtn inherits Rectangle {
     in property <string> label;
     in property <bool> primary: false;
     in property <bool> danger: false;
-    in property <bool> active: false;
     in property <bool> enabled: true;
     callback clicked();
 
@@ -193,12 +191,10 @@ export component PillBtn inherits Rectangle {
     border-radius: 8px;
     border-width: root.primary && root.enabled ? 0px : 1px;
     border-color: root.danger ? Theme.danger.transparentize(0.35)
-        : root.active ? Theme.accent
         : Theme.border;
     background: !root.enabled ? Theme.surface-alt
         : root.primary ? (ta.pressed ? Theme.primary-pressed : ta.has-hover ? Theme.primary-hover : Theme.primary)
         : root.danger ? (ta.has-hover ? Theme.danger.transparentize(0.88) : Theme.surface)
-        : root.active ? Theme.badge-bg
         : ta.has-hover ? Theme.surface-alt : Theme.surface;
     animate background { duration: 120ms; }
 
@@ -211,11 +207,10 @@ export component PillBtn inherits Rectangle {
         Text {
             text: root.label;
             font-size: Theme.fs-xs;
-            font-weight: root.primary || root.active ? 600 : 400;
+            font-weight: root.primary ? 600 : 400;
             color: !root.enabled ? Theme.muted
                 : root.primary ? Theme.on-primary
                 : root.danger ? Theme.danger
-                : root.active ? Theme.accent
                 : Theme.text;
             vertical-alignment: center;
         }
@@ -230,12 +225,11 @@ export component PillBtn inherits Rectangle {
 
 export component CheckRow inherits Rectangle {
     in property <string> label;
-    in property <string> subtitle: "";
     in-out property <bool> checked: false;
     in property <bool> enabled: true;
     callback toggled(bool);
 
-    min-height: root.subtitle == "" ? max(30px, Theme.font-size + 14px) : max(44px, Theme.font-size * 2 + 18px);
+    min-height: max(30px, Theme.font-size + 14px);
     opacity: root.enabled ? 1.0 : 0.48;
 
     HorizontalLayout {
@@ -266,17 +260,10 @@ export component CheckRow inherits Rectangle {
         VerticalLayout {
             horizontal-stretch: 1;
             alignment: center;
-            spacing: 2px;
             Text {
                 text: root.label;
                 font-size: Theme.fs-sm;
                 color: Theme.text;
-                wrap: word-wrap;
-            }
-            if root.subtitle != "": Text {
-                text: root.subtitle;
-                font-size: Theme.fs-xxs;
-                color: Theme.muted;
                 wrap: word-wrap;
             }
         }

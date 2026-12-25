@@ -314,15 +314,11 @@ pub fn flush_hover_word_cache() {
     if let Some((snap_ver, map)) = snapshot {
         if let Ok(json) = serde_json::to_string(&map) {
             let path = hover_cache_path();
-            let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
-            let ok = std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_ok();
-            if ok {
+            if crate::core::config::atomic_write_bytes(&path, json.as_bytes(), false).is_ok() {
                 let mut guard = store.lock_safe();
                 if snap_ver > guard.flushed_version {
                     guard.flushed_version = snap_ver;
                 }
-            } else {
-                let _ = std::fs::remove_file(&tmp);
             }
         }
     }

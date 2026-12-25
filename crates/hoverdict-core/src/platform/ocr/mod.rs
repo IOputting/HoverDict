@@ -37,8 +37,8 @@ use text_score::clean_cjk_punctuation_spaces;
 use text_score::{looks_garbled_latin, score_ocr_text};
 #[cfg(target_os = "windows")]
 use windows::{
-    run_windows_ocr, run_windows_ocr_lines, run_windows_ocr_rgb, run_windows_ocr_rgb_lines,
-    win_ocr, win_snip, WinOcrLinesOutcome,
+    run_windows_ocr, run_windows_ocr_rgb, run_windows_ocr_rgb_lines, win_ocr, win_snip,
+    WinOcrLinesOutcome,
 };
 #[cfg(test)]
 use word_hit::{
@@ -427,55 +427,6 @@ pub fn ocr_rgb_text(rgb: &RgbImage) -> Result<String, String> {
     }
 
     ocr_rgb_tesseract_text(rgb)
-}
-
-/// Perform OCR on an image file and return structured visual blocks so in-place
-/// overlay translation can replace each paragraph/option/section individually.
-pub fn ocr_image_blocks(path: &PathBuf) -> Result<OcrBlocksOutcome, String> {
-    #[cfg(target_os = "windows")]
-    match run_windows_ocr_lines(path) {
-        WinOcrLinesOutcome::Lines(lines, w, h) => {
-            let blocks = group_lines_into_blocks(lines);
-            if !blocks.is_empty() {
-                let full_text = blocks
-                    .iter()
-                    .map(|b| b.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                return Ok(OcrBlocksOutcome::Blocks {
-                    full_text,
-                    blocks,
-                    img_w: w,
-                    img_h: h,
-                });
-            }
-        }
-        WinOcrLinesOutcome::FilteredGraphicOnly => {
-            return Ok(OcrBlocksOutcome::FilteredGraphicOnly);
-        }
-        WinOcrLinesOutcome::Empty => {}
-    }
-
-    #[cfg(target_os = "macos")]
-    if let Some((lines, w, h)) = run_macos_ocr_lines(path) {
-        let blocks = group_lines_into_blocks(lines);
-        if !blocks.is_empty() {
-            let full_text = blocks
-                .iter()
-                .map(|b| b.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Ok(OcrBlocksOutcome::Blocks {
-                full_text,
-                blocks,
-                img_w: w,
-                img_h: h,
-            });
-        }
-    }
-
-    let img = image::open(path).map_err(|e| e.to_string())?.to_rgb8();
-    ocr_rgb_tesseract_blocks(&img)
 }
 
 pub fn ocr_image_file(path: &PathBuf) -> Result<String, String> {

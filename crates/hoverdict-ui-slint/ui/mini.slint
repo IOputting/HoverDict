@@ -554,7 +554,6 @@ export component MiniWindow inherits Window {
     in-out property <string> global-error: "";
     in-out property <[ServiceCardItem]> cards: [];
     in-out property <length> input-pane-height: 96px;
-    in-out property <bool> manual-pane-height: false;
     in-out property <int> selected-flow-id: -1;
     in-out property <int> selection-start: -1;
     in-out property <int> selection-end: -1;
@@ -787,7 +786,6 @@ export component MiniWindow inherits Window {
                         }
                         moved => {
                             if (self.pressed) {
-                                root.manual-pane-height = true;
                                 root.input-pane-height = clamp(
                                     self.drag-start-h + (self.mouse-y - self.pressed-y),
                                     max(86px, Theme.font-size * 6.0),

@@ -1,6 +1,5 @@
 //! Windows.Media.Ocr line-block tiling and hover word-box extraction.
 
-use std::path::PathBuf;
 use windows::Media::Ocr::{OcrEngine, OcrResult};
 
 use super::super::super::blocks::{
@@ -175,13 +174,6 @@ pub fn ocr_rgb_lines(rgb: &image::RgbImage) -> WinOcrLinesOutcome {
     } else {
         WinOcrLinesOutcome::Empty
     }
-}
-
-pub fn ocr_file_lines(path: &PathBuf) -> WinOcrLinesOutcome {
-    let Ok(img) = image::open(path) else {
-        return WinOcrLinesOutcome::Empty;
-    };
-    ocr_rgb_lines(&img.to_rgb8())
 }
 
 const WIN_BOX_PAD: u32 = 16;

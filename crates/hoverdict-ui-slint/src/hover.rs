@@ -296,16 +296,7 @@ impl HoverController {
                     })
                     .collect();
 
-                let meaning_summary = if !result.translated_text.trim().is_empty() {
-                    result.translated_text.trim().to_string()
-                } else {
-                    result
-                        .parts
-                        .iter()
-                        .map(|p| format!("{} {}", p.pos, p.means.join("；")).trim().to_string())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                };
+                let meaning_summary = crate::mini::extract_result_text(&result);
 
                 let lang = if result.detected_lang.is_empty() {
                     "en".to_string()

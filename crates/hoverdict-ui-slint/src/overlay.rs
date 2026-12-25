@@ -680,7 +680,6 @@ mod tests {
             bg: "#ffffff".into(),
             fg: "#211f1c".into(),
             dark: false,
-            original: "File".into(),
             text: "文件".into(),
             loading: false,
         };

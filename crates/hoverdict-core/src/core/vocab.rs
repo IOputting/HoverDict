@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -10,7 +10,6 @@ use crate::core::config::config_dir;
 use crate::core::sync::LockExt;
 
 const MAX_HISTORY_ENTRIES: usize = 200;
-static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -77,15 +76,7 @@ fn history_path() -> PathBuf {
 
 fn atomic_write_json<T: Serialize>(path: &Path, data: &T) -> std::io::Result<()> {
     let raw = serde_json::to_string_pretty(data).map_err(std::io::Error::other)?;
-    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let tmp = path.with_extension(format!("json.{pid}.{seq}.tmp"));
-    fs::write(&tmp, raw)?;
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    crate::core::config::atomic_write_bytes(path, raw.as_bytes(), false)
 }
 
 fn load_json_store<T: for<'de> Deserialize<'de>>(path: &Path, label: &str) -> (Vec<T>, bool) {

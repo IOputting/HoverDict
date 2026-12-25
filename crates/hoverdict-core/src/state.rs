@@ -260,23 +260,9 @@ impl SelectionState {
         }
     }
 
-    pub fn record_gesture(&self) {
-        self.inner.lock_safe().last_gesture_at = Instant::now();
-    }
-
     #[cfg(not(target_os = "linux"))]
     pub fn last_gesture_within(&self, window: Duration) -> bool {
         self.inner.lock_safe().last_gesture_at.elapsed() < window
-    }
-
-    pub fn set_pending(&self, text: String, rect: Option<[i32; 4]>) {
-        let gesture_id = self.gesture_seq.load(Ordering::SeqCst);
-        self.inner.lock_safe().pending = PendingSelection::Ready {
-            gesture_id,
-            text,
-            at: Instant::now(),
-            rect,
-        };
     }
 
     /// Commit a probed selection result bound to `gesture_id`.
@@ -311,10 +297,6 @@ impl SelectionState {
             rect,
         };
         true
-    }
-
-    pub fn clear_pending(&self) {
-        self.inner.lock_safe().pending = PendingSelection::None;
     }
 
     /// Clear pending selection ONLY if it belongs to `max_gesture_id` or an older gesture.

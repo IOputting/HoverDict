@@ -195,7 +195,7 @@ pub(super) async fn run_ocr_blocks_overlay(
         orig_rects.push(orig_r);
         raw_rects.push(pad_r);
         clear_px_list.push(clear_px);
-        block_meta.push((idx, bg, fg, dark, cleaned.clone(), est_lines));
+        block_meta.push((idx, bg, fg, dark, est_lines));
         work_items.push((idx, cleaned, from_lang.to_string(), target, est_lines));
     }
 
@@ -271,7 +271,7 @@ pub(super) async fn run_ocr_blocks_overlay(
         .zip(raw_rects)
         .zip(safe_expands)
         .map(
-            |(((idx, bg, fg, dark, original, est_lines), (nx, ny, nw, nh)), safe_expand)| {
+            |(((idx, bg, fg, dark, est_lines), (nx, ny, nw, nh)), safe_expand)| {
                 OverlayBlockData {
                     idx,
                     x: nx,
@@ -283,7 +283,6 @@ pub(super) async fn run_ocr_blocks_overlay(
                     bg,
                     fg,
                     dark,
-                    original,
                     text: String::new(),
                     loading: true,
                 }
@@ -604,7 +603,6 @@ pub async fn show_selection_overlay(
             bg,
             fg,
             dark,
-            original: cleaned.clone(),
             text: String::new(),
             loading: true,
         }],

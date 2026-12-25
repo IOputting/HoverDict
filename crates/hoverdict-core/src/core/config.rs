@@ -577,34 +577,57 @@ impl AppConfig {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let path = Self::config_path();
-        let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
         let mut disk_cfg = self.clone();
         for (sid, svc) in disk_cfg.services.iter_mut() {
             svc.api_key = crate::core::secrets::protect_secret_for(sid, &svc.api_key);
         }
         let text = serde_json::to_string_pretty(&disk_cfg)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        {
-            #[cfg(unix)]
-            let mut f = {
-                use std::os::unix::fs::OpenOptionsExt;
-                fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&tmp)?
-            };
-            #[cfg(not(unix))]
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(text.as_bytes())?;
+        atomic_write_bytes(&path, text.as_bytes(), true)
+    }
+}
+
+/// Atomically write bytes to `path` via a unique sibling temp file and rename.
+/// When `restricted_mode` is true on Unix, creates the temp file with `0o600` permissions
+/// and calls `sync_all()` before renaming.
+pub(crate) fn atomic_write_bytes(
+    path: &std::path::Path,
+    bytes: &[u8],
+    restricted_mode: bool,
+) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let write_res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        let mut f = if restricted_mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?
+        } else {
+            fs::File::create(&tmp)?
+        };
+        #[cfg(not(unix))]
+        let mut f = {
+            let _ = restricted_mode;
+            fs::File::create(&tmp)?
+        };
+        f.write_all(bytes)?;
+        if restricted_mode {
             let _ = f.sync_all();
         }
-        if let Err(e) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
         Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
