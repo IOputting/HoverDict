@@ -88,30 +88,22 @@ fn build_translation_batches(unique_items: Vec<UniqueWorkItem>) -> Vec<BatchGrou
             continue;
         }
         let lang_key = (item.from_lang.clone(), item.target.clone());
-        let appended = if let Some(&mut (batch_idx, ref mut total_chars)) =
-            open_short_by_lang.get_mut(&lang_key)
-        {
+        if let Some(&mut (batch_idx, ref mut total_chars)) = open_short_by_lang.get_mut(&lang_key) {
             if batches[batch_idx].items.len() < MAX_BATCH_ITEMS
                 && *total_chars + 1 + item_chars <= MAX_BATCH_CHARS
             {
                 batches[batch_idx].items.push((item.indices, item.text));
                 *total_chars += 1 + item_chars;
-                true
-            } else {
-                false
+                continue;
             }
-        } else {
-            false
-        };
-        if !appended {
-            let batch_idx = batches.len();
-            batches.push(BatchGroup {
-                from_lang: item.from_lang,
-                target: item.target,
-                items: vec![(item.indices, item.text)],
-            });
-            open_short_by_lang.insert(lang_key, (batch_idx, item_chars));
         }
+        let batch_idx = batches.len();
+        batches.push(BatchGroup {
+            from_lang: item.from_lang,
+            target: item.target,
+            items: vec![(item.indices, item.text)],
+        });
+        open_short_by_lang.insert(lang_key, (batch_idx, item_chars));
     }
     batches
 }
