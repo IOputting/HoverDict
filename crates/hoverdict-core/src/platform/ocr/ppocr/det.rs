@@ -75,7 +75,7 @@ pub(super) fn run_det(
     // PP-OCRv6 Det expects BGR channel order in NCHW layout.
     let (ch0, rest) = input.split_at_mut(hw);
     let (ch1, ch2) = rest.split_at_mut(hw);
-    for (idx, px) in raw.chunks_exact(3).enumerate() {
+    for (idx, px) in raw.as_chunks::<3>().0.iter().enumerate() {
         ch0[idx] = (px[2] as f32) * inv_std[0] - bias[0];
         ch1[idx] = (px[1] as f32) * inv_std[1] - bias[1];
         ch2[idx] = (px[0] as f32) * inv_std[2] - bias[2];
