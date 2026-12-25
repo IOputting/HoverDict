@@ -667,27 +667,37 @@ fn compute_overlay_status(g: &OverlayInner) -> (String, bool, bool) {
         .iter()
         .filter(|e| e.preserved_original && !e.revealed)
         .count();
-    if preserved_total > 0 {
-        if preserved_hidden == 0 {
-            return (
-                format!("已展开 {preserved_total} 处原图译文 · 点此收起"),
-                true,
-                true,
-            );
-        }
-        return (
-            format!("另有 {preserved_hidden} 处保留原图 · 点此展开"),
-            true,
-            false,
-        );
-    }
-    let hidden_other = g
+    // Ignore overlap-suppressed 0x0 duplicate boxes; only count real non-suppressed translation failures.
+    let failed_count = g
         .blocks
         .iter()
-        .filter(|e| !e.data.loading && !e.visible_fit)
+        .filter(|e| {
+            !e.data.loading
+                && !e.visible_fit
+                && !e.preserved_original
+                && e.data.w > 1e-4
+                && e.data.h > 1e-4
+                && (e.error.is_some() || e.data.text.trim().is_empty())
+        })
         .count();
-    if hidden_other > 0 {
-        return (format!("另有 {hidden_other} 处保留原图"), false, false);
+    if preserved_total > 0 {
+        if preserved_hidden == 0 {
+            let msg = if failed_count > 0 {
+                format!("已展开 {preserved_total} 处 · {failed_count} 处翻译失败 · 点此收起")
+            } else {
+                format!("已展开 {preserved_total} 处原图译文 · 点此收起")
+            };
+            return (msg, true, true);
+        }
+        let msg = if failed_count > 0 {
+            format!("另有 {preserved_hidden} 处保留原图（{failed_count} 处失败）· 点此展开")
+        } else {
+            format!("另有 {preserved_hidden} 处保留原图 · 点此展开")
+        };
+        return (msg, true, false);
+    }
+    if failed_count > 0 {
+        return (format!("{failed_count} 处翻译失败"), false, false);
     }
     (String::new(), false, false)
 }
@@ -1086,5 +1096,71 @@ mod tests {
         let sel_err = build_block_item(&err_blk, Some("网络超时"), false, sel_geom);
         assert!(sel_err.item.visible);
         assert!(sel_err.item.has_error);
+    }
+
+    #[test]
+    fn overlay_status_ignores_suppressed_duplicates_and_labels_failures() {
+        let mk_state = |w: f64, h: f64, text: &str, err: Option<&str>, vis: bool, pres: bool, rev: bool| {
+            OverlayBlockState {
+                data: OverlayBlockData {
+                    idx: 0,
+                    x: 0.1,
+                    y: 0.1,
+                    w,
+                    h,
+                    safe_expand: [0.0; 4],
+                    lines: 1,
+                    bg: "#ffffff".into(),
+                    fg: "#211f1c".into(),
+                    dark: false,
+                    text: text.into(),
+                    loading: false,
+                },
+                error: err.map(str::to_string),
+                visible_fit: vis,
+                preserved_original: pres,
+                revealed: rev,
+                eff_rect: (0.1, 0.1, w, h),
+                pop_rect: (0.0, 0.0, 0.0, 0.0),
+            }
+        };
+
+        // Suppressed 0x0 overlap duplicate must NOT show a bogus unclickable pill.
+        let suppressed_only = OverlayInner {
+            blocks: vec![
+                mk_state(0.5, 0.2, "正常译文", None, true, false, false),
+                mk_state(0.0, 0.0, "重叠残框", None, false, false, false),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(compute_overlay_status(&suppressed_only), (String::new(), false, false));
+
+        // Real translation failure shows an explicit failure count instead of "保留原图".
+        let failed_only = OverlayInner {
+            blocks: vec![mk_state(0.3, 0.1, "", Some("翻译超时"), false, false, false)],
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_overlay_status(&failed_only),
+            ("1 处翻译失败".into(), false, false)
+        );
+
+        // Preserved-original overflow block offers click-to-reveal and click-to-collapse.
+        let preserved = OverlayInner {
+            blocks: vec![mk_state(0.1, 0.05, "完整译文", None, false, true, false)],
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_overlay_status(&preserved),
+            ("另有 1 处保留原图 · 点此展开".into(), true, false)
+        );
+        let revealed = OverlayInner {
+            blocks: vec![mk_state(0.1, 0.05, "完整译文", None, false, true, true)],
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_overlay_status(&revealed),
+            ("已展开 1 处原图译文 · 点此收起".into(), true, true)
+        );
     }
 }
