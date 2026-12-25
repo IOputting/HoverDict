@@ -9,7 +9,7 @@
   </p>
 </div>
 
-> 本意是想在Ubuntu上实现类似[Easydict](https://github.com/tisfeng/easydict)的鼠标悬停翻译、划词翻译等功能。后来ai神力，rust改写，干脆就适配了三个系统，目前测试了运行还不错的有Ubuntu24.04和Windows11。这段话应该是这个项目唯一我手敲的了吧 &
+> 本意是想在Ubuntu上实现类似[Easydict](https://github.com/tisfeng/easydict)的鼠标悬停翻译、划词翻译等功能。后来ai神力，rust改写，干脆就适配了三个系统，目前测试了运行还不错的有Ubuntu24.04和Windows11。这段话应该是这个项目唯一我手敲的了吧 [&](docs/叽叽喳喳.md)
 
 > /眩晕瘫坐，让[爱](https://zh.wikipedia.org/wiki/%E4%BA%BA%E5%B7%A5%E6%99%BA%E8%83%BD)重构了下，不用tauri2了 于是发布0.2 ([纯 RRRRust 开发，原生 UI。没有 Java，没有 Electron，没有 Tauri，没有 .NET。](https://b.cubk.cn/))
 
