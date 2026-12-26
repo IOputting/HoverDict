@@ -474,6 +474,7 @@ mod tests {
             w: 200,
             h: 32,
             line_count: 1,
+            avg_line_h: 32,
         }
     }
 

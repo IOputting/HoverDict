@@ -169,6 +169,7 @@ pub(super) fn run_macos_ocr_lines(path: &PathBuf) -> Option<(Vec<OcrBlock>, u32,
             w,
             h,
             line_count: 1,
+            avg_line_h: h,
         });
     }
     if lines.is_empty() {

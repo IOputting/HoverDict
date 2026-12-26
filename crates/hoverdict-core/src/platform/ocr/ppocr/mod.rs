@@ -69,6 +69,7 @@ pub fn recognize_line_blocks(
                 w: w.max(1),
                 h: h.max(1),
                 line_count: 1,
+                avg_line_h: h.max(1),
             })
             .collect())
     })
@@ -554,6 +555,7 @@ mod tests {
                 w,
                 h,
                 line_count: 1,
+                avg_line_h: h,
             })
             .collect();
         let grouped = super::super::blocks::group_lines_into_blocks(blocks);
@@ -587,6 +589,6 @@ mod tests {
         let refined = refine_ppocr_line_boxes(&noisy, &det_lines);
         let (_, _, _, h) = refined[0];
         // Core height is 14 -> fallback pads ±3px => 20px (never keeps inflated 50px box)
-        assert!(h <= 22 && h >= 18, "unexpected height {h}");
+        assert!((18..=22).contains(&h), "unexpected height {h}");
     }
 }

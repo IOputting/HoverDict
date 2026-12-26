@@ -166,7 +166,7 @@ pub(super) async fn run_ocr_blocks_overlay(
     let mut raw_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
     let mut orig_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
     let mut clear_px_list: Vec<[i32; 4]> = Vec::new();
-    let mut block_meta: Vec<(usize, String, String, bool, usize)> = Vec::new();
+    let mut block_meta: Vec<(usize, String, String, bool, usize, f64)> = Vec::new();
     let mut work_items: Vec<(usize, String, String, String, usize)> = Vec::new();
     let mut first_dark: Option<bool> = None;
 
@@ -204,13 +204,19 @@ pub(super) async fn run_ocr_blocks_overlay(
         }
 
         let est_lines = b.line_count.max(b.text.lines().count()).max(1);
+        let avg_lh_px = if b.avg_line_h > 0 {
+            b.avg_line_h as f64
+        } else {
+            (b.h.max(1) as f64) / (est_lines as f64)
+        };
+        let line_h_norm = avg_lh_px / img_h.max(1) as f64;
         let (orig_r, pad_r) =
             compute_padded_block_rects(b.x, b.y, b.w, b.h, est_lines, img_w, img_h);
 
         orig_rects.push(orig_r);
         raw_rects.push(pad_r);
         clear_px_list.push(clear_px);
-        block_meta.push((idx, bg, fg, dark, est_lines));
+        block_meta.push((idx, bg, fg, dark, est_lines, line_h_norm));
         work_items.push((idx, cleaned, from_lang.to_string(), target, est_lines));
     }
 
@@ -286,7 +292,7 @@ pub(super) async fn run_ocr_blocks_overlay(
         .zip(raw_rects)
         .zip(safe_expands)
         .map(
-            |(((idx, bg, fg, dark, est_lines), (nx, ny, nw, nh)), safe_expand)| {
+            |(((idx, bg, fg, dark, est_lines, line_h_norm), (nx, ny, nw, nh)), safe_expand)| {
                 OverlayBlockData {
                     idx,
                     x: nx,
@@ -295,6 +301,7 @@ pub(super) async fn run_ocr_blocks_overlay(
                     h: nh,
                     safe_expand,
                     lines: est_lines,
+                    line_h_norm,
                     bg,
                     fg,
                     dark,
@@ -690,6 +697,7 @@ pub async fn show_selection_overlay(
             h: 1.0,
             safe_expand: [0.0; 4],
             lines: est_lines,
+            line_h_norm: 0.0,
             bg,
             fg,
             dark,

@@ -73,6 +73,8 @@ pub struct OverlayBlockData {
     /// in normalized `[0, 1]` coordinates, precomputed from the screenshot before dropping RGB.
     pub safe_expand: [f64; 4],
     pub lines: usize,
+    /// Normalized average source OCR line height (`avg_line_h / img_h`); `0.0` disables capping.
+    pub line_h_norm: f64,
     pub bg: String,
     pub fg: String,
     pub dark: bool,

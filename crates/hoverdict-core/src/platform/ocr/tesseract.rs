@@ -342,6 +342,7 @@ pub(super) fn parse_tsv_lines(tsv: &str, scale: f32, pad: i32) -> Vec<OcrBlock> 
             w: bw,
             h: bh,
             line_count: 1,
+            avg_line_h: bh,
         });
     };
 

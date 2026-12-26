@@ -336,10 +336,10 @@ fn color_contrast_separates_isoluminant_colored_text() {
 #[test]
 fn group_lines_separates_cards_and_merges_paragraphs() {
     let lines = vec![
-        OcrBlock { text: "Because you joined r/FPGA".into(), x: 60, y: 10, w: 180, h: 16, line_count: 1 },
-        OcrBlock { text: "What do you guys do at work?".into(), x: 60, y: 30, w: 220, h: 16, line_count: 1 },
-        OcrBlock { text: "Because you joined r/GeminiAI".into(), x: 60, y: 95, w: 200, h: 16, line_count: 1 },
-        OcrBlock { text: "Show updates".into(), x: 60, y: 180, w: 90, h: 16, line_count: 1 },
+        OcrBlock { text: "Because you joined r/FPGA".into(), x: 60, y: 10, w: 180, h: 16, line_count: 1, avg_line_h: 0 },
+        OcrBlock { text: "What do you guys do at work?".into(), x: 60, y: 30, w: 220, h: 16, line_count: 1, avg_line_h: 0 },
+        OcrBlock { text: "Because you joined r/GeminiAI".into(), x: 60, y: 95, w: 200, h: 16, line_count: 1, avg_line_h: 0 },
+        OcrBlock { text: "Show updates".into(), x: 60, y: 180, w: 90, h: 16, line_count: 1, avg_line_h: 0 },
     ];
     let blocks = group_lines_into_blocks(lines);
     assert_eq!(blocks.len(), 3);
@@ -364,10 +364,10 @@ fn parse_tsv_lines_splits_wide_horizontal_gaps() {
 #[test]
 fn group_lines_keeps_list_items_and_columns_separate() {
     let lines = vec![
-        OcrBlock { text: "• First option".into(), x: 20, y: 10, w: 120, h: 16, line_count: 1 },
-        OcrBlock { text: "• Second option".into(), x: 20, y: 30, w: 130, h: 16, line_count: 1 },
-        OcrBlock { text: "Left col".into(), x: 20, y: 80, w: 70, h: 16, line_count: 1 },
-        OcrBlock { text: "Right col".into(), x: 220, y: 82, w: 80, h: 16, line_count: 1 },
+        OcrBlock { text: "• First option".into(), x: 20, y: 10, w: 120, h: 16, line_count: 1, avg_line_h: 0 },
+        OcrBlock { text: "• Second option".into(), x: 20, y: 30, w: 130, h: 16, line_count: 1, avg_line_h: 0 },
+        OcrBlock { text: "Left col".into(), x: 20, y: 80, w: 70, h: 16, line_count: 1, avg_line_h: 0 },
+        OcrBlock { text: "Right col".into(), x: 220, y: 82, w: 80, h: 16, line_count: 1, avg_line_h: 0 },
     ];
     let blocks = group_lines_into_blocks(lines);
     assert_eq!(blocks.len(), 4);
@@ -376,9 +376,9 @@ fn group_lines_keeps_list_items_and_columns_separate() {
 #[test]
 fn group_lines_keeps_short_vertical_menu_labels_separate() {
     let lines = vec![
-        OcrBlock { text: "File".into(), x: 10, y: 10, w: 32, h: 16, line_count: 1 },
-        OcrBlock { text: "Edit".into(), x: 10, y: 33, w: 34, h: 16, line_count: 1 },
-        OcrBlock { text: "View".into(), x: 10, y: 56, w: 38, h: 16, line_count: 1 },
+        OcrBlock { text: "File".into(), x: 10, y: 10, w: 32, h: 16, line_count: 1, avg_line_h: 0 },
+        OcrBlock { text: "Edit".into(), x: 10, y: 33, w: 34, h: 16, line_count: 1, avg_line_h: 0 },
+        OcrBlock { text: "View".into(), x: 10, y: 56, w: 38, h: 16, line_count: 1, avg_line_h: 0 },
     ];
     let blocks = group_lines_into_blocks(lines);
     assert_eq!(blocks.len(), 3);
@@ -628,6 +628,7 @@ fn group_lines_keeps_paragraph_with_taller_superscript_line_together() {
             w: 420,
             h: 24, // taller due to inline speaker/icon
             line_count: 1,
+            avg_line_h: 24,
         },
         OcrBlock {
             text: "internet which is collaboratively edited by its audience".into(),
@@ -636,6 +637,7 @@ fn group_lines_keeps_paragraph_with_taller_superscript_line_together() {
             w: 410,
             h: 17,
             line_count: 1,
+            avg_line_h: 17,
         },
         OcrBlock {
             text: "directly through a web browser.[1]".into(),
@@ -644,6 +646,7 @@ fn group_lines_keeps_paragraph_with_taller_superscript_line_together() {
             w: 280,
             h: 21, // taller due to superscript [1]
             line_count: 1,
+            avg_line_h: 21,
         },
     ];
     let blocks = group_lines_into_blocks(lines);
@@ -1174,6 +1177,7 @@ fn trim_uniform_margins_and_ink_refinement_tighten_boxes_safely() {
         w: 120,
         h: 26,
         line_count: 1,
+        avg_line_h: 26,
     };
     refine_line_box_to_ink(&canvas, &mut blk);
     assert_eq!((blk.x, blk.y, blk.w, blk.h), (20, 51, 117, 13));
@@ -1193,6 +1197,7 @@ fn trim_uniform_margins_and_ink_refinement_tighten_boxes_safely() {
         w: 80,
         h: 24,
         line_count: 1,
+        avg_line_h: 24,
     };
     refine_line_box_to_ink(&noisy, &mut blk2);
     assert_eq!((blk2.x, blk2.y, blk2.w, blk2.h), (20, 20, 80, 24));

@@ -10,6 +10,9 @@ pub struct OcrBlock {
     pub w: i32,
     pub h: i32,
     pub line_count: usize,
+    /// Average height (in source image pixels) of the member OCR lines before grouping.
+    /// Zero means "unspecified" (callers fall back to `h / line_count`).
+    pub avg_line_h: i32,
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -332,6 +335,7 @@ pub(super) fn build_line_blocks_from_spans(mut spans: Vec<WordSpan>) -> Vec<OcrB
                 w: (sp.x1 - sp.x0).max(1),
                 h: (sp.y1 - sp.y0).max(1),
                 line_count: 1,
+                avg_line_h: (sp.y1 - sp.y0).max(1),
             });
             i + 1
         } else {
@@ -364,6 +368,7 @@ pub(super) fn build_line_blocks_from_spans(mut spans: Vec<WordSpan>) -> Vec<OcrB
                     w: (bx1 - bx0).max(1),
                     h: (by1 - by0).max(1),
                     line_count: 1,
+                    avg_line_h: (by1 - by0).max(1),
                 });
                 cur_words.clear();
                 bx0 = sp.x0;
@@ -387,6 +392,7 @@ pub(super) fn build_line_blocks_from_spans(mut spans: Vec<WordSpan>) -> Vec<OcrB
                 w: (bx1 - bx0).max(1),
                 h: (by1 - by0).max(1),
                 line_count: 1,
+                avg_line_h: (by1 - by0).max(1),
             });
         }
         i = j;
@@ -947,7 +953,15 @@ pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock>
     lines.retain(|l| !l.text.trim().is_empty() && l.w > 0 && l.h > 0);
     let mut entries = extract_lines_with_marker_evidence(lines);
     if entries.len() <= 1 {
-        return entries.into_iter().map(|e| e.block).collect();
+        return entries
+            .into_iter()
+            .map(|mut e| {
+                if e.block.avg_line_h <= 0 {
+                    e.block.avg_line_h = e.block.h;
+                }
+                e.block
+            })
+            .collect();
     }
     entries.sort_by_key(|e| (e.block.y, e.block.x));
     mark_unmarked_vertical_lists(&mut entries);
@@ -1202,13 +1216,17 @@ pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock>
 
     let mut out: Vec<OcrBlock> = accs
         .into_iter()
-        .map(|b| OcrBlock {
-            text: clean_ocr_text(&b.text),
-            x: b.x,
-            y: b.y,
-            w: (b.right - b.x).max(1),
-            h: (b.bottom - b.y).max(1),
-            line_count: b.line_count.max(1),
+        .map(|b| {
+            let line_count = b.line_count.max(1);
+            OcrBlock {
+                text: clean_ocr_text(&b.text),
+                x: b.x,
+                y: b.y,
+                w: (b.right - b.x).max(1),
+                h: (b.bottom - b.y).max(1),
+                line_count,
+                avg_line_h: (b.sum_line_h / line_count as i32).max(1),
+            }
         })
         .filter(|b| !b.text.is_empty())
         .collect();
@@ -1398,6 +1416,7 @@ mod tests {
                 w: 380,
                 h: 14,
                 line_count: 1,
+                avg_line_h: 14,
             },
             OcrBlock {
                 text: "V. When enabled, the ADC is free running.".into(),
@@ -1406,6 +1425,7 @@ mod tests {
                 w: 390,
                 h: 14,
                 line_count: 1,
+                avg_line_h: 14,
             },
         ];
         let blocks = group_lines_into_blocks(lines);
@@ -1424,6 +1444,7 @@ mod tests {
                 w: 110,
                 h: 12,
                 line_count: 1,
+                avg_line_h: 12,
             });
             lines.push(OcrBlock {
                 text: "Evaluation Board".into(),
@@ -1432,6 +1453,7 @@ mod tests {
                 w: 88,
                 h: 12,
                 line_count: 1,
+                avg_line_h: 12,
             });
         }
         let blocks = group_lines_into_blocks(lines);
@@ -1445,15 +1467,15 @@ mod tests {
     #[test]
     fn wiki_prose_not_split_by_far_sidebar_radio_buttons_and_rejoins_hyphen() {
         let lines = vec![
-            OcrBlock { text: "Wikis are powered by wiki software. Being".into(), x: 57, y: 557, w: 750, h: 22, line_count: 1 },
-            OcrBlock { text: "a form of content management, other web-".into(), x: 58, y: 596, w: 715, h: 22, line_count: 1 },
-            OcrBlock { text: "based systems differ in that the".into(), x: 58, y: 635, w: 766, h: 22, line_count: 1 },
-            OcrBlock { text: "content is created with very little".into(), x: 58, y: 674, w: 752, h: 22, line_count: 1 },
+            OcrBlock { text: "Wikis are powered by wiki software. Being".into(), x: 57, y: 557, w: 750, h: 22, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "a form of content management, other web-".into(), x: 58, y: 596, w: 715, h: 22, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "based systems differ in that the".into(), x: 58, y: 635, w: 766, h: 22, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "content is created with very little".into(), x: 58, y: 674, w: 752, h: 22, line_count: 1, avg_line_h: 0 },
             // Far-away right sidebar radio buttons (680px away from prose right edge)
-            OcrBlock { text: "O".into(), x: 1504, y: 596, w: 18, h: 18, line_count: 1 },
-            OcrBlock { text: "Light".into(), x: 1541, y: 596, w: 46, h: 18, line_count: 1 },
-            OcrBlock { text: "O".into(), x: 1504, y: 635, w: 18, h: 18, line_count: 1 },
-            OcrBlock { text: "Dark".into(), x: 1541, y: 635, w: 42, h: 18, line_count: 1 },
+            OcrBlock { text: "O".into(), x: 1504, y: 596, w: 18, h: 18, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "Light".into(), x: 1541, y: 596, w: 46, h: 18, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "O".into(), x: 1504, y: 635, w: 18, h: 18, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "Dark".into(), x: 1541, y: 635, w: 42, h: 18, line_count: 1, avg_line_h: 0 },
         ];
         let blocks = group_lines_into_blocks(lines);
         // Radio circles "O" stripped so no stray "氧" block is emitted
@@ -1469,10 +1491,10 @@ mod tests {
     #[test]
     fn wrap_around_prose_splits_cleanly_below_floating_image() {
         let lines = vec![
-            OcrBlock { text: "First narrow line beside illustration".into(), x: 58, y: 557, w: 760, h: 22, line_count: 1 },
-            OcrBlock { text: "Second narrow line beside illustration".into(), x: 58, y: 596, w: 766, h: 22, line_count: 1 },
+            OcrBlock { text: "First narrow line beside illustration".into(), x: 58, y: 557, w: 760, h: 22, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "Second narrow line beside illustration".into(), x: 58, y: 596, w: 766, h: 22, line_count: 1, avg_line_h: 0 },
             // Below the floating image (which starts at x=861), prose expands to x=993
-            OcrBlock { text: "Wider line extending beneath the floating illustration to the right margin".into(), x: 58, y: 635, w: 935, h: 22, line_count: 1 },
+            OcrBlock { text: "Wider line extending beneath the floating illustration to the right margin".into(), x: 58, y: 635, w: 935, h: 22, line_count: 1, avg_line_h: 0 },
         ];
         let blocks = group_lines_into_blocks(lines);
         assert_eq!(blocks.len(), 2);
@@ -1510,6 +1532,7 @@ mod tests {
                         w: ws[i],
                         h: hs[i],
                         line_count: 1,
+                        avg_line_h: hs[i],
                     })
                     .collect();
                 if markers {
@@ -1521,6 +1544,7 @@ mod tests {
                             w: 20,
                             h: 20,
                             line_count: 1,
+                            avg_line_h: 20,
                         });
                     }
                 }
@@ -1559,13 +1583,13 @@ mod tests {
     #[test]
     fn multiline_task_continuation_stays_with_own_item() {
         let lines = vec![
-            OcrBlock { text: "First task item".into(), x: 119, y: 26, w: 300, h: 22, line_count: 1 },
-            OcrBlock { text: "O".into(), x: 78, y: 67, w: 20, h: 20, line_count: 1 },
-            OcrBlock { text: "Second task with a wrapped".into(), x: 119, y: 68, w: 380, h: 22, line_count: 1 },
+            OcrBlock { text: "First task item".into(), x: 119, y: 26, w: 300, h: 22, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "O".into(), x: 78, y: 67, w: 20, h: 20, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "Second task with a wrapped".into(), x: 119, y: 68, w: 380, h: 22, line_count: 1, avg_line_h: 0 },
             // Tightly-spaced continuation line belonging to item #2
-            OcrBlock { text: "continuation line here".into(), x: 119, y: 94, w: 240, h: 22, line_count: 1 },
-            OcrBlock { text: "O".into(), x: 78, y: 136, w: 20, h: 20, line_count: 1 },
-            OcrBlock { text: "Third task item".into(), x: 119, y: 137, w: 260, h: 22, line_count: 1 },
+            OcrBlock { text: "continuation line here".into(), x: 119, y: 94, w: 240, h: 22, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "O".into(), x: 78, y: 136, w: 20, h: 20, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "Third task item".into(), x: 119, y: 137, w: 260, h: 22, line_count: 1, avg_line_h: 0 },
         ];
         let blocks = group_lines_into_blocks(lines);
         assert_eq!(blocks.len(), 3);
@@ -1579,11 +1603,11 @@ mod tests {
     fn three_row_task_list_single_o_and_native_at_icon_stay_clean() {
         // PP-OCR case: only row 3 emitted standalone "O"; rows 1 & 2 icons were skipped.
         let ppocr_lines = vec![
-            OcrBlock { text: "Inspect PDF page dimensions and rotations".into(), x: 84, y: 38, w: 409, h: 22, line_count: 1 },
-            OcrBlock { text: "Extract and straighten all original diagrams".into(), x: 84, y: 81, w: 402, h: 21, line_count: 1 },
-            OcrBlock { text: "O".into(), x: 42, y: 124, w: 19, h: 19, line_count: 1 },
-            OcrBlock { text: "Rebuild PDF with embedded diagrams and verify".into(), x: 84, y: 123, w: 459, h: 21, line_count: 1 },
-            OcrBlock { text: "Rendering gridded page previews to locate exact diagram bounds 2m 7s >".into(), x: 34, y: 187, w: 735, h: 21, line_count: 1 },
+            OcrBlock { text: "Inspect PDF page dimensions and rotations".into(), x: 84, y: 38, w: 409, h: 22, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "Extract and straighten all original diagrams".into(), x: 84, y: 81, w: 402, h: 21, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "O".into(), x: 42, y: 124, w: 19, h: 19, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "Rebuild PDF with embedded diagrams and verify".into(), x: 84, y: 123, w: 459, h: 21, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "Rendering gridded page previews to locate exact diagram bounds 2m 7s >".into(), x: 34, y: 187, w: 735, h: 21, line_count: 1, avg_line_h: 0 },
         ];
         let grouped_ppocr = group_lines_into_blocks(ppocr_lines);
         assert_eq!(grouped_ppocr.len(), 4);
@@ -1616,17 +1640,17 @@ mod tests {
     fn unmarked_three_row_task_list_splits_but_three_line_prose_merges() {
         // 3 near-equal-width task rows without any icons
         let tasks = vec![
-            OcrBlock { text: "Inspect PDF page dimensions and rotations".into(), x: 84, y: 38, w: 409, h: 22, line_count: 1 },
-            OcrBlock { text: "Extract and straighten all original diagrams".into(), x: 84, y: 81, w: 402, h: 21, line_count: 1 },
-            OcrBlock { text: "Rebuild PDF with embedded diagrams and verify".into(), x: 84, y: 123, w: 459, h: 21, line_count: 1 },
+            OcrBlock { text: "Inspect PDF page dimensions and rotations".into(), x: 84, y: 38, w: 409, h: 22, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "Extract and straighten all original diagrams".into(), x: 84, y: 81, w: 402, h: 21, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "Rebuild PDF with embedded diagrams and verify".into(), x: 84, y: 123, w: 459, h: 21, line_count: 1, avg_line_h: 0 },
         ];
         assert_eq!(group_lines_into_blocks(tasks).len(), 3);
 
         // Normal 3-line prose paragraph with trailing connector & lowercase continuation stays merged
         let prose = vec![
-            OcrBlock { text: "This tool inspects every page of the".into(), x: 84, y: 38, w: 410, h: 22, line_count: 1 },
-            OcrBlock { text: "document and extracts diagrams from each".into(), x: 84, y: 81, w: 415, h: 21, line_count: 1 },
-            OcrBlock { text: "section without modifying original layout.".into(), x: 84, y: 123, w: 425, h: 21, line_count: 1 },
+            OcrBlock { text: "This tool inspects every page of the".into(), x: 84, y: 38, w: 410, h: 22, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "document and extracts diagrams from each".into(), x: 84, y: 81, w: 415, h: 21, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "section without modifying original layout.".into(), x: 84, y: 123, w: 425, h: 21, line_count: 1, avg_line_h: 0 },
         ];
         assert_eq!(group_lines_into_blocks(prose).len(), 1);
     }
@@ -1634,10 +1658,10 @@ mod tests {
     #[test]
     fn single_o_in_two_column_table_is_not_stripped() {
         let table = vec![
-            OcrBlock { text: "O".into(), x: 40, y: 20, w: 16, h: 18, line_count: 1 },
-            OcrBlock { text: "Oxygen".into(), x: 80, y: 20, w: 72, h: 18, line_count: 1 },
-            OcrBlock { text: "N".into(), x: 40, y: 50, w: 16, h: 18, line_count: 1 },
-            OcrBlock { text: "Nitrogen".into(), x: 80, y: 50, w: 80, h: 18, line_count: 1 },
+            OcrBlock { text: "O".into(), x: 40, y: 20, w: 16, h: 18, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "Oxygen".into(), x: 80, y: 20, w: 72, h: 18, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "N".into(), x: 40, y: 50, w: 16, h: 18, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "Nitrogen".into(), x: 80, y: 50, w: 80, h: 18, line_count: 1, avg_line_h: 0 },
         ];
         let grouped = group_lines_into_blocks(table);
         assert!(grouped.iter().any(|b| b.text == "O"));

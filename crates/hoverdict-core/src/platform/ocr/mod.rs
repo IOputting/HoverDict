@@ -282,6 +282,7 @@ fn refine_line_box_to_ink(rgb: &RgbImage, b: &mut OcrBlock) {
         b.y = ny0 as i32;
         b.w = nw;
         b.h = nh;
+        b.avg_line_h = nh;
     }
 }
 

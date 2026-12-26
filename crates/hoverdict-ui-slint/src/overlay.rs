@@ -563,7 +563,13 @@ fn fit_or_expand_block(
     let w_px = (ew * cw).max(1.0);
     let h_px = (eh * ch).max(1.0);
     let compact = h_px < 22.0 || w_px < 48.0;
-    let (font_px, center_v, fits) = fit_block_font(display_text, w_px, h_px, b.lines, compact);
+    let line_h_px = if b.line_h_norm > 0.0 {
+        b.line_h_norm * ch
+    } else {
+        0.0
+    };
+    let (font_px, center_v, fits) =
+        fit_block_font(display_text, w_px, h_px, b.lines, compact, line_h_px);
     if fits || display_text.trim().is_empty() || b.w <= 1e-4 || b.h <= 1e-4 {
         return ((ex, ey, ew, eh), font_px, center_v, fits, compact);
     }
@@ -614,8 +620,14 @@ fn fit_or_expand_block(
     let final_w_px = (ew * cw).max(1.0);
     let final_h_px = (eh * ch).max(1.0);
     let final_compact = final_h_px < 22.0 || final_w_px < 48.0;
-    let (f2, cv2, fits2) =
-        fit_block_font(display_text, final_w_px, final_h_px, b.lines, final_compact);
+    let (f2, cv2, fits2) = fit_block_font(
+        display_text,
+        final_w_px,
+        final_h_px,
+        b.lines,
+        final_compact,
+        line_h_px,
+    );
     if fits2 {
         ((ex, ey, ew, eh), f2, cv2, true, final_compact)
     } else {
@@ -902,9 +914,17 @@ fn fit_block_font(
     h_px: f64,
     lines_hint: usize,
     compact: bool,
+    line_h_px: f64,
 ) -> (f32, bool, bool) {
     let lines = lines_hint.max(1) as f64;
-    let line_h = h_px / lines;
+    let raw_line_h = h_px / lines;
+    // Cap multi-line font ceiling against actual OCR member line height so wide
+    // inter-line leading never inflates overlay typography above the original text.
+    let line_h = if lines_hint > 1 && line_h_px > 0.0 {
+        raw_line_h.min(line_h_px * 1.15)
+    } else {
+        raw_line_h
+    };
     let hi = ((line_h * 0.72 * 2.0).round() / 2.0).clamp(11.0, 36.0);
     let center_v = lines_hint <= 1 && h_px < 54.0;
     if text.trim().is_empty() {
@@ -991,20 +1011,31 @@ mod tests {
     #[test]
     fn fit_block_font_rejects_unreadable_tiny_box() {
         // 8px text box padded by 1px top/bottom -> 10px total height < 8.5 * 1.18 = 10.03
-        let (_, _, fits_tiny_h) = fit_block_font("电源", 40.0, 10.0, 1, true);
+        let (_, _, fits_tiny_h) = fit_block_font("电源", 40.0, 10.0, 1, true, 0.0);
         assert!(!fits_tiny_h);
 
         // 12px Evaluation Board borrowed to 20px physical -> 13.33 logical px at 150% DPI
-        let (_, _, fits_eval_150) = fit_block_font("评估板", 58.0, 13.33, 1, true);
+        let (_, _, fits_eval_150) = fit_block_font("评估板", 58.0, 13.33, 1, true, 0.0);
         assert!(fits_eval_150);
 
         // 24x14 compact box with two CJK chars (avail_w=20, avail_h=14, 8.5*2.04=17.34 <= 20)
-        let (_, _, fits_ok) = fit_block_font("电源", 24.0, 14.0, 1, true);
+        let (_, _, fits_ok) = fit_block_font("电源", 24.0, 14.0, 1, true, 0.0);
         assert!(fits_ok);
 
         // Normal paragraph box fits comfortably
-        let (_, _, fits_para) = fit_block_font("启用后，ADC 自由运行。", 260.0, 48.0, 2, false);
+        let (_, _, fits_para) = fit_block_font("启用后，ADC 自由运行。", 260.0, 48.0, 2, false, 0.0);
         assert!(fits_para);
+    }
+
+    #[test]
+    fn fit_block_font_caps_wide_leading_multiline_block() {
+        // 3-line block with 21px glyphs and 21px inter-line gaps => 105px total height.
+        // Without line_h_px cap, raw line_h=35px allows ~25px font; capped at 21*1.15=24.15px => 17.5px.
+        let (fs_uncapped, _, fits_u) = fit_block_font("检查页面尺寸并提取图表重建校验", 460.0, 105.0, 3, false, 0.0);
+        let (fs_capped, _, fits_c) = fit_block_font("检查页面尺寸并提取图表重建校验", 460.0, 105.0, 3, false, 21.0);
+        assert!(fits_u && fits_c);
+        assert!(fs_uncapped >= 24.0, "expected uncapped font >= 24, got {fs_uncapped}");
+        assert!(fs_capped <= 18.0, "expected capped font <= 18, got {fs_capped}");
     }
 
     #[test]
@@ -1017,6 +1048,7 @@ mod tests {
             h: h_px / 190.0,
             safe_expand: [0.0, 0.0, safe_r_px / 740.0, 0.0],
             lines: 1,
+            line_h_norm: 0.0,
             bg: "#ffffff".into(),
             fg: "#211f1c".into(),
             dark: false,
@@ -1050,6 +1082,7 @@ mod tests {
             h: 1.0,
             safe_expand: [0.0; 4],
             lines: 1,
+            line_h_norm: 0.0,
             bg: "#ffffff".into(),
             fg: "#211f1c".into(),
             dark: false,
@@ -1110,6 +1143,7 @@ mod tests {
                     h,
                     safe_expand: [0.0; 4],
                     lines: 1,
+                    line_h_norm: 0.0,
                     bg: "#ffffff".into(),
                     fg: "#211f1c".into(),
                     dark: false,
