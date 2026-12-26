@@ -3,7 +3,10 @@ use serde_json::Value;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use super::{empty_result, ExampleSentence, Phonetic, TranslationResult, WordExchange, WordPart};
+use super::{
+    empty_result, sanitize_reqwest_error, ExampleSentence, Phonetic, TranslationResult,
+    WordExchange, WordPart,
+};
 use crate::core::text::decode_html_entities;
 
 static POS_RE: LazyLock<Regex> =
@@ -124,11 +127,11 @@ async fn translate_mobile_web(
         .form(&[("inputtext", text), ("type", ytype)])
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(sanitize_reqwest_error)?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    let html = resp.text().await.map_err(|e| e.to_string())?;
+    let html = resp.text().await.map_err(sanitize_reqwest_error)?;
     parse_mobile_translate_html(&html).ok_or_else(|| "有道翻译未返回有效译文".to_string())
 }
 

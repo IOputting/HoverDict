@@ -1,7 +1,7 @@
 use serde_json::Value;
 use std::time::Duration;
 
-use super::{empty_result, TranslationResult};
+use super::{empty_result, sanitize_reqwest_error, TranslationResult};
 use crate::core::lang::detect_language;
 
 fn map_mymemory_lang(code: &str) -> &'static str {
@@ -43,7 +43,7 @@ pub async fn translate(
     {
         Ok(r) => r,
         Err(e) => {
-            res.error = Some(e.to_string());
+            res.error = Some(sanitize_reqwest_error(e));
             return res;
         }
     };
@@ -55,7 +55,7 @@ pub async fn translate(
     let data: Value = match resp.json().await {
         Ok(v) => v,
         Err(e) => {
-            res.error = Some(e.to_string());
+            res.error = Some(sanitize_reqwest_error(e));
             return res;
         }
     };

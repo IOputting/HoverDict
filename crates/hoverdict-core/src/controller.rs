@@ -263,31 +263,8 @@ pub fn start_translate(
     };
     let resolved_to = resolve_target_language(&detected, &to_lang);
 
-    let all_enabled: Vec<String> = cfg
-        .service_order
-        .iter()
-        .filter(|id| cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false))
-        .cloned()
-        .collect();
-
     let is_word = is_single_word_query(&cleaned);
-    let mut filtered_ids: Vec<String> = all_enabled
-        .iter()
-        .filter(|id| {
-            let Some(scfg) = cfg.services.get(*id) else {
-                return false;
-            };
-            if is_word {
-                scfg.query_word
-            } else {
-                scfg.query_sentence
-            }
-        })
-        .cloned()
-        .collect();
-    if filtered_ids.is_empty() {
-        filtered_ids = all_enabled;
-    }
+    let filtered_ids = crate::services::select_mini_services(&cfg, is_word);
 
     let services_init: Vec<ServiceCardInit> = filtered_ids
         .iter()
@@ -379,7 +356,14 @@ pub fn copy_text(text: String) {
 }
 
 pub fn speak_text(ctx: &AppContext, text: String, lang: String, audio_url: Option<String>) {
-    speak_toggle(ctx.state.engine.http_client(), text, lang, audio_url);
+    let policy = ctx.state.config_snapshot().effective_tts_policy();
+    speak_toggle(
+        ctx.state.engine.http_client(),
+        text,
+        lang,
+        audio_url,
+        policy,
+    );
 }
 
 pub fn trigger_ocr(ctx: &Arc<AppContext>) {

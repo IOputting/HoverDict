@@ -183,6 +183,12 @@ impl SettingsController {
                     g.cfg.mini_auto_hide = w.get_mini_auto_hide();
                     g.cfg.mini_follow_cursor = w.get_mini_follow_cursor();
                     g.cfg.stop_tts_on_hide = w.get_stop_tts_on_hide();
+                    g.cfg.tts_mode = match w.get_tts_mode_idx() {
+                        1 => "online".into(),
+                        2 => "local".into(),
+                        3 => "off".into(),
+                        _ => "auto".into(),
+                    };
                     g.cfg.auto_remove_line_breaks = w.get_auto_remove_line_breaks();
                     g.cfg.auto_split_code_identifier = w.get_auto_split_code_identifier();
                     g.cfg.auto_copy_translation = w.get_auto_copy_translation();
@@ -1690,6 +1696,12 @@ fn sync_all_config_to_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>
         win.set_mini_auto_hide(c.mini_auto_hide);
         win.set_mini_follow_cursor(c.mini_follow_cursor);
         win.set_stop_tts_on_hide(c.stop_tts_on_hide);
+        win.set_tts_mode_idx(match c.tts_mode.as_str() {
+            "online" => 1,
+            "local" => 2,
+            "off" => 3,
+            _ => 0,
+        });
         win.set_auto_remove_line_breaks(c.auto_remove_line_breaks);
         win.set_auto_split_code_identifier(c.auto_split_code_identifier);
         win.set_auto_copy_translation(c.auto_copy_translation);

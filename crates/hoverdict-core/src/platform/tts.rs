@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 
 #[cfg(not(target_os = "macos"))]
 use super::which;
-use crate::core::config::cache_dir;
+use crate::core::config::{cache_dir, TtsPolicy};
 
 struct ActivePlayback {
     child: Child,
@@ -327,12 +327,24 @@ pub fn stop_speaking() {
     stop_current_async();
 }
 
-pub fn speak_start(http: reqwest::Client, text: String, lang: String, audio_url: Option<String>) {
-    speak_impl(http, text, lang, audio_url, false);
+pub fn speak_start(
+    http: reqwest::Client,
+    text: String,
+    lang: String,
+    audio_url: Option<String>,
+    policy: TtsPolicy,
+) {
+    speak_impl(http, text, lang, audio_url, policy, false);
 }
 
-pub fn speak_toggle(http: reqwest::Client, text: String, lang: String, audio_url: Option<String>) {
-    speak_impl(http, text, lang, audio_url, true);
+pub fn speak_toggle(
+    http: reqwest::Client,
+    text: String,
+    lang: String,
+    audio_url: Option<String>,
+    policy: TtsPolicy,
+) {
+    speak_impl(http, text, lang, audio_url, policy, true);
 }
 
 fn is_allowed_audio_url(raw: &str) -> bool {
@@ -361,10 +373,18 @@ fn speak_impl(
     text: String,
     lang: String,
     audio_url: Option<String>,
+    policy: TtsPolicy,
     toggle: bool,
 ) {
+    if policy == TtsPolicy::Off {
+        return;
+    }
     let clean = text.trim().to_string();
-    let audio_url = audio_url.filter(|u| !u.is_empty() && is_allowed_audio_url(u));
+    let audio_url = if policy == TtsPolicy::LocalOnly {
+        None
+    } else {
+        audio_url.filter(|u| !u.is_empty() && is_allowed_audio_url(u))
+    };
     if clean.is_empty() && audio_url.is_none() {
         return;
     }
@@ -393,6 +413,17 @@ fn speak_impl(
         } else {
             gen
         };
+
+        if policy == TtsPolicy::LocalOnly {
+            if PLAY_GEN.load(Ordering::SeqCst) != active_gen {
+                return;
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                spawn_offline_tts(&clean, key);
+            })
+            .await;
+            return;
+        }
 
         let url = match audio_url.filter(|u| !u.is_empty()) {
             Some(u) => u,

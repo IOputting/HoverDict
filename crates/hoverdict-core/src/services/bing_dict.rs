@@ -2,7 +2,10 @@ use regex::Regex;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use super::{empty_result, ExampleSentence, Phonetic, TranslationResult, WordExchange, WordPart};
+use super::{
+    empty_result, sanitize_reqwest_error, ExampleSentence, Phonetic, TranslationResult,
+    WordExchange, WordPart,
+};
 use crate::core::text::decode_html_entities;
 
 static TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
@@ -97,25 +100,16 @@ pub async fn translate(
                 )
                 .send()
                 .await
-                .map_err(|e| {
-                    if e.is_timeout() {
-                        format!("{host} 请求超时")
-                    } else {
-                        format!("{host}: {e}")
-                    }
-                })?;
+                .map_err(|e| format!("{host}: {}", sanitize_reqwest_error(e)))?;
 
             if !resp.status().is_success() {
                 return Err(format!("{host} HTTP {}", resp.status()));
             }
             let resolved_host = resp.url().host_str().unwrap_or(host).to_string();
-            let body = resp.text().await.map_err(|e| {
-                if e.is_timeout() {
-                    format!("{host} 响应体读取超时")
-                } else {
-                    format!("{host}: {e}")
-                }
-            })?;
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| format!("{host}: {}", sanitize_reqwest_error(e)))?;
             Ok((resolved_host, body))
         };
 

@@ -35,6 +35,7 @@ struct UniqueWorkItem {
     from_lang: String,
     target: String,
     est_lines: usize,
+    candidates: Vec<String>,
 }
 
 fn deduplicate_work_items(
@@ -57,6 +58,7 @@ fn deduplicate_work_items(
                 from_lang,
                 target,
                 est_lines,
+                candidates: Vec::new(),
             });
         }
     }
@@ -66,6 +68,7 @@ fn deduplicate_work_items(
 struct BatchGroup {
     from_lang: String,
     target: String,
+    candidates: Vec<String>,
     items: Vec<(Vec<usize>, String)>,
 }
 
@@ -75,7 +78,8 @@ const MAX_BATCH_CHARS: usize = 1400;
 
 fn build_translation_batches(unique_items: Vec<UniqueWorkItem>) -> Vec<BatchGroup> {
     let mut batches: Vec<BatchGroup> = Vec::new();
-    let mut open_short_by_lang: HashMap<(String, String), (usize, usize)> = HashMap::new();
+    let mut open_short_by_group: HashMap<(String, String, Vec<String>), (usize, usize)> =
+        HashMap::new();
     for item in unique_items {
         let item_chars = item.text.chars().count();
         let is_short_single = item.est_lines <= 1 && item_chars <= MAX_SHORT_ITEM_CHARS;
@@ -83,12 +87,19 @@ fn build_translation_batches(unique_items: Vec<UniqueWorkItem>) -> Vec<BatchGrou
             batches.push(BatchGroup {
                 from_lang: item.from_lang,
                 target: item.target,
+                candidates: item.candidates,
                 items: vec![(item.indices, item.text)],
             });
             continue;
         }
-        let lang_key = (item.from_lang.clone(), item.target.clone());
-        if let Some(&mut (batch_idx, ref mut total_chars)) = open_short_by_lang.get_mut(&lang_key) {
+        let group_key = (
+            item.from_lang.clone(),
+            item.target.clone(),
+            item.candidates.clone(),
+        );
+        if let Some(&mut (batch_idx, ref mut total_chars)) =
+            open_short_by_group.get_mut(&group_key)
+        {
             if batches[batch_idx].items.len() < MAX_BATCH_ITEMS
                 && *total_chars + 1 + item_chars <= MAX_BATCH_CHARS
             {
@@ -101,9 +112,10 @@ fn build_translation_batches(unique_items: Vec<UniqueWorkItem>) -> Vec<BatchGrou
         batches.push(BatchGroup {
             from_lang: item.from_lang,
             target: item.target,
+            candidates: item.candidates,
             items: vec![(item.indices, item.text)],
         });
-        open_short_by_lang.insert(lang_key, (batch_idx, item_chars));
+        open_short_by_group.insert(group_key, (batch_idx, item_chars));
     }
     batches
 }
@@ -321,7 +333,7 @@ pub(super) async fn run_ocr_blocks_overlay(
     // and never force an entire batch to miss cache when only one line changed.
     let mut cached_done: Vec<(usize, String)> = Vec::new();
     let mut uncached_items: Vec<UniqueWorkItem> = Vec::with_capacity(unique_items.len());
-    for item in unique_items {
+    for mut item in unique_items {
         let candidates = select_overlay_candidates(&cfg, &item.text);
         if let Some(hit) = st.engine.lookup_cached_any(
             &candidates,
@@ -343,21 +355,25 @@ pub(super) async fn run_ocr_blocks_overlay(
                 continue;
             }
         }
+        item.candidates = candidates;
         uncached_items.push(item);
     }
 
     let batches = build_translation_batches(uncached_items);
 
     let sem = Arc::new(tokio::sync::Semaphore::new(6));
+    let http_sem = Arc::new(tokio::sync::Semaphore::new(8));
     let mut futs = Vec::with_capacity(batches.len());
     for batch in batches {
         let from_lang = batch.from_lang;
         let target = batch.target;
+        let batch_candidates = batch.candidates;
         let items = batch.items;
         let ctx_c = Arc::clone(ctx);
         let eng = st.engine.clone();
         let c = cfg.clone();
         let sem_c = sem.clone();
+        let http_sem_c = http_sem.clone();
         futs.push(async move {
             let mut results: Vec<(usize, String)> = Vec::new();
             if items.len() == 1 {
@@ -366,8 +382,18 @@ pub(super) async fn run_ocr_blocks_overlay(
                     return results;
                 }
                 let (indices, text) = items.into_iter().next().unwrap();
-                let outcome =
-                    translate_fastest_race(eng, c, seq, text, from_lang, target, None).await;
+                let outcome = translate_fastest_race(
+                    Arc::clone(&ctx_c.state),
+                    c,
+                    http_sem_c,
+                    seq,
+                    text,
+                    from_lang,
+                    target,
+                    None,
+                    Some(batch_candidates),
+                )
+                .await;
                 if ctx_c.state.overlay.seq.load(Ordering::SeqCst) != seq {
                     return results;
                 }
@@ -397,13 +423,15 @@ pub(super) async fn run_ocr_blocks_overlay(
                     return results;
                 }
                 translate_fastest_race(
-                    eng.clone(),
+                    Arc::clone(&ctx_c.state),
                     c.clone(),
+                    http_sem_c.clone(),
                     seq,
                     joined,
                     from_lang.clone(),
                     target.clone(),
                     Some(expected_lines),
+                    Some(batch_candidates.clone()),
                 )
                 .await
             };
@@ -428,7 +456,7 @@ pub(super) async fn run_ocr_blocks_overlay(
                         }
                         if let Some(ref winner_sid) = batch_res.service_id {
                             eng.cache_translation_text(
-                                winner_sid, &c, &src, &from_lang, &target, &line_s,
+                                winner_sid, &c, &src, &from_lang, &target, line,
                             );
                         }
                         for idx in indices {
@@ -444,9 +472,10 @@ pub(super) async fn run_ocr_blocks_overlay(
                     if !retry_items.is_empty() {
                         let retry_futs = retry_items.into_iter().map(|(indices, text)| {
                             let ctx_i = Arc::clone(&ctx_c);
-                            let eng_i = eng.clone();
                             let c_i = c.clone();
                             let sem_i = sem_c.clone();
+                            let http_sem_i = http_sem_c.clone();
+                            let cands_i = batch_candidates.clone();
                             let fl = from_lang.clone();
                             let tg = target.clone();
                             async move {
@@ -455,9 +484,18 @@ pub(super) async fn run_ocr_blocks_overlay(
                                 if ctx_i.state.overlay.seq.load(Ordering::SeqCst) != seq {
                                     return item_res;
                                 }
-                                let outcome =
-                                    translate_fastest_race(eng_i, c_i, seq, text, fl, tg, None)
-                                        .await;
+                                let outcome = translate_fastest_race(
+                                    Arc::clone(&ctx_i.state),
+                                    c_i,
+                                    http_sem_i,
+                                    seq,
+                                    text,
+                                    fl,
+                                    tg,
+                                    None,
+                                    Some(cands_i),
+                                )
+                                .await;
                                 if ctx_i.state.overlay.seq.load(Ordering::SeqCst) != seq {
                                     return item_res;
                                 }
@@ -489,9 +527,10 @@ pub(super) async fn run_ocr_blocks_overlay(
             // Bounded concurrent fallback (shares the outer semaphore; no trailing sleep)
             let fallback_futs = items.into_iter().map(|(indices, text)| {
                 let ctx_i = Arc::clone(&ctx_c);
-                let eng_i = eng.clone();
                 let c_i = c.clone();
                 let sem_i = sem_c.clone();
+                let http_sem_i = http_sem_c.clone();
+                let cands_i = batch_candidates.clone();
                 let fl = from_lang.clone();
                 let tg = target.clone();
                 async move {
@@ -500,8 +539,18 @@ pub(super) async fn run_ocr_blocks_overlay(
                     if ctx_i.state.overlay.seq.load(Ordering::SeqCst) != seq {
                         return item_res;
                     }
-                    let outcome =
-                        translate_fastest_race(eng_i, c_i, seq, text, fl, tg, None).await;
+                    let outcome = translate_fastest_race(
+                        Arc::clone(&ctx_i.state),
+                        c_i,
+                        http_sem_i,
+                        seq,
+                        text,
+                        fl,
+                        tg,
+                        None,
+                        Some(cands_i),
+                    )
+                    .await;
                     if ctx_i.state.overlay.seq.load(Ordering::SeqCst) != seq {
                         return item_res;
                     }
@@ -651,13 +700,16 @@ pub async fn show_selection_overlay(
 
     let detected = detect_language(&cleaned);
     let target = resolve_target_language(detected, "auto");
+    let http_sem = Arc::new(tokio::sync::Semaphore::new(4));
     let outcome = translate_fastest_race(
-        st.engine.clone(),
+        Arc::clone(st),
         cfg.clone(),
+        http_sem,
         seq,
         cleaned,
         detected.to_string(),
         target,
+        None,
         None,
     )
     .await;
@@ -705,6 +757,7 @@ mod tests {
                 from_lang: "en".into(),
                 target: "zh-CN".into(),
                 est_lines: 2,
+                candidates: vec!["google".into()],
             },
             UniqueWorkItem {
                 indices: vec![1],
@@ -712,6 +765,7 @@ mod tests {
                 from_lang: "en".into(),
                 target: "zh-CN".into(),
                 est_lines: 1,
+                candidates: vec!["youdao".into()],
             },
             UniqueWorkItem {
                 indices: vec![2],
@@ -719,6 +773,7 @@ mod tests {
                 from_lang: "en".into(),
                 target: "zh-CN".into(),
                 est_lines: 1,
+                candidates: vec!["youdao".into()],
             },
         ];
         let batches = build_translation_batches(items);
@@ -736,6 +791,7 @@ mod tests {
                 from_lang: "en".into(),
                 target: "zh-CN".into(),
                 est_lines: 1,
+                candidates: vec!["youdao".into()],
             },
             UniqueWorkItem {
                 indices: vec![1],
@@ -743,6 +799,7 @@ mod tests {
                 from_lang: "en".into(),
                 target: "zh-CN".into(),
                 est_lines: 3,
+                candidates: vec!["google".into()],
             },
             UniqueWorkItem {
                 indices: vec![2],
@@ -750,14 +807,25 @@ mod tests {
                 from_lang: "en".into(),
                 target: "zh-CN".into(),
                 est_lines: 1,
+                candidates: vec!["youdao".into()],
+            },
+            UniqueWorkItem {
+                indices: vec![3],
+                text: "Open file".into(),
+                from_lang: "en".into(),
+                target: "zh-CN".into(),
+                est_lines: 1,
+                candidates: vec!["google".into()],
             },
         ];
         let batches = build_translation_batches(items);
-        assert_eq!(batches.len(), 2);
+        assert_eq!(batches.len(), 3);
         assert_eq!(batches[0].items.len(), 2);
         assert_eq!(batches[0].items[0].1, "Overview");
         assert_eq!(batches[0].items[1].1, "Settings");
         assert_eq!(batches[1].items.len(), 1);
+        assert_eq!(batches[2].items.len(), 1);
+        assert_eq!(batches[2].items[0].1, "Open file");
     }
 
     #[test]

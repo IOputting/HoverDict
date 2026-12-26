@@ -17,6 +17,54 @@ pub const BUILTIN_SERVICES: [&str; 11] = [
     "ollama",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TtsPolicy {
+    Online,
+    LocalOnly,
+    Off,
+}
+
+/// Returns true when `endpoint` resolves to a local/private network host
+/// (loopback, RFC1918 private, link-local, or `.local`/`.internal` hostname).
+pub fn is_local_endpoint(endpoint: &str) -> bool {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".local") || h.ends_with(".internal") {
+        return true;
+    }
+    let stripped = h.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
+}
+
 pub fn config_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     let dir = std::env::var_os("APPDATA")
@@ -429,6 +477,8 @@ pub struct AppConfig {
     pub hover_auto_speak: bool,
     pub hover_service: String, // "auto" or any service_id in `services`
     pub stop_tts_on_hide: bool,
+    #[serde(default)]
+    pub tts_mode: String, // "auto" | "online" | "local" | "off"
     pub hover_lookup_modifier: String, // "ctrl" | "alt" | "shift" | "none"
     pub hover_lookup_delay_ms: u64,
     pub pop_auto_hide_ms: u64,
@@ -483,6 +533,7 @@ impl Default for AppConfig {
             hover_auto_speak: true,
             hover_service: "auto".into(),
             stop_tts_on_hide: true,
+            tts_mode: "auto".into(),
             hover_lookup_modifier: "ctrl".into(),
             hover_lookup_delay_ms: 350,
             pop_auto_hide_ms: 2000,
@@ -636,6 +687,9 @@ impl AppConfig {
         if self.hover_service != "auto" && !self.services.contains_key(&self.hover_service) {
             self.hover_service = "auto".into();
         }
+        if !matches!(self.tts_mode.as_str(), "auto" | "online" | "local" | "off") {
+            self.tts_mode = "auto".into();
+        }
         if !matches!(self.proxy_mode.as_str(), "system" | "custom" | "none") {
             self.proxy_mode = "system".into();
         }
@@ -676,6 +730,51 @@ impl AppConfig {
             hk.remove("translate_selection");
         }
         hk
+    }
+
+    /// Returns true if `service_id` targets a local/private network endpoint.
+    /// Determined strictly by the configured endpoint URL rather than service name.
+    pub fn is_service_local(&self, service_id: &str) -> bool {
+        if matches!(
+            service_id,
+            "bing_dict" | "youdao" | "google" | "bing" | "freedict" | "mymemory"
+        ) {
+            return false;
+        }
+        self.services
+            .get(service_id)
+            .map(|s| is_local_endpoint(&s.endpoint))
+            .unwrap_or(false)
+    }
+
+    /// Returns true when at least one translation service is enabled and every enabled
+    /// service points to a local/private endpoint (e.g. local Ollama / LAN LLM / local DeepLX).
+    pub fn is_local_only_services(&self) -> bool {
+        let mut any_enabled = false;
+        for (id, svc) in &self.services {
+            if svc.enabled {
+                any_enabled = true;
+                if !self.is_service_local(id) {
+                    return false;
+                }
+            }
+        }
+        any_enabled
+    }
+
+    pub fn effective_tts_policy(&self) -> TtsPolicy {
+        match self.tts_mode.as_str() {
+            "off" => TtsPolicy::Off,
+            "local" => TtsPolicy::LocalOnly,
+            "online" => TtsPolicy::Online,
+            _ => {
+                if self.is_local_only_services() {
+                    TtsPolicy::LocalOnly
+                } else {
+                    TtsPolicy::Online
+                }
+            }
+        }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -797,5 +896,38 @@ mod tests {
         assert_eq!(cfg.ocr.snip_text.rec_model, PPOCR_REC_SMALL);
         assert_eq!(cfg.ocr.cpu_threads, 16);
         assert_eq!(cfg.ocr.download_mirror, "hf_mirror");
+    }
+
+    #[test]
+    fn test_local_only_services_and_tts_policy() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.is_local_only_services());
+        assert_eq!(cfg.effective_tts_policy(), TtsPolicy::Online);
+
+        // Disable all services except local Ollama
+        for (id, svc) in cfg.services.iter_mut() {
+            svc.enabled = id == "ollama";
+        }
+        assert!(cfg.is_local_only_services());
+        assert_eq!(cfg.effective_tts_policy(), TtsPolicy::LocalOnly);
+
+        // Explicit online mode still overrides auto
+        cfg.tts_mode = "online".into();
+        assert_eq!(cfg.effective_tts_policy(), TtsPolicy::Online);
+        cfg.tts_mode = "off".into();
+        assert_eq!(cfg.effective_tts_policy(), TtsPolicy::Off);
+        cfg.tts_mode = "auto".into();
+
+        // Pointing Ollama to a remote host is NOT local
+        cfg.services.get_mut("ollama").unwrap().endpoint =
+            "https://ollama.example.com/v1/chat/completions".into();
+        assert!(!cfg.is_local_only_services());
+        assert_eq!(cfg.effective_tts_policy(), TtsPolicy::Online);
+
+        // Local custom LAN endpoint IS local
+        cfg.services.get_mut("ollama").unwrap().endpoint =
+            "http://192.168.1.50:11434/v1/chat/completions".into();
+        assert!(cfg.is_local_only_services());
+        assert_eq!(cfg.effective_tts_policy(), TtsPolicy::LocalOnly);
     }
 }

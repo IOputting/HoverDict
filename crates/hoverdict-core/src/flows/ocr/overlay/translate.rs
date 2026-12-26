@@ -124,79 +124,7 @@ pub(super) fn select_overlay_candidates(
     cfg: &crate::core::config::AppConfig,
     text: &str,
 ) -> Vec<String> {
-    let is_word = is_single_word_query(text);
-    let is_dict_only = |id: &str| matches!(id, "bing_dict" | "freedict");
-    let is_dict_like = |id: &str| matches!(id, "bing_dict" | "freedict" | "youdao");
-
-    let mut candidates: Vec<String> = cfg
-        .service_order
-        .iter()
-        .filter(|id| {
-            !(if is_word { is_dict_like(id) } else { is_dict_only(id) })
-                && cfg
-                    .services
-                    .get(*id)
-                    .map(|s| s.enabled && s.auto_translate)
-                    .unwrap_or(false)
-        })
-        .take(3)
-        .cloned()
-        .collect();
-    if candidates.is_empty() {
-        candidates = cfg
-            .service_order
-            .iter()
-            .filter(|id| {
-                !is_dict_only(id)
-                    && cfg
-                        .services
-                        .get(*id)
-                        .map(|s| s.enabled && s.auto_translate)
-                        .unwrap_or(false)
-            })
-            .take(3)
-            .cloned()
-            .collect();
-    }
-    if candidates.is_empty() {
-        candidates = cfg
-            .service_order
-            .iter()
-            .filter(|id| {
-                !is_dict_only(id)
-                    && cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false)
-            })
-            .take(3)
-            .cloned()
-            .collect();
-    }
-    if candidates.is_empty() {
-        candidates = cfg
-            .service_order
-            .iter()
-            .filter(|id| {
-                cfg.services
-                    .get(*id)
-                    .map(|s| {
-                        s.enabled
-                            && if is_word { s.query_word } else { s.query_sentence }
-                    })
-                    .unwrap_or(false)
-            })
-            .take(3)
-            .cloned()
-            .collect();
-    }
-    if candidates.is_empty() {
-        candidates = cfg
-            .service_order
-            .iter()
-            .filter(|id| cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false))
-            .take(3)
-            .cloned()
-            .collect();
-    }
-    candidates
+    crate::services::select_overlay_services(cfg, is_single_word_query(text))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -274,18 +202,24 @@ pub(super) struct RaceOutcome {
     pub service_id: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn translate_fastest_race(
-    engine: std::sync::Arc<crate::services::ServiceEngine>,
+    state: std::sync::Arc<crate::state::AppState>,
     cfg: std::sync::Arc<crate::core::config::AppConfig>,
+    http_sem: std::sync::Arc<tokio::sync::Semaphore>,
     seq: u64,
     text: String,
     from_lang: String,
     target: String,
     expected_lines: Option<usize>,
+    preselected_candidates: Option<Vec<String>>,
 ) -> RaceOutcome {
-    let raw_candidates = select_overlay_candidates(&cfg, &text);
+    use std::sync::atomic::Ordering;
+
+    let raw_candidates = preselected_candidates
+        .unwrap_or_else(|| select_overlay_candidates(&cfg, &text));
     if raw_candidates.is_empty() {
-        let msg = "未启用翻译服务，请在设置中开启".to_string();
+        let msg = "未启用支持自动翻译的服务，请在设置中开启".to_string();
         return RaceOutcome {
             text: msg.clone(),
             error: Some(msg),
@@ -307,18 +241,26 @@ pub(super) async fn translate_fastest_race(
                        in_flight: &mut usize,
                        next_hedge_at: &mut tokio::time::Instant,
                        handles: &mut Vec<tokio::task::JoinHandle<()>>| {
-        if *next_idx >= candidates.len() {
+        if *next_idx >= candidates.len() || state.overlay.seq.load(Ordering::SeqCst) != seq {
             return;
         }
         let sid = candidates[*next_idx].clone();
-        let eng = engine.clone();
+        let st_task = state.clone();
+        let eng = state.engine.clone();
         let c = cfg.clone();
+        let sem = http_sem.clone();
         let t = text.clone();
         let src_lang = from_lang.clone();
         let tgt = target.clone();
         let tx_c = tx.clone();
         let sid_task = sid.clone();
         handles.push(crate::runtime::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            if st_task.overlay.seq.load(Ordering::SeqCst) != seq {
+                return;
+            }
             let t0 = Instant::now();
             let res = eng
                 .translate_one(seq, &sid_task, &c, &t, &src_lang, &tgt, false, |_| {})
@@ -340,18 +282,27 @@ pub(super) async fn translate_fastest_race(
     };
 
     // Launch the fastest-ranked candidate immediately; hedge into backup candidates only if
-    // it stalls past its adaptive hedge delay or returns an error / line-count mismatch.
+    // it stalls past its adaptive hedge delay (and backup is not a metered/AI service) or fails.
     launch_next(&mut next_idx, &mut in_flight, &mut next_hedge_at, &mut handles);
 
     while in_flight > 0 || next_idx < candidates.len() {
+        if state.overlay.seq.load(Ordering::SeqCst) != seq {
+            break;
+        }
         if in_flight == 0 {
             launch_next(&mut next_idx, &mut in_flight, &mut next_hedge_at, &mut handles);
+            if in_flight == 0 {
+                break;
+            }
         }
 
-        let wait_until = if next_idx < candidates.len() {
-            deadline.min(next_hedge_at)
+        let can_speculative_hedge = next_idx < candidates.len()
+            && !crate::services::should_avoid_speculative_hedge(&candidates[next_idx], &cfg);
+        let cancel_tick = tokio::time::Instant::now() + Duration::from_millis(200);
+        let wait_until = if can_speculative_hedge {
+            deadline.min(next_hedge_at).min(cancel_tick)
         } else {
-            deadline
+            deadline.min(cancel_tick)
         };
 
         match tokio::time::timeout_at(wait_until, rx.recv()).await {
@@ -380,10 +331,14 @@ pub(super) async fn translate_fastest_race(
             }
             Ok(None) => break,
             Err(_) => {
-                if tokio::time::Instant::now() >= deadline {
+                if state.overlay.seq.load(Ordering::SeqCst) != seq
+                    || tokio::time::Instant::now() >= deadline
+                {
                     break;
                 }
-                launch_next(&mut next_idx, &mut in_flight, &mut next_hedge_at, &mut handles);
+                if can_speculative_hedge && tokio::time::Instant::now() >= next_hedge_at {
+                    launch_next(&mut next_idx, &mut in_flight, &mut next_hedge_at, &mut handles);
+                }
             }
         }
     }

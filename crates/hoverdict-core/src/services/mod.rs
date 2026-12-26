@@ -398,8 +398,199 @@ pub async fn fetch_service_icon(
     None
 }
 
+/// Strip URLs (which may contain query text or credentials) from reqwest errors before
+/// surfacing them to the UI or writing them to debug logs.
+pub(crate) fn sanitize_reqwest_error(e: reqwest::Error) -> String {
+    if e.is_timeout() {
+        return "请求超时".into();
+    }
+    if e.is_connect() {
+        return "连接服务器失败".into();
+    }
+    if let Some(status) = e.status() {
+        return format!("HTTP {status}");
+    }
+    let clean = e.without_url().to_string();
+    if clean.trim().is_empty() {
+        "网络请求失败".into()
+    } else {
+        clean
+    }
+}
+
+/// Returns true when a service should not be speculatively hedged concurrently on timeout
+/// (AI/LLM services, DeepL, custom services, or services with an API key) to avoid
+/// duplicate token billing or redundant local LLM inference.
+pub fn should_avoid_speculative_hedge(service_id: &str, cfg: &AppConfig) -> bool {
+    let Some(scfg) = cfg.services.get(service_id) else {
+        return true;
+    };
+    !scfg.builtin
+        || matches!(
+            service_id,
+            "openai" | "deepseek" | "gemini" | "ollama" | "deepl"
+        )
+        || !scfg.api_key.trim().is_empty()
+}
+
+/// Unified candidate selection for Mini window: enabled services matching word/sentence
+/// preference (falling back to all enabled when none match). `auto_translate` is handled
+/// by card collapsed state so manual services remain clickable without auto-firing.
+pub fn select_mini_services(cfg: &AppConfig, is_word: bool) -> Vec<String> {
+    let all_enabled: Vec<String> = cfg
+        .service_order
+        .iter()
+        .filter(|id| cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false))
+        .cloned()
+        .collect();
+
+    let filtered: Vec<String> = all_enabled
+        .iter()
+        .filter(|id| {
+            cfg.services
+                .get(*id)
+                .map(|s| if is_word { s.query_word } else { s.query_sentence })
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        all_enabled
+    } else {
+        filtered
+    }
+}
+
+/// Unified candidate selection for in-place OCR / selection overlay.
+/// Strictly respects `enabled && auto_translate` (never auto-invokes manual-only services)
+/// and prioritizes services matching `is_word` before falling back to other auto services.
+pub fn select_overlay_services(cfg: &AppConfig, is_word: bool) -> Vec<String> {
+    let is_dict_only = |id: &str| matches!(id, "bing_dict" | "freedict");
+    let is_dict_like = |id: &str| matches!(id, "bing_dict" | "freedict" | "youdao");
+    let is_auto = |id: &str| {
+        cfg.services
+            .get(id)
+            .map(|s| s.enabled && s.auto_translate)
+            .unwrap_or(false)
+    };
+    let matches_kind = |id: &str| {
+        cfg.services
+            .get(id)
+            .map(|s| if is_word { s.query_word } else { s.query_sentence })
+            .unwrap_or(false)
+    };
+
+    let mut out: Vec<String> = Vec::with_capacity(3);
+    let mut push_matching = |pred: &dyn Fn(&str) -> bool| {
+        for id in &cfg.service_order {
+            if out.len() >= 3 {
+                break;
+            }
+            if !out.iter().any(|x| x == id) && is_auto(id) && pred(id) {
+                out.push(id.clone());
+            }
+        }
+    };
+
+    // Tier 1: matches word/sentence preference and is non-dict-like (clean concise glosses)
+    push_matching(&|id| {
+        matches_kind(id) && !(if is_word { is_dict_like(id) } else { is_dict_only(id) })
+    });
+    // Tier 2: matches word/sentence preference and is not dict-only (e.g. Youdao for single words)
+    push_matching(&|id| matches_kind(id) && !is_dict_only(id));
+    // Tier 3: any auto-enabled service matching word/sentence (e.g. bing_dict when it's the only word service)
+    if out.is_empty() {
+        push_matching(&|id| matches_kind(id));
+    }
+    // Tier 4: if no auto service matches the word/sentence filter (e.g. only Google with default
+    // query_word=false enabled), fall back to other auto-enabled non-dict-only services.
+    if out.is_empty() {
+        push_matching(&|id| !is_dict_only(id));
+    }
+    if out.is_empty() {
+        push_matching(&|_| true);
+    }
+    out
+}
+
+/// Unified candidate selection for Hover OCR lookup (primary + at most 1 auto-enabled fallback).
+/// Never falls back to disabled services or `auto_translate == false` services.
+pub fn select_hover_services(cfg: &AppConfig, is_word: bool) -> Result<Vec<String>, &'static str> {
+    let mut out: Vec<String> = Vec::with_capacity(2);
+    let matches_kind = |id: &str| {
+        cfg.services
+            .get(id)
+            .map(|s| if is_word { s.query_word } else { s.query_sentence })
+            .unwrap_or(false)
+    };
+
+    if cfg.hover_service != "auto" {
+        let enabled = cfg
+            .services
+            .get(&cfg.hover_service)
+            .map(|s| s.enabled)
+            .unwrap_or(false);
+        if !enabled {
+            return Err("指定翻译服务已禁用，请在设置中重新选择");
+        }
+        out.push(cfg.hover_service.clone());
+    }
+
+    // Prefer auto-enabled services matching word/sentence preference first
+    for id in &cfg.service_order {
+        if out.len() >= 2 {
+            break;
+        }
+        if out.iter().any(|existing| existing == id) {
+            continue;
+        }
+        if cfg
+            .services
+            .get(id)
+            .map(|s| s.enabled && s.auto_translate)
+            .unwrap_or(false)
+            && matches_kind(id)
+        {
+            out.push(id.clone());
+        }
+    }
+    // Fill remaining slot with any other auto-enabled service
+    for id in &cfg.service_order {
+        if out.len() >= 2 {
+            break;
+        }
+        if out.iter().any(|existing| existing == id) {
+            continue;
+        }
+        if cfg
+            .services
+            .get(id)
+            .map(|s| s.enabled && s.auto_translate)
+            .unwrap_or(false)
+        {
+            out.push(id.clone());
+        }
+    }
+
+    if out.is_empty() {
+        let any_enabled = cfg.services.values().any(|s| s.enabled);
+        if any_enabled {
+            return Err("当前启用服务均已关闭自动翻译，请在设置中开启或指定悬停首选服务");
+        }
+        return Err("请先在设置中启用翻译服务");
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CacheScope {
+    Full,
+    OverlayBatch,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CacheKey {
+    scope: CacheScope,
     service_id: String,
     config_fingerprint: u64,
     text: String,
@@ -550,17 +741,23 @@ impl ServiceEngine {
         to_lang: &str,
     ) {
         let scfg = cfg.services.get(service_id).cloned().unwrap_or_default();
-        let key = CacheKey {
-            service_id: service_id.to_string(),
-            config_fingerprint: service_config_fingerprint(&scfg),
-            text: text.to_string(),
-            from_lang: from_lang.to_string(),
-            to_lang: to_lang.to_string(),
-        };
-        self.cache.lock_safe().remove(&key);
+        let fp = service_config_fingerprint(&scfg);
+        let mut cache = self.cache.lock_safe();
+        for scope in [CacheScope::Full, CacheScope::OverlayBatch] {
+            let key = CacheKey {
+                scope,
+                service_id: service_id.to_string(),
+                config_fingerprint: fp,
+                text: text.to_string(),
+                from_lang: from_lang.to_string(),
+                to_lang: to_lang.to_string(),
+            };
+            cache.remove(&key);
+        }
     }
 
     /// Look up a cached translation across candidate services in order without network I/O.
+    /// Checks full dictionary/translation cache first, then overlay batch cache.
     pub fn lookup_cached_any(
         &self,
         service_ids: &[String],
@@ -570,24 +767,49 @@ impl ServiceEngine {
         to_lang: &str,
     ) -> Option<TranslationResult> {
         let mut cache = self.cache.lock_safe();
-        for service_id in service_ids {
-            let scfg = cfg.services.get(service_id).cloned().unwrap_or_default();
-            let key = CacheKey {
-                service_id: service_id.clone(),
-                config_fingerprint: service_config_fingerprint(&scfg),
-                text: text.to_string(),
-                from_lang: from_lang.to_string(),
-                to_lang: to_lang.to_string(),
-            };
-            if let Some(hit) = cache.get(&key) {
-                return Some(hit);
+        for scope in [CacheScope::Full, CacheScope::OverlayBatch] {
+            for service_id in service_ids {
+                let scfg = cfg.services.get(service_id).cloned().unwrap_or_default();
+                let key = CacheKey {
+                    scope,
+                    service_id: service_id.clone(),
+                    config_fingerprint: service_config_fingerprint(&scfg),
+                    text: text.to_string(),
+                    from_lang: from_lang.to_string(),
+                    to_lang: to_lang.to_string(),
+                };
+                if let Some(hit) = cache.get(&key) {
+                    return Some(hit);
+                }
             }
         }
         None
     }
 
-    /// Store an individual translated item into the in-memory TTL cache so subsequent
-    /// overlay captures or overlapping regions hit cache immediately.
+    /// Look up a full (non-batch) cached translation for a single service without network I/O.
+    pub fn lookup_cached_full(
+        &self,
+        service_id: &str,
+        cfg: &AppConfig,
+        text: &str,
+        from_lang: &str,
+        to_lang: &str,
+    ) -> Option<TranslationResult> {
+        let scfg = cfg.services.get(service_id).cloned().unwrap_or_default();
+        let key = CacheKey {
+            scope: CacheScope::Full,
+            service_id: service_id.to_string(),
+            config_fingerprint: service_config_fingerprint(&scfg),
+            text: text.to_string(),
+            from_lang: from_lang.to_string(),
+            to_lang: to_lang.to_string(),
+        };
+        self.cache.lock_safe().get(&key)
+    }
+
+    /// Store an individual translated item from an overlay batch into the isolated
+    /// `OverlayBatch` cache scope so subsequent overlay captures hit cache immediately
+    /// without polluting full dictionary lookups in Mini / Hover.
     pub fn cache_translation_text(
         &self,
         service_id: &str,
@@ -609,6 +831,7 @@ impl ServiceEngine {
         };
         let icon = resolve_service_icon(service_id, &scfg);
         let key = CacheKey {
+            scope: CacheScope::OverlayBatch,
             service_id: service_id.to_string(),
             config_fingerprint: service_config_fingerprint(&scfg),
             text: text.to_string(),
@@ -646,6 +869,7 @@ impl ServiceEngine {
         };
         let icon = resolve_service_icon(service_id, &scfg);
         let cache_key = CacheKey {
+            scope: CacheScope::Full,
             service_id: service_id.to_string(),
             config_fingerprint: service_config_fingerprint(&scfg),
             text: text.to_string(),
@@ -738,5 +962,93 @@ pub fn empty_result(service_id: &str, text: &str, to_lang: &str) -> TranslationR
         is_finished: true,
         error: None,
         timing_ms: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routing_never_auto_invokes_manual_only_services_in_overlay_or_hover_auto() {
+        let mut cfg = AppConfig::default();
+        for s in cfg.services.values_mut() {
+            s.enabled = false;
+        }
+        if let Some(openai) = cfg.services.get_mut("openai") {
+            openai.enabled = true;
+            openai.auto_translate = false;
+            openai.query_word = true;
+            openai.query_sentence = true;
+        }
+
+        // Overlay and hover(auto) must NOT auto-call manual-only OpenAI
+        assert!(select_overlay_services(&cfg, false).is_empty());
+        assert!(select_overlay_services(&cfg, true).is_empty());
+        assert!(select_hover_services(&cfg, true).is_err());
+
+        // Mini still lists it (as a collapsed clickable card)
+        assert_eq!(select_mini_services(&cfg, false), vec!["openai".to_string()]);
+
+        // Explicit hover_service choice respects user's explicit selection when enabled
+        cfg.hover_service = "openai".into();
+        assert_eq!(
+            select_hover_services(&cfg, true).unwrap(),
+            vec!["openai".to_string()]
+        );
+    }
+
+    #[test]
+    fn routing_respects_word_and_sentence_preferences() {
+        let mut cfg = AppConfig::default();
+        for s in cfg.services.values_mut() {
+            s.enabled = false;
+        }
+        if let Some(yd) = cfg.services.get_mut("youdao") {
+            yd.enabled = true;
+            yd.auto_translate = true;
+            yd.query_word = true;
+            yd.query_sentence = false;
+        }
+        if let Some(gg) = cfg.services.get_mut("google") {
+            gg.enabled = true;
+            gg.auto_translate = true;
+            gg.query_word = false;
+            gg.query_sentence = true;
+        }
+
+        assert_eq!(select_overlay_services(&cfg, true), vec!["youdao".to_string()]);
+        assert_eq!(select_overlay_services(&cfg, false), vec!["google".to_string()]);
+        assert_eq!(select_mini_services(&cfg, true), vec!["youdao".to_string()]);
+        assert_eq!(select_mini_services(&cfg, false), vec!["google".to_string()]);
+    }
+
+    #[test]
+    fn overlay_batch_cache_does_not_pollute_full_lookup_cache() {
+        let engine = ServiceEngine::new("none", "");
+        let cfg = AppConfig::default();
+        engine.cache_translation_text("youdao", &cfg, "offer", "en", "zh-CN", "报价");
+
+        // Full lookup must miss so Mini/Hover fetches complete phonetics & examples
+        assert!(engine
+            .lookup_cached_full("youdao", &cfg, "offer", "en", "zh-CN")
+            .is_none());
+
+        // Overlay lookup hits the isolated OverlayBatch cache
+        let hit = engine
+            .lookup_cached_any(&["youdao".to_string()], &cfg, "offer", "en", "zh-CN")
+            .expect("overlay cache hit");
+        assert_eq!(hit.translated_text, "报价");
+    }
+
+    #[test]
+    fn metered_hedge_guard_protects_ai_and_deepl_but_allows_free_mt() {
+        let cfg = AppConfig::default();
+        assert!(!should_avoid_speculative_hedge("google", &cfg));
+        assert!(!should_avoid_speculative_hedge("youdao", &cfg));
+        assert!(should_avoid_speculative_hedge("openai", &cfg));
+        assert!(should_avoid_speculative_hedge("deepseek", &cfg));
+        assert!(should_avoid_speculative_hedge("deepl", &cfg));
+        assert!(should_avoid_speculative_hedge("ollama", &cfg));
     }
 }

@@ -408,37 +408,13 @@ fn hover_result_lacks_meaning(
 }
 
 /// Build an ordered, deduplicated list of enabled hover services (primary + at most 1 fallback).
-/// Never falls back to hardcoded disabled services.
+/// Delegates to the unified routing helper so auto-translate & word/sentence settings match.
 fn resolve_hover_candidates(
     cfg: &crate::core::config::AppConfig,
+    word: &str,
 ) -> Result<Vec<String>, &'static str> {
-    let mut out: Vec<String> = Vec::with_capacity(2);
-    if cfg.hover_service != "auto" {
-        let enabled = cfg
-            .services
-            .get(&cfg.hover_service)
-            .map(|s| s.enabled)
-            .unwrap_or(false);
-        if !enabled {
-            return Err("指定翻译服务已禁用，请在设置中重新选择");
-        }
-        out.push(cfg.hover_service.clone());
-    }
-    for id in &cfg.service_order {
-        if out.len() >= 2 {
-            break;
-        }
-        if out.iter().any(|existing| existing == id) {
-            continue;
-        }
-        if cfg.services.get(id).map(|s| s.enabled).unwrap_or(false) {
-            out.push(id.clone());
-        }
-    }
-    if out.is_empty() {
-        return Err("请先在设置中启用翻译服务");
-    }
-    Ok(out)
+    let is_word = crate::core::text::is_single_word_query(word);
+    crate::services::select_hover_services(cfg, is_word)
 }
 
 async fn lookup_and_emit_hover(
@@ -455,7 +431,7 @@ async fn lookup_and_emit_hover(
     let detected = detect_language(&word);
     let target = resolve_target_language(detected, "auto");
 
-    let candidates = match resolve_hover_candidates(&cfg) {
+    let candidates = match resolve_hover_candidates(&cfg, &word) {
         Ok(list) => list,
         Err(msg) => {
             if show_now {
@@ -687,6 +663,7 @@ async fn lookup_and_emit_hover(
             word.clone(),
             detected.to_string(),
             audio_url,
+            cfg.effective_tts_policy(),
         );
     }
     ctx.emit_hover_state(HoverStatePayload::Result {
@@ -712,20 +689,20 @@ mod tests {
             s.enabled = false;
         }
         cfg.hover_service = "auto".into();
-        assert!(resolve_hover_candidates(&cfg).is_err());
+        assert!(resolve_hover_candidates(&cfg, "hello").is_err());
 
         // Only bing_dict enabled: must return strictly ["bing_dict"] with no hardcoded youdao fallback
         if let Some(s) = cfg.services.get_mut("bing_dict") {
             s.enabled = true;
         }
         assert_eq!(
-            resolve_hover_candidates(&cfg).unwrap(),
+            resolve_hover_candidates(&cfg, "hello").unwrap(),
             vec!["bing_dict".to_string()]
         );
 
         // Specifying a disabled service must return Err rather than silently querying it
         cfg.hover_service = "youdao".into();
-        assert!(resolve_hover_candidates(&cfg).is_err());
+        assert!(resolve_hover_candidates(&cfg, "hello").is_err());
 
         // Enabling youdao and google: specified youdao + 1 enabled fallback in order
         if let Some(s) = cfg.services.get_mut("youdao") {
@@ -734,7 +711,7 @@ mod tests {
         if let Some(s) = cfg.services.get_mut("google") {
             s.enabled = true;
         }
-        let cands = resolve_hover_candidates(&cfg).unwrap();
+        let cands = resolve_hover_candidates(&cfg, "hello").unwrap();
         assert_eq!(cands.len(), 2);
         assert_eq!(cands[0], "youdao");
         assert_ne!(cands[1], "youdao");

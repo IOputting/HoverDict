@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use std::time::Duration;
 
-use super::{empty_result, TranslationResult};
+use super::{empty_result, sanitize_reqwest_error, TranslationResult};
 use crate::core::config::ServiceConfig;
 use crate::core::text::truncate_chars;
 
@@ -85,7 +85,7 @@ pub async fn translate(
     let resp = match req.timeout(Duration::from_secs(25)).send().await {
         Ok(r) => r,
         Err(e) => {
-            res.error = Some(e.to_string());
+            res.error = Some(sanitize_reqwest_error(e));
             return res;
         }
     };
@@ -100,7 +100,7 @@ pub async fn translate(
     let data: Value = match resp.json().await {
         Ok(v) => v,
         Err(e) => {
-            res.error = Some(e.to_string());
+            res.error = Some(sanitize_reqwest_error(e));
             return res;
         }
     };

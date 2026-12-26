@@ -1,7 +1,7 @@
 use serde_json::Value;
 use std::time::Duration;
 
-use super::{empty_result, TranslationResult, WordPart};
+use super::{empty_result, sanitize_reqwest_error, TranslationResult, WordPart};
 
 pub async fn translate(
     http: &reqwest::Client,
@@ -36,7 +36,7 @@ pub async fn translate(
     {
         Ok(r) => r,
         Err(e) => {
-            res.error = Some(e.to_string());
+            res.error = Some(sanitize_reqwest_error(e));
             return res;
         }
     };
@@ -52,7 +52,7 @@ pub async fn translate(
     let data: Value = match resp.json().await {
         Ok(v) => v,
         Err(e) => {
-            res.error = Some(e.to_string());
+            res.error = Some(sanitize_reqwest_error(e));
             return res;
         }
     };
@@ -112,7 +112,7 @@ async fn translate_web_fallback(
     {
         Ok(r) => r,
         Err(e) => {
-            res.error = Some(e.to_string());
+            res.error = Some(sanitize_reqwest_error(e));
             return res;
         }
     };

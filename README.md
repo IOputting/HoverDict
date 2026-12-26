@@ -122,7 +122,7 @@
 - **灵活的划词触发**：提供 4 种触发方式（图标 + 快捷键 / 仅「译」图标 / 仅快捷键 / 关闭），支持单修饰键触发、防组合键误触及应用黑名单。
 - **多引擎对照 & 自定义 AI**：内置 Bing 词典、有道词典、Google / Bing 翻译、Free Dictionary、MyMemory、DeepL / DeepLX，并支持接入任意 OpenAI 兼容模型（DeepSeek、OpenAI、Gemini、Ollama 等）流式输出；各服务支持独立开关、词/句分流、拖拽排序与测速，批量覆盖翻译支持单条缓存与自适应延迟对冲加速。
 - **生词本、历史与刷词复习**：跨窗口实时同步 `★` 收藏与持久化查词历史；内置卡片刷词（筛选、薄弱优先/乱序、正反向记忆、揭晓朗读、不熟词重现），支持一键导出 **Anki (`.tsv`) / CSV / Markdown**。
-- **日常细节**：PDF 去句中断行、代码标识符拆分、翻译后自动复制、跟随鼠标弹出、浅/深色/跟随系统主题、网络代理、系统朗读，以及带 **Minisign Ed25519 签名验证** + SHA-256 校验的应用内更新。
+- **日常细节**：PDF 去句中断行、代码标识符拆分、翻译后自动复制、跟随鼠标弹出、浅/深色/跟随系统主题、网络代理、在线/本机离线朗读模式切换，以及带 **Minisign Ed25519 签名验证** + SHA-256 校验的应用内更新。
 
 ---
 
@@ -196,7 +196,7 @@ curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/un
 ## 隐私与安全说明
 
 - **本地优先、无账号、无遥测**：OCR 识别（系统原生 Windows `Windows.Media.Ocr` + UIA / macOS Apple Vision / Linux Tesseract，以及可选本地运行的 ONNX Runtime CPU + PP-OCRv6）、生词本、查词历史、配置与缓存均在本地完成。
-- **外部网络请求**：仅在查词翻译（可关闭在线服务仅用本地 Ollama）、手动下载可选的 ONNX Runtime / PP-OCRv6 模型、手动开启试验性拼写纠错、获取自定义 AI 站点图标，以及在 **设置 → 网络与关于** 点击检查更新（启动静默更新默认关闭，更新包经 Minisign Ed25519 + SHA-256 校验）时发起。
+- **外部网络请求**：仅在查词翻译（可关闭在线服务仅用本地 Ollama）、在线朗读（优先词典音频或 Google TTS，**设置 → 常规**支持切换「仅本机离线语音」；仅启用本地服务时自动改用本机语音不联网）、已启用在线服务的启动连接预热（不含查询文本）、手动下载可选的 ONNX Runtime / PP-OCRv6 模型、手动开启试验性拼写纠错、获取自定义 AI 站点图标，以及在 **设置 → 网络与关于** 点击检查更新（启动静默更新默认关闭，更新包经 Minisign Ed25519 + SHA-256 校验）时发起。
 - **API Key 存储**：Windows 使用 Win32 DPAPI 加密；Linux / macOS 优先存入系统钥匙串（Secret Service / Keychain），不可用时回退至 `0600` 权限文件并在设置页标明。
 
 ---

@@ -1,7 +1,9 @@
 use serde_json::Value;
 use std::time::Duration;
 
-use super::{empty_result, ExampleSentence, Phonetic, TranslationResult, WordPart};
+use super::{
+    empty_result, sanitize_reqwest_error, ExampleSentence, Phonetic, TranslationResult, WordPart,
+};
 
 /// Free Dictionary API (https://dictionaryapi.dev/) — free, no API key required.
 /// Returns rich English phonetics (with audio), multiple parts of speech, definitions, and examples.
@@ -27,7 +29,7 @@ pub async fn translate(
     let resp = match http.get(&url).timeout(Duration::from_secs(25)).send().await {
         Ok(r) => r,
         Err(e) => {
-            res.error = Some(e.to_string());
+            res.error = Some(sanitize_reqwest_error(e));
             return res;
         }
     };
@@ -43,7 +45,7 @@ pub async fn translate(
     let data: Value = match resp.json().await {
         Ok(v) => v,
         Err(e) => {
-            res.error = Some(e.to_string());
+            res.error = Some(sanitize_reqwest_error(e));
             return res;
         }
     };

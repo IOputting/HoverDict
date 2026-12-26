@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::{empty_result, TranslationResult};
+use super::{empty_result, sanitize_reqwest_error, TranslationResult};
 
 pub const HOST_WWW: &str = "www.bing.com";
 pub const HOST_CN: &str = "cn.bing.com";
@@ -143,7 +143,7 @@ async fn fetch_creds(http: &reqwest::Client, endpoint: &str) -> Result<BingCreds
                 continue;
             }
             Err(e) => {
-                last_err = format!("{host}: {e}");
+                last_err = format!("{host}: {}", sanitize_reqwest_error(e));
                 continue;
             }
         };
@@ -155,7 +155,7 @@ async fn fetch_creds(http: &reqwest::Client, endpoint: &str) -> Result<BingCreds
         let html = match tokio::time::timeout(per_host_timeout, resp.text()).await {
             Ok(Ok(t)) => t,
             Ok(Err(e)) => {
-                last_err = format!("{host}: {e}");
+                last_err = format!("{host}: {}", sanitize_reqwest_error(e));
                 continue;
             }
             Err(_) => {
@@ -263,7 +263,7 @@ pub async fn translate(
                 if attempt == 0 {
                     continue;
                 }
-                res.error = Some(e.to_string());
+                res.error = Some(sanitize_reqwest_error(e));
                 return res;
             }
         };

@@ -105,6 +105,7 @@ export component SettingsWindow inherits Window {
     in-out property <bool> mini-auto-hide: true;
     in-out property <bool> mini-follow-cursor: false;
     in-out property <bool> stop-tts-on-hide: true;
+    in-out property <int> tts-mode-idx: 0; // 0=auto, 1=online, 2=local, 3=off
     in-out property <bool> auto-remove-line-breaks: false;
     in-out property <bool> auto-split-code-identifier: true;
     in-out property <bool> auto-copy-translation: false;
@@ -478,6 +479,16 @@ export component SettingsWindow inherits Window {
                                 CheckRow { label: "翻译窗口失焦后自动隐藏（置顶锁定时除外）"; checked <=> root.mini-auto-hide; toggled(_) => { root.general-changed(); } }
                                 CheckRow { label: "翻译窗口弹出时跟随鼠标位置"; checked <=> root.mini-follow-cursor; toggled(_) => { root.general-changed(); } }
                                 CheckRow { label: "窗口失焦或关闭时自动停止朗读"; checked <=> root.stop-tts-on-hide; toggled(_) => { root.general-changed(); } }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "朗读方式"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(100px, Theme.font-size * 6.5); }
+                                    ThemedCombo {
+                                        horizontal-stretch: 1;
+                                        model: ["自动（仅本地服务时用本机语音）", "在线朗读优先（回退本机）", "仅本机离线语音（不联网）", "关闭朗读"];
+                                        current-index <=> root.tts-mode-idx;
+                                        selected(_) => { root.general-changed(); }
+                                    }
+                                }
                             }
 
                             SectionCard {
@@ -753,7 +764,7 @@ export component SettingsWindow inherits Window {
 
                                     if root.sel-svc-is-ai: VerticalLayout {
                                         spacing: 4px;
-                                        Text { text: "自定义提示词（支持 {target_lang} 占位符）"; font-size: Theme.fs-xs; color: Theme.muted; }
+                                        Text { text: "自定义提示词（支持 {target_lang}、{source_lang} 占位符）"; font-size: Theme.fs-xs; color: Theme.muted; }
                                         TextEdit {
                                             height: 64px;
                                             text <=> root.sel-svc-prompt;
@@ -963,7 +974,7 @@ export component SettingsWindow inherits Window {
                                 CheckRow { label: "悬停取词时自动朗读识别到的单词"; enabled: root.enable-hover-lookup; checked <=> root.hover-auto-speak; toggled(_) => { root.capture-changed(); } }
                                 CheckRow { label: "鼠标移开立即隐藏悬停卡片"; enabled: root.enable-hover-lookup; checked <=> root.hover-hide-on-move; toggled(_) => { root.capture-changed(); } }
                                 CheckRow { label: "持久化悬停查词本地缓存"; enabled: root.enable-hover-lookup; checked <=> root.keep-hover-cache; toggled(_) => { root.capture-changed(); } }
-                                CheckRow { label: "悬停英文拼写纠错（实验性）"; enabled: root.enable-hover-lookup; checked <=> root.hover-spell-suggest; toggled(_) => { root.capture-changed(); } }
+                                CheckRow { label: "悬停英文拼写纠错（联网查询第三方，实验性）"; enabled: root.enable-hover-lookup; checked <=> root.hover-spell-suggest; toggled(_) => { root.capture-changed(); } }
 
                                 if root.can-reauth-screencast: HorizontalLayout {
                                     spacing: 8px;
