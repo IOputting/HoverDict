@@ -45,6 +45,23 @@ impl Drop for OcrCaptureGuard {
     }
 }
 
+use crate::platform::ocr::ppocr::formula::{self, Region};
+
+fn load_capture(rgb: Option<image::RgbImage>, path: Option<std::path::PathBuf>) -> Result<image::RgbImage, String> {
+    if let Some(rgb) = rgb {
+        return Ok(rgb);
+    }
+    image::open(path.ok_or("未获取到截图")?).map(|im| im.into_rgb8()).map_err(|e| e.to_string())
+}
+
+fn detect_regions(rgb: &image::RgbImage, mode: &str, threads: u32) -> Result<Vec<Region>, String> {
+    match mode {
+        "display" | "display_inline" => formula::detect(rgb, threads, mode == "display_inline")
+            .map_err(|e| format!("公式保护不可用，请检查 OCR 组件或关闭保护。{e}")),
+        _ => Ok(Vec::new()),
+    }
+}
+
 pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
     if ctx
         .state
@@ -90,6 +107,7 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
         let Some(captured) = path_opt else {
             return;
         };
+        let capture_seq = ctx.state.snip.ocr_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let path = captured.path;
         let _owned_temp = OwnedTempGuard::new(path.clone(), captured.file_ownership);
         let rgb_opt = captured.rgb;
@@ -113,6 +131,12 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
         let snip_route = cfg_snap.ocr.snip_text.clone();
         let ocr_cpu_threads = cfg_snap.ocr.cpu_threads;
 
+        let formula_mode = if overlay_requested {
+            cfg_snap.ocr.formula_overlay.clone()
+        } else {
+            cfg_snap.ocr.formula_snip.clone()
+        };
+
         if use_overlay {
             // Allocate overlay generation BEFORE OCR starts so a newer capture immediately
             // supersedes any older in-flight OCR/translation pass.
@@ -128,7 +152,11 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                     seq,
                     dark,
                     original: String::new(),
-                    status_text: "正在识别文字…  Esc 取消".into(),
+                    status_text: if formula_mode == "off" {
+                        "正在识别文字…  Esc 取消"
+                    } else {
+                        "正在检测公式和文字…  Esc 取消"
+                    }.into(),
                     content_x: layout.content_x,
                     content_y: layout.content_y,
                     content_w: layout.content_w,
@@ -141,28 +169,25 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
 
             let parsed = tokio::task::spawn_blocking({
                 let p = path.clone();
-                let route = overlay_route.clone();
+                let mode = formula_mode.clone();
                 move || {
-                    if let Some(rgb) = rgb_opt {
-                        let ocr = ocr_rgb_blocks_with_route(&rgb, &route, ocr_cpu_threads);
-                        (ocr, Some(rgb))
-                    } else if let Some(ref p) = p {
-                        // Decode image file ONCE and share for both OCR and color sampling.
-                        match image::open(p) {
-                            Ok(img) => {
-                                let rgb = img.to_rgb8();
-                                let ocr = ocr_rgb_blocks_with_route(&rgb, &route, ocr_cpu_threads);
-                                (ocr, Some(rgb))
-                            }
-                            Err(e) => (Err(e.to_string()), None),
+                    let rgb = load_capture(rgb_opt, p)?;
+                    let regions = detect_regions(&rgb, &mode, ocr_cpu_threads)?;
+                    let masked = (!regions.is_empty()).then(|| {
+                        let mut copy = rgb.clone();
+                        for &r in &regions {
+                            r.mask(&mut copy);
                         }
-                    } else {
-                        (Ok(OcrBlocksOutcome::Empty), None)
-                    }
+                        copy
+                    });
+                    let outcome = ocr_rgb_blocks_with_route(
+                        masked.as_ref().unwrap_or(&rgb), &regions, &overlay_route, ocr_cpu_threads,
+                    )?;
+                    Ok::<_, String>((outcome, rgb, regions))
                 }
             })
             .await
-            .unwrap_or_else(|_| (Err("OCR 线程异常".into()), None));
+            .unwrap_or_else(|_| Err("OCR 线程异常".into()));
 
             drop(_owned_temp);
 
@@ -170,13 +195,13 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                 return;
             }
 
-            match parsed.0 {
-                Ok(OcrBlocksOutcome::Blocks {
+            match parsed {
+                Ok((OcrBlocksOutcome::Blocks {
                     full_text,
                     blocks,
                     img_w,
                     img_h,
-                }) if !blocks.is_empty() => {
+                }, rgb, regions)) if !blocks.is_empty() => {
                     crate::core::log::info(
                         "ocr",
                         &format!(
@@ -193,7 +218,8 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                             blocks,
                             img_w,
                             img_h,
-                            parsed.1,
+                            Some(rgb),
+                            &regions,
                             rx,
                             ry,
                             rw,
@@ -204,7 +230,11 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                         ctx.query_in_mini(&full_text);
                     }
                 }
-                Ok(OcrBlocksOutcome::FilteredGraphicOnly) => {
+                Ok((_, _, regions)) if !regions.is_empty() => {
+                    ctx.destroy_window(crate::ui_host::WindowId::Overlay);
+                    send_notification("HoverDict OCR", "已保留公式，未检测到其他文字");
+                }
+                Ok((OcrBlocksOutcome::FilteredGraphicOnly, _, _)) => {
                     crate::core::log::info("ocr", "interactive overlay skipped pure-graphic region");
                     if ctx.state.overlay.seq.load(Ordering::SeqCst) == seq {
                         ctx.destroy_window(crate::ui_host::WindowId::Overlay);
@@ -232,6 +262,18 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
             let p = path.clone();
             let route = snip_route.clone();
             move || {
+                if formula_mode != "off" {
+                    let mut rgb = load_capture(rgb_opt, p)?;
+                    let regions = detect_regions(&rgb, &formula_mode, ocr_cpu_threads)?;
+                    for &r in &regions {
+                        r.mask(&mut rgb);
+                    }
+                    let text = ocr_rgb_text_with_route(&rgb, &route, ocr_cpu_threads)?;
+                    if !regions.is_empty() && text.trim().is_empty() {
+                        return Err("仅检测到公式，未更改剪贴板".into());
+                    }
+                    return Ok(text);
+                }
                 if let Some(ref rgb) = rgb_opt {
                     ocr_rgb_text_with_route(rgb, &route, ocr_cpu_threads)
                 } else if let Some(ref p) = p {
@@ -246,6 +288,9 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
 
         drop(_owned_temp);
 
+        if ctx.state.snip.ocr_seq.load(Ordering::SeqCst) != capture_seq {
+            return;
+        }
         match ocr_res {
             Ok(text) if !text.trim().is_empty() => {
                 crate::core::log::info(
@@ -256,7 +301,10 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                     ),
                 );
                 if silent {
-                    write_clipboard(&text);
+                    if !write_clipboard(&text) {
+                        send_notification("HoverDict OCR", "写入剪贴板失败");
+                        return;
+                    }
                     let chars = text.chars().count();
                     send_notification("HoverDict OCR", &format!("已复制识别文字（{chars} 字）"));
                 } else {

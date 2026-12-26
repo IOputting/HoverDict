@@ -250,6 +250,9 @@ pub struct OcrConfig {
     pub snip_text: OcrRouteConfig,
     /// Hover word lookup OCR routing
     pub hover: OcrRouteConfig,
+    /// Screenshot-only protection: off | display | display_inline.
+    pub formula_overlay: String,
+    pub formula_snip: String,
     /// ONNX Runtime CPU intra-op threads (0 = auto)
     pub cpu_threads: u32,
     /// Auto-unload loaded ONNX sessions after idle seconds (0 = disable)
@@ -276,6 +279,8 @@ impl Default for OcrConfig {
                 det_model: PPOCR_DET_TINY.into(),
                 rec_model: PPOCR_REC_TINY.into(),
             },
+            formula_overlay: "off".into(),
+            formula_snip: "off".into(),
             cpu_threads: 0,
             idle_unload_secs: 300,
             download_mirror: "hf_mirror".into(),
@@ -288,6 +293,11 @@ impl OcrConfig {
         self.overlay.normalize();
         self.snip_text.normalize();
         self.hover.normalize();
+        for mode in [&mut self.formula_overlay, &mut self.formula_snip] {
+            if !matches!(mode.as_str(), "display" | "display_inline") {
+                *mode = "off".into();
+            }
+        }
         self.cpu_threads = self.cpu_threads.min(16);
         if self.idle_unload_secs > 3600 {
             self.idle_unload_secs = 3600;

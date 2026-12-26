@@ -695,12 +695,16 @@ pub async fn delete_all_ppocr(ctx: &AppContext) -> Result<String, String> {
     let _save_guard = ctx.state.config_save_lock.lock().await;
     let (_prev, next) = ctx.state.replace_config(|cfg| {
         let mut updated = cfg.clone();
+        updated.ocr.formula_overlay = "off".into();
+        updated.ocr.formula_snip = "off".into();
         updated.ocr.overlay.engine = crate::core::config::OCR_ENGINE_SYSTEM.into();
         updated.ocr.snip_text.engine = crate::core::config::OCR_ENGINE_SYSTEM.into();
         updated.ocr.hover.engine = crate::core::config::OCR_ENGINE_SYSTEM.into();
         updated
     });
-    let _ = tokio::task::spawn_blocking(move || next.save()).await;
+    tokio::task::spawn_blocking(move || next.save()).await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("组件已清理，但设置保存失败: {e}"))?;
     Ok(msg)
 }
 

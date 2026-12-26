@@ -149,6 +149,7 @@ pub(super) async fn run_ocr_blocks_overlay(
     img_w: u32,
     img_h: u32,
     rgb_opt: Option<image::RgbImage>,
+    regions: &[crate::platform::ocr::ppocr::formula::Region],
     rx: i32,
     ry: i32,
     rw: i32,
@@ -171,6 +172,10 @@ pub(super) async fn run_ocr_blocks_overlay(
     let mut first_dark: Option<bool> = None;
 
     for b in blocks.iter() {
+        // A native OCR line may straddle an inline formula. Keep that line on screen.
+        if regions.iter().any(|r| r.intersects(b.x, b.y, b.w, b.h)) {
+            continue;
+        }
         if work_items.len() >= 140 {
             break;
         }
@@ -214,7 +219,9 @@ pub(super) async fn run_ocr_blocks_overlay(
             compute_padded_block_rects(b.x, b.y, b.w, b.h, est_lines, img_w, img_h);
 
         orig_rects.push(orig_r);
-        raw_rects.push(pad_r);
+        // Padding is at most 4 px. Near an obstacle use only the ink rectangle.
+        let near_formula = regions.iter().any(|r| r.intersects(b.x-4, b.y-4, b.w+8, b.h+8));
+        raw_rects.push(if near_formula { orig_r } else { pad_r });
         clear_px_list.push(clear_px);
         block_meta.push((idx, bg, fg, dark, est_lines, line_h_norm));
         work_items.push((idx, cleaned, from_lang.to_string(), target, est_lines));
@@ -228,7 +235,11 @@ pub(super) async fn run_ocr_blocks_overlay(
         if st.overlay.seq.load(Ordering::SeqCst) == seq {
             ctx.destroy_window(WindowId::Overlay);
         }
-        send_notification("HoverDict OCR", "未检测到可翻译文字");
+        if regions.is_empty() {
+            send_notification("HoverDict OCR", "未检测到可翻译文字");
+        } else {
+            send_notification("HoverDict OCR", "已保留公式及相交的文字行");
+        }
         return;
     }
 
@@ -251,6 +262,23 @@ pub(super) async fn run_ocr_blocks_overlay(
             let mut min_y = (oy_n - ct as f64 / ih).max(0.0);
             let mut max_x = (ox_n + ow_n + cr as f64 / iw).min(1.0);
             let mut max_y = (oy_n + oh_n + cb as f64 / ih).min(1.0);
+            for r in regions {
+                let left = r.left as f64 / iw;
+                let right = r.right as f64 / iw;
+                let top = r.top as f64 / ih;
+                let bottom = r.bottom as f64 / ih;
+                if right <= rx_n {
+                    min_x = min_x.max(right);
+                } else if left >= rx_n + rw_n {
+                    max_x = max_x.min(left);
+                } else if bottom <= ry_n {
+                    min_y = min_y.max(bottom);
+                } else if top >= ry_n + rh_n {
+                    max_y = max_y.min(top);
+                } else {
+                    return [0.0; 4];
+                }
+            }
             let gap_x = 2.0 / iw;
             let gap_y = 2.0 / ih;
             for (j, &(bx, by, bw, bh)) in raw_rects.iter().enumerate() {

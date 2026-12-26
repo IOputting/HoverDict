@@ -412,6 +412,7 @@ struct SnipInner {
 }
 
 pub struct SnipState {
+    pub ocr_seq: AtomicU64,
     pub ocr_capturing: AtomicBool,
     inner: Mutex<SnipInner>,
 }
@@ -419,6 +420,7 @@ pub struct SnipState {
 impl SnipState {
     pub fn new() -> Self {
         Self {
+            ocr_seq: AtomicU64::new(0),
             ocr_capturing: AtomicBool::new(false),
             inner: Mutex::new(SnipInner {
                 #[cfg(target_os = "linux")]

@@ -1,6 +1,7 @@
 //! Optional dynamically-loaded ONNX Runtime CPU + PP-OCRv6 (Tiny / Small) OCR backend.
 
 mod det;
+pub mod formula;
 mod manager;
 mod rec;
 mod runtime;
@@ -14,7 +15,7 @@ pub use manager::{
     cancel_active_download, cancel_component_download, cleanup_pending_deletes, delete_all_ppocr,
     delete_component, download_component, get_storage_status, has_active_downloads,
     is_model_installed, is_pair_ready, is_runtime_installed, OcrComponentStatus, OcrStorageStatus,
-    COMP_ORT_RUNTIME,
+    COMP_ORT_RUNTIME, COMP_MFD,
 };
 pub use runtime::{unload_all_sessions, unload_if_idle};
 

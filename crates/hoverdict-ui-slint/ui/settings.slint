@@ -180,6 +180,9 @@ export component SettingsWindow inherits Window {
     in-out property <int> ocr-hover-engine-idx: 0;
     in-out property <int> ocr-hover-det-idx: 0;
     in-out property <int> ocr-hover-rec-idx: 0;
+    in-out property <int> formula-overlay-idx: 0;
+    in-out property <int> formula-snip-idx: 0;
+    in-out property <bool> formula-ready: false;
     in-out property <bool> ocr-hover-ready: true;
     in-out property <int> ocr-cpu-threads-idx: 0; // 0=auto, 1=2, 2=4, 3=6, 4=8
     in-out property <int> ocr-idle-unload-idx: 0; // 0=5m, 1=10m, 2=2m, 3=never
@@ -1269,6 +1272,46 @@ export component SettingsWindow inherits Window {
                                                 wrap: word-wrap;
                                             }
                                         }
+                                    }
+                                }
+                            }
+
+                            SectionCard {
+                                title: "截图公式保护";
+                                badge: !root.formula-ready ? "待下载" : (root.formula-overlay-idx + root.formula-snip-idx == 0 ? "已安装 · 关闭" : "已启用");
+                                badge-active: root.formula-ready && root.formula-overlay-idx + root.formula-snip-idx > 0;
+                                Text {
+                                    text: "Pix2Text-MFD 只定位公式。覆盖时保留公式及与其相交的文字行，提取时略过公式。行内检测可能误删短词。不会影响悬停取词。";
+                                    wrap: word-wrap;
+                                    color: Theme.text;
+                                    font-size: Theme.fs-sm;
+                                }
+                                if !root.formula-ready: Text {
+                                    text: "请先在下方下载 Pix2Text-MFD 和运行库，系统 OCR 也可使用。";
+                                    wrap: word-wrap;
+                                    color: Theme.accent;
+                                    font-size: Theme.fs-sm;
+                                }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "原地覆盖翻译"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(106px, Theme.font-size * 7.2); }
+                                    ThemedCombo {
+                                        enabled: root.formula-ready || root.formula-overlay-idx > 0;
+                                        horizontal-stretch: 1;
+                                        model: ["关闭", "仅独立公式（推荐）", "独立及行内公式（实验）"];
+                                        current-index <=> root.formula-overlay-idx;
+                                        selected(_) => { root.ocr-config-changed(); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "提取与迷你窗口"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(106px, Theme.font-size * 7.2); }
+                                    ThemedCombo {
+                                        enabled: root.formula-ready || root.formula-snip-idx > 0;
+                                        horizontal-stretch: 1;
+                                        model: ["关闭", "仅独立公式（推荐）", "独立及行内公式（实验）"];
+                                        current-index <=> root.formula-snip-idx;
+                                        selected(_) => { root.ocr-config-changed(); }
                                     }
                                 }
                             }

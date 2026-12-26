@@ -49,7 +49,6 @@ pub(super) struct RecEntry {
 }
 
 pub(super) struct SessionStore {
-    ort_ready: bool,
     configured_threads: usize,
     det_sessions: HashMap<String, DetEntry>,
     rec_sessions: HashMap<String, RecEntry>,
@@ -59,7 +58,6 @@ pub(super) struct SessionStore {
 impl SessionStore {
     fn new() -> Self {
         Self {
-            ort_ready: false,
             configured_threads: 0,
             det_sessions: HashMap::new(),
             rec_sessions: HashMap::new(),
@@ -71,18 +69,20 @@ impl SessionStore {
         self.last_used = Instant::now();
     }
 
-    pub(super) fn ensure_ort_initialized(&mut self) -> Result<(), String> {
+    pub(super) fn ensure_ort_initialized() -> Result<(), String> {
+        static READY: Mutex<bool> = Mutex::new(false);
+        let mut ready = READY.lock_safe();
         if !is_runtime_installed() {
             return Err("ONNX Runtime CPU 运行库未安装".into());
         }
-        if self.ort_ready {
+        if *ready {
             return Ok(());
         }
         let lib_path = runtime_lib_path();
         let builder = ort::init_from(&lib_path)
             .map_err(|e| format!("动态加载 ONNX Runtime 失败 ({}): {e}", lib_path.display()))?;
         let _ = builder.with_name("hoverdict").commit();
-        self.ort_ready = true;
+        *ready = true;
         Ok(())
     }
 
@@ -92,7 +92,7 @@ impl SessionStore {
         rec_model: &str,
         cpu_threads: u32,
     ) -> Result<(&mut DetEntry, &mut RecEntry), String> {
-        self.ensure_ort_initialized()?;
+        Self::ensure_ort_initialized()?;
         let threads = resolve_cpu_threads(cpu_threads);
         if self.configured_threads != threads {
             self.det_sessions.clear();
@@ -151,7 +151,7 @@ where
     f(det, rec)
 }
 
-fn resolve_cpu_threads(configured: u32) -> usize {
+pub(super) fn resolve_cpu_threads(configured: u32) -> usize {
     if configured > 0 {
         return (configured as usize).clamp(1, 16);
     }
@@ -161,7 +161,7 @@ fn resolve_cpu_threads(configured: u32) -> usize {
     (avail / 2).clamp(2, 4)
 }
 
-fn build_cpu_session(onnx_path: &std::path::Path, threads: usize) -> Result<Session, String> {
+pub(super) fn build_cpu_session(onnx_path: &std::path::Path, threads: usize) -> Result<Session, String> {
     Session::builder()
         .map_err(|e| format!("创建 ONNX SessionBuilder 失败: {e}"))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
@@ -176,6 +176,11 @@ fn build_cpu_session(onnx_path: &std::path::Path, threads: usize) -> Result<Sess
 
 /// Immediately drop all loaded ONNX sessions to reclaim memory.
 pub fn unload_all_sessions() {
+    super::formula::unload(0);
+    unload_text_sessions();
+}
+
+pub(super) fn unload_text_sessions() {
     let mut store = STORE.lock_safe();
     if !store.det_sessions.is_empty() || !store.rec_sessions.is_empty() {
         store.det_sessions.clear();
@@ -189,6 +194,7 @@ pub fn unload_if_idle(idle_secs: u64) {
     if idle_secs == 0 {
         return;
     }
+    super::formula::unload(idle_secs);
     let mut store = STORE.lock_safe();
     if (store.det_sessions.is_empty() && store.rec_sessions.is_empty())
         || store.last_used.elapsed() < Duration::from_secs(idle_secs)

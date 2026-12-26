@@ -1454,6 +1454,24 @@ impl SettingsController {
                         PPOCR_REC_TINY.into()
                     };
 
+                    let mode = |idx| match idx {
+                        1 => "display",
+                        2 => "display_inline",
+                        _ => "off",
+                    };
+                    let overlay = mode(w.get_formula_overlay_idx());
+                    let snip = mode(w.get_formula_snip_idx());
+                    if overlay == "off" && snip == "off"
+                        && (g.cfg.ocr.formula_overlay != "off" || g.cfg.ocr.formula_snip != "off")
+                    {
+                        hoverdict_core::runtime::spawn(async {
+                            let _ = tokio::task::spawn_blocking(|| {
+                                hoverdict_core::platform::ocr::ppocr::formula::unload(0);
+                            }).await;
+                        });
+                    }
+                    g.cfg.ocr.formula_overlay = overlay.into();
+                    g.cfg.ocr.formula_snip = snip.into();
                     g.cfg.ocr.cpu_threads = match w.get_ocr_cpu_threads_idx() {
                         1 => 2,
                         2 => 4,
@@ -1561,9 +1579,16 @@ impl SettingsController {
                 let inner_done = Arc::clone(&inner_c);
                 let weak_done = weak.clone();
                 hoverdict_core::runtime::spawn(async move {
+                    use hoverdict_core::platform::ocr::ppocr::{COMP_MFD, COMP_ORT_RUNTIME};
+                    let reset = matches!(cid.as_str(), COMP_MFD | COMP_ORT_RUNTIME);
                     let res = controller::delete_ocr_component(cid).await;
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_done.upgrade() {
+                            if reset && res.is_ok() {
+                                w.set_formula_overlay_idx(0);
+                                w.set_formula_snip_idx(0);
+                                w.invoke_ocr_config_changed();
+                            }
                             sync_ocr_storage_ui(&w, &inner_done);
                             match res {
                                 Ok(msg) => {
@@ -1645,11 +1670,21 @@ impl SettingsController {
         {
             let weak = win.as_weak();
             win.on_ocr_unload_memory_clicked(move || {
-                controller::unload_ppocr_sessions();
-                if let Some(w) = weak.upgrade() {
-                    w.set_ocr_download_status("✓ 已释放内存中的 ONNX 推理会话".into());
-                    w.set_ocr_download_status_kind(1);
-                }
+                let weak = weak.clone();
+                hoverdict_core::runtime::spawn(async move {
+                    let result = tokio::task::spawn_blocking(controller::unload_ppocr_sessions).await;
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = weak.upgrade() {
+                            if result.is_ok() {
+                                w.set_ocr_download_status("✓ 已释放内存中的 ONNX 推理会话".into());
+                                w.set_ocr_download_status_kind(1);
+                            } else {
+                                w.set_ocr_download_status("释放推理会话失败".into());
+                                w.set_ocr_download_status_kind(2);
+                            }
+                        }
+                    });
+                });
             });
         }
 
@@ -2476,6 +2511,13 @@ fn sync_ocr_config_to_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>
     win.set_ocr_hover_det_idx(if o.hover.det_model == PPOCR_DET_SMALL { 1 } else { 0 });
     win.set_ocr_hover_rec_idx(if o.hover.rec_model == PPOCR_REC_SMALL { 1 } else { 0 });
 
+    let mode_idx = |mode: &str| match mode {
+        "display" => 1,
+        "display_inline" => 2,
+        _ => 0,
+    };
+    win.set_formula_overlay_idx(mode_idx(&o.formula_overlay));
+    win.set_formula_snip_idx(mode_idx(&o.formula_snip));
     win.set_ocr_cpu_threads_idx(match o.cpu_threads {
         2 => 1,
         4 => 2,
@@ -2515,6 +2557,9 @@ fn sync_ocr_storage_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) 
         })
         .unwrap_or((false, false, false));
 
+    win.set_formula_ready(st.runtime_installed && st.components.iter().any(|c| {
+        c.id == hoverdict_core::platform::ocr::ppocr::COMP_MFD && c.installed
+    }));
     win.set_ocr_overlay_ready(ov_ready);
     win.set_ocr_snip_ready(sn_ready);
     win.set_ocr_hover_ready(hv_ready);

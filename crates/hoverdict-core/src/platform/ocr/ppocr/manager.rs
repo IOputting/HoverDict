@@ -16,6 +16,41 @@ use crate::core::config::{
 use crate::core::sync::LockExt;
 
 pub const COMP_ORT_RUNTIME: &str = "ort_runtime";
+pub const COMP_MFD: &str = "pix2text_mfd_20240618";
+pub(super) const MFD_FILE: &str = "mfd-v20240618.onnx";
+const MFD_SIZE: u64 = 44_573_224;
+const MFD_REV: &str = "fc3797af79391c32ed0d56f8b5f437b5a49271be";
+const MFD_SHA: &str = "51a8854743b17ae654729af8db82a630c1ccfa06debf4856c8b28055f87d02c1";
+
+pub(super) fn verify_mfd(path: &Path) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|_| "请先下载 Pix2Text-MFD")?;
+    let mut hash = Sha256::new();
+    let mut buf = [0; 65536];
+    let mut total = 0;
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MFD_SIZE {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    use std::fmt::Write as _;
+    let mut digest = String::with_capacity(64);
+    for byte in hash.finalize().as_slice() {
+        let _ = write!(&mut digest, "{byte:02x}");
+    }
+    if total != MFD_SIZE || digest != MFD_SHA {
+        return Err("公式模型校验失败，请删除后重新下载 Pix2Text-MFD".into());
+    }
+    Ok(())
+}
+
 pub const ORT_VERSION: &str = "1.23.2";
 
 #[derive(Debug, Clone)]
@@ -62,6 +97,13 @@ pub const OCR_COMPONENT_SPECS: &[OcrComponentSpec] = &[
         desc: "标准识别模型（50 语种，含中日英），中文精度更高",
         approx_size: "20.2 MB",
         hf_repo: Some("PaddlePaddle/PP-OCRv6_small_rec_onnx"),
+    },
+    OcrComponentSpec {
+        id: COMP_MFD,
+        name: "Pix2Text-MFD",
+        desc: "截图公式区域检测，支持系统 OCR 和 PP-OCR，不识别 LaTeX",
+        approx_size: "44.6 MB",
+        hf_repo: Some("breezedeus/pix2text-mfd"),
     },
 ];
 
@@ -201,11 +243,15 @@ pub fn model_paths(model_id: &str) -> Option<(PathBuf, PathBuf)> {
 }
 
 pub fn is_model_installed(model_id: &str) -> bool {
+    if model_id == COMP_MFD {
+        return fs::metadata(model_dir(model_id).join(MFD_FILE))
+            .is_ok_and(|m| m.is_file() && m.len() == MFD_SIZE);
+    }
     model_paths(model_id).is_some()
 }
 
 pub fn is_pair_ready(det_model: &str, rec_model: &str) -> bool {
-    is_runtime_installed() && is_model_installed(det_model) && is_model_installed(rec_model)
+    is_runtime_installed() && model_paths(det_model).is_some() && model_paths(rec_model).is_some()
 }
 
 fn dir_size_bytes(dir: &Path) -> u64 {
@@ -387,6 +433,12 @@ async fn download_file_streaming(
             }
             match chunk_res {
                 Ok(bytes) => {
+                    if component_id == COMP_MFD && dest_part.ends_with(MFD_FILE)
+                        && downloaded + bytes.len() as u64 > MFD_SIZE
+                    {
+                        failed = Some("公式模型超出预期大小".into());
+                        break;
+                    }
                     if let Err(e) = file.write_all(&bytes) {
                         failed = Some(format!("写入文件失败: {e}"));
                         break;
@@ -672,6 +724,36 @@ async fn install_model(
 
     let hosts = mirror_hosts(mirror);
     let res: Result<(), String> = async {
+        if spec.id == COMP_MFD {
+            let file = staging_dir.join(MFD_FILE);
+            let mut error = String::new();
+            for host in hosts {
+                let url = format!("https://{host}/{repo}/resolve/{MFD_REV}/{MFD_FILE}");
+                let res = download_file_streaming(
+                    http, &[url], &file, spec.id, "公式模型", prog_start, prog_span * 0.96, cancel,
+                ).await;
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("已取消下载".into());
+                }
+                if let Err(e) = res {
+                    error = e;
+                    continue;
+                }
+                update_component_progress(spec.id, 0.98, "正在校验公式模型…");
+                let path = file.clone();
+                if let Err(e) = tokio::task::spawn_blocking(move || verify_mfd(&path))
+                    .await.map_err(|e| e.to_string())?
+                {
+                    error = e;
+                    continue;
+                }
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("已取消下载".into());
+                }
+                return swap_staged_dir(&staging_dir, &target_dir);
+            }
+            return Err(error);
+        }
         // 1. Download inference.yml into isolated staging directory
         let yml_urls: Vec<String> = hosts
             .iter()
@@ -720,7 +802,7 @@ async fn install_model(
         tokio::task::spawn_blocking(move || {
             validate_staged_model(&model_id, &yml_staged, &onnx_staged)?;
             if target_c.exists() {
-                super::runtime::unload_all_sessions();
+                super::runtime::unload_text_sessions();
             }
             swap_staged_dir(&stage_c, &target_c)
         })
@@ -789,12 +871,21 @@ pub async fn download_component(
 
 /// Delete a single component (unloads active ONNX sessions first).
 pub fn delete_component(component_id: &str) -> Result<String, String> {
-    if ACTIVE_DOWNLOADS.lock_safe().contains_key(component_id) {
+    if !OCR_COMPONENT_SPECS.iter().any(|s| s.id == component_id) {
+        return Err("未知 OCR 组件".into());
+    }
+    if (component_id == COMP_ORT_RUNTIME && has_active_downloads())
+        || ACTIVE_DOWNLOADS.lock_safe().contains_key(component_id) {
         return Err("该组件正在下载中，请先取消下载".into());
     }
-    super::runtime::unload_all_sessions();
     if component_id == COMP_ORT_RUNTIME {
+        super::runtime::unload_all_sessions();
         return delete_runtime_dir();
+    }
+    if component_id == COMP_MFD {
+        super::formula::unload(0);
+    } else {
+        super::runtime::unload_text_sessions();
     }
     let dir = model_dir(component_id);
     if dir.exists() {
@@ -831,10 +922,10 @@ pub fn delete_all_ppocr() -> Result<String, String> {
     }
     let rt_msg = delete_runtime_dir()?;
     if is_runtime_pending_delete() {
-        Ok(format!("已删除全部 PP-OCRv6 模型；{rt_msg}"))
+        Ok(format!("已删除全部 OCR 模型；{rt_msg}"))
     } else {
         let _ = fs::remove_dir_all(ocr_root_dir());
-        Ok("已一键清空 ONNX Runtime 运行库与全部 PP-OCRv6 模型".into())
+        Ok("已一键清空 ONNX Runtime 运行库与全部 OCR 模型".into())
     }
 }
 
@@ -843,9 +934,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn specs_cover_runtime_and_all_four_models() {
+    fn specs_cover_runtime_and_all_models() {
         let ids: Vec<&str> = OCR_COMPONENT_SPECS.iter().map(|s| s.id).collect();
         assert!(ids.contains(&COMP_ORT_RUNTIME));
+        assert!(ids.contains(&COMP_MFD));
         assert!(ids.contains(&PPOCR_DET_TINY));
         assert!(ids.contains(&PPOCR_DET_SMALL));
         assert!(ids.contains(&PPOCR_REC_TINY));

@@ -24,7 +24,10 @@ pub use hover::ocr_word_at_crop_cancellable;
 pub use text_score::clean_ocr_text;
 pub use word_hit::HoverOcrHints;
 
+#[cfg(test)]
 use blocks::group_lines_into_blocks;
+use blocks::group_around_regions;
+use ppocr::formula::Region;
 #[cfg(test)]
 use hover::{crop_hover_fingerprint, hover_crop_cache_get, hover_crop_cache_put};
 #[cfg(target_os = "macos")]
@@ -286,7 +289,7 @@ fn refine_line_box_to_ink(rgb: &RgbImage, b: &mut OcrBlock) {
     }
 }
 
-fn ocr_rgb_tesseract_blocks(img: &RgbImage) -> Result<OcrBlocksOutcome, String> {
+fn ocr_rgb_tesseract_blocks(img: &RgbImage, regions: &[Region]) -> Result<OcrBlocksOutcome, String> {
     let (ow, oh) = img.dimensions();
     if ow == 0 || oh == 0 {
         return Ok(OcrBlocksOutcome::Empty);
@@ -322,7 +325,7 @@ fn ocr_rgb_tesseract_blocks(img: &RgbImage) -> Result<OcrBlocksOutcome, String> 
     }
     // Group lines into blocks BEFORE ink refinement so raw Tesseract line heights and
     // baselines drive paragraph grouping; then refine single-line blocks to exact ink bounds.
-    let mut blocks = group_lines_into_blocks(lines);
+    let mut blocks = group_around_regions(lines, regions);
     for b in &mut blocks {
         refine_line_box_to_ink(img, b);
     }
@@ -369,8 +372,9 @@ fn ocr_rgb_tesseract_text(img: &RgbImage) -> Result<String, String> {
 /// Perform OCR directly on an in-memory `RgbImage` (zero PNG encode/decode overhead),
 /// honoring the caller's per-scenario OCR routing (`system` or `ppocr_v6`, with automatic
 /// fallback to system OCR if PP-OCRv6 is not installed or fails).
-pub fn ocr_rgb_blocks_with_route(
+pub(crate) fn ocr_rgb_blocks_with_route(
     rgb: &RgbImage,
+    regions: &[Region],
     route: &crate::core::config::OcrRouteConfig,
     cpu_threads: u32,
 ) -> Result<OcrBlocksOutcome, String> {
@@ -380,7 +384,7 @@ pub fn ocr_rgb_blocks_with_route(
         match ppocr::recognize_line_blocks(rgb, &route.det_model, &route.rec_model, cpu_threads) {
             Ok(lines) => {
                 let raw_count = lines.len();
-                let blocks = group_lines_into_blocks(lines);
+                let blocks = group_around_regions(lines, regions);
                 crate::core::log::info(
                     "ocr",
                     &format!(
@@ -412,18 +416,22 @@ pub fn ocr_rgb_blocks_with_route(
             }
         }
     }
-    ocr_rgb_blocks(rgb)
+    system_blocks(rgb, regions)
 }
 
 /// Perform OCR directly on an in-memory `RgbImage` (zero PNG encode/decode overhead).
 pub fn ocr_rgb_blocks(rgb: &RgbImage) -> Result<OcrBlocksOutcome, String> {
+    system_blocks(rgb, &[])
+}
+
+fn system_blocks(rgb: &RgbImage, regions: &[Region]) -> Result<OcrBlocksOutcome, String> {
     #[cfg(target_os = "windows")]
     {
         let started = std::time::Instant::now();
         match run_windows_ocr_rgb_lines(rgb) {
             WinOcrLinesOutcome::Lines(lines, w, h) => {
                 let raw_count = lines.len();
-                let blocks = group_lines_into_blocks(lines);
+                let blocks = group_around_regions(lines, regions);
                 crate::core::log::info(
                     "ocr",
                     &format!(
@@ -465,7 +473,7 @@ pub fn ocr_rgb_blocks(rgb: &RgbImage) -> Result<OcrBlocksOutcome, String> {
         let _ = std::fs::remove_file(&tmp);
         if let Some((lines, w, h)) = res {
             let raw_count = lines.len();
-            let blocks = group_lines_into_blocks(lines);
+            let blocks = group_around_regions(lines, regions);
             crate::core::log::info(
                 "ocr",
                 &format!(
@@ -490,7 +498,7 @@ pub fn ocr_rgb_blocks(rgb: &RgbImage) -> Result<OcrBlocksOutcome, String> {
         }
     }
 
-    ocr_rgb_tesseract_blocks(rgb)
+    ocr_rgb_tesseract_blocks(rgb, regions)
 }
 
 pub fn ocr_rgb_text_with_route(

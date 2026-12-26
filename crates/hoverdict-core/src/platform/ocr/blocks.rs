@@ -952,7 +952,15 @@ fn mark_unmarked_vertical_lists(entries: &mut [LineEntry]) {
 
 /// Group OCR text lines into visual paragraphs / UI sections / options based on
 /// vertical spacing, horizontal alignment, and font height similarity.
-pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
+#[cfg(test)]
+pub(super) fn group_lines_into_blocks(lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
+    group_around_regions(lines, &[])
+}
+
+pub(super) fn group_around_regions(
+    mut lines: Vec<OcrBlock>,
+    regions: &[super::ppocr::formula::Region],
+) -> Vec<OcrBlock> {
     lines.retain(|l| !l.text.trim().is_empty() && l.w > 0 && l.h > 0);
     let mut entries = extract_lines_with_marker_evidence(lines);
     if entries.len() <= 1 {
@@ -1035,6 +1043,13 @@ pub(super) fn group_lines_into_blocks(mut lines: Vec<OcrBlock>) -> Vec<OcrBlock>
         if !line_is_confirmed_list_start {
             // Try to attach to the most recent compatible block above
             for b in accs.iter_mut().rev() {
+                let x = b.x.min(line.x);
+                let y = b.y.min(line.y);
+                if regions.iter().any(|r| r.intersects(
+                    x, y, b.right.max(line_right) - x, b.bottom.max(line_bottom) - y,
+                )) {
+                    continue;
+                }
                 let prev_ends_digit = b
                     .text
                     .trim_end()
