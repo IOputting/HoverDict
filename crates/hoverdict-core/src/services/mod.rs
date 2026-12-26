@@ -481,7 +481,7 @@ pub fn select_overlay_services(cfg: &AppConfig, is_word: bool) -> Vec<String> {
     };
 
     let mut out: Vec<String> = Vec::with_capacity(3);
-    let mut push_matching = |pred: &dyn Fn(&str) -> bool| {
+    let push_matching = |out: &mut Vec<String>, pred: &dyn Fn(&str) -> bool| {
         for id in &cfg.service_order {
             if out.len() >= 3 {
                 break;
@@ -493,22 +493,22 @@ pub fn select_overlay_services(cfg: &AppConfig, is_word: bool) -> Vec<String> {
     };
 
     // Tier 1: matches word/sentence preference and is non-dict-like (clean concise glosses)
-    push_matching(&|id| {
+    push_matching(&mut out, &|id| {
         matches_kind(id) && !(if is_word { is_dict_like(id) } else { is_dict_only(id) })
     });
     // Tier 2: matches word/sentence preference and is not dict-only (e.g. Youdao for single words)
-    push_matching(&|id| matches_kind(id) && !is_dict_only(id));
+    push_matching(&mut out, &|id| matches_kind(id) && !is_dict_only(id));
     // Tier 3: any auto-enabled service matching word/sentence (e.g. bing_dict when it's the only word service)
     if out.is_empty() {
-        push_matching(&|id| matches_kind(id));
+        push_matching(&mut out, &|id| matches_kind(id));
     }
     // Tier 4: if no auto service matches the word/sentence filter (e.g. only Google with default
     // query_word=false enabled), fall back to other auto-enabled non-dict-only services.
     if out.is_empty() {
-        push_matching(&|id| !is_dict_only(id));
+        push_matching(&mut out, &|id| !is_dict_only(id));
     }
     if out.is_empty() {
-        push_matching(&|_| true);
+        push_matching(&mut out, &|_| true);
     }
     out
 }
