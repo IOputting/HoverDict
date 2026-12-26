@@ -23,7 +23,16 @@ pub use win_native::trim_process_working_set;
 pub fn init_slint_backend() -> Result<(), slint::PlatformError> {
     #[cfg(target_os = "windows")]
     {
-        slint::BackendSelector::new().select()
+        use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
+        slint::BackendSelector::new()
+            .with_winit_window_attributes_hook(|attrs| {
+                if attrs.decorations {
+                    attrs
+                } else {
+                    attrs.with_skip_taskbar(true).with_active(false)
+                }
+            })
+            .select()
     }
     #[cfg(target_os = "linux")]
     {

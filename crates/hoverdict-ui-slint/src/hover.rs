@@ -247,6 +247,7 @@ impl HoverController {
                     // Use `is_overlay = true` so `WS_EX_NOACTIVATE` / X11 `TOOLTIP` is cleared while inline editing.
                     crate::win_native::configure_popup_window(w.window(), true);
                     crate::win_native::force_activate_overlay(w.window());
+                    #[cfg(not(target_os = "windows"))]
                     crate::win_native::apply_rounded_region(w.window(), 12.0, 2.0);
                     w.window().request_redraw();
                 }

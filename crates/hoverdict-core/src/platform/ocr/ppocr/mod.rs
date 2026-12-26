@@ -169,10 +169,12 @@ fn refine_ppocr_line_boxes(
             }
 
             // Sample 1px border outside the clamped search box to estimate background uniformity.
-            let bx0 = sx0.saturating_sub(1) as u32;
-            let by0 = sy0.saturating_sub(1) as u32;
-            let bx1 = (sx1 + 1).min(iw_i) as u32;
-            let by1 = (sy1 + 1).min(ih_i) as u32;
+            // The search coordinates are already non-negative. Saturate at zero,
+            // not i32::MIN, when the detection touches the left or top edge.
+            let bx0 = (sx0 as u32).saturating_sub(1);
+            let by0 = (sy0 as u32).saturating_sub(1);
+            let bx1 = (sx1 as u32 + 1).min(iw);
+            let by1 = (sy1 as u32 + 1).min(ih);
             let step_x = (bw / 24).max(1);
             let mut rs = Vec::new();
             let mut gs = Vec::new();
@@ -484,6 +486,30 @@ mod tests {
         assert_eq!(out[1].text, "world");
         assert_eq!(out[0].x, 10);
         assert!(out[1].x > out[0].x + out[0].w);
+    }
+
+    #[test]
+    fn refine_ppocr_line_boxes_samples_only_inside_image_at_edges() {
+        for (x0, y0) in [(0, 4), (4, 0), (0, 0), (8, 8)] {
+            let mut img = RgbImage::from_pixel(24, 24, image::Rgb([255; 3]));
+            let b = det::DetBox {
+                x0,
+                y0,
+                x1: x0 + 16,
+                y1: y0 + 16,
+                core_x0: x0 + 3,
+                core_y0: y0 + 4,
+                core_x1: x0 + 13,
+                core_y1: y0 + 12,
+            };
+            for y in b.core_y0..b.core_y1 {
+                for x in b.core_x0..b.core_x1 {
+                    img.put_pixel(x as u32, y as u32, image::Rgb([0; 3]));
+                }
+            }
+            let refined = refine_ppocr_line_boxes(&img, &[(b, "edge".into(), 1.0)]);
+            assert_eq!(refined, [(b.core_x0, b.core_y0, 10, 8)]);
+        }
     }
 
     #[test]

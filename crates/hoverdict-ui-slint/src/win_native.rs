@@ -138,69 +138,20 @@ fn win32_hwnd(w: &winit::window::Window) -> Option<windows_sys::Win32::Foundatio
     }
 }
 
+#[cfg(target_os = "windows")]
+mod popup;
+
 pub fn configure_popup_window(win: &slint::Window, is_overlay: bool) {
     let _ = win.with_winit_window(|w| {
-        w.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
-        w.set_decorations(false);
+        #[cfg(not(target_os = "windows"))]
+        {
+            w.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
+            w.set_decorations(false);
+        }
 
         #[cfg(target_os = "windows")]
-        {
-            use winit::platform::windows::WindowExtWindows;
-            w.set_skip_taskbar(true);
-            if let Some(raw) = win32_hwnd(w) {
-                use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
-                    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-                    WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-                    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
-                };
-                unsafe {
-                    let style = GetWindowLongPtrW(raw, GWL_STYLE);
-                    let strip = (WS_BORDER
-                        | WS_THICKFRAME
-                        | WS_DLGFRAME
-                        | WS_CAPTION
-                        | WS_SYSMENU
-                        | WS_MINIMIZEBOX
-                        | WS_MAXIMIZEBOX) as isize;
-                    SetWindowLongPtrW(raw, GWL_STYLE, (style & !strip) | (WS_POPUP as isize));
-
-                    let ex = GetWindowLongPtrW(raw, GWL_EXSTYLE);
-                    let next_ex = if is_overlay {
-                        (ex & !(WS_EX_NOACTIVATE as isize)) | (WS_EX_TOOLWINDOW as isize)
-                    } else {
-                        ex | (WS_EX_NOACTIVATE as isize) | (WS_EX_TOOLWINDOW as isize)
-                    };
-                    SetWindowLongPtrW(raw, GWL_EXSTYLE, next_ex);
-
-                    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-                    const DWMWCP_DONOTROUND: u32 = 1;
-                    const DWMWA_BORDER_COLOR: u32 = 34;
-                    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
-                    let _ = DwmSetWindowAttribute(
-                        raw,
-                        DWMWA_WINDOW_CORNER_PREFERENCE,
-                        &DWMWCP_DONOTROUND as *const u32 as *const _,
-                        std::mem::size_of::<u32>() as u32,
-                    );
-                    let _ = DwmSetWindowAttribute(
-                        raw,
-                        DWMWA_BORDER_COLOR,
-                        &DWMWA_COLOR_NONE as *const u32 as *const _,
-                        std::mem::size_of::<u32>() as u32,
-                    );
-
-                    let _ = SetWindowPos(
-                        raw,
-                        HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    );
-                }
-            }
+        if let Some(raw) = win32_hwnd(w) {
+            popup::configure(raw, is_overlay);
         }
 
         #[cfg(target_os = "linux")]
@@ -409,10 +360,9 @@ pub fn position_popup_window(
                 use windows_sys::Win32::Foundation::RECT;
                 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    GetWindowRect, SetWindowPos, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-                    SWP_SHOWWINDOW,
+                    GetWindowRect, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
                 };
-                let mut flags = SWP_FRAMECHANGED;
+                let mut flags = 0;
                 if show {
                     flags |= SWP_SHOWWINDOW;
                 }
