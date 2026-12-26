@@ -139,12 +139,28 @@ fn recover_short_runs(rgb: &RgbImage, out: &mut Vec<DetBox>, regions: &[Region])
 // Re-read only those fragments, with a bounded number of extra engine calls.
 pub(crate) fn native_fragments(
     rgb: &RgbImage, lines: Vec<super::OcrBlock>, regions: &[Region],
-) -> Vec<super::OcrBlock> {
+) -> Result<Vec<super::OcrBlock>, String> {
     if regions.is_empty() {
-        return lines;
+        return Ok(lines);
     }
+    let (result, skipped) = reread_lines(rgb, lines, regions, super::super::ocr_rgb_text);
+    if skipped > 0 {
+        let message = format!("有 {skipped} 行公式旁的正文未能完整识别，已保留原图。可缩小选区或换用 PP-OCR。");
+        if result.is_empty() {
+            return Err(message);
+        }
+        crate::platform::send_notification("HoverDict OCR", &message);
+    }
+    Ok(result)
+}
+
+fn reread_lines(
+    rgb: &RgbImage, lines: Vec<super::OcrBlock>, regions: &[Region],
+    mut recognize: impl FnMut(&RgbImage) -> Result<String, String>,
+) -> (Vec<super::OcrBlock>, usize) {
     let mut result = Vec::with_capacity(lines.len());
     let mut budget = 16;
+    let mut skipped = 0;
     for line in lines {
         if !regions.iter().any(|r| r.intersects(line.x, line.y, line.w, line.h)) {
             result.push(line);
@@ -160,19 +176,24 @@ pub(crate) fn native_fragments(
             continue;
         }
         let parts = split_boxes(rgb, vec![crop(area, area)], regions);
+        // Never place the original full line into a smaller surviving crop.
+        // Commit a row only if all its fragments fit and decode successfully.
+        if parts.is_empty() || parts.len() > budget || parts.iter().any(|b| {
+            regions.iter().any(|r| r.intersects(b.x0, b.y0, b.width(), b.height()))
+        }) {
+            skipped += 1;
+            continue;
+        }
+        let start = result.len();
         for b in &parts {
-            let text = if parts.len() == 1 {
-                line.text.clone()
-            } else {
-                if budget == 0 {
-                    break;
-                }
-                budget -= 1;
-                let patch = image::imageops::crop_imm(
-                    rgb, b.x0 as u32, b.y0 as u32, b.width() as u32, b.height() as u32,
-                ).to_image();
-                let Ok(text) = super::super::ocr_rgb_text(&patch) else { continue };
-                text
+            budget -= 1;
+            let patch = image::imageops::crop_imm(
+                rgb, b.x0 as u32, b.y0 as u32, b.width() as u32, b.height() as u32,
+            ).to_image();
+            let Some(text) = recognize(&patch).ok().filter(|s| !s.trim().is_empty()) else {
+                result.truncate(start);
+                skipped += 1;
+                break;
             };
             result.push(super::OcrBlock {
                 x: b.core_x0, y: b.core_y0, w: b.core_x1 - b.core_x0,
@@ -181,12 +202,38 @@ pub(crate) fn native_fragments(
             });
         }
     }
-    result
+    (result, skipped)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_budget_and_errors_preserve_complete_rows() {
+        let mut img = RgbImage::new(80, 20);
+        let cut = Region { inline: true, left: 30, right: 50, top: 0, bottom: 20 };
+        let line = super::super::OcrBlock {
+            x: 0, y: 0, w: 80, h: 20, avg_line_h: 20, line_count: 1, text: "whole".into(),
+        };
+        for x in 5..20 {
+            for y in 4..16 {
+                img.put_pixel(x, y, image::Rgb([255; 3]));
+            }
+        }
+        let (out, skipped) = reread_lines(&img, vec![line.clone(); 17], &[cut], |_| Ok("left".into()));
+        assert_eq!((out.len(), skipped), (16, 1));
+        assert!(out.iter().all(|b| b.text == "left"));
+        for x in 55..70 {
+            for y in 4..16 {
+                img.put_pixel(x, y, image::Rgb([255; 3]));
+            }
+        }
+        let mut replies = [Ok("left".into()), Err("failed".into())].into_iter();
+        let (out, skipped) = reread_lines(&img, vec![line], &[cut], |_| replies.next().unwrap());
+        assert!(out.is_empty());
+        assert_eq!(skipped, 1);
+    }
 
     #[test]
     fn two_variables_create_three_independent_recognition_crops() {

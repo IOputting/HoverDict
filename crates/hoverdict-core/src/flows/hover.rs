@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::core::lang::{detect_language, resolve_target_language};
 use crate::core::sync::LockExt;
+#[cfg(target_os = "linux")]
 use crate::core::text::truncate_chars;
 use crate::geometry::{monitor_scale_at, place_avoiding_cursor};
 use crate::platform::cursor::{probe_exact_cursor, query_pointer_fast};
@@ -12,7 +13,8 @@ use crate::platform::hotkeys::pure_modifier_hotkey;
 use crate::platform::ocr::{ocr_word_at_crop_cancellable, HoverOcrHints};
 use crate::platform::selection;
 use crate::platform::tts::speak_start;
-use crate::state::{MAX_RAW_SELECTION_CHARS, MAX_SELECTION_CHARS};
+#[cfg(target_os = "linux")]
+use crate::state::MAX_RAW_SELECTION_CHARS;
 use crate::ui_host::{AppContext, HoverStatePayload, WindowId};
 
 /// Short cooldown tracker for hover lookup services that fail/timeout repeatedly.
@@ -237,9 +239,10 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
         };
 
         if sel_takes_priority {
-            st.selection
-                .wait_for_probe(Duration::from_millis(220))
-                .await;
+            // Drag/double-click probes can still be waiting for accessibility
+            // or clipboard restoration. Do not race them with a hover capture.
+            let gesture = st.selection.current_gesture_id();
+            st.selection.wait_for_probe(Duration::from_secs(2)).await;
             if st.hover.seq.load(Ordering::SeqCst) != gen {
                 return;
             }
@@ -268,7 +271,7 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
                 #[cfg(target_os = "linux")]
                 let raw = raw.and_then(|t| {
                     let norm = truncate_chars(&t, MAX_RAW_SELECTION_CHARS);
-                    if st.selection.accept_if_changed(&norm, false) {
+                    if st.selection.accept_linux_hotkey_selection(&norm, Duration::from_secs(6)) {
                         Some(norm)
                     } else {
                         None
@@ -277,18 +280,18 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
 
                 raw.map(|t| (t, None))
             };
-            if st.hover.seq.load(Ordering::SeqCst) != gen {
+            if st.hover.seq.load(Ordering::SeqCst) != gen
+                || st.selection.current_gesture_id() != gesture
+            {
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            if crate::platform::apple::pid() != origin {
                 return;
             }
             if let Some((txt, sel_rect)) = selected {
                 ctx.ui.hide_window(WindowId::Pop);
-                if st.config_snapshot().selection_overlay_replace {
-                    let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
-                    crate::flows::show_selection_overlay(&ctx, query, sel_rect).await;
-                } else {
-                    let query = truncate_chars(&txt, MAX_RAW_SELECTION_CHARS);
-                    ctx.query_in_mini(&query);
-                }
+                super::present_selection(&ctx, &txt, sel_rect).await;
                 return;
             }
         }

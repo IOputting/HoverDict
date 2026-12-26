@@ -326,7 +326,7 @@ fn ocr_rgb_tesseract_blocks(img: &RgbImage, regions: &[Region]) -> Result<OcrBlo
     }
     // Group lines into blocks BEFORE ink refinement so raw Tesseract line heights and
     // baselines drive paragraph grouping; then refine single-line blocks to exact ink bounds.
-    let lines = ppocr::native_fragments(img, lines, regions);
+    let lines = ppocr::native_fragments(img, lines, regions)?;
     let mut blocks = toc::group(img, lines, regions);
     for b in &mut blocks {
         refine_line_box_to_ink(img, b);
@@ -434,7 +434,7 @@ fn system_blocks(rgb: &RgbImage, regions: &[Region]) -> Result<OcrBlocksOutcome,
         let started = std::time::Instant::now();
         match run_windows_ocr_rgb_lines(rgb) {
             WinOcrLinesOutcome::Lines(lines, w, h) => {
-                let lines = ppocr::native_fragments(rgb, lines, regions);
+                let lines = ppocr::native_fragments(rgb, lines, regions)?;
                 let raw_count = lines.len();
                 let blocks = toc::group(rgb, lines, regions);
                 crate::core::log::info(
@@ -479,7 +479,7 @@ fn system_blocks(rgb: &RgbImage, regions: &[Region]) -> Result<OcrBlocksOutcome,
             }
             Ok((lines, w, h)) => {
                 if lines.is_empty() { return Ok(OcrBlocksOutcome::Empty); }
-                let lines = ppocr::native_fragments(rgb, lines, regions);
+                let lines = ppocr::native_fragments(rgb, lines, regions)?;
                 let raw_count = lines.len();
                 let blocks = toc::group(rgb, lines, regions);
                 crate::core::log::info(

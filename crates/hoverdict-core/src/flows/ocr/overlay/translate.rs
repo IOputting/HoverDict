@@ -196,6 +196,22 @@ fn hedge_delay_for(service_id: &str) -> Duration {
     Duration::from_millis(ms)
 }
 
+pub(super) enum Expected<'a> {
+    Text,
+    Lines(usize),
+    Context(&'a super::context::Plan),
+}
+
+impl Expected<'_> {
+    fn accepts(&self, text: &str) -> bool {
+        match self {
+            Self::Text => true,
+            Self::Lines(n) => response_matches_expected_lines(text, Some(*n)),
+            Self::Context(plan) => plan.restore(text).is_some(),
+        }
+    }
+}
+
 pub(super) struct RaceOutcome {
     pub text: String,
     pub error: Option<String>,
@@ -211,7 +227,7 @@ pub(super) async fn translate_fastest_race(
     text: String,
     from_lang: String,
     target: String,
-    expected_lines: Option<usize>,
+    expected: Expected<'_>,
     preselected_candidates: Option<Vec<String>>,
 ) -> RaceOutcome {
     use std::sync::atomic::Ordering;
@@ -308,7 +324,7 @@ pub(super) async fn translate_fastest_race(
         match tokio::time::timeout_at(wait_until, rx.recv()).await {
             Ok(Some((sid, elapsed_ms, Ok(translated)))) => {
                 in_flight = in_flight.saturating_sub(1);
-                if response_matches_expected_lines(&translated, expected_lines) {
+                if expected.accepts(&translated) {
                     record_service_success(&sid, elapsed_ms);
                     for h in handles {
                         h.abort();
@@ -320,7 +336,7 @@ pub(super) async fn translate_fastest_race(
                     };
                 }
                 record_service_failure(&sid);
-                last_err = Some("批量翻译行数不匹配".into());
+                last_err = Some("译文行数或占位符不匹配".into());
                 launch_next(&mut next_idx, &mut in_flight, &mut next_hedge_at, &mut handles);
             }
             Ok(Some((sid, _elapsed_ms, Err(e)))) => {
@@ -372,6 +388,15 @@ mod tests {
         assert_eq!(extract_concise_word_meaning("adv. 容易地，轻易地"), "容易地");
         assert_eq!(extract_concise_word_meaning("v. 较高；偏高"), "较高");
         assert_eq!(extract_concise_word_meaning("（美）地铁；地下通道"), "地铁");
+    }
+
+    #[test]
+    fn reject_broken_markers_before_picking_a_winner() {
+        let plan = super::super::context::Plan::for_text("Set to 100 MHz").unwrap();
+        let expected = Expected::Context(&plan);
+        assert!(!expected.accepts("设置为"));
+        assert!(!expected.accepts("{{HD1}}"));
+        assert!(expected.accepts("设置为 {{HD1}}"));
     }
 
     #[test]

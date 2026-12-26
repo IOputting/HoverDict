@@ -27,7 +27,7 @@ use layout::{
 };
 use translate::{
     format_overlay_line, format_translation_text, has_translatable_chars,
-    select_overlay_candidates, translate_fastest_race,
+    select_overlay_candidates, translate_fastest_race, Expected,
 };
 
 type Work = (usize, String, String, String, usize);
@@ -451,7 +451,7 @@ pub(super) async fn run_ocr_blocks_overlay(
                     text,
                     from_lang,
                     target,
-                    None,
+                    Expected::Text,
                     Some(batch_candidates),
                 )
                 .await;
@@ -490,7 +490,7 @@ pub(super) async fn run_ocr_blocks_overlay(
                     joined,
                     from_lang.clone(),
                     target.clone(),
-                    plan.is_none().then_some(expected_lines),
+                    plan.as_ref().map_or(Expected::Lines(expected_lines), Expected::Context),
                     Some(batch_candidates.clone()),
                 )
                 .await
@@ -499,6 +499,21 @@ pub(super) async fn run_ocr_blocks_overlay(
                 return results;
             }
 
+            // A lone protected item has already exhausted every candidate.
+            // Never retry it as unprotected text.
+            if plan.is_some() && items.len() == 1 && batch_res.error.is_some() {
+                for idx in &items[0].0 {
+                    ctx_c.emit_overlay_block_update(OverlayBlockUpdate {
+                        seq,
+                        idx: *idx,
+                        text: batch_res.text.clone(),
+                        error: batch_res.error.clone(),
+                    });
+                }
+                return results;
+            }
+
+            let mut pending = items;
             if batch_res.error.is_none() {
                 let restored;
                 let lines: Vec<&str> = if let Some(p) = &plan {
@@ -507,9 +522,9 @@ pub(super) async fn run_ocr_blocks_overlay(
                 } else {
                     batch_res.text.lines().map(str::trim).filter(|l| !l.is_empty()).collect()
                 };
-                if lines.len() == items.len() {
+                if lines.len() == pending.len() {
                     let mut retry_items: Vec<(Vec<usize>, String)> = Vec::new();
-                    for ((indices, src), line) in items.into_iter().zip(lines) {
+                    for ((indices, src), line) in pending.into_iter().zip(lines) {
                         let line_s = format_overlay_line(&src, line);
                         if is_suspicious_batch_echo(&src, &line_s, &from_lang, &target) {
                             retry_items.push((indices, src));
@@ -530,63 +545,12 @@ pub(super) async fn run_ocr_blocks_overlay(
                             results.push((idx, line_s.clone()));
                         }
                     }
-                    if !retry_items.is_empty() {
-                        let retry_futs = retry_items.into_iter().map(|(indices, text)| {
-                            let ctx_i = Arc::clone(&ctx_c);
-                            let c_i = c.clone();
-                            let sem_i = sem_c.clone();
-                            let http_sem_i = http_sem_c.clone();
-                            let cands_i = batch_candidates.clone();
-                            let fl = from_lang.clone();
-                            let tg = target.clone();
-                            async move {
-                                let mut item_res = Vec::new();
-                                let _permit = sem_i.acquire().await.ok();
-                                if ctx_i.state.overlay.seq.load(Ordering::SeqCst) != seq {
-                                    return item_res;
-                                }
-                                let outcome = translate_fastest_race(
-                                    Arc::clone(&ctx_i.state),
-                                    c_i,
-                                    http_sem_i,
-                                    seq,
-                                    text,
-                                    fl,
-                                    tg,
-                                    None,
-                                    Some(cands_i),
-                                )
-                                .await;
-                                if ctx_i.state.overlay.seq.load(Ordering::SeqCst) != seq {
-                                    return item_res;
-                                }
-                                for idx in indices {
-                                    ctx_i.emit_overlay_block_update(OverlayBlockUpdate {
-                                        seq,
-                                        idx,
-                                        text: outcome.text.clone(),
-                                        error: outcome.error.clone(),
-                                    });
-                                    if outcome.error.is_none() {
-                                        item_res.push((idx, outcome.text.clone()));
-                                    }
-                                }
-                                item_res
-                            }
-                        });
-                        results.extend(
-                            futures_util::future::join_all(retry_futs)
-                                .await
-                                .into_iter()
-                                .flatten(),
-                        );
-                    }
-                    return results;
+                    pending = retry_items;
                 }
             }
 
             // Bounded concurrent fallback (shares the outer semaphore; no trailing sleep)
-            let fallback_futs = items.into_iter().map(|(indices, text)| {
+            let fallback_futs = pending.into_iter().map(|(indices, text)| {
                 let ctx_i = Arc::clone(&ctx_c);
                 let c_i = c.clone();
                 let sem_i = sem_c.clone();
@@ -600,20 +564,26 @@ pub(super) async fn run_ocr_blocks_overlay(
                     if ctx_i.state.overlay.seq.load(Ordering::SeqCst) != seq {
                         return item_res;
                     }
-                    let outcome = translate_fastest_race(
+                    let literal = context::Plan::for_text(&text);
+                    let query = literal.as_ref().map_or(text, |p| p.query.clone());
+                    let mut outcome = translate_fastest_race(
                         Arc::clone(&ctx_i.state),
                         c_i,
                         http_sem_i,
                         seq,
-                        text,
+                        query,
                         fl,
                         tg,
-                        None,
+                        literal.as_ref().map_or(Expected::Text, Expected::Context),
                         Some(cands_i),
                     )
                     .await;
                     if ctx_i.state.overlay.seq.load(Ordering::SeqCst) != seq {
                         return item_res;
+                    }
+                    if let Some(p) = literal.filter(|_| outcome.error.is_none()) {
+                        let Some(parts) = p.restore(&outcome.text) else { return item_res };
+                        outcome.text = parts.join("");
                     }
                     for idx in indices {
                         ctx_i.emit_overlay_block_update(OverlayBlockUpdate {
@@ -771,7 +741,7 @@ pub async fn show_selection_overlay(
         cleaned,
         detected.to_string(),
         target,
-        None,
+        Expected::Text,
         None,
     )
     .await;

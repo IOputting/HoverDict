@@ -378,15 +378,17 @@ impl InputStateMachine {
                 }
             } else if self.sel_mod_down {
                 if mod_mask == 0 && !self.lbtn && !self.rbtn {
-                    let short_tap = self
-                        .sel_mod_since
-                        .map(|t| (u128::from(self.snap.selection_hold_ms)..=650)
-                            .contains(&now.duration_since(t).as_millis()))
-                        .unwrap_or(false);
+                    // A shared key may be released before the hover timer fires
+                    // (long hover delay or moving pointer). Never lose that selection.
+                    let shared = self.snap.enable_hover_lookup && target_bit == self.hover_mod_bit;
+                    let eligible = self.sel_mod_since.is_some_and(|t| {
+                        let ms = now.duration_since(t).as_millis();
+                        ms >= u128::from(self.snap.selection_hold_ms) && (shared || ms <= 650)
+                    });
                     if !self.sel_mod_contaminated
                         && !self.hover_triggered
                         && !any_other
-                        && short_tap
+                        && eligible
                     {
                         let ok = self
                             .last_fire
@@ -943,7 +945,7 @@ mod tests {
 
     #[test]
     fn modifier_thresholds_separate_short_taps_selection_and_hover() {
-        for ms in [80, 300, 800] {
+        for ms in [80, 300, 700, 800] {
             let t = Instant::now();
             let mut cfg = default_cfg();
             cfg.selection_hold_ms = 250;
@@ -954,7 +956,7 @@ mod tests {
             let timer = sm.on_timer::<WinKeyMap>(now, false);
             assert_eq!(matches!(timer.as_slice(), [InputAction::HoverTrigger]), ms == 800);
             let release = sm.on_key::<WinKeyMap>(VK_LCONTROL, false, now, false, |_| false, None, false);
-            assert_eq!(matches!(release.as_slice(), [InputAction::SelectionHotkeyTap]), ms == 300);
+            assert_eq!(matches!(release.as_slice(), [InputAction::SelectionHotkeyTap]), matches!(ms, 300 | 700));
         }
     }
 

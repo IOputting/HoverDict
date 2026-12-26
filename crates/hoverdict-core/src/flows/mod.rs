@@ -153,13 +153,15 @@ async fn run_translate_selection(
     #[cfg(target_os = "macos")]
     if origin != crate::platform::apple::pid() { return; }
     if !txt.is_empty() {
-        if st.config_snapshot().selection_overlay_replace {
-            let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
-            show_selection_overlay(&ctx, query, sel_rect).await;
-        } else {
-            let query = truncate_chars(&txt, MAX_RAW_SELECTION_CHARS);
-            ctx.query_in_mini(&query);
-        }
+        present_selection(&ctx, &txt, sel_rect).await;
+    }
+}
+
+async fn present_selection(ctx: &Arc<AppContext>, text: &str, rect: Option<[i32; 4]>) {
+    if ctx.state.config_snapshot().selection_overlay_replace {
+        show_selection_overlay(ctx, truncate_chars(text, MAX_SELECTION_CHARS), rect).await;
+    } else {
+        ctx.query_in_mini(&truncate_chars(text, MAX_RAW_SELECTION_CHARS));
     }
 }
 

@@ -39,6 +39,15 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn for_text(text: &str) -> Option<Self> {
+        if text.contains("{{") || terms(text).next().is_none() {
+            return None;
+        }
+        let mut plan = Self::default();
+        plan.append(text);
+        Some(plan)
+    }
+
     fn mark(&mut self, value: Option<String>) {
         self.replacements.push(value);
         self.query.push_str(&format!("{{{{HD{}}}}}", self.replacements.len()));
@@ -61,6 +70,8 @@ impl Plan {
         let mut parts = Vec::new();
         let mut current = String::new();
         let mut pos = 0;
+        // Restored units (MHz, dBm, ...) do not count as translated prose.
+        let mut has_prose = false;
         let mut markers = MARKER.find_iter(reply);
         for (i, replacement) in self.replacements.iter().enumerate() {
             let m = markers.next()?;
@@ -68,19 +79,28 @@ impl Plan {
             if number != (i + 1).to_string() {
                 return None;
             }
-            current.push_str(&reply[pos..m.start()]);
+            let span = &reply[pos..m.start()];
+            has_prose |= span.chars().any(char::is_alphabetic);
+            current.push_str(span);
             if let Some(term) = replacement {
                 current.push_str(term);
             } else {
+                if !has_prose {
+                    return None;
+                }
+                has_prose = false;
                 parts.push(current.trim().to_owned());
                 current.clear();
             }
             pos = m.end();
         }
+        if !has_prose && !reply[pos..].chars().any(char::is_alphabetic) {
+            return None;
+        }
         current.push_str(&reply[pos..]);
         parts.push(current.trim().to_owned());
         if markers.next().is_some() || parts.iter().any(|s| {
-            s.contains("{{") || s.contains("}}") || !s.chars().any(char::is_alphabetic)
+            s.contains("{{") || s.contains("}}")
         }) {
             return None;
         }
@@ -178,6 +198,7 @@ mod tests {
         assert!(!parameter_only("2 minutes"));
         let mut p = Plan::default();
         p.append("设置为-35 dBm");
+        assert!(p.restore("{{HD1}}").is_none());
         assert_eq!(p.restore("Set to {{HD1}}").unwrap(), ["Set to -35 dBm"]);
     }
 
