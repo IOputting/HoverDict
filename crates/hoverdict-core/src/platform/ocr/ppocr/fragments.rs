@@ -40,6 +40,20 @@ pub(super) fn split_for_recognition(
     rgb: &RgbImage, boxes: Vec<DetBox>, regions: &[Region],
 ) -> Vec<DetBox> {
     let mut out = split_boxes(rgb, boxes, regions);
+    // A DBNet unclip margin can reach across a small formula and capture the
+    // leading stroke of the following text a second time. Discard only narrow
+    // fragments inside a much wider crop, preserving isolated single characters.
+    let slivers: Vec<bool> = out.iter().map(|b| {
+        let width = b.core_x1 - b.core_x0;
+        let height = b.core_y1 - b.core_y0;
+        width * 2 < height && out.iter().any(|other| {
+            other.core_x1 - other.core_x0 >= width * 3
+                && other.core_x0 <= b.core_x0 + 1 && other.core_x1 >= b.core_x1 - 1
+                && other.core_y0 <= b.core_y0 + 1 && other.core_y1 >= b.core_y1 - 1
+        })
+    }).collect();
+    let mut flags = slivers.into_iter();
+    out.retain(|_| !flags.next().unwrap_or(false));
     recover_short_runs(rgb, &mut out, regions);
     super::det::sort_boxes_reading_order(&mut out);
     out
@@ -187,6 +201,11 @@ mod tests {
         assert_eq!(parts.len(), 3);
         assert!(parts.iter().all(|b| !cuts.iter().any(|r|
             r.intersects(b.x0, b.y0, b.width(), b.height()))));
+        let mut sliver = parts[1];
+        sliver.core_x1 = sliver.core_x0 + 5;
+        sliver.x1 = sliver.core_x1;
+        let clean = split_for_recognition(&rgb, vec![parts[1], sliver], &cuts);
+        assert_eq!(clean.len(), 3);
         let recovered = split_for_recognition(&rgb, vec![parts[1]], &cuts);
         assert_eq!(recovered.len(), 3);
     }

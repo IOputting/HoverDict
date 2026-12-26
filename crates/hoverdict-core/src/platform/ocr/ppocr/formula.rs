@@ -340,6 +340,8 @@ mod tests {
             }).map(|b| b.text.as_str()).collect::<String>();
             assert!(readable.contains("参数") && readable.contains("对应"));
             assert!(readable.contains("变量") && readable.contains("范围"));
+            assert!(readable.contains('当') && readable.contains("变化时"));
+            assert!(!lines.iter().any(|b| b.text == "2"));
         }
         unload(0);
         assert!(DETECTOR.lock_safe().is_none());
