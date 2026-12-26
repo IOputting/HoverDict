@@ -4,7 +4,7 @@ use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::InvalidateRect,
     UI::{
-        Shell::{DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass},
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
 };
@@ -59,11 +59,9 @@ pub(super) fn configure(hwnd: HWND, activatable: bool) {
     // Called on the owning event-loop thread. The subclass stores only a bool,
     // never a pointer into a Slint component that may be dropped on hide.
     unsafe {
-        let mut old_mode = 0;
-        let first = GetWindowSubclass(hwnd, Some(popup_proc), SUBCLASS_ID, &mut old_mode) == 0;
-        if (first || old_mode != activatable as usize)
-            && SetWindowSubclass(hwnd, Some(popup_proc), SUBCLASS_ID, activatable as usize) == 0
-        {
+        // The same callback/id pair updates the existing mode in place.
+        // GetWindowSubclass is not exported by name in comctl32 v5.
+        if SetWindowSubclass(hwnd, Some(popup_proc), SUBCLASS_ID, activatable as usize) == 0 {
             hoverdict_core::core::log::error("ui", "Failed to install frameless popup handler");
         }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
@@ -76,7 +74,9 @@ pub(super) fn configure(hwnd: HWND, activatable: bool) {
         if ex != next_ex {
             SetWindowLongW(hwnd, GWL_EXSTYLE, next_ex as i32);
         }
-        if first {
+        // Editing changes only WS_EX_NOACTIVATE. Recalculating the frame on
+        // every focus transition or move can overwrite an already painted row.
+        if style != next || (ex ^ next_ex) & !WS_EX_NOACTIVATE != 0 {
             // DWMWA_WINDOW_CORNER_PREFERENCE and DWMWA_BORDER_COLOR.
             for (attr, value) in [(33, 1u32), (34, 0xffff_fffe)] {
                 super::DwmSetWindowAttribute(
@@ -86,10 +86,6 @@ pub(super) fn configure(hwnd: HWND, activatable: bool) {
                     std::mem::size_of_val(&value) as u32,
                 );
             }
-        }
-        // Editing changes only WS_EX_NOACTIVATE. Recalculating the frame on
-        // every focus transition or move can overwrite an already painted row.
-        if first || style != next || (ex ^ next_ex) & !WS_EX_NOACTIVATE != 0 {
             SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
