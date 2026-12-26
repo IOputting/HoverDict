@@ -83,6 +83,7 @@ fn disabled_detection_and_formula_only_capture_do_not_need_ocr() {
     assert!(detect_regions(&rgb, "off", 0).unwrap().is_empty());
     assert!(!blank_after_mask(&rgb));
     Region {
+        inline: true,
         left: 3,
         top: 1,
         right: 9,

@@ -1,6 +1,7 @@
 //! In-place OCR block overlay and selection replacement overlay flows.
 
 mod color;
+mod context;
 mod layout;
 mod translate;
 
@@ -28,6 +29,8 @@ use translate::{
     format_overlay_line, format_translation_text, has_translatable_chars,
     select_overlay_candidates, translate_fastest_race,
 };
+
+type Work = (usize, String, String, String, usize);
 
 struct UniqueWorkItem {
     indices: Vec<usize>,
@@ -66,6 +69,7 @@ fn deduplicate_work_items(
 }
 
 struct BatchGroup {
+    plan: Option<context::Plan>,
     from_lang: String,
     target: String,
     candidates: Vec<String>,
@@ -85,6 +89,7 @@ fn build_translation_batches(unique_items: Vec<UniqueWorkItem>) -> Vec<BatchGrou
         let is_short_single = item.est_lines <= 1 && item_chars <= MAX_SHORT_ITEM_CHARS;
         if !is_short_single {
             batches.push(BatchGroup {
+                plan: None,
                 from_lang: item.from_lang,
                 target: item.target,
                 candidates: item.candidates,
@@ -110,6 +115,7 @@ fn build_translation_batches(unique_items: Vec<UniqueWorkItem>) -> Vec<BatchGrou
         }
         let batch_idx = batches.len();
         batches.push(BatchGroup {
+            plan: None,
             from_lang: item.from_lang,
             target: item.target,
             candidates: item.candidates,
@@ -169,6 +175,7 @@ pub(super) async fn run_ocr_blocks_overlay(
     let mut clear_px_list: Vec<[i32; 4]> = Vec::new();
     let mut block_meta: Vec<(usize, String, String, bool, usize, f64)> = Vec::new();
     let mut work_items: Vec<(usize, String, String, String, usize)> = Vec::new();
+    let mut text_rects = Vec::new();
     let mut first_dark: Option<bool> = None;
 
     for mut b in blocks {
@@ -185,14 +192,14 @@ pub(super) async fn run_ocr_blocks_overlay(
             b.text.trim().to_string()
         };
         let leader = rgb_opt.as_ref().and_then(|rgb| toc::leader(rgb, &b));
-        if let Some(ref dots) = leader {
-            cleaned = toc::title(&cleaned).to_string();
+        if let (Some(dots), Some(rgb)) = (&leader, &rgb_opt) {
             b.w = (dots.start - b.x).max(1);
+            cleaned = toc::label(rgb, &mut b, &cleaned).to_string();
         }
         if b.line_count <= 1 {
             cleaned = strip_ui_bullet_ocr_artifacts(&cleaned);
         }
-        if !has_translatable_chars(&cleaned) {
+        if !has_translatable_chars(&cleaned) || context::parameter_only(&cleaned) {
             continue;
         }
         let Some((from_lang, target)) =
@@ -232,6 +239,7 @@ pub(super) async fn run_ocr_blocks_overlay(
         raw_rects.push(if near_formula { orig_r } else { pad_r });
         clear_px_list.push(clear_px);
         block_meta.push((idx, bg, fg, dark, est_lines, line_h_norm));
+        text_rects.push([b.x, b.y, b.w, b.h]);
         work_items.push((idx, cleaned, from_lang.to_string(), target, est_lines));
     }
 
@@ -375,6 +383,9 @@ pub(super) async fn run_ocr_blocks_overlay(
 
     // Deduplicate identical (text, from_lang, target) blocks within the same overlay page
     // so repeated labels/headers are translated once and fanned out to every matching block.
+    // Form contextual requests before fragment-level deduplication or cache
+    // lookup. Identical words may mean different things in different formulas.
+    let mut contextual = context::prepare(&mut work_items, &text_rects, regions, &cfg);
     let unique_items = deduplicate_work_items(work_items);
 
     // Resolve per-item cache hits BEFORE batching so already-translated blocks render in 0ms
@@ -407,7 +418,8 @@ pub(super) async fn run_ocr_blocks_overlay(
         uncached_items.push(item);
     }
 
-    let batches = build_translation_batches(uncached_items);
+    let mut batches = build_translation_batches(uncached_items);
+    batches.append(&mut contextual);
 
     let sem = Arc::new(tokio::sync::Semaphore::new(6));
     let http_sem = Arc::new(tokio::sync::Semaphore::new(8));
@@ -417,6 +429,7 @@ pub(super) async fn run_ocr_blocks_overlay(
         let target = batch.target;
         let batch_candidates = batch.candidates;
         let items = batch.items;
+        let plan = batch.plan;
         let ctx_c = Arc::clone(ctx);
         let eng = st.engine.clone();
         let c = cfg.clone();
@@ -424,7 +437,7 @@ pub(super) async fn run_ocr_blocks_overlay(
         let http_sem_c = http_sem.clone();
         futs.push(async move {
             let mut results: Vec<(usize, String)> = Vec::new();
-            if items.len() == 1 {
+            if plan.is_none() && items.len() == 1 {
                 let _permit = sem_c.acquire().await.ok();
                 if ctx_c.state.overlay.seq.load(Ordering::SeqCst) != seq {
                     return results;
@@ -460,11 +473,10 @@ pub(super) async fn run_ocr_blocks_overlay(
             }
 
             let expected_lines = items.len();
-            let joined = items
-                .iter()
-                .map(|(_, s)| s.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let joined = match &plan {
+                Some(p) => p.query.clone(),
+                None => items.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n"),
+            };
             let batch_res = {
                 let _permit = sem_c.acquire().await.ok();
                 if ctx_c.state.overlay.seq.load(Ordering::SeqCst) != seq {
@@ -478,7 +490,7 @@ pub(super) async fn run_ocr_blocks_overlay(
                     joined,
                     from_lang.clone(),
                     target.clone(),
-                    Some(expected_lines),
+                    plan.is_none().then_some(expected_lines),
                     Some(batch_candidates.clone()),
                 )
                 .await
@@ -488,12 +500,13 @@ pub(super) async fn run_ocr_blocks_overlay(
             }
 
             if batch_res.error.is_none() {
-                let lines: Vec<&str> = batch_res
-                    .text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .collect();
+                let restored;
+                let lines: Vec<&str> = if let Some(p) = &plan {
+                    restored = p.restore(&batch_res.text).unwrap_or_default();
+                    restored.iter().map(String::as_str).collect()
+                } else {
+                    batch_res.text.lines().map(str::trim).filter(|l| !l.is_empty()).collect()
+                };
                 if lines.len() == items.len() {
                     let mut retry_items: Vec<(Vec<usize>, String)> = Vec::new();
                     for ((indices, src), line) in items.into_iter().zip(lines) {
@@ -502,7 +515,7 @@ pub(super) async fn run_ocr_blocks_overlay(
                             retry_items.push((indices, src));
                             continue;
                         }
-                        if let Some(ref winner_sid) = batch_res.service_id {
+                        if let Some(winner_sid) = batch_res.service_id.as_ref().filter(|_| plan.is_none()) {
                             eng.cache_translation_text(
                                 winner_sid, &c, &src, &from_lang, &target, line,
                             );

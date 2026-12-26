@@ -1692,6 +1692,7 @@ mod tests {
             OcrBlock { text: "section without modifying original layout.".into(), x: 84, y: 102, w: 425, h: 21, line_count: 1, avg_line_h: 0 },
         ];
         let gap = super::super::ppocr::formula::Region {
+            inline: true,
             left: 120, right: 190, top: 62, bottom: 68,
         };
         assert_eq!(group_around_regions(prose.clone(), &[gap]).len(), 2);

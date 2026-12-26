@@ -4,6 +4,10 @@ use super::{group_around_regions, OcrBlock, Region, RgbImage};
 use regex::Regex;
 use std::sync::LazyLock;
 
+static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(?:[一二三四五六七八九十百零]+、|[0-9]+[、.)])\s*").unwrap()
+});
+
 static SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:[.·。…⋯．•]\s*){2,}[0-9]*\s*$").unwrap()
 });
@@ -78,7 +82,37 @@ pub(crate) fn leader(rgb: &RgbImage, b: &OcrBlock) -> Option<Leader> {
     None
 }
 
-pub(crate) fn title(s: &str) -> &str {
+// Leave the printed chapter number intact only when a real blank gutter
+// separates it from the heading. Otherwise translate the entire label.
+pub(crate) fn label<'a>(rgb: &RgbImage, b: &mut OcrBlock, s: &'a str) -> &'a str {
+    let text = title(s);
+    let Some(prefix) = PREFIX.find(text) else { return text };
+    if prefix.end() == text.len() {
+        return "";
+    }
+    let x0 = b.x.max(0);
+    let y0 = b.y.max(0);
+    let y1 = (b.y + b.h).min(rgb.height() as i32);
+    let bg = rgb.get_pixel(x0 as u32, (y0 - 1).max(0) as u32);
+    let mut last = x0;
+    for x in x0..(x0 + 4 * b.h).min(b.x + b.w).min(rgb.width() as i32) {
+        let ink = (y0..y1).any(|y| {
+            let p = rgb.get_pixel(x as u32, y as u32);
+            (0..3).any(|c| p[c].abs_diff(bg[c]) > 60)
+        });
+        if ink {
+            if last - x0 >= b.h / 2 && x - last >= b.h / 2 {
+                b.w -= x - b.x;
+                b.x = x;
+                return &text[prefix.end()..];
+            }
+            last = x;
+        }
+    }
+    text
+}
+
+fn title(s: &str) -> &str {
     SUFFIX.find(s).map_or(s, |m| s[..m.start()].trim_end())
 }
 

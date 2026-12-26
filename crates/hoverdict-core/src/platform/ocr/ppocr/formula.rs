@@ -27,6 +27,7 @@ pub fn unload(idle_secs: u64) {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Region {
+    pub inline: bool,
     pub left: i32,
     pub top: i32,
     pub right: i32,
@@ -157,6 +158,7 @@ impl Layout {
                 continue;
             }
             let r = Region {
+                inline: !display,
                 left: ((x - dx) * sx).floor().max(0.0) as i32,
                 top: ((y - dy) * sy).floor().max(0.0) as i32,
                 right: ((x + dx) * sx).ceil().min(self.w as f32) as i32,
@@ -175,6 +177,7 @@ impl Layout {
         }
         kept.into_iter()
             .map(|(_, r)| Region {
+                inline: r.inline,
                 left: (r.left - 2).max(0),
                 top: (r.top - 2).max(0),
                 right: (r.right + 2).min(self.w as i32),
@@ -258,6 +261,7 @@ mod tests {
         assert_eq!(
             regions,
             [Region {
+                inline: false,
                 left: 373,
                 right: 527,
                 top: 240,
@@ -284,6 +288,7 @@ mod tests {
         rgb.put_pixel(1, 1, image::Rgb([0; 3]));
         rgb.put_pixel(3, 1, image::Rgb([0; 3]));
         let r = Region {
+            inline: false,
             left: 0,
             top: 0,
             right: 3,

@@ -1,0 +1,213 @@
+//! Context translation keeps the source rectangles immutable. Only a completely
+//! validated response can be distributed across the original fragment indices.
+use super::{select_overlay_candidates, BatchGroup, Work};
+use crate::core::config::AppConfig;
+use crate::platform::ocr::ppocr::formula::Region;
+use regex::Regex;
+use std::sync::LazyLock;
+
+static TERM: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r"0[xX][0-9a-fA-F]+|[+\-−]?[0-9]+(?:\.[0-9]+)?[ \t]*(?:[kKMGm]?Hz|dBm|dB|[μµmunpkM]?[VAFΩW]|[μµmun]?s|°C)|[A-Z]{2,}[0-9]{2,}[A-Z0-9]*|[vV][0-9]+\.[0-9]+(?:\.[0-9]+)*|saveconfig"
+).unwrap());
+static MARKER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\{\s*\{\s*HD\s*[0-9]+\s*\}\s*\}").unwrap()
+});
+
+fn terms(text: &str) -> impl Iterator<Item = regex::Match<'_>> {
+    TERM.find_iter(text).filter(move |m| {
+        !text[..m.start()].ends_with(|c: char| c.is_ascii_alphanumeric())
+            && !text[m.end()..].starts_with(|c: char| c.is_ascii_alphabetic())
+    })
+}
+
+pub(super) fn parameter_only(text: &str) -> bool {
+    let mut pos = 0;
+    for m in terms(text) {
+        if text[pos..m.start()].chars().any(char::is_alphabetic) {
+            return false;
+        }
+        pos = m.end();
+    }
+    pos > 0 && !text[pos..].chars().any(char::is_alphabetic)
+}
+
+#[derive(Default)]
+pub(super) struct Plan {
+    pub query: String,
+    // None denotes a fixed formula, Some restores an exact technical literal.
+    replacements: Vec<Option<String>>,
+}
+
+impl Plan {
+    fn mark(&mut self, value: Option<String>) {
+        self.replacements.push(value);
+        self.query.push_str(&format!("{{{{HD{}}}}}", self.replacements.len()));
+    }
+
+    fn append(&mut self, text: &str) {
+        if !self.query.is_empty() {
+            self.mark(None);
+        }
+        let mut pos = 0;
+        for m in terms(text) {
+            self.query.push_str(&text[pos..m.start()]);
+            self.mark(Some(m.as_str().to_string()));
+            pos = m.end();
+        }
+        self.query.push_str(&text[pos..]);
+    }
+
+    pub fn restore(&self, reply: &str) -> Option<Vec<String>> {
+        let mut parts = Vec::new();
+        let mut current = String::new();
+        let mut pos = 0;
+        let mut markers = MARKER.find_iter(reply);
+        for (i, replacement) in self.replacements.iter().enumerate() {
+            let m = markers.next()?;
+            let number: String = m.as_str().chars().filter(char::is_ascii_digit).collect();
+            if number != (i + 1).to_string() {
+                return None;
+            }
+            current.push_str(&reply[pos..m.start()]);
+            if let Some(term) = replacement {
+                current.push_str(term);
+            } else {
+                parts.push(current.trim().to_owned());
+                current.clear();
+            }
+            pos = m.end();
+        }
+        current.push_str(&reply[pos..]);
+        parts.push(current.trim().to_owned());
+        if markers.next().is_some() || parts.iter().any(|s| {
+            s.contains("{{") || s.contains("}}") || !s.chars().any(char::is_alphabetic)
+        }) {
+            return None;
+        }
+        Some(parts)
+    }
+}
+
+fn linked(a: [i32; 4], b: [i32; 4], formulas: &[Region]) -> bool {
+    let [x, y, w, h] = a;
+    let [u, v, _, k] = b;
+    if u <= x + w || (y + h).min(v + k) - y.max(v) < h.min(k) / 2 {
+        return false;
+    }
+    let mut between = formulas.iter().filter(|r| {
+        r.inline && r.left >= x + w && r.right <= u
+            && r.top < (y + h).min(v + k) && r.bottom > y.max(v)
+    });
+    let Some(r) = between.next() else { return false };
+    between.next().is_none() && r.left - x - w <= h * 2 && u - r.right <= k * 2
+}
+
+pub(super) fn prepare(
+    work: &mut Vec<Work>, rects: &[[i32; 4]], formulas: &[Region], cfg: &AppConfig,
+) -> Vec<BatchGroup> {
+    let mut batches = Vec::new();
+    let mut used = vec![false; work.len()];
+    let mut order: Vec<_> = (0..work.len()).collect();
+    order.sort_by_key(|&i| rects[i][0]);
+    for &i in &order {
+        if used[i] || work[i].1.contains("{{") {
+            continue;
+        }
+        let (_, text, from, target, _) = &work[i];
+        let mut chain = vec![i];
+        let mut tail = i;
+        if !formulas.is_empty() && work[i].4 == 1 {
+            for &j in &order {
+                if used[j] || work[j].4 != 1 || work[j].2 != *from || work[j].3 != *target
+                    || work[j].1.contains("{{") || rects[j][0] <= rects[tail][0]
+                {
+                    continue;
+                }
+                if linked(rects[tail], rects[j], formulas) {
+                    chain.push(j);
+                    tail = j;
+                }
+            }
+        }
+        if chain.len() == 1 && terms(text).next().is_none() {
+            continue;
+        }
+        let mut plan = Plan::default();
+        let mut items = Vec::new();
+        for j in chain {
+            used[j] = true;
+            plan.append(&work[j].1);
+            items.push((vec![j], work[j].1.clone()));
+        }
+        batches.push(BatchGroup {
+            from_lang: from.clone(),
+            target: target.clone(),
+            candidates: select_overlay_candidates(cfg, &plan.query),
+            items,
+            plan: Some(plan),
+        });
+    }
+    work.retain(|item| !used[item.0]);
+    batches
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sentence_is_split_only_after_all_markers_validate() {
+        let mut p = Plan::default();
+        p.append("设参数");
+        p.append("已知，且满足");
+        p.append("，求对应的解。");
+        assert_eq!(p.query, "设参数{{HD1}}已知，且满足{{HD2}}，求对应的解。");
+        assert_eq!(p.restore("Given {{ HD1 }} satisfying {{HD2}}, solve.").unwrap(),
+            ["Given", "satisfying", ", solve."]);
+        for bad in ["A {{HD1}} B", "A {{HD2}} B {{HD1}} C", "A {{HD1}} B {{HD1}} C",
+            "A {{HD1}} {{HD2}} C", "A {{HD1}} B {{HD2}} C {{HD3}}"] {
+            assert!(p.restore(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn engineering_literals_round_trip_and_standalone_values_are_skipped() {
+        assert!(parameter_only("100.000 MHz -0.8 dB"));
+        assert!(parameter_only("230.000MHz +0.5dB"));
+        assert!(!parameter_only("设置为 100 MHz"));
+        assert!(!parameter_only("2 minutes"));
+        let mut p = Plan::default();
+        p.append("设置为-35 dBm");
+        assert_eq!(p.restore("Set to {{HD1}}").unwrap(), ["Set to -35 dBm"]);
+    }
+
+    #[test]
+    fn prepare_maps_a_real_two_formula_row_before_duplicate_lookup() {
+        let rects = [[43, 100, 52, 17], [129, 100, 104, 17], [345, 100, 112, 17], [40, 200, 55, 17]];
+        let formulas = [
+            Region { left: 96, top: 96, right: 125, bottom: 123, inline: true },
+            Region { left: 233, top: 94, right: 342, bottom: 123, inline: true },
+        ];
+        let mut work = ["设参数", "已知，且满足", "，求对应的解。", "设参数"].iter()
+            .enumerate().map(|(i, text)| (i, text.to_string(), "zh".into(), "en".into(), 1))
+            .collect();
+        let batches = prepare(&mut work, &rects, &formulas, &AppConfig::default());
+        assert_eq!(work.len(), 1);
+        assert_eq!(work[0].0, 3);
+        assert_eq!(batches.len(), 1);
+        let p = batches[0].plan.as_ref().unwrap();
+        assert_eq!(p.query, "设参数{{HD1}}已知，且满足{{HD2}}，求对应的解。");
+        assert_eq!(batches[0].items[2].0, vec![2]);
+    }
+
+    #[test]
+    fn only_inline_boxes_on_the_same_baseline_connect_text() {
+        let a = [0, 10, 45, 17];
+        let b = [104, 10, 65, 17];
+        let mut r = Region { left: 49, top: 8, right: 101, bottom: 30, inline: true };
+        assert!(linked(a, b, &[r]));
+        assert!(!linked(a, [104, 40, 65, 17], &[r]));
+        r.inline = false;
+        assert!(!linked(a, b, &[r]));
+    }
+}

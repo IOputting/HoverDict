@@ -879,7 +879,10 @@ impl ServiceEngine {
             to_lang: to_lang.to_string(),
         };
 
-        if !bypass_cache {
+        // Internal overlay queries contain temporary positional markers.
+        // They must never read or populate the ordinary translation cache.
+        let temporary = text.contains("{{HD");
+        if !bypass_cache && !temporary {
             if let Some(mut hit) = self.cache.lock_safe().get(&cache_key) {
                 hit.query_id = query_id;
                 hit.timing_ms = 0;
@@ -939,7 +942,7 @@ impl ServiceEngine {
             );
         }
 
-        if res.error.is_none() && (!res.translated_text.is_empty() || !res.parts.is_empty()) {
+        if !temporary && res.error.is_none() && (!res.translated_text.is_empty() || !res.parts.is_empty()) {
             self.cache.lock_safe().insert(cache_key, res.clone());
         }
         res

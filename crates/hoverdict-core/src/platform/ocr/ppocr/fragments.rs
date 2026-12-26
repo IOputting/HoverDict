@@ -6,6 +6,7 @@ use image::RgbImage;
 
 fn ink_bounds(rgb: &RgbImage, area: Region, bg: image::Rgb<u8>) -> Option<Region> {
     let mut bounds = Region {
+            inline: false,
         left: area.right, right: area.left, top: area.bottom, bottom: area.top,
     };
     let mut count = 0;
@@ -77,6 +78,7 @@ fn split_boxes(rgb: &RgbImage, boxes: Vec<DetBox>, regions: &[Region]) -> Vec<De
         let end = b.x1.min(rgb.width() as i32);
         let mut emit = |left, right| {
             let area = Region {
+            inline: false,
                 left, right, top: b.y0.max(0), bottom: b.y1.min(rgb.height() as i32),
             };
             if let Some(ink) = ink_bounds(rgb, area, bg) {
@@ -114,6 +116,7 @@ fn recover_short_runs(rgb: &RgbImage, out: &mut Vec<DetBox>, regions: &[Region])
             (r.right, (r.right + 3 * h).min(rgb.width() as i32))
         };
         let area = Region {
+            inline: false,
             left, right, top: (anchor.core_y0 - h / 3).max(0),
             bottom: (anchor.core_y1 + h / 3).min(rgb.height() as i32),
         };
@@ -148,6 +151,7 @@ pub(crate) fn native_fragments(
             continue;
         }
         let area = Region {
+            inline: false,
             left: line.x.max(0), top: line.y.max(0),
             right: (line.x + line.w).min(rgb.width() as i32),
             bottom: (line.y + line.h).min(rgb.height() as i32),
@@ -194,7 +198,7 @@ mod tests {
                 }
             }
         }
-        let region = |left, right| Region { left, right, top: 1, bottom: 29 };
+        let region = |left, right| Region { inline: true, left, right, top: 1, bottom: 29 };
         let cuts = [region(30, 55), region(90, 115)];
         let line = crop(region(4, 150), region(0, 160));
         let parts = split_for_recognition(&rgb, vec![line], &cuts);
