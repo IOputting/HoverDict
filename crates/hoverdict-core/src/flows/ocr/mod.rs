@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::geometry::monitor_scale_at;
 use crate::platform::clipboard::write_clipboard;
+use crate::platform::ocr::ppocr::formula::{self, Region};
 use crate::platform::ocr::{
     capture_interactive_area, ocr_image_file_with_route, ocr_rgb_blocks_with_route,
     ocr_rgb_text_with_route, CapturedFileOwnership, OcrBlocksOutcome,
@@ -45,13 +46,26 @@ impl Drop for OcrCaptureGuard {
     }
 }
 
-use crate::platform::ocr::ppocr::formula::{self, Region};
-
-fn load_capture(rgb: Option<image::RgbImage>, path: Option<std::path::PathBuf>) -> Result<image::RgbImage, String> {
+fn load_capture(
+    rgb: Option<image::RgbImage>,
+    path: Option<std::path::PathBuf>,
+) -> Result<image::RgbImage, String> {
     if let Some(rgb) = rgb {
         return Ok(rgb);
     }
-    image::open(path.ok_or("未获取到截图")?).map(|im| im.into_rgb8()).map_err(|e| e.to_string())
+    image::open(path.ok_or("未获取到截图")?)
+        .map(|im| im.into_rgb8())
+        .map_err(|e| e.to_string())
+}
+
+// A formula-only snip can become a solid surface. Avoid an unnecessary fallback to
+// Tesseract on platforms whose native OCR reports empty images as a failed recognition.
+fn blank_after_mask(rgb: &image::RgbImage) -> bool {
+    let Some(bg) = rgb.get_pixel_checked(0, 0) else {
+        return true;
+    };
+    rgb.pixels()
+        .all(|p| (0..3).all(|i| p[i].abs_diff(bg[i]) <= 8))
 }
 
 fn detect_regions(rgb: &image::RgbImage, mode: &str, threads: u32) -> Result<Vec<Region>, String> {
@@ -60,6 +74,22 @@ fn detect_regions(rgb: &image::RgbImage, mode: &str, threads: u32) -> Result<Vec
             .map_err(|e| format!("公式保护不可用，请检查 OCR 组件或关闭保护。{e}")),
         _ => Ok(Vec::new()),
     }
+}
+
+#[test]
+fn disabled_detection_and_formula_only_capture_do_not_need_ocr() {
+    let mut rgb = image::RgbImage::from_pixel(12, 8, image::Rgb([245; 3]));
+    rgb.put_pixel(5, 3, image::Rgb([40; 3]));
+    assert!(detect_regions(&rgb, "off", 0).unwrap().is_empty());
+    assert!(!blank_after_mask(&rgb));
+    Region {
+        left: 3,
+        top: 1,
+        right: 9,
+        bottom: 6,
+    }
+    .mask(&mut rgb);
+    assert!(blank_after_mask(&rgb));
 }
 
 pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
@@ -156,7 +186,8 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                         "正在识别文字…  Esc 取消"
                     } else {
                         "正在检测公式和文字…  Esc 取消"
-                    }.into(),
+                    }
+                    .into(),
                     content_x: layout.content_x,
                     content_y: layout.content_y,
                     content_w: layout.content_w,
@@ -169,10 +200,14 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
 
             let parsed = tokio::task::spawn_blocking({
                 let p = path.clone();
-                let mode = formula_mode.clone();
+                let mode = formula_mode;
+                let current = Arc::clone(&ctx);
                 move || {
                     let rgb = load_capture(rgb_opt, p)?;
                     let regions = detect_regions(&rgb, &mode, ocr_cpu_threads)?;
+                    if current.state.overlay.seq.load(Ordering::SeqCst) != seq {
+                        return Err("已取消".into());
+                    }
                     let masked = (!regions.is_empty()).then(|| {
                         let mut copy = rgb.clone();
                         for &r in &regions {
@@ -180,8 +215,14 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                         }
                         copy
                     });
+                    if masked.as_ref().is_some_and(blank_after_mask) {
+                        return Ok((OcrBlocksOutcome::Empty, rgb, regions));
+                    }
                     let outcome = ocr_rgb_blocks_with_route(
-                        masked.as_ref().unwrap_or(&rgb), &regions, &overlay_route, ocr_cpu_threads,
+                        masked.as_ref().unwrap_or(&rgb),
+                        &regions,
+                        &overlay_route,
+                        ocr_cpu_threads,
                     )?;
                     Ok::<_, String>((outcome, rgb, regions))
                 }
@@ -196,12 +237,16 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
             }
 
             match parsed {
-                Ok((OcrBlocksOutcome::Blocks {
-                    full_text,
-                    blocks,
-                    img_w,
-                    img_h,
-                }, rgb, regions)) if !blocks.is_empty() => {
+                Ok((
+                    OcrBlocksOutcome::Blocks {
+                        full_text,
+                        blocks,
+                        img_w,
+                        img_h,
+                    },
+                    rgb,
+                    regions,
+                )) if !blocks.is_empty() => {
                     crate::core::log::info(
                         "ocr",
                         &format!(
@@ -235,7 +280,10 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                     send_notification("HoverDict OCR", "已保留公式，未检测到其他文字");
                 }
                 Ok((OcrBlocksOutcome::FilteredGraphicOnly, _, _)) => {
-                    crate::core::log::info("ocr", "interactive overlay skipped pure-graphic region");
+                    crate::core::log::info(
+                        "ocr",
+                        "interactive overlay skipped pure-graphic region",
+                    );
                     if ctx.state.overlay.seq.load(Ordering::SeqCst) == seq {
                         ctx.destroy_window(crate::ui_host::WindowId::Overlay);
                     }
@@ -267,6 +315,9 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                     let regions = detect_regions(&rgb, &formula_mode, ocr_cpu_threads)?;
                     for &r in &regions {
                         r.mask(&mut rgb);
+                    }
+                    if !regions.is_empty() && blank_after_mask(&rgb) {
+                        return Err("仅检测到公式，未更改剪贴板".into());
                     }
                     let text = ocr_rgb_text_with_route(&rgb, &route, ocr_cpu_threads)?;
                     if !regions.is_empty() && text.trim().is_empty() {

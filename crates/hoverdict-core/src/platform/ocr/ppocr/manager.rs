@@ -191,9 +191,23 @@ pub fn cleanup_pending_deletes() {
     if marker.exists() {
         let _ = fs::remove_dir_all(runtime_dir());
     }
-    if let Ok(entries) = fs::read_dir(models_dir()) {
+    recover_model_dirs(&models_dir());
+}
+
+fn recover_model_dirs(root: &Path) {
+    if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
+            // A crash between the two renames leaves only the previous live directory.
+            if let Some(id) = name.strip_suffix(".bak") {
+                let target = root.join(id);
+                if OCR_COMPONENT_SPECS.iter().any(|s| s.id == id && s.hf_repo.is_some())
+                    && !target.exists()
+                {
+                    let _ = fs::rename(entry.path(), target);
+                    continue;
+                }
+            }
             if name.contains(".staging.") || name.ends_with(".bak") {
                 let p = entry.path();
                 if p.is_dir() {
@@ -948,6 +962,23 @@ mod tests {
     fn mirror_host_order_respects_preference() {
         assert_eq!(mirror_hosts("hf_mirror"), ["hf-mirror.com", "huggingface.co"]);
         assert_eq!(mirror_hosts("huggingface"), ["huggingface.co", "hf-mirror.com"]);
+    }
+
+    #[test]
+    fn interrupted_formula_install_recovers_previous_model() {
+        let root = std::env::temp_dir().join(format!("mfd_test_{}", uuid::Uuid::new_v4()));
+        let live = root.join(COMP_MFD);
+        let backup = live.with_extension("bak");
+        let staging = live.with_extension("staging.1");
+        fs::create_dir_all(&backup).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(backup.join(MFD_FILE), b"previous").unwrap();
+        fs::write(staging.join(MFD_FILE), b"truncated").unwrap();
+        assert!(verify_mfd(&staging.join(MFD_FILE)).is_err());
+        recover_model_dirs(&root);
+        assert_eq!(fs::read(live.join(MFD_FILE)).unwrap(), b"previous");
+        assert!(!staging.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

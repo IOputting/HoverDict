@@ -526,6 +526,16 @@ pub fn ocr_rgb_text(rgb: &RgbImage) -> Result<String, String> {
         return Ok(clean_ocr_text(&raw));
     }
 
+    // Formula protection can turn a file capture into a masked RGB image.
+    // Keep Vision available without ever handing it the unmasked source.
+    #[cfg(target_os = "macos")]
+    if let Ok(tmp) = crate::core::cache::create_owned_temp_path("hd_mactext", "png") {
+        let result = rgb.save(&tmp).ok().and_then(|_| run_macos_ocr(&tmp));
+        let _ = std::fs::remove_file(tmp);
+        if let Some(raw) = result {
+            return Ok(clean_ocr_text(&raw));
+        }
+    }
     ocr_rgb_tesseract_text(rgb)
 }
 
