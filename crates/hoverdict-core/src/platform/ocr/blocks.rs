@@ -930,8 +930,11 @@ fn mark_unmarked_vertical_lists(entries: &mut [LineEntry]) {
             }
             let g0 = b1.y - (b0.y + b0.h);
             let g1 = b2.y - (b1.y + b1.h);
-            let med_gap = g0.min(g1);
-            if med_gap * 100 < med_h * 78 {
+            let min_gap = g0.min(g1);
+            let max_gap = g0.max(g1);
+            // Rows spaced > 1.80H are already separate blocks; capping prevents matching
+            // unrelated cards/headers across large blank gaps.
+            if min_gap * 100 < med_h * 78 || max_gap * 100 > med_h * 180 {
                 continue;
             }
             for &idx in win {
@@ -1646,13 +1649,21 @@ mod tests {
         ];
         assert_eq!(group_lines_into_blocks(tasks).len(), 3);
 
-        // Normal 3-line prose paragraph with trailing connector & lowercase continuation stays merged
+        // Normal 3-line prose paragraph (tight 45%H leading) stays merged
         let prose = vec![
             OcrBlock { text: "This tool inspects every page of the".into(), x: 84, y: 38, w: 410, h: 22, line_count: 1, avg_line_h: 0 },
-            OcrBlock { text: "document and extracts diagrams from each".into(), x: 84, y: 81, w: 415, h: 21, line_count: 1, avg_line_h: 0 },
-            OcrBlock { text: "section without modifying original layout.".into(), x: 84, y: 123, w: 425, h: 21, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "document and extracts diagrams from each".into(), x: 84, y: 70, w: 415, h: 21, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "section without modifying original layout.".into(), x: 84, y: 102, w: 425, h: 21, line_count: 1, avg_line_h: 0 },
         ];
         assert_eq!(group_lines_into_blocks(prose).len(), 1);
+
+        // Wide-leading 3-line prose paragraph (68%H leading, <= 85%H merge cap) also stays merged
+        let wide_prose = vec![
+            OcrBlock { text: "This tool inspects every page of the".into(), x: 84, y: 38, w: 410, h: 22, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "document and extracts diagrams from each".into(), x: 84, y: 74, w: 415, h: 21, line_count: 1, avg_line_h: 0 },
+            OcrBlock { text: "section without modifying original layout.".into(), x: 84, y: 110, w: 425, h: 21, line_count: 1, avg_line_h: 0 },
+        ];
+        assert_eq!(group_lines_into_blocks(wide_prose).len(), 1);
     }
 
     #[test]
