@@ -672,15 +672,29 @@ impl MiniController {
         {
             let weak = win.as_weak();
             win.on_copy_source(move || {
-                let Some(w) = weak.upgrade() else { return };
-                let text = w.get_query_text().trim().to_string();
+                let text = weak
+                    .upgrade()
+                    .map(|w| w.get_query_text().trim().to_string())
+                    .unwrap_or_default();
                 if text.is_empty() {
                     return;
                 }
-                controller::copy_text(text);
-                w.set_copy_source_flashed(true);
                 let weak_c = weak.clone();
                 hoverdict_core::runtime::spawn(async move {
+                    if !controller::copy_text_async(text).await {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = weak_c.upgrade() {
+                                w.set_global_error("复制失败：无法写入剪贴板，请重试".into());
+                            }
+                        });
+                        return;
+                    }
+                    let weak_on = weak_c.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = weak_on.upgrade() {
+                            w.set_copy_source_flashed(true);
+                        }
+                    });
                     tokio::time::sleep(Duration::from_millis(1000)).await;
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_c.upgrade() {
@@ -1594,25 +1608,42 @@ fn copy_card(
     inner: &Arc<Mutex<MiniInner>>,
     service_id: &str,
 ) {
-    let text = inner.lock().ok().and_then(|mut g| {
-        let card = g.cards.iter_mut().find(|c| c.service_id == service_id)?;
+    let text = inner.lock().ok().and_then(|g| {
+        let card = g.cards.iter().find(|c| c.service_id == service_id)?;
         let txt = card.result.as_ref().map(extract_result_text)?;
         if txt.is_empty() {
             return None;
         }
-        card.copy_flashed = true;
         Some(txt)
     });
     if let Some(txt) = text {
-        controller::copy_text(txt);
-        if let Some(w) = weak.upgrade() {
-            sync_single_card_to_ui(&w, ctx, inner, service_id);
-        }
         let inner_c = Arc::clone(inner);
         let ctx_c = Arc::clone(ctx);
         let weak_c = weak.clone();
         let sid = service_id.to_string();
         hoverdict_core::runtime::spawn(async move {
+            if !controller::copy_text_async(txt).await {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = weak_c.upgrade() {
+                        w.set_global_error("复制失败：无法写入剪贴板，请重试".into());
+                    }
+                });
+                return;
+            }
+            let inner_on = Arc::clone(&inner_c);
+            let ctx_on = Arc::clone(&ctx_c);
+            let weak_on = weak_c.clone();
+            let sid_on = sid.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Ok(mut g) = inner_on.lock() {
+                    if let Some(c) = g.cards.iter_mut().find(|c| c.service_id == sid_on) {
+                        c.copy_flashed = true;
+                    }
+                }
+                if let Some(w) = weak_on.upgrade() {
+                    sync_single_card_to_ui(&w, &ctx_on, &inner_on, &sid_on);
+                }
+            });
             tokio::time::sleep(Duration::from_millis(1000)).await;
             let _ = slint::invoke_from_event_loop(move || {
                 if let Ok(mut g) = inner_c.lock() {

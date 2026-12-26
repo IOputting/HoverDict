@@ -158,6 +158,79 @@ pub fn write_clipboard(text: &str) -> bool {
     }
 }
 
+/// Snapshot of the Windows clipboard state before a synthetic copy fallback.
+/// Distinguishes an empty clipboard from a temporary open failure so empty clipboards
+/// can be restored cleanly and locked clipboards are never clobbered.
+#[cfg(target_os = "windows")]
+pub enum WinClipboardSnap {
+    Empty,
+    Text(String),
+    Unavailable,
+}
+
+#[cfg(target_os = "windows")]
+pub fn win_snapshot_clipboard() -> WinClipboardSnap {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, CountClipboardFormats, GetClipboardData, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+
+    unsafe {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        if !opened {
+            return WinClipboardSnap::Unavailable;
+        }
+        if CountClipboardFormats() == 0 {
+            CloseClipboard();
+            return WinClipboardSnap::Empty;
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        let mut out = String::new();
+        if !handle.is_null() {
+            let ptr = GlobalLock(handle) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                out = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                GlobalUnlock(handle);
+            }
+        }
+        CloseClipboard();
+        WinClipboardSnap::Text(out)
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn win_clear_clipboard() -> bool {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard};
+    unsafe {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        if !opened {
+            return false;
+        }
+        let ok = EmptyClipboard() != 0;
+        CloseClipboard();
+        ok
+    }
+}
+
 /// Write clipboard text on Windows while flagging it to be excluded from
 /// Windows Clipboard History (Win+V) and cloud sync.
 #[cfg(target_os = "windows")]

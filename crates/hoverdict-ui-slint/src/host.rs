@@ -1010,7 +1010,8 @@ impl SlintUiRegistry {
                 trim_process_working_set();
             }
             WindowId::Settings => {
-                if let Some((win, _)) = self.settings.take() {
+                if let Some((win, ctrl)) = self.settings.take() {
+                    ctrl.flush_pending_save(&self.ctx);
                     let _ = win.hide();
                 }
                 self.cache.set_visible(WindowId::Settings, false);
@@ -1605,6 +1606,21 @@ impl UiHost for SlintHost {
 
     fn quit(&self) {
         let _ = slint::invoke_from_event_loop(|| {
+            UI_REG.with(|cell| {
+                if let Some(reg) = cell.borrow_mut().as_mut() {
+                    if let Some((_, ref ctrl)) = reg.settings {
+                        ctrl.flush_pending_save_sync(&reg.ctx);
+                    }
+                    let st = Arc::clone(&reg.ctx.state);
+                    hoverdict_core::runtime::block_on(async move {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            st.config_save_lock.lock(),
+                        )
+                        .await;
+                    });
+                }
+            });
             let _ = slint::quit_event_loop();
         });
     }

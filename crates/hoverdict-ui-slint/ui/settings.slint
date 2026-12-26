@@ -207,7 +207,10 @@ export component SettingsWindow inherits Window {
     in-out property <string> vocab-search: "";
     in-out property <string> history-search: "";
     in-out property <string> vocab-status: "";
+    in-out property <int> vocab-status-kind: 0; // 0=muted, 1=success, 2=danger
     in-out property <string> history-status: "";
+    in-out property <int> history-status-kind: 0; // 0=muted, 1=success, 2=danger
+    in-out property <bool> history-clear-confirm: false;
     in-out property <[VocabRowItem]> vocab-rows: [];
     in-out property <[HistoryRowItem]> history-rows: [];
     // Flashcard review state
@@ -281,6 +284,7 @@ export component SettingsWindow inherits Window {
     callback vocab-bump(string);
     callback vocab-delete(string);
     callback vocab-export(string);
+    callback vocab-copy-all();
     callback history-clear();
     callback review-option-changed();
     callback review-display-changed();
@@ -1588,8 +1592,15 @@ export component SettingsWindow inherits Window {
                                         PillBtn { label: "Anki"; clicked => { root.vocab-export("anki"); } }
                                         PillBtn { label: "CSV"; clicked => { root.vocab-export("csv"); } }
                                         PillBtn { label: "MD"; clicked => { root.vocab-export("markdown"); } }
+                                        PillBtn { label: "复制"; clicked => { root.vocab-copy-all(); } }
                                     }
-                                    if root.vocab-status != "": Text { text: root.vocab-status; font-size: Theme.fs-xs; color: Theme.success; wrap: word-wrap; }
+                                    if root.vocab-status != "": Text {
+                                        text: root.vocab-status;
+                                        font-size: Theme.fs-xs;
+                                        color: root.vocab-status-kind == 1 ? Theme.success
+                                            : root.vocab-status-kind == 2 ? Theme.danger : Theme.muted;
+                                        wrap: word-wrap;
+                                    }
                                     if root.vocab-rows.length == 0: Text {
                                         text: root.vocab-total == 0 ? "生词本为空，点击悬停卡片或主窗口右上角 ★ 即可收藏生词。" : "没有匹配的生词。";
                                         font-size: Theme.fs-xs;
@@ -1849,9 +1860,22 @@ export component SettingsWindow inherits Window {
                                             text <=> root.history-search;
                                             edited(v) => { root.history-search-changed(v); }
                                         }
-                                        PillBtn { label: "清空历史"; danger: true; clicked => { root.history-clear(); } }
+                                        PillBtn {
+                                            label: root.history-clear-confirm
+                                                ? ("确认清空全部 " + root.history-total + " 条？")
+                                                : (root.history-search != "" ? "清空全部" : "清空历史");
+                                            danger: true;
+                                            enabled: root.history-total > 0;
+                                            clicked => { root.history-clear(); }
+                                        }
                                     }
-                                    if root.history-status != "": Text { text: root.history-status; font-size: Theme.fs-xs; color: Theme.success; wrap: word-wrap; }
+                                    if root.history-status != "": Text {
+                                        text: root.history-status;
+                                        font-size: Theme.fs-xs;
+                                        color: root.history-status-kind == 1 ? Theme.success
+                                            : root.history-status-kind == 2 ? Theme.danger : Theme.muted;
+                                        wrap: word-wrap;
+                                    }
                                     if root.history-rows.length == 0: Text {
                                         text: root.history-total == 0 ? "暂无查词历史。" : "没有匹配的历史记录。";
                                         font-size: Theme.fs-xs;

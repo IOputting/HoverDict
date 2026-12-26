@@ -142,29 +142,14 @@ pub fn persist_window_geom(state: Arc<AppState>, key: &str, geom: [i32; 4], imme
     }
     let gen = state.mini.geom_save_gen.fetch_add(1, Ordering::SeqCst) + 1;
     if immediate {
-        let live_tok = state.capturer.restore_token();
-        let cfg_snap = if !live_tok.is_empty() {
-            state.update_config(|c| c.screencast_restore_token = live_tok)
-        } else {
-            state.config_snapshot()
-        };
-        crate::runtime::spawn_blocking(move || {
-            let _ = cfg_snap.save();
+        crate::runtime::spawn(async move {
+            let _ = state.persist_current_config_serialized().await;
         });
     } else {
         crate::runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
             if state.mini.geom_save_gen.load(Ordering::SeqCst) == gen {
-                let live_tok = state.capturer.restore_token();
-                let cfg_snap = if !live_tok.is_empty() {
-                    state.update_config(|c| c.screencast_restore_token = live_tok)
-                } else {
-                    state.config_snapshot()
-                };
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = cfg_snap.save();
-                })
-                .await;
+                let _ = state.persist_current_config_serialized().await;
             }
         });
     }

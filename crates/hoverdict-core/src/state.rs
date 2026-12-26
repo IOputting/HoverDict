@@ -530,6 +530,22 @@ impl AppState {
         true
     }
 
+    /// Persist the freshest in-memory config snapshot under `config_save_lock` so delayed
+    /// background saves (e.g. window geometry or screencast token updates) can never
+    /// overwrite newer settings written concurrently.
+    pub async fn persist_current_config_serialized(&self) -> std::io::Result<()> {
+        let _save_guard = self.config_save_lock.lock().await;
+        let live_tok = self.capturer.restore_token();
+        let cfg_snap = if !live_tok.is_empty() {
+            self.update_config(|c| c.screencast_restore_token = live_tok)
+        } else {
+            self.config_snapshot()
+        };
+        tokio::task::spawn_blocking(move || cfg_snap.save())
+            .await
+            .map_err(|e| std::io::Error::other(format!("config save task failed: {e}")))?
+    }
+
     pub fn sync_listener_config(&self, cfg: &AppConfig) {
         let mut lc = self.listener_cfg.lock_safe();
         lc.hotkeys = cfg.effective_hotkeys();

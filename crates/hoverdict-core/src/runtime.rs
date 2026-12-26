@@ -35,3 +35,9 @@ where
 {
     handle().spawn_blocking(f)
 }
+
+/// Run a future to completion on the shared Tokio runtime.
+/// Must only be called from non-Tokio threads (e.g. the Slint UI main thread).
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    handle().block_on(future)
+}

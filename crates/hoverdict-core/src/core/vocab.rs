@@ -194,14 +194,17 @@ fn flush_vocab_now() {
     }
 }
 
-fn flush_history_now() {
+fn flush_history_now_result() -> Result<(), String> {
     let Some(store) = HISTORY_STORE.get() else {
-        return;
+        return Ok(());
     };
     let _flush_guard = HISTORY_FLUSH_LOCK.lock_safe();
     let snapshot = {
         let guard = store.lock_safe();
-        if guard.write_blocked || guard.flushed_version >= guard.version {
+        if guard.write_blocked {
+            return Err("历史记录文件加载异常，当前为只读保护模式，无法写入".into());
+        }
+        if guard.flushed_version >= guard.version {
             None
         } else {
             Some((guard.version, guard.entries.clone()))
@@ -212,12 +215,20 @@ fn flush_history_now() {
             Ok(()) => {
                 let mut guard = store.lock_safe();
                 guard.flushed_version = guard.flushed_version.max(ver);
+                Ok(())
             }
             Err(e) => {
                 crate::core::log::warn("history", &format!("failed to save history.json: {e}"));
+                Err(format!("写入历史记录文件失败: {e}"))
             }
         }
+    } else {
+        Ok(())
     }
+}
+
+fn flush_history_now() {
+    let _ = flush_history_now_result();
 }
 
 pub fn flush_pending_writes() {
@@ -514,13 +525,30 @@ pub fn record_history(text: &str, summary: &str, lang: &str) {
     schedule_history_flush();
 }
 
-pub fn clear_history() {
-    {
+/// Clear query history and immediately flush to disk before reporting success.
+/// If disk persistence fails (or the store is write-blocked), restores previous entries
+/// and returns `Err` so UI never falsely reports success.
+pub fn clear_history() -> Result<(), String> {
+    let prev_entries = {
         let mut guard = history_store().lock_safe();
-        guard.entries.clear();
+        if guard.write_blocked {
+            return Err("历史记录文件加载异常，当前为只读保护模式，无法清空".into());
+        }
+        let prev = std::mem::take(&mut guard.entries);
         guard.version = guard.version.wrapping_add(1);
+        prev
+    };
+    if let Err(e) = flush_history_now_result() {
+        let mut guard = history_store().lock_safe();
+        for entry in prev_entries {
+            if !guard.entries.iter().any(|cur| cur.text == entry.text) {
+                guard.entries.push(entry);
+            }
+        }
+        guard.entries.truncate(MAX_HISTORY_ENTRIES);
+        return Err(e);
     }
-    schedule_history_flush();
+    Ok(())
 }
 
 #[cfg(test)]

@@ -23,7 +23,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::platform::clipboard::{
-    read_clipboard, win_clipboard_has_non_text_content, write_clipboard_private,
+    read_clipboard, win_clear_clipboard, win_clipboard_has_non_text_content,
+    win_snapshot_clipboard, write_clipboard_private, WinClipboardSnap,
 };
 
 use super::{HoverUiaResult, PassiveSelection, TargetCtx};
@@ -508,7 +509,10 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
         return None;
     }
 
-    let prev_clip = read_clipboard();
+    let prev_snap = win_snapshot_clipboard();
+    if matches!(prev_snap, WinClipboardSnap::Unavailable) {
+        return None;
+    }
     let seq_before = unsafe { GetClipboardSequenceNumber() };
 
     // Ctrl+Insert copies in standard Win32 apps and terminals (including Git Bash / mintty)
@@ -531,11 +535,18 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
     }
 
     let copied_raw = read_clipboard();
-    if !prev_clip.is_empty()
-        && prev_clip != copied_raw
-        && unsafe { GetClipboardSequenceNumber() } == seq_after
-    {
-        let _ = write_clipboard_private(&prev_clip);
+    if unsafe { GetClipboardSequenceNumber() } == seq_after {
+        match prev_snap {
+            WinClipboardSnap::Empty => {
+                let _ = win_clear_clipboard();
+            }
+            WinClipboardSnap::Text(prev_clip) => {
+                if !prev_clip.is_empty() && prev_clip != copied_raw {
+                    let _ = write_clipboard_private(&prev_clip);
+                }
+            }
+            WinClipboardSnap::Unavailable => {}
+        }
     }
     let trimmed = copied_raw.trim().to_string();
     if trimmed.is_empty() {

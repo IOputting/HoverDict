@@ -42,6 +42,7 @@ struct SettingsInner {
     selected_svc: String,
     delete_confirm_gen: u64,
     ocr_delete_all_gen: u64,
+    history_clear_confirm_gen: u64,
     saved_gen: u64,
     vocab: Vec<VocabEntry>,
     history: Vec<HistoryEntry>,
@@ -54,8 +55,7 @@ pub struct SettingsController {
 }
 
 impl SettingsController {
-    /// Immediately flush any pending debounced settings edit when closing SettingsWindow.
-    pub fn flush_pending_save(&self, ctx: &Arc<AppContext>) {
+    fn take_pending_save_cfg(&self) -> Option<AppConfig> {
         let cur_gen = self.save_gen.load(Ordering::SeqCst);
         let cfg_to_save = self.inner.lock().ok().and_then(|g| {
             if cur_gen > g.saved_gen {
@@ -64,12 +64,34 @@ impl SettingsController {
                 None
             }
         });
-        if let Some(cfg) = cfg_to_save {
-            // Cancel the pending debounced timer so it does not double-save after close.
+        if cfg_to_save.is_some() {
+            // Cancel the pending debounced timer so it does not double-save.
             self.save_gen.fetch_add(1, Ordering::SeqCst);
+        }
+        cfg_to_save
+    }
+
+    /// Immediately flush any pending debounced settings edit when closing SettingsWindow.
+    pub fn flush_pending_save(&self, ctx: &Arc<AppContext>) {
+        if let Some(cfg) = self.take_pending_save_cfg() {
             let ctx_c = Arc::clone(ctx);
             hoverdict_core::runtime::spawn(async move {
                 let _ = controller::save_config(&ctx_c, cfg).await;
+            });
+        }
+    }
+
+    /// Synchronously flush any pending debounced settings edit before app exit.
+    /// Must be called from the Slint UI main thread (not inside a Tokio worker).
+    pub fn flush_pending_save_sync(&self, ctx: &Arc<AppContext>) {
+        if let Some(cfg) = self.take_pending_save_cfg() {
+            let ctx_c = Arc::clone(ctx);
+            hoverdict_core::runtime::block_on(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    controller::save_config(&ctx_c, cfg),
+                )
+                .await;
             });
         }
     }
@@ -95,6 +117,7 @@ impl SettingsController {
             selected_svc,
             delete_confirm_gen: 0,
             ocr_delete_all_gen: 0,
+            history_clear_confirm_gen: 0,
             saved_gen: 0,
             vocab: Vec::new(),
             history: Vec::new(),
@@ -105,6 +128,13 @@ impl SettingsController {
         win.set_app_version(controller::get_app_version().into());
         win.set_can_reauth_screencast(controller::can_reauth_screencast());
         win.set_secret_plaintext_warn(secret_status.backend == "plaintext_0600");
+        if controller::is_config_write_blocked() {
+            win.set_footer_status(
+                "未能读取原配置文件，已开启只读保护（暂不写入 config.json，请修复权限后重启）"
+                    .into(),
+            );
+            win.set_footer_status_kind(2);
+        }
 
         if let Some(ver) = controller::take_just_updated(&ctx) {
             win.set_active_tab(6);
@@ -155,6 +185,7 @@ impl SettingsController {
                         w.set_ocr_delete_all_confirm(false);
                         sync_ocr_storage_ui(&w, &inner_c);
                     } else if tab == 5 {
+                        w.set_history_clear_confirm(false);
                         refresh_vocab_history_async(&w, Arc::clone(&inner_c));
                     }
                 }
@@ -564,34 +595,33 @@ impl SettingsController {
             let sg = Arc::clone(&save_gen);
             let weak = win.as_weak();
             win.on_service_clear_key_clicked(move || {
-                let sid = inner_c.lock().map(|g| g.selected_svc.clone()).unwrap_or_default();
-                if sid.is_empty() {
-                    return;
-                }
-                // Invalidate any pending debounced save so an older snapshot cannot resurrect the cleared key.
-                let gen = sg.fetch_add(1, Ordering::SeqCst) + 1;
-                let ctx_run = Arc::clone(&ctx_c);
-                let inner_run = Arc::clone(&inner_c);
-                let sg_run = Arc::clone(&sg);
-                let weak_c = weak.clone();
-                hoverdict_core::runtime::spawn(async move {
-                    if let Ok(st) = controller::clear_service_api_key(&ctx_run, sid.clone()).await {
-                        if let Ok(mut g) = inner_run.lock() {
-                            if let Some(svc) = g.cfg.services.get_mut(&sid) {
-                                svc.api_key.clear();
-                            }
-                            g.undecryptable = st.undecryptable_services;
-                            if sg_run.load(Ordering::SeqCst) == gen {
-                                g.saved_gen = g.saved_gen.max(gen);
-                            }
+                let Some(w) = weak.upgrade() else { return };
+                let cleared = inner_c
+                    .lock()
+                    .map(|mut g| {
+                        let sid = g.selected_svc.clone();
+                        if sid.is_empty() {
+                            return false;
                         }
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = weak_c.upgrade() {
-                                sync_services_ui(&w, &inner_run);
-                            }
-                        });
-                    }
-                });
+                        let st = controller::clear_service_undecryptable(&sid);
+                        if let Some(svc) = g.cfg.services.get_mut(&sid) {
+                            svc.api_key.clear();
+                        }
+                        g.undecryptable = st.undecryptable_services;
+                        true
+                    })
+                    .unwrap_or(false);
+                if cleared {
+                    sync_services_ui(&w, &inner_c);
+                    // Save full current UI config immediately so any pending debounced edits are preserved.
+                    schedule_save(
+                        weak.clone(),
+                        Arc::clone(&ctx_c),
+                        Arc::clone(&inner_c),
+                        Arc::clone(&sg),
+                        0,
+                    );
+                }
             });
         }
 
@@ -910,11 +940,11 @@ impl SettingsController {
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(w) = weak_c.upgrade() {
                                 w.set_vocab_status("生词本为空，无可导出内容".into());
+                                w.set_vocab_status_kind(0);
                             }
                         });
                         return;
                     }
-                    controller::copy_text(data.clone());
                     let ext = match fmt_s.as_str() {
                         "anki" => "tsv",
                         "csv" => "csv",
@@ -925,17 +955,48 @@ impl SettingsController {
                         .set_file_name(&filename)
                         .save_file()
                         .await;
-                    let msg = if let Some(handle) = saved_path {
+                    let (msg, kind) = if let Some(handle) = saved_path {
                         match handle.write(data.as_bytes()).await {
-                            Ok(()) => format!("✓ 已保存到 {} 并复制到剪贴板", handle.file_name()),
-                            Err(e) => format!("已复制到剪贴板（保存文件失败：{e}）"),
+                            Ok(()) => (format!("✓ 已保存到 {}", handle.file_name()), 1),
+                            Err(e) => (format!("保存文件失败：{e}"), 2),
                         }
                     } else {
-                        "✓ 已复制到剪贴板".to_string()
+                        ("已取消导出".to_string(), 0)
                     };
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_c.upgrade() {
                             w.set_vocab_status(msg.into());
+                            w.set_vocab_status_kind(kind);
+                        }
+                    });
+                });
+            });
+        }
+        {
+            let weak = win.as_weak();
+            win.on_vocab_copy_all(move || {
+                let weak_c = weak.clone();
+                hoverdict_core::runtime::spawn(async move {
+                    let data = controller::export_vocab("markdown".into()).await;
+                    if data.is_empty() {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = weak_c.upgrade() {
+                                w.set_vocab_status("生词本为空，无可复制内容".into());
+                                w.set_vocab_status_kind(0);
+                            }
+                        });
+                        return;
+                    }
+                    let ok = controller::copy_text_async(data).await;
+                    let (msg, kind) = if ok {
+                        ("✓ 已复制全部生词（Markdown）到剪贴板".to_string(), 1)
+                    } else {
+                        ("复制失败：无法写入剪贴板，请重试".to_string(), 2)
+                    };
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = weak_c.upgrade() {
+                            w.set_vocab_status(msg.into());
+                            w.set_vocab_status_kind(kind);
                         }
                     });
                 });
@@ -946,18 +1007,60 @@ impl SettingsController {
             let ctx_c = Arc::clone(&ctx);
             let weak = win.as_weak();
             win.on_history_clear(move || {
+                let Some(w) = weak.upgrade() else { return };
+                if !w.get_history_clear_confirm() {
+                    w.set_history_clear_confirm(true);
+                    let gen = inner_c
+                        .lock()
+                        .map(|mut g| {
+                            g.history_clear_confirm_gen += 1;
+                            g.history_clear_confirm_gen
+                        })
+                        .unwrap_or(0);
+                    let inner_t = Arc::clone(&inner_c);
+                    let weak_t = weak.clone();
+                    hoverdict_core::runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        let same = inner_t
+                            .lock()
+                            .map(|g| g.history_clear_confirm_gen == gen)
+                            .unwrap_or(false);
+                        if same {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(w) = weak_t.upgrade() {
+                                    w.set_history_clear_confirm(false);
+                                }
+                            });
+                        }
+                    });
+                    return;
+                }
+                w.set_history_clear_confirm(false);
+                w.set_history_status("正在清空并保存…".into());
+                w.set_history_status_kind(0);
                 let ctx_run = Arc::clone(&ctx_c);
                 let inner_r = Arc::clone(&inner_c);
                 let weak_c = weak.clone();
                 hoverdict_core::runtime::spawn(async move {
-                    controller::clear_query_history(&ctx_run).await;
-                    if let Ok(mut g) = inner_r.lock() {
-                        g.history.clear();
+                    let res = controller::clear_query_history(&ctx_run).await;
+                    if res.is_ok() {
+                        if let Ok(mut g) = inner_r.lock() {
+                            g.history.clear();
+                        }
                     }
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_c.upgrade() {
                             sync_vocab_and_history_ui(&w, &inner_r);
-                            w.set_history_status("✓ 已清空查词历史".into());
+                            match res {
+                                Ok(()) => {
+                                    w.set_history_status("✓ 已清空全部查词历史并写入磁盘".into());
+                                    w.set_history_status_kind(1);
+                                }
+                                Err(e) => {
+                                    w.set_history_status(format!("清空失败：{e}").into());
+                                    w.set_history_status_kind(2);
+                                }
+                            }
                         }
                     });
                 });
@@ -1497,13 +1600,27 @@ impl SettingsController {
         {
             let weak = win.as_weak();
             win.on_copy_log_path(move || {
-                if let Some(w) = weak.upgrade() {
-                    let p = w.get_log_path().to_string();
-                    if !p.is_empty() {
-                        controller::copy_text(p);
-                        w.set_log_status("✓ 已复制日志文件路径".into());
-                    }
+                let p = weak
+                    .upgrade()
+                    .map(|w| w.get_log_path().to_string())
+                    .unwrap_or_default();
+                if p.is_empty() {
+                    return;
                 }
+                let weak_c = weak.clone();
+                hoverdict_core::runtime::spawn(async move {
+                    let ok = controller::copy_text_async(p).await;
+                    let msg = if ok {
+                        "✓ 已复制日志文件路径"
+                    } else {
+                        "复制失败：无法写入剪贴板"
+                    };
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = weak_c.upgrade() {
+                            w.set_log_status(msg.into());
+                        }
+                    });
+                });
             });
         }
         {
@@ -1662,15 +1779,61 @@ fn schedule_save(
                     w.set_footer_status_kind(1);
                 }
                 Ok(r) => {
-                    if let Ok(mut g) = inner.lock() {
+                    let conflict_msg = r.conflicts.join("；");
+                    let fallback_cfg = inner.lock().ok().map(|mut g| {
                         g.cfg.hotkeys = g.last_saved_hotkeys.clone();
-                        g.saved_gen = g.saved_gen.max(gen);
-                    }
+                        g.cfg.clone()
+                    });
                     sync_hotkeys_ui(&w, &inner);
-                    w.set_footer_status(
-                        format!("快捷键冲突（已恢复原快捷键）：{}", r.conflicts.join("；")).into(),
-                    );
-                    w.set_footer_status_kind(2);
+                    if let Some(cfg_restored) = fallback_cfg {
+                        let ctx_fb = Arc::clone(&ctx);
+                        let inner_fb = Arc::clone(&inner);
+                        let sg_fb = Arc::clone(&sg_ui);
+                        let weak_fb = weak.clone();
+                        hoverdict_core::runtime::spawn(async move {
+                            let fb_res = controller::save_config(&ctx_fb, cfg_restored).await;
+                            let secret_fb = controller::get_secret_status();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if sg_fb.load(Ordering::SeqCst) != gen {
+                                    return;
+                                }
+                                let Some(w2) = weak_fb.upgrade() else { return };
+                                match fb_res {
+                                    Ok(r2) if r2.ok => {
+                                        if let Ok(mut g) = inner_fb.lock() {
+                                            g.undecryptable = secret_fb.undecryptable_services;
+                                            g.saved_gen = g.saved_gen.max(gen);
+                                        }
+                                        w2.set_footer_status(
+                                            format!(
+                                                "快捷键冲突（已恢复原快捷键，其余设置已保存）：{conflict_msg}"
+                                            )
+                                            .into(),
+                                        );
+                                        w2.set_footer_status_kind(2);
+                                    }
+                                    Ok(_) => {
+                                        w2.set_footer_status(
+                                            format!("快捷键冲突（已恢复原快捷键）：{conflict_msg}")
+                                                .into(),
+                                        );
+                                        w2.set_footer_status_kind(2);
+                                    }
+                                    Err(e) => {
+                                        w2.set_footer_status(
+                                            format!("快捷键冲突且保存其余设置失败：{e}").into(),
+                                        );
+                                        w2.set_footer_status_kind(2);
+                                    }
+                                }
+                            });
+                        });
+                    } else {
+                        w.set_footer_status(
+                            format!("快捷键冲突（已恢复原快捷键）：{conflict_msg}").into(),
+                        );
+                        w.set_footer_status_kind(2);
+                    }
                 }
                 Err(e) => {
                     w.set_footer_status(format!("保存失败：{e}").into());

@@ -35,6 +35,15 @@ pub fn get_config(ctx: &AppContext) -> AppConfig {
     (*ctx.state.config_snapshot()).clone()
 }
 
+pub fn is_config_write_blocked() -> bool {
+    crate::core::config::is_config_write_blocked()
+}
+
+pub fn clear_service_undecryptable(service_id: &str) -> SecretStatus {
+    crate::core::secrets::clear_undecryptable(service_id);
+    get_secret_status()
+}
+
 pub fn get_secret_status() -> SecretStatus {
     SecretStatus {
         backend: crate::core::secrets::storage_backend_name().to_string(),
@@ -355,6 +364,12 @@ pub fn copy_text(text: String) {
     });
 }
 
+pub async fn copy_text_async(text: String) -> bool {
+    tokio::task::spawn_blocking(move || write_clipboard(&text))
+        .await
+        .unwrap_or(false)
+}
+
 pub fn speak_text(ctx: &AppContext, text: String, lang: String, audio_url: Option<String>) {
     let policy = ctx.state.config_snapshot().effective_tts_policy();
     speak_toggle(
@@ -519,21 +534,16 @@ pub async fn apply_update(ctx: &Arc<AppContext>) -> Result<UpdateStatus, String>
 pub async fn authorize_screencast(ctx: &AppContext) -> Result<bool, String> {
     ctx.ui.hide_window(WindowId::Hover);
     ctx.state.capturer.clear_restore_token();
-    let cleared_cfg = if !ctx.state.config_snapshot().screencast_restore_token.is_empty() {
-        Some(ctx.state.update_config(|c| c.screencast_restore_token.clear()))
-    } else {
-        None
-    };
-    if let Some(c) = cleared_cfg {
-        let _ = tokio::task::spawn_blocking(move || c.save()).await;
+    if !ctx.state.config_snapshot().screencast_restore_token.is_empty() {
+        ctx.state.update_config(|c| c.screencast_restore_token.clear());
+        let _ = ctx.state.persist_current_config_serialized().await;
     }
     match ctx.state.capturer.start_portal_session().await {
         Ok(token) => {
             if !token.is_empty() {
-                let saved_cfg = ctx
-                    .state
+                ctx.state
                     .update_config(|c| c.screencast_restore_token = token);
-                let _ = tokio::task::spawn_blocking(move || saved_cfg.save()).await;
+                let _ = ctx.state.persist_current_config_serialized().await;
             }
             ctx.state.capturer.release_if_restorable().await;
             send_notification("HoverDict", "静默截屏授权成功，悬浮取词已就绪");
@@ -618,9 +628,14 @@ pub async fn record_query_history(ctx: &AppContext, text: String, summary: Strin
     ctx.ui.emit(UiEvent::HistoryUpdated);
 }
 
-pub async fn clear_query_history(ctx: &AppContext) {
-    let _ = tokio::task::spawn_blocking(crate::core::vocab::clear_history).await;
-    ctx.ui.emit(UiEvent::HistoryUpdated);
+pub async fn clear_query_history(ctx: &AppContext) -> Result<(), String> {
+    let res = tokio::task::spawn_blocking(crate::core::vocab::clear_history)
+        .await
+        .map_err(|e| format!("清空历史线程异常: {e}"))?;
+    if res.is_ok() {
+        ctx.ui.emit(UiEvent::HistoryUpdated);
+    }
+    res
 }
 
 pub fn get_ocr_storage_status() -> crate::platform::ocr::ppocr::OcrStorageStatus {

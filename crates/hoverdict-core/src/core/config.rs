@@ -1,7 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static CONFIG_WRITE_BLOCKED: AtomicBool = AtomicBool::new(false);
+
+pub fn is_config_write_blocked() -> bool {
+    CONFIG_WRITE_BLOCKED.load(Ordering::SeqCst)
+}
 
 pub const BUILTIN_SERVICES: [&str; 11] = [
     "bing_dict",
@@ -570,23 +577,39 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
+        Self::load_with_status().0
+    }
+
+    /// Load `config.json`, returning `(config, write_blocked)`.
+    /// When reading fails (non-NotFound) or backup of a corrupt file fails, `write_blocked`
+    /// is set so subsequent automatic saves (e.g. window geometry) never overwrite the original file.
+    pub fn load_with_status() -> (Self, bool) {
         let path = Self::config_path();
-        match fs::read_to_string(&path) {
+        let (mut cfg, write_blocked, should_save_initial) = Self::load_from_path(&path);
+        CONFIG_WRITE_BLOCKED.store(write_blocked, Ordering::SeqCst);
+        if write_blocked {
+            return (cfg, true);
+        }
+        let mut should_migrate_secrets = false;
+        for (sid, svc) in cfg.services.iter_mut() {
+            let raw = svc.api_key.clone();
+            if crate::core::secrets::needs_migration(&raw) {
+                should_migrate_secrets = true;
+            }
+            svc.api_key = crate::core::secrets::unprotect_secret_for(sid, &raw);
+        }
+        if should_save_initial || should_migrate_secrets {
+            let _ = cfg.save();
+        }
+        (cfg, false)
+    }
+
+    fn load_from_path(path: &Path) -> (Self, bool, bool) {
+        match fs::read_to_string(path) {
             Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
                 Ok(mut cfg) => {
                     cfg.normalize();
-                    let mut should_migrate_secrets = false;
-                    for (sid, svc) in cfg.services.iter_mut() {
-                        let raw = svc.api_key.clone();
-                        if crate::core::secrets::needs_migration(&raw) {
-                            should_migrate_secrets = true;
-                        }
-                        svc.api_key = crate::core::secrets::unprotect_secret_for(sid, &raw);
-                    }
-                    if should_migrate_secrets {
-                        let _ = cfg.save();
-                    }
-                    cfg
+                    (cfg, false, false)
                 }
                 Err(e) => {
                     // Preserve corrupt config file before resetting to defaults so user API keys
@@ -596,7 +619,7 @@ impl AppConfig {
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
                     let backup = path.with_extension(format!("json.corrupt.{ts}"));
-                    match fs::copy(&path, &backup) {
+                    match fs::copy(path, &backup) {
                         Ok(_) => {
                             crate::core::log::warn(
                                 "config",
@@ -605,33 +628,27 @@ impl AppConfig {
                                     backup.display()
                                 ),
                             );
-                            let cfg = AppConfig::default();
-                            let _ = cfg.save();
-                            cfg
+                            (AppConfig::default(), false, true)
                         }
                         Err(copy_err) => {
                             crate::core::log::warn(
                                 "config",
                                 &format!(
-                                    "corrupt config.json ({e}), backup failed ({copy_err}); keeping original file untouched"
+                                    "corrupt config.json ({e}), backup failed ({copy_err}); enabling read-only protection"
                                 ),
                             );
-                            AppConfig::default()
+                            (AppConfig::default(), true, false)
                         }
                     }
                 }
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let cfg = AppConfig::default();
-                let _ = cfg.save();
-                cfg
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (AppConfig::default(), false, true),
             Err(e) => {
                 crate::core::log::warn(
                     "config",
-                    &format!("failed to read config.json ({e}); using defaults without overwriting"),
+                    &format!("failed to read config.json ({e}); enabling read-only protection"),
                 );
-                AppConfig::default()
+                (AppConfig::default(), true, false)
             }
         }
     }
@@ -778,6 +795,12 @@ impl AppConfig {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
+        if is_config_write_blocked() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "原配置文件读取失败，已开启只读保护防止覆盖原设置",
+            ));
+        }
         static CONFIG_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = CONFIG_SAVE_LOCK
             .lock()
@@ -929,5 +952,34 @@ mod tests {
             "http://192.168.1.50:11434/v1/chat/completions".into();
         assert!(cfg.is_local_only_services());
         assert_eq!(cfg.effective_tts_policy(), TtsPolicy::LocalOnly);
+    }
+
+    #[test]
+    fn test_load_from_path_sets_write_blocked_on_unreadable_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "hoverdict_cfg_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Missing file -> not write-blocked, saves initial default
+        let missing = dir.join("missing.json");
+        let (_, blocked_missing, save_init) = AppConfig::load_from_path(&missing);
+        assert!(!blocked_missing);
+        assert!(save_init);
+
+        // Directory passed as config path -> read_to_string fails (non-NotFound) -> write_blocked = true
+        let (_, blocked_dir, save_dir) = AppConfig::load_from_path(&dir);
+        assert!(blocked_dir);
+        assert!(!save_dir);
+
+        // Corrupt JSON -> backed up & not write-blocked
+        let corrupt = dir.join("config.json");
+        fs::write(&corrupt, "{bad json").unwrap();
+        let (_, blocked_corrupt, save_corrupt) = AppConfig::load_from_path(&corrupt);
+        assert!(!blocked_corrupt);
+        assert!(save_corrupt);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
