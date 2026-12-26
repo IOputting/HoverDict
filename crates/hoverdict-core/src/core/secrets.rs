@@ -33,6 +33,27 @@ static KEYRING_FALLBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static UNDECRYPTABLE_KEYS: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Delete only references from the current installation. Never decrypt keys here.
+#[cfg(unix)]
+pub fn purge_referenced_credentials(path: &std::path::Path) -> Result<(), String> {
+    let bytes = match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        other => other.map_err(|e| e.to_string())?,
+    };
+    let cfg: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    for (id, service) in cfg["services"].as_object().ok_or("invalid service list")? {
+        let Some(account) = service["api_key"].as_str().and_then(|s| s.strip_prefix(KEYRING_PREFIX)) else { continue };
+        if id.is_empty() || (!account.is_empty() && account != id) {
+            return Err("unexpected keyring account".into());
+        }
+        match keyring::Entry::new(KEYRING_SERVICE, id).and_then(|e| e.delete_credential()) {
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 mod unix_keyring {
     use super::{KEYRING_FALLBACK_ACTIVE, KEYRING_SERVICE};

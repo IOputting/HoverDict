@@ -790,6 +790,12 @@ impl SettingsController {
                     } else if let Some(sid) = g.cfg.service_order.get((hs_idx - 1) as usize) {
                         g.cfg.hover_service = sid.clone();
                     }
+                    if let Ok(ms) = w.get_selection_hold().trim().parse::<u64>() {
+                        g.cfg.selection_hold_ms = ms.min(500);
+                    }
+                    if let Ok(ms) = w.get_hover_hold().trim().parse::<u64>() {
+                        g.cfg.hover_hold_ms = ms.clamp(260, 3000);
+                    }
                     if let Ok(ms) = w.get_hover_delay_str().trim().parse::<u64>() {
                         g.cfg.hover_lookup_delay_ms = ms.clamp(150, 3000);
                     }
@@ -2067,6 +2073,8 @@ fn sync_all_config_to_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>
             "none" => 3,
             _ => 0,
         });
+        win.set_selection_hold(c.selection_hold_ms.to_string().into());
+        win.set_hover_hold(c.hover_hold_ms.max(260).to_string().into());
         win.set_hover_delay_str(c.hover_lookup_delay_ms.to_string().into());
         win.set_hover_auto_hide_str(c.hover_auto_hide_ms.to_string().into());
         win.set_hover_auto_speak(c.hover_auto_speak);

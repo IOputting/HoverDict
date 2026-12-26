@@ -8,73 +8,96 @@ use super::OcrBlock;
 const MACOS_OCR_HELPER_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/macos_ocr_helper"));
 
-pub(super) fn get_macos_ocr_helper() -> Option<&'static PathBuf> {
-    static HELPER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    HELPER
-        .get_or_init(|| {
-            let mut h: u64 = 14695981039346656037;
-            for b in MACOS_OCR_HELPER_BYTES {
-                h ^= *b as u64;
-                h = h.wrapping_mul(1099511628211);
-            }
-            let dir = crate::core::config::cache_dir();
-            let _ = std::fs::create_dir_all(&dir);
-            let bin_name = format!("ocr-helper-{h:016x}");
-            let bin = dir.join(&bin_name);
-            if bin
-                .metadata()
-                .map(|m| m.is_file() && m.len() == MACOS_OCR_HELPER_BYTES.len() as u64)
-                .unwrap_or(false)
-            {
-                let _ = std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755));
-                return Some(bin);
-            }
-
-            // Clean up older extracted helper versions in cache_dir
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    if let Some(name) = entry.file_name().to_str() {
-                        if name.starts_with("ocr-helper-") && name != bin_name {
-                            let _ = std::fs::remove_file(entry.path());
-                        }
-                    }
-                }
-            }
-
-            let tmp_bin = dir.join(format!(
-                "{bin_name}.{}.tmp",
-                uuid::Uuid::new_v4().simple()
-            ));
-            if std::fs::write(&tmp_bin, MACOS_OCR_HELPER_BYTES).is_err() {
-                let _ = std::fs::remove_file(&tmp_bin);
-                return None;
-            }
-            if std::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o755)).is_err() {
-                let _ = std::fs::remove_file(&tmp_bin);
-                return None;
-            }
-            if std::fs::rename(&tmp_bin, &bin).is_ok() {
-                return Some(bin);
-            }
-            let _ = std::fs::remove_file(&tmp_bin);
-            if bin.is_file() {
-                return Some(bin);
-            }
-            None
-        })
-        .as_ref()
+fn install_helper(dir: &std::path::Path) -> std::io::Result<PathBuf> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    std::fs::create_dir_all(dir)?;
+    let hash = MACOS_OCR_HELPER_BYTES.iter().fold(14695981039346656037u64,
+        |h, b| (h ^ u64::from(*b)).wrapping_mul(1099511628211));
+    let bin = dir.join(format!("ocr-helper-{hash:016x}"));
+    if bin.symlink_metadata().is_ok_and(|m| m.is_file()
+        && m.permissions().mode() & 0o777 == 0o700
+        && m.len() == MACOS_OCR_HELPER_BYTES.len() as u64)
+        && std::fs::read(&bin).is_ok_and(|b| b == MACOS_OCR_HELPER_BYTES) {
+        return Ok(bin);
+    }
+    let tmp = dir.join(format!(".helper-{}", uuid::Uuid::new_v4()));
+    let result = std::fs::write(&tmp, MACOS_OCR_HELPER_BYTES)
+        .and_then(|_| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)))
+        .and_then(|_| std::fs::rename(&tmp, &bin));
+    if result.is_err() { let _ = std::fs::remove_file(tmp); }
+    result.map(|_| bin)
 }
 
-pub(super) fn run_macos_ocr(path: &PathBuf) -> Option<String> {
-    let helper = get_macos_ocr_helper()?;
-    let out = Command::new(helper).arg("text").arg(path).output().ok()?;
-    if out.status.success() {
-        let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !txt.is_empty() {
-            return Some(txt);
+pub(super) fn get_macos_ocr_helper() -> Result<PathBuf, String> {
+    install_helper(&crate::core::config::cache_dir()).map_err(|e| format!("无法安装 Vision 助手: {e}"))
+}
+
+fn run(mode: &str, path: &std::path::Path, extra: &[String]) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let launch = || Command::new(get_macos_ocr_helper()?).arg(mode).arg(path).args(extra)
+        .stdout(Stdio::piped()).spawn().map_err(|e| format!("助手启动失败: {e}"));
+    let mut child = launch().or_else(|_| launch())?;
+    let mut pipe = child.stdout.take().ok_or("助手输出不可用")?;
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        pipe.read_to_string(&mut text).map(|_| text)
+    });
+    let start = std::time::Instant::now();
+    let timeout = if mode == "select" { 120 } else { 20 };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed().as_secs() < timeout =>
+                std::thread::sleep(std::time::Duration::from_millis(10)),
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(other.err().map_or_else(|| "助手运行超时".into(), |e| e.to_string()));
+            }
         }
+    };
+    let output = reader.join().map_err(|_| "助手输出线程失败")?.map_err(|e| e.to_string())?;
+    match status.code() {
+        Some(0) => Ok(output),
+        Some(2) => Err("Vision 无法解码图片".into()),
+        Some(3) => Err("Vision 文字识别失败".into()),
+        code => Err(format!("助手异常退出 {code:?}")),
     }
-    None
+}
+
+pub(super) fn run_macos_ocr(path: &std::path::Path) -> Result<String, String> {
+    run("text", path, &[])
+}
+
+pub(super) fn select_rect() -> Result<Option<[i32; 4]>, String> {
+    let raw = run("select", std::path::Path::new("-"), &[])?;
+    if raw.trim().is_empty() { return Ok(None); }
+    let fields: Vec<_> = raw.split_whitespace().map(str::parse::<i32>)
+        .collect::<Result<_, _>>().map_err(|_| "框选坐标无效")?;
+    match fields.as_slice() {
+        &[x,y,w,h] if w > 0 && h > 0 => Ok(Some([x,y,w,h])),
+        _ => Err("框选范围无效".into()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn helper_recovers_and_distinguishes_blank_from_damage() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let bin = install_helper(&dir).unwrap();
+    std::fs::write(&bin, vec![0; MACOS_OCR_HELPER_BYTES.len()]).unwrap();
+    install_helper(&dir).unwrap();
+    assert_eq!(std::fs::read(&bin).unwrap(), MACOS_OCR_HELPER_BYTES);
+    std::fs::remove_file(&bin).unwrap();
+    install_helper(&dir).unwrap();
+    let file = dir.join("test.png");
+    std::fs::write(&file, b"broken").unwrap();
+    assert!(run_macos_ocr(&file).unwrap_err().contains("解码"));
+    image::RgbImage::new(640,480).save(&file).unwrap();
+    assert!(run_macos_ocr(&file).unwrap().trim().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 pub(super) fn run_macos_ocr_boxes(
@@ -83,23 +106,11 @@ pub(super) fn run_macos_ocr_boxes(
     img_h: u32,
     scale: i32,
 ) -> Option<Vec<OcrBox>> {
-    let helper = get_macos_ocr_helper()?;
     let tmp = crate::core::cache::create_owned_temp_path("hd_macocr", "png").ok()?;
-    std::fs::write(&tmp, png_bytes).ok()?;
-
-    let out = Command::new(helper)
-        .args(["boxes"])
-        .arg(&tmp)
-        .arg(img_w.to_string())
-        .arg(img_h.to_string())
-        .output()
-        .ok();
+    let result = std::fs::write(&tmp, png_bytes).map_err(|e| e.to_string())
+        .and_then(|_| run("boxes", &tmp, &[img_w.to_string(), img_h.to_string()]));
     let _ = std::fs::remove_file(&tmp);
-    let out = out?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
+    let raw = result.inspect_err(|e| crate::core::log::warn("ocr", e)).ok()?;
     let mut boxes = Vec::new();
     for line in raw.lines() {
         let cols: Vec<&str> = line.splitn(5, '\t').collect();
@@ -137,14 +148,9 @@ pub(super) fn run_macos_ocr_boxes(
     }
 }
 
-pub(super) fn run_macos_ocr_lines(path: &PathBuf) -> Option<(Vec<OcrBlock>, u32, u32)> {
-    let helper = get_macos_ocr_helper()?;
-    let (ow, oh) = image::image_dimensions(path).ok()?;
-    let out = Command::new(helper).arg("lines").arg(path).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
+pub(super) fn run_macos_ocr_lines(path: &std::path::Path) -> Result<(Vec<OcrBlock>, u32, u32), String> {
+    let (ow, oh) = image::image_dimensions(path).map_err(|_| "Vision 图片尺寸无效")?;
+    let raw = run("lines", path, &[])?;
     let mut lines = Vec::new();
     for line in raw.lines() {
         let cols: Vec<&str> = line.splitn(5, '\t').collect();
@@ -172,9 +178,5 @@ pub(super) fn run_macos_ocr_lines(path: &PathBuf) -> Option<(Vec<OcrBlock>, u32,
             avg_line_h: h,
         });
     }
-    if lines.is_empty() {
-        None
-    } else {
-        Some((lines, ow, oh))
-    }
+    Ok((lines, ow, oh))
 }

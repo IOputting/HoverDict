@@ -471,12 +471,13 @@ fn system_blocks(rgb: &RgbImage, regions: &[Region]) -> Result<OcrBlocksOutcome,
         let started = std::time::Instant::now();
         let saved = rgb.save(&tmp).is_ok();
         let res = if saved {
-            run_macos_ocr_lines(&tmp)
+            run_macos_ocr_lines(&tmp).inspect_err(|e| crate::core::log::warn("ocr", e)).ok()
         } else {
             None
         };
         let _ = std::fs::remove_file(&tmp);
         if let Some((lines, w, h)) = res {
+            if lines.is_empty() { return Ok(OcrBlocksOutcome::Empty); }
             let lines = ppocr::native_fragments(rgb, lines, regions);
             let raw_count = lines.len();
             let blocks = toc::group(rgb, lines, regions);
@@ -536,11 +537,10 @@ pub fn ocr_rgb_text(rgb: &RgbImage) -> Result<String, String> {
     // Keep Vision available without ever handing it the unmasked source.
     #[cfg(target_os = "macos")]
     if let Ok(tmp) = crate::core::cache::create_owned_temp_path("hd_mactext", "png") {
-        let result = rgb.save(&tmp).ok().and_then(|_| run_macos_ocr(&tmp));
+        let result = rgb.save(&tmp).map_err(|e| e.to_string()).and_then(|_| run_macos_ocr(&tmp));
         let _ = std::fs::remove_file(tmp);
-        if let Some(raw) = result {
-            return Ok(clean_ocr_text(&raw));
-        }
+        return result.map(|raw| clean_ocr_text(&raw))
+            .or_else(|e| ocr_rgb_tesseract_text(rgb).map_err(|other| format!("{e} / {other}")));
     }
     ocr_rgb_tesseract_text(rgb)
 }
@@ -574,7 +574,7 @@ pub fn ocr_image_file(path: &PathBuf) -> Result<String, String> {
     }
 
     #[cfg(target_os = "macos")]
-    if let Some(raw) = run_macos_ocr(path) {
+    if let Ok(raw) = run_macos_ocr(path).inspect_err(|e| crate::core::log::warn("ocr", e)) {
         return Ok(clean_ocr_text(&raw));
     }
 
@@ -624,26 +624,38 @@ pub async fn capture_interactive_area() -> Option<CapturedArea> {
         if !crate::platform::screencast::ensure_screen_capture_permission() {
             return None;
         }
-        let out = crate::core::cache::create_owned_temp_path("hd_ocr", "png").ok()?;
-        let status = tokio::task::spawn_blocking({
-            let o = out.clone();
-            move || Command::new("screencapture").args(["-i", "-x"]).arg(&o).status()
-        })
-        .await
-        .ok()?
-        .ok()?;
-        if status.success() && out.exists() {
-            Some(CapturedArea {
-                path: Some(out),
-                file_ownership: CapturedFileOwnership::OwnedTemp,
-                rgb: None,
-                rect: None,
-                rect_is_logical: false,
-            })
-        } else {
-            let _ = std::fs::remove_file(&out);
-            None
-        }
+        tokio::task::spawn_blocking(|| {
+            let rect = match macos::select_rect() {
+                Ok(None) => return None,
+                Ok(Some(r)) => Some(r),
+                Err(e) => {
+                    crate::core::log::warn("ocr", &e);
+                    if e.contains("超时") { return None; }
+                    None
+                }
+            };
+            let out = crate::core::cache::create_owned_temp_path("hd_ocr", "png").ok()?;
+            let mut cmd = Command::new("/usr/sbin/screencapture");
+            cmd.arg("-x");
+            if let Some([x,y,w,h]) = rect {
+                std::thread::sleep(std::time::Duration::from_millis(90));
+                cmd.arg(format!("-R{x},{y},{w},{h}"));
+            } else {
+                cmd.arg("-i");
+            }
+            if cmd.arg(&out).status().is_ok_and(|s| s.success()) && image::image_dimensions(&out).is_ok() {
+                Some(CapturedArea {
+                    path: Some(out),
+                    file_ownership: CapturedFileOwnership::OwnedTemp,
+                    rgb: None,
+                    rect,
+                    rect_is_logical: true,
+                })
+            } else {
+                let _ = std::fs::remove_file(out);
+                None
+            }
+        }).await.ok().flatten()
     }
 
     #[cfg(target_os = "windows")]

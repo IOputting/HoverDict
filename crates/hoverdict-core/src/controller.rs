@@ -144,14 +144,28 @@ pub async fn save_config(
     let exe_path = ctx.state.exe_path.clone();
     let keep_hover = cfg_to_persist.enable_hover_lookup;
     let keep_pop = cfg_to_persist.selection_popup_enabled();
+    #[cfg(target_os = "macos")]
+    let old_start = (prev_cfg.auto_start, prev_cfg.start_hidden);
     let cfg_for_disk = Arc::clone(&cfg_to_persist);
     let save_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
-        cfg_for_disk
-            .save()
-            .map_err(|e| format!("保存配置文件失败: {e}"))?;
+        #[cfg(target_os = "macos")]
+        let update_agent = cfg_for_disk.auto_start || old_start.0;
+        #[cfg(target_os = "macos")]
+        if update_agent {
+            sync_autostart(cfg_for_disk.auto_start, &exe_path, cfg_for_disk.start_hidden)?;
+        }
+        if let Err(e) = cfg_for_disk.save() {
+            #[cfg(target_os = "macos")]
+            if update_agent {
+                sync_autostart(old_start.0, &exe_path, old_start.1)
+                    .map_err(|rollback| format!("保存失败 {e}，启动项回滚失败 {rollback}"))?;
+            }
+            return Err(format!("保存配置文件失败: {e}"));
+        }
         if desktop_env() == "gnome" {
             let _ = sync_gnome_hotkeys(&cfg_for_disk.effective_hotkeys(), &exe_path);
         }
+        #[cfg(not(target_os = "macos"))]
         sync_autostart(
             cfg_for_disk.auto_start,
             &exe_path,

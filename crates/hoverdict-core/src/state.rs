@@ -568,6 +568,8 @@ impl AppState {
             cfg.selection_popup_enabled() || (!cfg!(target_os = "macos") && cfg.selection_hotkey_enabled());
         lc.enable_hover_lookup = cfg.enable_hover_lookup;
         lc.hover_modifier = cfg.hover_lookup_modifier.clone();
+        lc.selection_hold_ms = cfg.selection_hold_ms;
+        lc.hover_hold_ms = cfg.hover_hold_ms;
         lc.hover_delay_ms = cfg.hover_lookup_delay_ms;
     }
 

@@ -326,7 +326,54 @@ fn which_uncached(bin: &str) -> bool {
     false
 }
 
-/// Cross-platform login auto-start registration (Linux XDG autostart, Windows HKCU Run, macOS LaunchAgent).
+#[cfg(target_os = "macos")]
+pub fn sync_autostart(enabled: bool, exe_path: &str, start_hidden: bool) -> Result<(), String> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute()).ok_or("无法定位用户主目录")?;
+    save_agent(&home.join("Library/LaunchAgents"), enabled, exe_path, start_hidden)
+        .map_err(|e| format!("无法更新登录启动项: {e}"))
+}
+
+#[cfg(target_os = "macos")]
+fn save_agent(dir: &std::path::Path, enabled: bool, exe: &str, hidden: bool) -> std::io::Result<()> {
+    let file = dir.join("io.github.hoverdict.macos.plist");
+    if !enabled {
+        return match std::fs::remove_file(file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        };
+    }
+    if !std::path::Path::new(exe).is_absolute() || exe.chars().any(char::is_control) {
+        return Err(std::io::Error::other("无效的应用路径"));
+    }
+    std::fs::create_dir_all(dir)?;
+    let escaped = exe.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let arg = if hidden { "<string>--hidden</string>" } else { "" };
+    let xml = format!(r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>io.github.hoverdict.macos</string>
+<key>ProgramArguments</key><array><string>{escaped}</string>{arg}</array>
+<key>RunAtLoad</key><true/>
+</dict></plist>"#);
+    let tmp = dir.join(format!(".hoverdict-{}", uuid::Uuid::new_v4()));
+    let result = std::fs::write(&tmp, xml).and_then(|_| std::fs::rename(&tmp, file));
+    if result.is_err() { let _ = std::fs::remove_file(tmp); }
+    result
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn launch_agent_handles_xml_and_io_errors() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let path = dir.join("io.github.hoverdict.macos.plist");
+    save_agent(&dir, true, "/程序 A&B/<test>", true).unwrap();
+    assert!(std::process::Command::new("plutil").arg("-lint").arg(&path).status().unwrap().success());
+    assert!(save_agent(&path, true, "/app", false).is_err());
+    save_agent(&dir, false, "", false).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn sync_autostart(enabled: bool, exe_path: &str, start_hidden: bool) {
     #[cfg(target_os = "linux")]
     {
@@ -354,34 +401,6 @@ pub fn sync_autostart(enabled: bool, exe_path: &str, start_hidden: bool) {
             "[Desktop Entry]\nType=Application\nName=HoverDict\nExec={exec}\nIcon=io.github.hoverdict\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
         );
         let _ = std::fs::write(file, desktop);
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let dir = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-            .join("Library")
-            .join("LaunchAgents");
-        let file = dir.join("io.github.hoverdict.macos.plist");
-        if !enabled {
-            let _ = std::fs::remove_file(file);
-            return;
-        }
-        let _ = std::fs::create_dir_all(&dir);
-        let extra = if start_hidden {
-            "\n    <string>--hidden</string>"
-        } else {
-            ""
-        };
-        let plist = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-             <plist version=\"1.0\">\n<dict>\n\
-               <key>Label</key><string>io.github.hoverdict.macos</string>\n\
-               <key>ProgramArguments</key>\n  <array>\n    <string>{exe_path}</string>{extra}\n  </array>\n\
-               <key>RunAtLoad</key><true/>\n\
-             </dict>\n</plist>\n"
-        );
-        let _ = std::fs::write(file, plist);
     }
 
     #[cfg(target_os = "windows")]

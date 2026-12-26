@@ -885,6 +885,7 @@ impl MiniController {
     ) {
         let cfg = ctx.state.config_snapshot();
         let target_sid = res.service_id.clone();
+        let finished = res.is_finished && !res.is_streaming;
         let (should_record_history, should_auto_copy, needs_full_sync) = {
             let Ok(mut g) = self.inner.lock() else { return };
             if res.query_id > g.current_qid {
@@ -942,6 +943,10 @@ impl MiniController {
             (hist, auto_copy, full_sync)
         };
 
+        if finished && win.get_pending_service().as_str() == target_sid {
+            win.set_pending_service("".into());
+            win.set_reveal_service(target_sid.clone().into());
+        }
         if needs_full_sync {
             sync_cards_to_ui(win, ctx, &self.inner);
         } else {
@@ -1470,6 +1475,8 @@ fn do_translate(
 
     match controller::start_translate(ctx, trimmed.clone(), from_lang, to_lang, bypass_cache) {
         Ok(meta) => {
+            win.set_pending_service("".into());
+            win.set_reveal_service("".into());
             let (has_h, can_b, can_f, buffered) = {
                 let Ok(mut g) = inner.lock() else { return };
                 if push_history {
@@ -1621,6 +1628,8 @@ fn trigger_single_card(
             }
         }
         if let Some(w) = weak.upgrade() {
+            w.set_pending_service(service_id.into());
+            w.set_reveal_service("".into());
             sync_single_card_to_ui(&w, ctx, inner, service_id);
         }
     }

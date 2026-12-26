@@ -300,7 +300,7 @@ mod tests {
         assert!(!r.intersects(3, 1, 1, 1));
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[tokio::test]
     #[ignore = "explicit network test in a fresh, isolated CI cache"]
     async fn mfd_download_and_infer() {

@@ -30,6 +30,15 @@ use hoverdict_ui_slint::{init_slint_backend, run_event_loop_until_quit, SlintHos
 // ---- CLI --ctl mode (fast local IPC) ----
 fn try_handle_cli() -> Option<i32> {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(unix)]
+    if args.len() == 3 && args[1] == "--hoverdict-purge-referenced-credentials" {
+        return Some(match hoverdict_core::core::secrets::purge_referenced_credentials(
+            std::path::Path::new(&args[2]),
+        ) {
+            Ok(()) => 0,
+            Err(e) => { eprintln!("Keyring cleanup failed: {e}"); 1 }
+        });
+    }
     if args.len() >= 3 && args[1] == "--ctl" {
         let action = args[2].as_str();
         let text = if args.len() > 3 {
@@ -316,6 +325,8 @@ fn main() {
         enable_mouse_selection: cfg.selection_popup_enabled() || (!cfg!(target_os = "macos") && cfg.selection_hotkey_enabled()),
         enable_hover_lookup: cfg.enable_hover_lookup,
         hover_modifier: cfg.hover_lookup_modifier.clone(),
+        selection_hold_ms: cfg.selection_hold_ms,
+        hover_hold_ms: cfg.hover_hold_ms,
         hover_delay_ms: cfg.hover_lookup_delay_ms,
     }));
 

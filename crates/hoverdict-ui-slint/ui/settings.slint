@@ -150,6 +150,8 @@ export component SettingsWindow inherits Window {
     in-out property <int> hover-modifier-idx: 0; // 0=ctrl, 1=alt, 2=shift, 3=none
     in-out property <[string]> hover-service-labels: ["自动（首个启用服务）"];
     in-out property <int> hover-service-idx: 0;
+    in-out property <string> selection-hold: "0";
+    in-out property <string> hover-hold: "260";
     in-out property <string> hover-delay-str: "350";
     in-out property <string> hover-auto-hide-str: "3500";
     in-out property <bool> hover-auto-speak: true;
@@ -836,6 +838,11 @@ export component SettingsWindow inherits Window {
                                     : "已关闭";
                                 badge-active: root.selection-mode-idx != 3;
 
+                                if root.selection-mode-idx == 0 || root.selection-mode-idx == 2: HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { text: "单修饰键最短按住时间 (0–500 ms)，松开触发"; color: Theme.muted; font-size: Theme.fs-xs; }
+                                    LineEdit { text <=> root.selection-hold; edited(_) => { root.capture-changed(); } }
+                                }
                                 // 4 rich 2-line mode cards (matching docs/settings-lookup.png)
                                 HorizontalLayout {
                                     spacing: 8px;
@@ -964,6 +971,11 @@ export component SettingsWindow inherits Window {
                                     }
                                 }
 
+                                if root.hover-modifier-idx != 3: HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { text: "单修饰键按住时间 (260–3000 ms)"; color: Theme.muted; font-size: Theme.fs-xs; }
+                                    LineEdit { enabled: root.enable-hover-lookup; text <=> root.hover-hold; edited(_) => { root.capture-changed(); } }
+                                }
                                 HorizontalLayout {
                                     spacing: 12px;
                                     opacity: root.enable-hover-lookup ? 1.0 : 0.48;

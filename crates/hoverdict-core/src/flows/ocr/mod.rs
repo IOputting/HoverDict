@@ -159,7 +159,7 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
         let overlay_requested = !silent && cfg_snap.ocr_overlay_replace;
         let use_overlay = overlay_requested && rect_opt.is_some();
         let overlay_route = cfg_snap.ocr.overlay.clone();
-        let snip_route = cfg_snap.ocr.snip_text.clone();
+        let snip_route = if overlay_requested { overlay_route.clone() } else { cfg_snap.ocr.snip_text.clone() };
         let ocr_cpu_threads = cfg_snap.ocr.cpu_threads;
 
         let formula_mode = if overlay_requested {

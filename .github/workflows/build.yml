@@ -84,8 +84,31 @@ jobs:
           $env:HOVERDICT_MFD_SMOKE = '1'
           cargo test -p hoverdict-core --lib mfd_download_and_infer -- --ignored --nocapture
 
+      - name: Check macOS host and opt-in inference
+        if: matrix.name == 'macos-arm64' && github.event_name == 'workflow_dispatch' && github.ref_name == 'Great_alchemy'
+        run: |
+          export RUSTUP_HOME="$(rustup show home)" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export HOME="$RUNNER_TEMP/mac-models-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$HOME"
+          HOVERDICT_MFD_SMOKE=1 cargo test -p hoverdict-core --lib mfd_download_and_infer -- --ignored --nocapture
+          find "$HOME/Library/Caches/HoverDict/ocr" -name '*.dylib' -exec file {} \; -exec xcrun vtool -show-build {} \;
+
       - name: Build release binary
         run: cargo build --release -p hoverdict --target ${{ matrix.target }}
+
+      - name: Verify macOS architecture and deployment targets
+        if: runner.os == 'macOS'
+        run: |
+          uname -m
+          rustc -vV
+          swiftc --version
+          arch=x86_64
+          if [[ "${{ matrix.name }}" == macos-arm64 ]]; then arch=arm64; fi
+          for f in target/${{ matrix.target }}/release/{hoverdict,build/hoverdict-core-*/out/macos_ocr_helper}; do
+            file "$f"
+            lipo -verify_arch "$arch" "$f"
+            xcrun vtool -show-build "$f"
+          done
 
       - name: Package Unix archive
         if: runner.os != 'Windows'
@@ -100,6 +123,20 @@ jobs:
             cp crates/hoverdict-ui-slint/ui/icons/app-icon.png dist/HoverDict/hoverdict.png
           fi
           tar -czf "dist/${{ matrix.archive }}" -C dist HoverDict
+
+      - name: Verify uninstall preview and scoped application in disposable HOME
+        if: runner.os != 'Windows' && matrix.name != 'macos-x86_64'
+        run: |
+          export HOME="$(mktemp -d)"
+          unset HOVERDICT_INSTALL_DIR XDG_CONFIG_HOME XDG_CACHE_HOME
+          cp -R dist/HoverDict "$HOME/"
+          cd "$HOME/HoverDict"
+          touch "$HOME/hd_other"
+          ./uninstall.sh --dry-run
+          test -x hoverdict
+          ./uninstall.sh --apply --purge-credentials
+          test ! -e hoverdict
+          test -f "$HOME/hd_other"
 
       - name: Package Windows archive
         if: runner.os == 'Windows'

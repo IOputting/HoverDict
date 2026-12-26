@@ -371,7 +371,8 @@ impl InputStateMachine {
                 if mod_mask == 0 && !self.lbtn && !self.rbtn {
                     let short_tap = self
                         .sel_mod_since
-                        .map(|t| now.duration_since(t).as_millis() <= 650)
+                        .map(|t| (u128::from(self.snap.selection_hold_ms)..=650)
+                            .contains(&now.duration_since(t).as_millis()))
                         .unwrap_or(false);
                     if !self.sel_mod_contaminated
                         && !self.hover_triggered
@@ -484,7 +485,13 @@ impl InputStateMachine {
                 self.sel_single_mod_bit != 0 && self.sel_single_mod_bit == self.hover_mod_bit;
             let recent_sel =
                 sel_same_mod && now.duration_since(self.last_selection_gesture).as_millis() < 1500;
-            let hold_ms = if recent_sel { 650 } else { 260 };
+            let mut hold_ms = self.snap.hover_hold_ms.max(260);
+            if recent_sel {
+                hold_ms = hold_ms.max(650);
+            }
+            if sel_same_mod && self.snap.selection_hold_ms > 0 {
+                hold_ms = hold_ms.max(self.snap.selection_hold_ms + 150);
+            }
             if !self.hover_contaminated
                 && !self.hover_triggered
                 && now.duration_since(since).as_millis() as u64 >= hold_ms
@@ -902,8 +909,27 @@ mod tests {
             enable_mouse_selection: true,
             enable_hover_lookup: true,
             hover_modifier: "ctrl".into(),
+            selection_hold_ms: 0,
+            hover_hold_ms: 0,
             hover_delay_ms: 200,
             hotkeys,
+        }
+    }
+
+    #[test]
+    fn modifier_thresholds_separate_short_taps_selection_and_hover() {
+        for ms in [80, 300, 800] {
+            let t = Instant::now();
+            let mut cfg = default_cfg();
+            cfg.selection_hold_ms = 250;
+            cfg.hover_hold_ms = 750;
+            let mut sm = InputStateMachine::new(cfg, t);
+            sm.on_key::<WinKeyMap>(VK_LCONTROL, true, t, false, |_| true, None, false);
+            let now = t + Duration::from_millis(ms);
+            let timer = sm.on_timer::<WinKeyMap>(now, false);
+            assert_eq!(matches!(timer.as_slice(), [InputAction::HoverTrigger]), ms == 800);
+            let release = sm.on_key::<WinKeyMap>(VK_LCONTROL, false, now, false, |_| false, None, false);
+            assert_eq!(matches!(release.as_slice(), [InputAction::SelectionHotkeyTap]), ms == 300);
         }
     }
 

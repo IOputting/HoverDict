@@ -91,6 +91,8 @@ pub struct ListenerConfig {
     pub enable_mouse_selection: bool,
     pub enable_hover_lookup: bool,
     pub hover_modifier: String,
+    pub selection_hold_ms: u64,
+    pub hover_hold_ms: u64,
     pub hover_delay_ms: u64,
 }
 

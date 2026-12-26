@@ -497,6 +497,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub tts_mode: String, // "auto" | "online" | "local" | "off"
     pub hover_lookup_modifier: String, // "ctrl" | "alt" | "shift" | "none"
+    #[serde(default)]
+    pub selection_hold_ms: u64,
+    #[serde(default)]
+    pub hover_hold_ms: u64,
     pub hover_lookup_delay_ms: u64,
     pub pop_auto_hide_ms: u64,
     pub hover_auto_hide_ms: u64,
@@ -552,6 +556,8 @@ impl Default for AppConfig {
             stop_tts_on_hide: true,
             tts_mode: "auto".into(),
             hover_lookup_modifier: "ctrl".into(),
+            selection_hold_ms: 0,
+            hover_hold_ms: 0,
             hover_lookup_delay_ms: 350,
             pop_auto_hide_ms: 2000,
             hover_auto_hide_ms: 3500,
@@ -705,6 +711,8 @@ impl AppConfig {
             .collect();
         self.service_order.extend(extra);
         self.font_size = self.font_size.clamp(12, 20);
+        self.selection_hold_ms = self.selection_hold_ms.min(500);
+        self.hover_hold_ms = self.hover_hold_ms.min(3000);
         if self.hover_lookup_delay_ms == 80 {
             self.hover_lookup_delay_ms = 350;
         }
