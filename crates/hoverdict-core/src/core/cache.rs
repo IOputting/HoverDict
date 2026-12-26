@@ -297,19 +297,17 @@ pub fn flush_hover_word_cache() {
         return;
     };
     let _flush_guard = HOVER_FLUSH_LOCK.lock_safe();
-    let snapshot: Option<(u64, Vec<(String, Arc<TranslationResult>)>)> = {
+    let snapshot = {
         let guard = store.lock_safe();
         if guard.write_version <= guard.flushed_version {
             None
         } else {
-            Some((
-                guard.write_version,
-                guard
-                    .entries
-                    .iter()
-                    .map(|(k, (v, _))| (k.clone(), Arc::clone(v)))
-                    .collect(),
-            ))
+            let pairs: Vec<(String, Arc<TranslationResult>)> = guard
+                .entries
+                .iter()
+                .map(|(k, (v, _))| (k.clone(), Arc::clone(v)))
+                .collect();
+            Some((guard.write_version, pairs))
         }
     };
     if let Some((snap_ver, pairs)) = snapshot {
