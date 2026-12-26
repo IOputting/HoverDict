@@ -46,6 +46,8 @@ pub struct ExampleSentence {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranslationResult {
     pub query_id: u64,
+    #[serde(default)]
+    pub attempt_id: u64,
     pub service_id: String,
     pub service_name: String,
     pub icon: String,
@@ -947,6 +949,7 @@ impl ServiceEngine {
 pub fn empty_result(service_id: &str, text: &str, to_lang: &str) -> TranslationResult {
     TranslationResult {
         query_id: 0,
+        attempt_id: 0,
         service_id: service_id.to_string(),
         service_name: String::new(),
         icon: String::new(),

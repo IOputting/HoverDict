@@ -141,12 +141,26 @@ pub fn model_dir(model_id: &str) -> PathBuf {
     models_dir().join(model_id)
 }
 
-/// Remove ONNX Runtime DLL left behind when user deleted it while loaded on Windows.
+/// Remove ONNX Runtime DLL left behind when user deleted it while loaded on Windows,
+/// as well as any stale `.staging.*` or `.bak` directories from interrupted model downloads.
 /// Must be called early during app startup before any OCR runs.
 pub fn cleanup_pending_deletes() {
     let marker = pending_delete_marker();
     if marker.exists() {
         let _ = fs::remove_dir_all(runtime_dir());
+    }
+    if let Ok(entries) = fs::read_dir(models_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.contains(".staging.") || name.ends_with(".bak") {
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
     }
 }
 
@@ -433,8 +447,13 @@ fn extract_runtime_archive(archive_path: &Path, dest_lib: &Path) -> Result<(), S
             let tmp = dest_lib.with_extension("dll.part");
             let mut out =
                 fs::File::create(&tmp).map_err(|e| format!("创建 DLL 临时文件失败: {e}"))?;
-            std::io::copy(&mut entry, &mut out).map_err(|e| format!("解压 DLL 失败: {e}"))?;
+            let written = std::io::copy(&mut entry, &mut out)
+                .map_err(|e| format!("解压 DLL 失败: {e}"))?;
             drop(out);
+            if written < 100_000 {
+                let _ = fs::remove_file(&tmp);
+                return Err("解压得到的 onnxruntime.dll 文件异常过小".into());
+            }
             let _ = fs::remove_file(dest_lib);
             fs::rename(&tmp, dest_lib).map_err(|e| {
                 let _ = fs::remove_file(&tmp);
@@ -480,8 +499,13 @@ fn extract_runtime_archive(archive_path: &Path, dest_lib: &Path) -> Result<(), S
             let tmp = dest_lib.with_extension("part");
             let mut out =
                 fs::File::create(&tmp).map_err(|e| format!("创建动态库临时文件失败: {e}"))?;
-            std::io::copy(&mut entry, &mut out).map_err(|e| format!("解压动态库失败: {e}"))?;
+            let written = std::io::copy(&mut entry, &mut out)
+                .map_err(|e| format!("解压动态库失败: {e}"))?;
             drop(out);
+            if written < 100_000 {
+                let _ = fs::remove_file(&tmp);
+                return Err("解压得到的 ONNX Runtime 动态库异常过小".into());
+            }
             let _ = fs::remove_file(dest_lib);
             fs::rename(&tmp, dest_lib).map_err(|e| {
                 let _ = fs::remove_file(&tmp);
@@ -559,6 +583,72 @@ fn mirror_hosts(mirror: &str) -> [&'static str; 2] {
     }
 }
 
+fn looks_like_error_payload(prefix: &[u8]) -> bool {
+    let s = String::from_utf8_lossy(prefix)
+        .trim_start()
+        .to_ascii_lowercase();
+    s.starts_with("<!doctype")
+        || s.starts_with("<html")
+        || s.starts_with("<head")
+        || s.starts_with("<?xml")
+        || s.starts_with("{\"error\"")
+}
+
+fn validate_staged_model(model_id: &str, yml_path: &Path, onnx_path: &Path) -> Result<(), String> {
+    let yml_raw =
+        fs::read_to_string(yml_path).map_err(|e| format!("读取暂存配置文件失败: {e}"))?;
+    if yml_raw.len() <= 64 || looks_like_error_payload(yml_raw.as_bytes()) {
+        return Err("下载的模型配置文件内容异常（可能被镜像页拦截）".into());
+    }
+    if model_id.ends_with("_rec") {
+        super::runtime::parse_rec_yml(&yml_raw)
+            .map_err(|e| format!("识别模型配置校验失败: {e}"))?;
+    } else {
+        // Detection YAML must look like a real PaddleOCR config
+        if !yml_raw.contains("PostProcess")
+            && !yml_raw.contains("PreProcess")
+            && !yml_raw.contains("thresh:")
+        {
+            return Err("检测模型配置文件格式异常，缺少有效参数".into());
+        }
+    }
+
+    let onnx_meta =
+        fs::metadata(onnx_path).map_err(|e| format!("读取模型权重信息失败: {e}"))?;
+    if onnx_meta.len() <= 50_000 {
+        return Err("下载的模型权重文件异常过小，已中止安装".into());
+    }
+    let mut head = [0u8; 64];
+    let mut f = fs::File::open(onnx_path).map_err(|e| format!("打开模型权重失败: {e}"))?;
+    let n = std::io::Read::read(&mut f, &mut head).unwrap_or(0);
+    if looks_like_error_payload(&head[..n]) {
+        return Err("下载的模型权重内容为错误页面，已中止安装".into());
+    }
+    Ok(())
+}
+
+fn swap_staged_dir(staging_dir: &Path, target_dir: &Path) -> Result<(), String> {
+    let backup_dir = target_dir.with_extension("bak");
+    if backup_dir.exists() {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+    let had_existing = target_dir.exists();
+    if had_existing {
+        fs::rename(target_dir, &backup_dir).map_err(|e| format!("备份旧模型目录失败: {e}"))?;
+    }
+    if let Err(e) = fs::rename(staging_dir, target_dir) {
+        if had_existing {
+            let _ = fs::rename(&backup_dir, target_dir);
+        }
+        let _ = fs::remove_dir_all(staging_dir);
+        return Err(format!("切换新模型目录失败: {e}"));
+    }
+    if had_existing {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+    Ok(())
+}
+
 async fn install_model(
     http: &reqwest::Client,
     spec: &OcrComponentSpec,
@@ -570,58 +660,80 @@ async fn install_model(
     let repo = spec
         .hf_repo
         .ok_or_else(|| format!("组件 {} 不是可下载模型", spec.id))?;
-    let dir = model_dir(spec.id);
-    fs::create_dir_all(&dir).map_err(|e| format!("创建模型目录失败: {e}"))?;
+    let target_dir = model_dir(spec.id);
+    let root_models = models_dir();
+    fs::create_dir_all(&root_models).map_err(|e| format!("创建模型目录失败: {e}"))?;
+    let staging_dir = root_models.join(format!(
+        "{}.staging.{}",
+        spec.id,
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&staging_dir).map_err(|e| format!("创建暂存目录失败: {e}"))?;
+
     let hosts = mirror_hosts(mirror);
+    let res: Result<(), String> = async {
+        // 1. Download inference.yml into isolated staging directory
+        let yml_urls: Vec<String> = hosts
+            .iter()
+            .map(|h| format!("https://{h}/{repo}/resolve/main/inference.yml"))
+            .collect();
+        let yml_staged = staging_dir.join("inference.yml");
+        download_file_streaming(
+            http,
+            &yml_urls,
+            &yml_staged,
+            spec.id,
+            "配置文件",
+            prog_start,
+            prog_span * 0.12,
+            cancel,
+        )
+        .await?;
 
-    // 1. Download inference.yml (config + dictionary)
-    let yml_urls: Vec<String> = hosts
-        .iter()
-        .map(|h| format!("https://{h}/{repo}/resolve/main/inference.yml"))
-        .collect();
-    let yml_part = dir.join("inference.yml.part");
-    let yml_dest = dir.join("inference.yml");
-    download_file_streaming(
-        http,
-        &yml_urls,
-        &yml_part,
-        spec.id,
-        "配置文件",
-        prog_start,
-        prog_span * 0.12,
-        cancel,
-    )
-    .await?;
-    let _ = fs::remove_file(&yml_dest);
-    fs::rename(&yml_part, &yml_dest).map_err(|e| {
-        let _ = fs::remove_file(&yml_part);
-        format!("保存 inference.yml 失败: {e}")
-    })?;
+        // 2. Download inference.onnx into the same staging directory
+        let onnx_urls: Vec<String> = hosts
+            .iter()
+            .map(|h| format!("https://{h}/{repo}/resolve/main/inference.onnx"))
+            .collect();
+        let onnx_staged = staging_dir.join("inference.onnx");
+        download_file_streaming(
+            http,
+            &onnx_urls,
+            &onnx_staged,
+            spec.id,
+            "模型权重",
+            prog_start + prog_span * 0.12,
+            prog_span * 0.84,
+            cancel,
+        )
+        .await?;
 
-    // 2. Download inference.onnx
-    let onnx_urls: Vec<String> = hosts
-        .iter()
-        .map(|h| format!("https://{h}/{repo}/resolve/main/inference.onnx"))
-        .collect();
-    let onnx_part = dir.join("inference.onnx.part");
-    let onnx_dest = dir.join("inference.onnx");
-    download_file_streaming(
-        http,
-        &onnx_urls,
-        &onnx_part,
-        spec.id,
-        "模型权重",
-        prog_start + prog_span * 0.12,
-        prog_span * 0.88,
-        cancel,
-    )
-    .await?;
-    let _ = fs::remove_file(&onnx_dest);
-    fs::rename(&onnx_part, &onnx_dest).map_err(|e| {
-        let _ = fs::remove_file(&onnx_part);
-        format!("保存 inference.onnx 失败: {e}")
-    })?;
-    Ok(())
+        // 3. Validate both files together, then atomically swap staging -> live directory
+        update_component_progress(
+            spec.id,
+            prog_start + prog_span * 0.97,
+            "正在校验并安装模型…",
+        );
+        let model_id = spec.id.to_string();
+        let stage_c = staging_dir.clone();
+        let target_c = target_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            validate_staged_model(&model_id, &yml_staged, &onnx_staged)?;
+            if target_c.exists() {
+                super::runtime::unload_all_sessions();
+            }
+            swap_staged_dir(&stage_c, &target_c)
+        })
+        .await
+        .map_err(|e| format!("模型安装校验线程异常: {e}"))??;
+        Ok(())
+    }
+    .await;
+
+    if res.is_err() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    res
 }
 
 /// Download a component concurrently with other components.
@@ -744,5 +856,51 @@ mod tests {
     fn mirror_host_order_respects_preference() {
         assert_eq!(mirror_hosts("hf_mirror"), ["hf-mirror.com", "huggingface.co"]);
         assert_eq!(mirror_hosts("huggingface"), ["huggingface.co", "hf-mirror.com"]);
+    }
+
+    #[test]
+    fn staged_model_validation_and_atomic_swap_protect_live_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "hoverdict_ppocr_stage_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let staging = root.join("ppocrv6_tiny_rec.staging.1");
+        let target = root.join("ppocrv6_tiny_rec");
+        fs::create_dir_all(&staging).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("inference.yml"), "old_version").unwrap();
+
+        let yml = staging.join("inference.yml");
+        let onnx = staging.join("inference.onnx");
+
+        // HTML error page disguised as onnx must be rejected
+        let valid_rec_yml = format!(
+            "PostProcess:\n  name: CTCLabelDecode\n  character_dict:\n  - a\n  - b\n{}\n",
+            "  - c\n".repeat(20)
+        );
+        fs::write(&yml, &valid_rec_yml).unwrap();
+        let mut fake_html = b"<!DOCTYPE html><html><body>502 Bad Gateway</body></html>".to_vec();
+        fake_html.resize(60_000, b' ');
+        fs::write(&onnx, &fake_html).unwrap();
+        assert!(validate_staged_model(PPOCR_REC_TINY, &yml, &onnx).is_err());
+        // Existing live directory stays untouched on validation failure
+        assert_eq!(
+            fs::read_to_string(target.join("inference.yml")).unwrap(),
+            "old_version"
+        );
+
+        // Valid staged pair passes validation and atomically replaces live directory
+        let mut valid_onnx = vec![0x08u8, 0x07, 0x12, 0x04];
+        valid_onnx.resize(60_000, 0x01);
+        fs::write(&onnx, &valid_onnx).unwrap();
+        validate_staged_model(PPOCR_REC_TINY, &yml, &onnx).unwrap();
+        swap_staged_dir(&staging, &target).unwrap();
+        assert!(!staging.exists());
+        assert!(!target.with_extension("bak").exists());
+        assert!(fs::read_to_string(target.join("inference.yml"))
+            .unwrap()
+            .contains("character_dict:"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

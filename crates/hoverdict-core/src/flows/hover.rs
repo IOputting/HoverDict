@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::core::lang::{detect_language, resolve_target_language};
+use crate::core::sync::LockExt;
 use crate::core::text::truncate_chars;
 use crate::geometry::{monitor_scale_at, place_avoiding_cursor};
 use crate::platform::cursor::{probe_exact_cursor, query_pointer_fast};
@@ -10,8 +12,43 @@ use crate::platform::hotkeys::pure_modifier_hotkey;
 use crate::platform::ocr::{ocr_word_at_crop_cancellable, HoverOcrHints};
 use crate::platform::selection;
 use crate::platform::tts::speak_start;
-use crate::state::MAX_SELECTION_CHARS;
+use crate::state::{MAX_RAW_SELECTION_CHARS, MAX_SELECTION_CHARS};
 use crate::ui_host::{AppContext, HoverStatePayload, WindowId};
+
+/// Short cooldown tracker for hover lookup services that fail/timeout repeatedly.
+/// When `hover_service == "auto"`, a service in cooldown (2+ consecutive failures within 30s)
+/// is temporarily demoted behind a healthy fallback so hover doesn't stall on every word.
+static HOVER_FAIL_STATE: OnceLock<Mutex<HashMap<String, (u32, Instant)>>> = OnceLock::new();
+const HOVER_COOLDOWN_SECS: u64 = 30;
+
+fn hover_fail_map() -> &'static Mutex<HashMap<String, (u32, Instant)>> {
+    HOVER_FAIL_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_hover_service_in_cooldown(service_id: &str) -> bool {
+    hover_fail_map()
+        .lock_safe()
+        .get(service_id)
+        .map(|&(fails, at)| fails >= 2 && at.elapsed() < Duration::from_secs(HOVER_COOLDOWN_SECS))
+        .unwrap_or(false)
+}
+
+fn record_hover_service_ok(service_id: &str) {
+    hover_fail_map().lock_safe().remove(service_id);
+}
+
+fn record_hover_service_fail(service_id: &str) {
+    let mut g = hover_fail_map().lock_safe();
+    let entry = g
+        .entry(service_id.to_string())
+        .or_insert((0, Instant::now()));
+    if entry.1.elapsed() >= Duration::from_secs(HOVER_COOLDOWN_SECS) {
+        entry.0 = 1;
+    } else {
+        entry.0 = entry.0.saturating_add(1).min(8);
+    }
+    entry.1 = Instant::now();
+}
 
 fn rect_distance(px: i32, py: i32, rx: i32, ry: i32, rw: i32, rh: i32) -> f64 {
     let dx = if px < rx {
@@ -155,9 +192,24 @@ fn spawn_hover_move_watcher(
 }
 
 pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
+    if ctx.state.snip.ocr_capturing.load(Ordering::SeqCst) {
+        return;
+    }
+    let cfg_entry = ctx.state.config_snapshot();
+    if cfg_entry.hover_lookup_modifier == "none"
+        && ctx.state.hover.card_hovered.load(Ordering::SeqCst)
+    {
+        return;
+    }
+    // Allocate sequence synchronously at trigger entry so an Esc dismiss or newer trigger
+    // during any subsequent async wait immediately invalidates this hover flow.
+    let gen = ctx.state.hover.seq.fetch_add(1, Ordering::SeqCst) + 1;
+
     crate::runtime::spawn(async move {
         let st = &ctx.state;
-        if st.snip.ocr_capturing.load(Ordering::SeqCst) {
+        if st.snip.ocr_capturing.load(Ordering::SeqCst)
+            || st.hover.seq.load(Ordering::SeqCst) != gen
+        {
             return;
         }
         let blacklist = st.config_snapshot().app_blacklist.clone();
@@ -167,7 +219,7 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
             })
             .await
             .unwrap_or(false);
-            if blocked {
+            if blocked || st.hover.seq.load(Ordering::SeqCst) != gen {
                 return;
             }
         }
@@ -186,6 +238,9 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
             st.selection
                 .wait_for_probe(Duration::from_millis(220))
                 .await;
+            if st.hover.seq.load(Ordering::SeqCst) != gen {
+                return;
+            }
             let pending_txt = st
                 .selection
                 .take_pending_for_trigger(Duration::from_secs(15));
@@ -203,7 +258,7 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
 
                 #[cfg(target_os = "linux")]
                 let raw = raw.and_then(|t| {
-                    let norm = truncate_chars(&t, MAX_SELECTION_CHARS);
+                    let norm = truncate_chars(&t, MAX_RAW_SELECTION_CHARS);
                     if st.selection.accept_if_changed(&norm, false) {
                         Some(norm)
                     } else {
@@ -213,12 +268,16 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
 
                 raw.map(|t| (t, None))
             };
+            if st.hover.seq.load(Ordering::SeqCst) != gen {
+                return;
+            }
             if let Some((txt, sel_rect)) = selected {
                 ctx.ui.hide_window(WindowId::Pop);
-                let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
                 if st.config_snapshot().selection_overlay_replace {
+                    let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
                     crate::flows::show_selection_overlay(&ctx, query, sel_rect).await;
                 } else {
+                    let query = truncate_chars(&txt, MAX_RAW_SELECTION_CHARS);
                     ctx.query_in_mini(&query);
                 }
                 return;
@@ -232,6 +291,9 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
         else {
             return;
         };
+        if st.hover.seq.load(Ordering::SeqCst) != gen {
+            return;
+        }
 
         if is_none_mode {
             if st.hover.card_hovered.load(Ordering::SeqCst) {
@@ -254,11 +316,13 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
         if ctx.ui.is_window_visible(WindowId::Hover) {
             ctx.ui.hide_window(WindowId::Hover);
             tokio::time::sleep(Duration::from_millis(75)).await;
+            if st.hover.seq.load(Ordering::SeqCst) != gen {
+                return;
+            }
         }
 
-        let gen = st.hover.seq.fetch_add(1, Ordering::SeqCst) + 1;
         if !is_none_mode {
-            ctx.emit_hover_state(HoverStatePayload::Focusing);
+            ctx.emit_hover_state(gen, HoverStatePayload::Focusing);
         }
 
         let (hx, hy) = place_avoiding_cursor(ctx.ui.as_ref(), x, y, 320, 180, sw, sh);
@@ -278,11 +342,17 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
             Some(direct_word)
         } else {
             if st.capturer.needs_wayland_auth() {
+                if st.hover.seq.load(Ordering::SeqCst) != gen {
+                    return;
+                }
                 ctx.ui.show_popup_at(WindowId::Hover, hx, hy);
-                ctx.emit_hover_state(HoverStatePayload::NeedAuth {
-                    title: None,
-                    message: None,
-                });
+                ctx.emit_hover_state(
+                    gen,
+                    HoverStatePayload::NeedAuth {
+                        title: None,
+                        message: None,
+                    },
+                );
                 return;
             }
 
@@ -305,7 +375,7 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
 
             if !is_none_mode {
                 ctx.ui.show_popup_at(WindowId::Hover, hx, hy);
-                ctx.emit_hover_state(HoverStatePayload::Focusing);
+                ctx.emit_hover_state(gen, HoverStatePayload::Focusing);
             }
 
             if crop_opt.is_none()
@@ -313,19 +383,22 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
             {
                 let is_multi = st.capturer.needs_monitor_reauth();
                 ctx.ui.show_popup_at(WindowId::Hover, hx, hy);
-                ctx.emit_hover_state(if is_multi {
-                    HoverStatePayload::NeedAuth {
-                        title: Some("当前屏幕未授权静默截屏".into()),
-                        message: Some(
-                            "请在系统弹窗中同时勾选所有显示器，授权一次后永久记住。".into(),
-                        ),
-                    }
-                } else {
-                    HoverStatePayload::NeedAuth {
-                        title: None,
-                        message: None,
-                    }
-                });
+                ctx.emit_hover_state(
+                    gen,
+                    if is_multi {
+                        HoverStatePayload::NeedAuth {
+                            title: Some("当前屏幕未授权静默截屏".into()),
+                            message: Some(
+                                "请在系统弹窗中同时勾选所有显示器，授权一次后永久记住。".into(),
+                            ),
+                        }
+                    } else {
+                        HoverStatePayload::NeedAuth {
+                            title: None,
+                            message: None,
+                        }
+                    },
+                );
                 return;
             }
 
@@ -366,9 +439,12 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
             crate::core::log::info("hover", &format!("miss at ({x},{y}) desktop={is_desktop}"));
             if !is_none_mode {
                 ctx.ui.show_popup_at(WindowId::Hover, hx, hy);
-                ctx.emit_hover_state(HoverStatePayload::Miss {
-                    message: Some("未识别到单词".into()),
-                });
+                ctx.emit_hover_state(
+                    gen,
+                    HoverStatePayload::Miss {
+                        message: Some("未识别到单词".into()),
+                    },
+                );
             } else {
                 ctx.ui.hide_window(WindowId::Hover);
             }
@@ -393,8 +469,8 @@ pub fn handle_hover_manual_lookup(ctx: Arc<AppContext>, raw_word: String) {
     if word.is_empty() {
         return;
     }
+    let gen = ctx.state.hover.seq.fetch_add(1, Ordering::SeqCst) + 1;
     crate::runtime::spawn(async move {
-        let gen = ctx.state.hover.seq.fetch_add(1, Ordering::SeqCst) + 1;
         lookup_and_emit_hover(&ctx, gen, word, None, None, false, false).await;
     });
 }
@@ -431,9 +507,12 @@ async fn lookup_and_emit_hover(
     let detected = detect_language(&word);
     let target = resolve_target_language(detected, "auto");
 
-    let candidates = match resolve_hover_candidates(&cfg, &word) {
+    let mut candidates = match resolve_hover_candidates(&cfg, &word) {
         Ok(list) => list,
         Err(msg) => {
+            if st.hover.seq.load(Ordering::SeqCst) != gen {
+                return;
+            }
             if show_now {
                 if let Some((hx, hy)) = popup_pos {
                     ctx.ui.show_popup_at(WindowId::Hover, hx, hy);
@@ -442,14 +521,27 @@ async fn lookup_and_emit_hover(
             let mut err_res = crate::services::empty_result("none", &word, &target);
             err_res.query_id = gen;
             err_res.error = Some(msg.into());
-            ctx.emit_hover_state(HoverStatePayload::Result {
-                word,
-                corrected_from: None,
-                result: Box::new(err_res),
-            });
+            ctx.emit_hover_state(
+                gen,
+                HoverStatePayload::Result {
+                    word,
+                    corrected_from: None,
+                    result: Box::new(err_res),
+                },
+            );
             return;
         }
     };
+
+    // When hover service is "auto" and the primary recently failed/timed out repeatedly,
+    // temporarily try the healthy backup first so hover stays responsive.
+    if cfg.hover_service == "auto"
+        && candidates.len() > 1
+        && is_hover_service_in_cooldown(&candidates[0])
+        && !is_hover_service_in_cooldown(&candidates[1])
+    {
+        candidates.swap(0, 1);
+    }
 
     let service_fp = |cfg_ref: &crate::core::config::AppConfig, sid: &str| -> u64 {
         cfg_ref
@@ -470,15 +562,28 @@ async fn lookup_and_emit_hover(
         )
     } else {
         None
-    };
+    }
+    .or_else(|| {
+        st.engine
+            .lookup_cached_full(&primary_svc, &cfg, &word, "auto", &target)
+            .filter(|hit| !hover_result_lacks_meaning(&word, &target, hit))
+            .map(|mut c| {
+                c.query_id = gen;
+                c.timing_ms = 0;
+                c
+            })
+    });
 
+    if st.hover.seq.load(Ordering::SeqCst) != gen {
+        return;
+    }
     if show_now {
         if let Some((hx, hy)) = popup_pos {
             ctx.ui.show_popup_at(WindowId::Hover, hx, hy);
         }
     }
     if primary_cached.is_none() {
-        ctx.emit_hover_state(HoverStatePayload::Loading { word: word.clone() });
+        ctx.emit_hover_state(gen, HoverStatePayload::Loading { word: word.clone() });
     }
 
     let overall_deadline = tokio::time::Instant::now() + Duration::from_millis(8500);
@@ -551,6 +656,7 @@ async fn lookup_and_emit_hover(
                 };
 
                 if !hover_result_lacks_meaning(&q, &tgt, &res) {
+                    record_hover_service_ok(svc_id);
                     let mut out = res;
                     if idx > 0 {
                         if let Some(reason) = primary_fail_reason {
@@ -567,8 +673,11 @@ async fn lookup_and_emit_hover(
                     if idx == 0 {
                         primary_fail_reason = Some("无释义");
                     }
-                } else if idx == 0 && primary_fail_reason.is_none() {
-                    primary_fail_reason = Some("失败");
+                } else {
+                    record_hover_service_fail(svc_id);
+                    if idx == 0 && primary_fail_reason.is_none() {
+                        primary_fail_reason = Some("失败");
+                    }
                 }
                 if idx == 0 {
                     primary_res = Some(res);
@@ -627,6 +736,14 @@ async fn lookup_and_emit_hover(
                 res = sug_res;
             }
         }
+        // Re-check sequence even when spell suggestion timed out or returned None.
+        if st.hover.seq.load(Ordering::SeqCst) != gen {
+            return;
+        }
+    }
+
+    if st.hover.seq.load(Ordering::SeqCst) != gen {
+        return;
     }
 
     // Persist ONLY under the actual responding service_id, and ONLY when valid and not
@@ -652,6 +769,9 @@ async fn lookup_and_emit_hover(
             );
         }));
     }
+    if st.hover.seq.load(Ordering::SeqCst) != gen {
+        return;
+    }
     if cfg.hover_auto_speak && !hover_result_lacks_meaning(&word, &target, &res) {
         let audio_url = res
             .phonetics
@@ -666,11 +786,14 @@ async fn lookup_and_emit_hover(
             cfg.effective_tts_policy(),
         );
     }
-    ctx.emit_hover_state(HoverStatePayload::Result {
-        word,
-        corrected_from,
-        result: Box::new(res),
-    });
+    ctx.emit_hover_state(
+        gen,
+        HoverStatePayload::Result {
+            word,
+            corrected_from,
+            result: Box::new(res),
+        },
+    );
     if cfg.hover_hide_on_move {
         if let (Some(orig), Some(pop)) = (origin_pos, popup_pos) {
             spawn_hover_move_watcher(Arc::clone(ctx), gen, orig, pop);

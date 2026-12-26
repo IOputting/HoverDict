@@ -105,6 +105,31 @@ pub(super) fn recognize_tile_lines(
     (lines, filtered_all)
 }
 
+/// Compute non-redundant `(start, len)` spans along one image axis.
+/// Axes that already fit within `max_dim` produce a single full span without splitting,
+/// and tiling stops immediately once the trailing edge `dim` is covered.
+fn compute_axis_tiles(dim: u32, max_dim: u32, overlap: u32) -> Vec<(u32, u32)> {
+    if dim == 0 || max_dim == 0 {
+        return Vec::new();
+    }
+    if dim <= max_dim {
+        return vec![(0, dim)];
+    }
+    let eff_overlap = overlap.min(max_dim / 2);
+    let mut out = Vec::new();
+    let mut start = 0u32;
+    loop {
+        let len = (dim - start).min(max_dim);
+        out.push((start, len));
+        if start + len >= dim {
+            break;
+        }
+        let next = (start + len).saturating_sub(eff_overlap);
+        start = next.max(start + 1);
+    }
+    out
+}
+
 pub fn ocr_rgb_lines(rgb: &image::RgbImage) -> WinOcrLinesOutcome {
     let (ow, oh) = rgb.dimensions();
     if ow == 0 || oh == 0 {
@@ -113,19 +138,15 @@ pub fn ocr_rgb_lines(rgb: &image::RgbImage) -> WinOcrLinesOutcome {
     let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).min(4096);
 
     let (lines, filtered_graphic_only) = if ow > max_dim || oh > max_dim {
-        // Preserve 1:1 native sharpness on 2K/4K full-page captures by tiling with
-        // slight overlap instead of downscaling small body text into blur.
-        let step = max_dim.saturating_sub(160).max(1200);
+        // Preserve 1:1 native sharpness on 2K/4K full-page captures by tiling only the
+        // oversized axis/axes with slight overlap instead of downscaling small body text.
         let overlap = 80u32;
-        let cols = ow.div_ceil(step);
-        let rows = oh.div_ceil(step);
-        let mut tile_specs: Vec<(u32, u32, u32, u32)> = Vec::with_capacity((rows * cols) as usize);
-        for r in 0..rows {
-            let ty = (r * step).saturating_sub(if r > 0 { overlap } else { 0 });
-            let th = (oh - ty).min(max_dim);
-            for c in 0..cols {
-                let tx = (c * step).saturating_sub(if c > 0 { overlap } else { 0 });
-                let tw = (ow - tx).min(max_dim);
+        let x_tiles = compute_axis_tiles(ow, max_dim, overlap);
+        let y_tiles = compute_axis_tiles(oh, max_dim, overlap);
+        let mut tile_specs: Vec<(u32, u32, u32, u32)> =
+            Vec::with_capacity(x_tiles.len() * y_tiles.len());
+        for &(ty, th) in &y_tiles {
+            for &(tx, tw) in &x_tiles {
                 tile_specs.push((tx, ty, tw, th));
             }
         }
@@ -355,4 +376,23 @@ pub fn ocr_boxes_from_gray(gray: &image::GrayImage, scale: i32) -> Vec<Vec<OcrBo
     let sc = scale.max(1);
     let results = recognize_all_langs_gray(&padded);
     extract_filtered_box_sets(&results, sc, WIN_BOX_PAD)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_axis_tiles;
+
+    #[test]
+    fn axis_tiling_does_not_split_fitting_axis_or_emit_redundant_tail() {
+        assert_eq!(compute_axis_tiles(2600, 2600, 80), vec![(0, 2600)]);
+        assert_eq!(compute_axis_tiles(2160, 2600, 80), vec![(0, 2160)]);
+        assert_eq!(
+            compute_axis_tiles(3840, 2600, 80),
+            vec![(0, 2600), (2520, 1320)]
+        );
+        assert_eq!(
+            compute_axis_tiles(2610, 2600, 80),
+            vec![(0, 2600), (2520, 90)]
+        );
+    }
 }

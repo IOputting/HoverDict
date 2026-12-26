@@ -33,6 +33,14 @@ struct ReviewState {
     done: bool,
 }
 
+#[derive(Default, Clone)]
+struct ServiceTestState {
+    req_id: u64,
+    testing: bool,
+    status: String,
+    kind: i32,
+}
+
 struct SettingsInner {
     cfg: AppConfig,
     last_saved_hotkeys: HashMap<String, String>,
@@ -40,11 +48,14 @@ struct SettingsInner {
     icons: HashMap<String, String>,
     undecryptable: Vec<String>,
     selected_svc: String,
+    svc_test_seq: u64,
+    svc_tests: HashMap<String, ServiceTestState>,
     delete_confirm_gen: u64,
     ocr_delete_all_gen: u64,
     history_clear_confirm_gen: u64,
     saved_gen: u64,
     vocab: Vec<VocabEntry>,
+    vocab_display_limit: usize,
     history: Vec<HistoryEntry>,
     review: ReviewState,
 }
@@ -115,11 +126,14 @@ impl SettingsController {
             icons,
             undecryptable: secret_status.undecryptable_services,
             selected_svc,
+            svc_test_seq: 0,
+            svc_tests: HashMap::new(),
             delete_confirm_gen: 0,
             ocr_delete_all_gen: 0,
             history_clear_confirm_gen: 0,
             saved_gen: 0,
             vocab: Vec::new(),
+            vocab_display_limit: 200,
             history: Vec::new(),
             review: ReviewState::default(),
         }));
@@ -254,7 +268,6 @@ impl SettingsController {
                     g.delete_confirm_gen += 1;
                 }
                 if let Some(w) = weak.upgrade() {
-                    w.set_svc_test_status("".into());
                     w.set_svc_delete_confirm(false);
                     sync_services_ui(&w, &inner_c);
                 }
@@ -398,9 +411,14 @@ impl SettingsController {
             let weak = win.as_weak();
             win.on_service_detail_changed(move || {
                 let Some(w) = weak.upgrade() else { return };
+                let mut invalidated_test = false;
                 if let Ok(mut g) = inner_c.lock() {
                     let sid = g.selected_svc.clone();
                     if let Some(svc) = g.cfg.services.get_mut(&sid) {
+                        let prev_ep = svc.endpoint.clone();
+                        let prev_key = svc.api_key.clone();
+                        let prev_model = svc.model.clone();
+                        let prev_prompt = svc.prompt.clone();
                         svc.enabled = w.get_sel_svc_enabled();
                         svc.auto_translate = w.get_sel_svc_auto_translate();
                         svc.query_word = w.get_sel_svc_query_word();
@@ -422,7 +440,22 @@ impl SettingsController {
                             svc.model = w.get_sel_svc_model().to_string();
                             svc.prompt = w.get_sel_svc_prompt().to_string();
                         }
+                        if svc.endpoint != prev_ep
+                            || svc.api_key != prev_key
+                            || svc.model != prev_model
+                            || svc.prompt != prev_prompt
+                        {
+                            invalidated_test = true;
+                        }
                     }
+                    if invalidated_test {
+                        g.svc_tests.remove(&sid);
+                    }
+                }
+                if invalidated_test {
+                    w.set_svc_testing(false);
+                    w.set_svc_test_status("".into());
+                    w.set_svc_test_kind(0);
                 }
                 sync_services_list_only(&w, &inner_c);
                 sync_hover_service_list(&w, &inner_c);
@@ -436,15 +469,26 @@ impl SettingsController {
             let weak = win.as_weak();
             win.on_service_test_clicked(move || {
                 let Some(w) = weak.upgrade() else { return };
-                if w.get_svc_testing() {
-                    return;
-                }
-                let pair = inner_c.lock().ok().and_then(|g| {
+                let started = inner_c.lock().ok().and_then(|mut g| {
                     let sid = g.selected_svc.clone();
+                    if g.svc_tests.get(&sid).map(|t| t.testing).unwrap_or(false) {
+                        return None;
+                    }
                     let scfg = g.cfg.services.get(&sid)?.clone();
-                    Some((sid, scfg))
+                    g.svc_test_seq = g.svc_test_seq.wrapping_add(1);
+                    let req_id = g.svc_test_seq;
+                    g.svc_tests.insert(
+                        sid.clone(),
+                        ServiceTestState {
+                            req_id,
+                            testing: true,
+                            status: "正在测试连接…".into(),
+                            kind: 0,
+                        },
+                    );
+                    Some((sid, scfg, req_id))
                 });
-                let Some((sid, scfg)) = pair else { return };
+                let Some((sid, scfg, req_id)) = started else { return };
                 w.set_svc_testing(true);
                 w.set_svc_test_status("正在测试连接…".into());
                 w.set_svc_test_kind(0);
@@ -458,29 +502,45 @@ impl SettingsController {
                     let name_ic = scfg.name.clone();
                     hoverdict_core::runtime::spawn(async move {
                         if let Some(fetched) =
-                            controller::fetch_service_icon(&ctx_ic, ep_ic, name_ic).await
+                            controller::fetch_service_icon(&ctx_ic, ep_ic.clone(), name_ic).await
                         {
-                            if let Ok(mut g) = inner_ic.lock() {
-                                if let Some(svc) = g.cfg.services.get_mut(&sid_ic) {
-                                    svc.icon_url = fetched.stored;
-                                }
-                                g.icons.insert(sid_ic, fetched.display);
+                            let applied = inner_ic
+                                .lock()
+                                .map(|mut g| {
+                                    let matches_ep = g
+                                        .cfg
+                                        .services
+                                        .get(&sid_ic)
+                                        .map(|s| s.endpoint == ep_ic)
+                                        .unwrap_or(false);
+                                    if !matches_ep {
+                                        return false;
+                                    }
+                                    if let Some(svc) = g.cfg.services.get_mut(&sid_ic) {
+                                        svc.icon_url = fetched.stored;
+                                    }
+                                    g.icons.insert(sid_ic, fetched.display);
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if applied {
+                                let weak_ui = weak_ic.clone();
+                                let inner_ui = Arc::clone(&inner_ic);
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(w) = weak_ui.upgrade() {
+                                        sync_services_ui(&w, &inner_ui);
+                                    }
+                                });
+                                schedule_save(weak_ic, ctx_ic, inner_ic, sg_ic, 120);
                             }
-                            let weak_ui = weak_ic.clone();
-                            let inner_ui = Arc::clone(&inner_ic);
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(w) = weak_ui.upgrade() {
-                                    sync_services_ui(&w, &inner_ui);
-                                }
-                            });
-                            schedule_save(weak_ic, ctx_ic, inner_ic, sg_ic, 120);
                         }
                     });
                 }
                 let ctx_run = Arc::clone(&ctx_c);
+                let inner_run = Arc::clone(&inner_c);
                 let weak_c = weak.clone();
                 hoverdict_core::runtime::spawn(async move {
-                    let res = controller::test_service(&ctx_run, sid, scfg).await;
+                    let res = controller::test_service(&ctx_run, sid.clone(), scfg).await;
                     let (msg, kind) = if let Some(err) = res.error {
                         (format!("✕ 失败：{err}"), 2)
                     } else {
@@ -488,13 +548,31 @@ impl SettingsController {
                         let short: String = preview.chars().take(48).collect();
                         (format!("✓ {}ms · hello → {short}", res.timing_ms), 1)
                     };
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(w) = weak_c.upgrade() {
-                            w.set_svc_testing(false);
-                            w.set_svc_test_status(msg.into());
-                            w.set_svc_test_kind(kind);
-                        }
-                    });
+                    let should_update_ui = inner_run
+                        .lock()
+                        .map(|mut g| {
+                            if let Some(st) = g.svc_tests.get_mut(&sid) {
+                                if st.req_id != req_id {
+                                    return false;
+                                }
+                                st.testing = false;
+                                st.status = msg.clone();
+                                st.kind = kind;
+                                g.selected_svc == sid
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if should_update_ui {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = weak_c.upgrade() {
+                                w.set_svc_testing(false);
+                                w.set_svc_test_status(msg.into());
+                                w.set_svc_test_kind(kind);
+                            }
+                        });
+                    }
                 });
             });
         }
@@ -504,12 +582,23 @@ impl SettingsController {
             let sg = Arc::clone(&save_gen);
             let weak = win.as_weak();
             win.on_service_fetch_icon_clicked(move || {
-                let pair = inner_c.lock().ok().and_then(|g| {
+                let pair = inner_c.lock().ok().and_then(|mut g| {
                     let sid = g.selected_svc.clone();
-                    let scfg = g.cfg.services.get(&sid)?;
-                    Some((sid, scfg.endpoint.clone(), scfg.name.clone()))
+                    let scfg = g.cfg.services.get(&sid)?.clone();
+                    g.svc_test_seq = g.svc_test_seq.wrapping_add(1);
+                    let req_id = g.svc_test_seq;
+                    g.svc_tests.insert(
+                        sid.clone(),
+                        ServiceTestState {
+                            req_id,
+                            testing: false,
+                            status: "正在获取网站图标…".into(),
+                            kind: 0,
+                        },
+                    );
+                    Some((sid, scfg.endpoint, scfg.name, req_id))
                 });
-                let Some((sid, ep, name)) = pair else { return };
+                let Some((sid, ep, name, req_id)) = pair else { return };
                 if let Some(w) = weak.upgrade() {
                     w.set_svc_test_status("正在获取网站图标…".into());
                     w.set_svc_test_kind(0);
@@ -519,30 +608,72 @@ impl SettingsController {
                 let weak_c = weak.clone();
                 let sg_c = Arc::clone(&sg);
                 hoverdict_core::runtime::spawn(async move {
-                    if let Some(fetched) = controller::fetch_service_icon(&ctx_run, ep, name).await {
-                        if let Ok(mut g) = inner_run.lock() {
-                            if let Some(svc) = g.cfg.services.get_mut(&sid) {
-                                svc.icon_url = fetched.stored;
-                            }
-                            g.icons.insert(sid, fetched.display);
+                    if let Some(fetched) =
+                        controller::fetch_service_icon(&ctx_run, ep.clone(), name).await
+                    {
+                        let (applied, is_sel) = inner_run
+                            .lock()
+                            .map(|mut g| {
+                                let matches_ep = g
+                                    .cfg
+                                    .services
+                                    .get(&sid)
+                                    .map(|s| s.endpoint == ep)
+                                    .unwrap_or(false);
+                                if !matches_ep {
+                                    return (false, false);
+                                }
+                                if let Some(svc) = g.cfg.services.get_mut(&sid) {
+                                    svc.icon_url = fetched.stored;
+                                }
+                                g.icons.insert(sid.clone(), fetched.display);
+                                if let Some(st) = g.svc_tests.get_mut(&sid) {
+                                    if st.req_id == req_id {
+                                        st.status = "✓ 已获取并缓存图标".into();
+                                        st.kind = 1;
+                                    }
+                                }
+                                (true, g.selected_svc == sid)
+                            })
+                            .unwrap_or((false, false));
+                        if applied {
+                            let weak_ui = weak_c.clone();
+                            let inner_ui = Arc::clone(&inner_run);
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(w) = weak_ui.upgrade() {
+                                    sync_services_ui(&w, &inner_ui);
+                                    if is_sel {
+                                        w.set_svc_test_status("✓ 已获取并缓存图标".into());
+                                        w.set_svc_test_kind(1);
+                                    }
+                                }
+                            });
+                            schedule_save(weak_c, ctx_run, inner_run, sg_c, 100);
                         }
-                        let weak_ui = weak_c.clone();
-                        let inner_ui = Arc::clone(&inner_run);
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = weak_ui.upgrade() {
-                                sync_services_ui(&w, &inner_ui);
-                                w.set_svc_test_status("✓ 已获取并缓存图标".into());
-                                w.set_svc_test_kind(1);
-                            }
-                        });
-                        schedule_save(weak_c, ctx_run, inner_run, sg_c, 100);
                     } else {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = weak_c.upgrade() {
-                                w.set_svc_test_status("未获取到该站点的图标，已保留默认图标".into());
-                                w.set_svc_test_kind(2);
-                            }
-                        });
+                        let is_sel = inner_run
+                            .lock()
+                            .map(|mut g| {
+                                if let Some(st) = g.svc_tests.get_mut(&sid) {
+                                    if st.req_id == req_id {
+                                        st.status = "未获取到该站点的图标，已保留默认图标".into();
+                                        st.kind = 2;
+                                        return g.selected_svc == sid;
+                                    }
+                                }
+                                false
+                            })
+                            .unwrap_or(false);
+                        if is_sel {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(w) = weak_c.upgrade() {
+                                    w.set_svc_test_status(
+                                        "未获取到该站点的图标，已保留默认图标".into(),
+                                    );
+                                    w.set_svc_test_kind(2);
+                                }
+                            });
+                        }
                     }
                 });
             });
@@ -580,6 +711,7 @@ impl SettingsController {
                     let sid = g.selected_svc.clone();
                     if g.cfg.services.get(&sid).map(|s| !s.builtin).unwrap_or(false) {
                         g.cfg.services.remove(&sid);
+                        g.svc_tests.remove(&sid);
                         g.cfg.service_order.retain(|x| x != &sid);
                         g.selected_svc = g.cfg.service_order.first().cloned().unwrap_or_default();
                     }
@@ -867,6 +999,21 @@ impl SettingsController {
             let inner_c = Arc::clone(&inner);
             let weak = win.as_weak();
             win.on_vocab_search_changed(move |_| {
+                if let Ok(mut g) = inner_c.lock() {
+                    g.vocab_display_limit = 200;
+                }
+                if let Some(w) = weak.upgrade() {
+                    sync_vocab_ui(&w, &inner_c);
+                }
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let weak = win.as_weak();
+            win.on_vocab_load_more(move || {
+                if let Ok(mut g) = inner_c.lock() {
+                    g.vocab_display_limit = g.vocab_display_limit.saturating_add(200);
+                }
                 if let Some(w) = weak.upgrade() {
                     sync_vocab_ui(&w, &inner_c);
                 }
@@ -1991,6 +2138,15 @@ fn sync_services_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
     win.set_sel_svc_model(svc.model.clone().into());
     win.set_sel_svc_prompt(svc.prompt.clone().into());
     win.set_sel_svc_undecryptable(g.undecryptable.contains(&sid));
+    if let Some(tst) = g.svc_tests.get(&sid) {
+        win.set_svc_testing(tst.testing);
+        win.set_svc_test_status(tst.status.clone().into());
+        win.set_svc_test_kind(tst.kind);
+    } else {
+        win.set_svc_testing(false);
+        win.set_svc_test_status("".into());
+        win.set_svc_test_kind(0);
+    }
 }
 
 fn sync_hover_service_list(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
@@ -2084,6 +2240,7 @@ fn refresh_vocab_history_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsIn
                 .map(|v| (v.word.clone(), v.clone()))
                 .collect();
             if g.review.total > 0 {
+                let prev_front = g.review.queue.first().map(|c| c.word.clone());
                 g.review.queue.retain_mut(|card| {
                     if let Some(fresh) = vocab_map.get(&card.word) {
                         *card = fresh.clone();
@@ -2092,8 +2249,19 @@ fn refresh_vocab_history_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsIn
                         false
                     }
                 });
-                if g.review.queue.is_empty() && g.review.mastered > 0 {
-                    g.review.done = true;
+                g.review.weak_set.retain(|w| vocab_map.contains_key(w));
+                g.review.total = g.review.mastered + g.review.queue.len();
+                let new_front = g.review.queue.first().map(|c| c.word.as_str());
+                if new_front != prev_front.as_deref() {
+                    g.review.revealed = false;
+                }
+                if g.review.queue.is_empty() {
+                    if g.review.mastered > 0 {
+                        g.review.done = true;
+                    } else {
+                        g.review.total = 0;
+                        g.review.done = false;
+                    }
                 }
             }
             g.vocab = vocab;
@@ -2111,24 +2279,39 @@ fn refresh_vocab_history_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsIn
 fn sync_vocab_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
     let Ok(g) = inner.lock() else { return };
     let vq = win.get_vocab_search().to_lowercase();
-    win.set_vocab_total(g.vocab.len() as i32);
+    let total = g.vocab.len();
+    win.set_vocab_total(total as i32);
 
-    let vrows: Vec<VocabRowItem> = g
-        .vocab
-        .iter()
-        .filter(|v| {
-            vq.is_empty()
-                || v.word.to_lowercase().contains(&vq)
-                || v.meaning.to_lowercase().contains(&vq)
-        })
-        .take(200)
-        .map(|v| VocabRowItem {
-            word: v.word.clone().into(),
-            phonetic: v.phonetic.clone().into(),
-            meaning: v.meaning.clone().into(),
-            review_count: v.review_count as i32,
-        })
-        .collect();
+    let limit = g.vocab_display_limit.max(200);
+    let mut matched_total = 0usize;
+    let mut vrows: Vec<VocabRowItem> = Vec::with_capacity(limit.min(total));
+    for v in &g.vocab {
+        let is_match = vq.is_empty()
+            || v.word.to_lowercase().contains(&vq)
+            || v.meaning.to_lowercase().contains(&vq);
+        if !is_match {
+            continue;
+        }
+        matched_total += 1;
+        if vrows.len() < limit {
+            vrows.push(VocabRowItem {
+                word: v.word.clone().into(),
+                phonetic: v.phonetic.clone().into(),
+                meaning: v.meaning.clone().into(),
+                review_count: v.review_count as i32,
+            });
+        }
+    }
+    let shown = vrows.len();
+    win.set_vocab_has_more(shown < matched_total);
+    let summary = if !vq.is_empty() {
+        format!("共 {total} 条 · 匹配 {matched_total} 条 · 已显示 {shown} 条")
+    } else if shown < matched_total {
+        format!("共 {total} 条 · 已显示 {shown} 条")
+    } else {
+        String::new()
+    };
+    win.set_vocab_count_summary(summary.into());
     win.set_vocab_rows(ModelRc::from(Rc::new(VecModel::from(vrows))));
 }
 
@@ -2227,7 +2410,7 @@ fn sync_review_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
     win.set_review_empty(false);
     if r.done || r.queue.is_empty() {
         win.set_review_done(true);
-        win.set_review_done_title(format!("本轮 {} 个生词已全部复习完成", r.total).into());
+        win.set_review_done_title(format!("本轮 {} 个生词已完成复习", r.mastered).into());
         win.set_review_done_sub(
             format!("重来 {} 次 · 不熟词 {} 个", r.again_count, r.weak_set.len()).into(),
         );

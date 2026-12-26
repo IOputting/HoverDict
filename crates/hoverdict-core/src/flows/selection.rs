@@ -8,7 +8,7 @@ use crate::platform::cursor::probe_exact_cursor;
 use crate::platform::selection;
 #[cfg(not(target_os = "linux"))]
 use crate::platform::selection::TargetCtx;
-use crate::state::MAX_SELECTION_CHARS;
+use crate::state::MAX_RAW_SELECTION_CHARS;
 use crate::ui_host::{AppContext, UiEvent, WindowId};
 
 fn text_visual_units(text: &str) -> f64 {
@@ -226,7 +226,7 @@ pub fn handle_selection_gesture(
             if text.is_empty() {
                 return;
             }
-            let text = truncate_chars(&text, MAX_SELECTION_CHARS);
+            let text = truncate_chars(&text, MAX_RAW_SELECTION_CHARS);
             let cur_xy = pos_res.as_ref().ok().and_then(|o| o.map(|(x, y, _, _)| (x, y)));
             let sel_rect = if drag_span.is_some() {
                 compute_selection_rect(drag_span, cur_xy, None, &text)
@@ -324,7 +324,7 @@ pub fn handle_selection_gesture(
 
             match passive {
                 selection::PassiveSelection::Selected(raw_text) => {
-                    let text = truncate_chars(&raw_text, MAX_SELECTION_CHARS);
+                    let text = truncate_chars(&raw_text, MAX_RAW_SELECTION_CHARS);
                     let allow_same = started_on_text || (!is_multi_click && likely_text);
                     if !st.selection.accept_if_changed(&text, allow_same) {
                         return;
@@ -369,7 +369,7 @@ pub fn handle_selection_gesture(
                             return;
                         }
                         if let Some(raw_text) = probed.filter(|t| !t.is_empty()) {
-                            let text = truncate_chars(&raw_text, MAX_SELECTION_CHARS);
+                            let text = truncate_chars(&raw_text, MAX_RAW_SELECTION_CHARS);
                             st.selection.set_last_primary_text(text.clone());
                             let container_rect = {
                                 let ctx_b = tctx.clone();

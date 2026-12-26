@@ -69,21 +69,21 @@ component ServiceCard inherits Rectangle {
                 spacing: 2px;
                 IconBtn {
                     icon: @image-url("icons/ui/volume.svg");
-                    btn-size: 20px;
-                    icon-size: 12px;
+                    btn-size: 24px;
+                    icon-size: 13px;
                     clicked => { root.internal-click(); root.card-speak(root.card.service-id); }
                 }
                 IconBtn {
                     icon: @image-url("icons/ui/copy.svg");
-                    btn-size: 20px;
-                    icon-size: 12px;
+                    btn-size: 24px;
+                    icon-size: 13px;
                     flashed: root.card.copy-flashed;
                     clicked => { root.internal-click(); root.card-copy(root.card.service-id); }
                 }
                 IconBtn {
                     icon: @image-url("icons/ui/retry.svg");
-                    btn-size: 20px;
-                    icon-size: 12px;
+                    btn-size: 24px;
+                    icon-size: 13px;
                     clicked => { root.internal-click(); root.card-retry(root.card.service-id); }
                 }
             }
@@ -451,6 +451,7 @@ export component MiniWindow inherits Window {
     in-out property <bool> can-go-back: false;
     in-out property <bool> can-go-forward: false;
     in-out property <bool> no-services: false;
+    in-out property <string> truncation-notice: "";
     in-out property <string> global-error: "";
     in-out property <[ServiceCardItem]> cards: [];
     in-out property <length> input-pane-height: 96px;
@@ -732,6 +733,25 @@ export component MiniWindow inherits Window {
                             }
                         }
 
+                        if root.truncation-notice != "": Rectangle {
+                            background: Theme.badge-bg;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.accent.transparentize(0.6);
+                            VerticalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                padding-top: 6px;
+                                padding-bottom: 6px;
+                                Text {
+                                    text: root.truncation-notice;
+                                    font-size: Theme.fs-xs;
+                                    color: Theme.accent;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
                         if root.global-error != "": Rectangle {
                             background: Theme.surface;
                             border-radius: 10px;
@@ -831,6 +851,25 @@ export component MiniWindow inherits Window {
                                         primary: true;
                                         clicked => { root.open-settings(); }
                                     }
+                                }
+                            }
+                        }
+
+                        if root.truncation-notice != "": Rectangle {
+                            background: Theme.badge-bg;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.accent.transparentize(0.6);
+                            VerticalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                padding-top: 6px;
+                                padding-bottom: 6px;
+                                Text {
+                                    text: root.truncation-notice;
+                                    font-size: Theme.fs-xs;
+                                    color: Theme.accent;
+                                    wrap: word-wrap;
                                 }
                             }
                         }

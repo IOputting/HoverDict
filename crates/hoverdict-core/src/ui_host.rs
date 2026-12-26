@@ -109,7 +109,10 @@ pub enum UiEvent {
     TranslateResult(TranslationResult),
     SetMiniQuery(String),
     PopShow,
-    HoverState(HoverStatePayload),
+    HoverState {
+        seq: u64,
+        payload: HoverStatePayload,
+    },
     HoverRelease,
     OverlayState(OverlayStatePayload),
     OverlayBlockUpdate(OverlayBlockUpdate),
@@ -161,8 +164,8 @@ impl AppContext {
         self.ui.emit(UiEvent::SetMiniQuery(text.to_string()));
     }
 
-    pub fn emit_hover_state(&self, payload: HoverStatePayload) {
-        self.ui.emit(UiEvent::HoverState(payload));
+    pub fn emit_hover_state(&self, seq: u64, payload: HoverStatePayload) {
+        self.ui.emit(UiEvent::HoverState { seq, payload });
     }
 
     pub fn emit_overlay_state(&self, payload: OverlayStatePayload) {

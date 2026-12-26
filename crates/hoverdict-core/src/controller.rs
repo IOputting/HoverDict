@@ -27,7 +27,7 @@ use crate::services::{
 };
 use crate::state::{
     LogInfo, QueryMeta, SaveConfigResponse, SecretStatus, ServiceCardInit, ThemeInfo,
-    MAX_SELECTION_CHARS,
+    MAX_RAW_SELECTION_CHARS, MAX_SELECTION_CHARS,
 };
 use crate::ui_host::{resolve_dark, AppContext, UiEvent, WindowId};
 
@@ -216,6 +216,7 @@ fn spawn_service_translation(
     engine: Arc<ServiceEngine>,
     cfg: Arc<AppConfig>,
     query_id: u64,
+    attempt_id: u64,
     sid: String,
     txt: String,
     from_lang: String,
@@ -223,7 +224,7 @@ fn spawn_service_translation(
     bypass_cache: bool,
 ) -> tokio::task::JoinHandle<()> {
     crate::runtime::spawn(async move {
-        let res = engine
+        let mut res = engine
             .translate_one(
                 query_id,
                 &sid,
@@ -233,10 +234,13 @@ fn spawn_service_translation(
                 &to_lang,
                 bypass_cache,
                 |partial| {
-                    ctx.ui.emit(UiEvent::TranslateResult(partial.clone()));
+                    let mut p = partial.clone();
+                    p.attempt_id = attempt_id;
+                    ctx.ui.emit(UiEvent::TranslateResult(p));
                 },
             )
             .await;
+        res.attempt_id = attempt_id;
         ctx.ui.emit(UiEvent::TranslateResult(res));
     })
 }
@@ -248,10 +252,14 @@ pub fn start_translate(
     to_lang: String,
     bypass_cache: bool,
 ) -> Result<QueryMeta, String> {
-    let mut cleaned = truncate_chars(text.trim(), MAX_SELECTION_CHARS);
+    let trimmed = text.trim();
+    let original_chars = trimmed.chars().count();
+    let truncated = original_chars > MAX_SELECTION_CHARS;
+    let mut cleaned = truncate_chars(trimmed, MAX_SELECTION_CHARS);
     if cleaned.is_empty() {
         return Err("empty".into());
     }
+    let translated_chars = cleaned.chars().count();
     let cfg = ctx.state.config_snapshot();
     if cfg.auto_remove_line_breaks && cleaned.contains('\n') {
         cleaned = remove_pdf_line_breaks(&cleaned);
@@ -279,6 +287,11 @@ pub fn start_translate(
         .iter()
         .map(|id| {
             let scfg = cfg.services.get(id).cloned().unwrap_or_default();
+            let attempt_id = if scfg.auto_translate {
+                ctx.state.mini.next_attempt_id()
+            } else {
+                0
+            };
             ServiceCardInit {
                 service_id: id.clone(),
                 service_name: if scfg.name.is_empty() {
@@ -288,32 +301,38 @@ pub fn start_translate(
                 },
                 icon: resolve_service_icon(id, &scfg),
                 auto_translate: scfg.auto_translate,
+                attempt_id,
             }
         })
         .collect();
 
-    let mut spawned = Vec::new();
     for init in &services_init {
         if !init.auto_translate {
             continue;
         }
-        spawned.push(spawn_service_translation(
+        let handle = spawn_service_translation(
             Arc::clone(ctx),
             ctx.state.engine.clone(),
             cfg.clone(),
             query_id,
+            init.attempt_id,
             init.service_id.clone(),
             cleaned.clone(),
             from_lang.clone(),
             resolved_to.clone(),
             bypass_cache,
-        ));
+        );
+        ctx.state
+            .mini
+            .replace_service_task(init.service_id.clone(), handle);
     }
-    ctx.state.mini.extend_query_tasks(spawned);
 
     Ok(QueryMeta {
         query_id,
         query_text: cleaned,
+        original_chars,
+        translated_chars,
+        truncated,
         detected_label: lang_label(&detected).into(),
         detected_lang: detected,
         target_label: lang_label(&resolved_to).into(),
@@ -331,7 +350,7 @@ pub fn translate_single_service(
     from_lang: String,
     to_lang: String,
     bypass_cache: bool,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let cleaned = truncate_chars(text.trim(), MAX_SELECTION_CHARS);
     if cleaned.is_empty() {
         return Err("empty".into());
@@ -343,19 +362,21 @@ pub fn translate_single_service(
         from_lang.clone()
     };
     let resolved_to = resolve_target_language(&detected, &to_lang);
+    let attempt_id = ctx.state.mini.next_attempt_id();
     let handle = spawn_service_translation(
         Arc::clone(ctx),
         ctx.state.engine.clone(),
         cfg,
         query_id,
-        service_id,
+        attempt_id,
+        service_id.clone(),
         cleaned,
         from_lang,
         resolved_to,
         bypass_cache,
     );
-    ctx.state.mini.push_query_task(handle);
-    Ok(())
+    ctx.state.mini.replace_service_task(service_id, handle);
+    Ok(attempt_id)
 }
 
 pub fn copy_text(text: String) {
@@ -465,10 +486,11 @@ pub async fn pop_button_clicked(ctx: &Arc<AppContext>) {
     ctx.ui.hide_window(WindowId::Pop);
 
     if let Some((txt, sel_rect)) = pending {
-        let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
         if ctx.state.config_snapshot().selection_overlay_replace {
+            let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
             crate::flows::show_selection_overlay(ctx, query, sel_rect).await;
         } else {
+            let query = truncate_chars(&txt, MAX_RAW_SELECTION_CHARS);
             ctx.query_in_mini(&query);
         }
     }

@@ -13,6 +13,9 @@ use crate::platform::screencast::SilentCapturer;
 use crate::services::ServiceEngine;
 
 pub const MAX_SELECTION_CHARS: usize = 8000;
+/// Upper bound for raw selection text passed into MiniWindow so the UI can display
+/// an accurate original character count when truncating to `MAX_SELECTION_CHARS`.
+pub const MAX_RAW_SELECTION_CHARS: usize = 100_000;
 
 static PROCESS_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 const EPOCH_BIAS_MS: u64 = 60_000;
@@ -63,7 +66,8 @@ pub struct MiniState {
     geom_at_ms: AtomicU64,
     pub geom_save_gen: AtomicU64,
     pub query_seq: AtomicU64,
-    active_query_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    attempt_seq: AtomicU64,
+    active_query_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
 }
 
 impl MiniState {
@@ -74,8 +78,13 @@ impl MiniState {
             geom_at_ms: AtomicU64::new(0),
             geom_save_gen: AtomicU64::new(0),
             query_seq: AtomicU64::new(0),
-            active_query_tasks: Mutex::new(Vec::new()),
+            attempt_seq: AtomicU64::new(0),
+            active_query_tasks: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn next_attempt_id(&self) -> u64 {
+        self.attempt_seq.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     pub fn mark_shown(&self) {
@@ -99,17 +108,21 @@ impl MiniState {
             let mut guard = self.active_query_tasks.lock_safe();
             std::mem::take(&mut *guard)
         };
-        for h in tasks {
+        for (_, h) in tasks {
             h.abort();
         }
     }
 
-    pub fn extend_query_tasks(&self, spawned: Vec<tokio::task::JoinHandle<()>>) {
-        self.active_query_tasks.lock_safe().extend(spawned);
-    }
-
-    pub fn push_query_task(&self, handle: tokio::task::JoinHandle<()>) {
-        self.active_query_tasks.lock_safe().push(handle);
+    /// Replace the active translation task for a single `service_id`, aborting only
+    /// that card's previous in-flight task while leaving all other service cards untouched.
+    pub fn replace_service_task(&self, service_id: String, handle: tokio::task::JoinHandle<()>) {
+        let prev = self
+            .active_query_tasks
+            .lock_safe()
+            .insert(service_id, handle);
+        if let Some(old) = prev {
+            old.abort();
+        }
     }
 }
 
@@ -607,6 +620,9 @@ pub struct ThemeInfo {
 pub struct QueryMeta {
     pub query_id: u64,
     pub query_text: String,
+    pub original_chars: usize,
+    pub translated_chars: usize,
+    pub truncated: bool,
     pub detected_lang: String,
     pub detected_label: String,
     pub target_lang: String,
@@ -620,6 +636,7 @@ pub struct ServiceCardInit {
     pub service_name: String,
     pub icon: String,
     pub auto_translate: bool,
+    pub attempt_id: u64,
 }
 
 #[derive(Clone, Debug)]

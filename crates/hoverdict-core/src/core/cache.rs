@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::core::config::cache_dir;
@@ -197,8 +197,9 @@ pub fn hover_result_has_valid_meaning(
 }
 
 /// Persistent disk-backed LRU cache for hover-lookup word translations (used when `keep_hover_cache` is enabled).
+/// Stores `Arc<TranslationResult>` so periodic disk flushes only bump refcounts under the mutex.
 struct HoverWordStore {
-    entries: HashMap<String, (TranslationResult, u64)>,
+    entries: HashMap<String, (Arc<TranslationResult>, u64)>,
     seq: u64,
     write_version: u64,
     flushed_version: u64,
@@ -234,7 +235,7 @@ fn hover_word_store() -> &'static Mutex<HoverWordStore> {
             .into_iter()
             .map(|(k, v)| {
                 seq = seq.saturating_add(1);
-                (k, (v, seq))
+                (k, (Arc::new(v), seq))
             })
             .collect();
         Mutex::new(HoverWordStore {
@@ -275,7 +276,7 @@ pub fn get_hover_word_cache(
             let next_seq = guard.seq.saturating_add(1);
             if let Some((res, last_hit)) = guard.entries.get_mut(&key) {
                 *last_hit = next_seq;
-                let cloned = res.clone();
+                let cloned = (**res).clone();
                 guard.seq = next_seq;
                 Some(cloned)
             } else {
@@ -296,7 +297,7 @@ pub fn flush_hover_word_cache() {
         return;
     };
     let _flush_guard = HOVER_FLUSH_LOCK.lock_safe();
-    let snapshot: Option<(u64, HashMap<String, TranslationResult>)> = {
+    let snapshot: Option<(u64, Vec<(String, Arc<TranslationResult>)>)> = {
         let guard = store.lock_safe();
         if guard.write_version <= guard.flushed_version {
             None
@@ -306,13 +307,17 @@ pub fn flush_hover_word_cache() {
                 guard
                     .entries
                     .iter()
-                    .map(|(k, (v, _))| (k.clone(), v.clone()))
+                    .map(|(k, (v, _))| (k.clone(), Arc::clone(v)))
                     .collect(),
             ))
         }
     };
-    if let Some((snap_ver, map)) = snapshot {
-        if let Ok(json) = serde_json::to_string(&map) {
+    if let Some((snap_ver, pairs)) = snapshot {
+        let map_ref: HashMap<&str, &TranslationResult> = pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_ref()))
+            .collect();
+        if let Ok(json) = serde_json::to_string(&map_ref) {
             let path = hover_cache_path();
             if crate::core::config::atomic_write_bytes(&path, json.as_bytes(), false).is_ok() {
                 let mut guard = store.lock_safe();
@@ -400,7 +405,7 @@ pub fn put_hover_word_cache(
         stored.is_finished = true;
         guard.seq = guard.seq.saturating_add(1);
         let seq = guard.seq;
-        guard.entries.insert(key, (stored, seq));
+        guard.entries.insert(key, (Arc::new(stored), seq));
         guard.write_version = guard.write_version.saturating_add(1);
     }
     schedule_hover_cache_flush();

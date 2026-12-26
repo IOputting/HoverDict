@@ -261,6 +261,7 @@ where
     let emit_delta = |acc_text: &str| {
         let partial = TranslationResult {
             query_id,
+            attempt_id: 0,
             service_id: service_id.to_string(),
             service_name: service_name.to_string(),
             icon: icon.to_string(),

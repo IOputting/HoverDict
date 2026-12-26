@@ -1311,7 +1311,10 @@ impl SlintUiRegistry {
                     ctrl.on_pop_show(&self.ctx);
                 }
             }
-            UiEvent::HoverState(payload) => {
+            UiEvent::HoverState { seq, payload } => {
+                if seq != self.ctx.state.hover.seq.load(Ordering::SeqCst) {
+                    return;
+                }
                 self.ensure_hover();
                 if let Some((win, ctrl)) = &self.hover {
                     ctrl.apply_state(win, &self.ctx, payload);
@@ -1461,6 +1464,13 @@ impl UiHost for SlintHost {
     }
 
     fn show_popup_at(&self, id: WindowId, px: i32, py: i32) {
+        let expected_hover_seq = if id == WindowId::Hover {
+            self.ctx_slot
+                .get()
+                .map(|ctx| ctx.state.hover.seq.load(Ordering::SeqCst))
+        } else {
+            None
+        };
         if let Some(ctx) = self.ctx_slot.get() {
             ctx.state.mark_internal_click(id.as_label());
         }
@@ -1468,6 +1478,12 @@ impl UiHost for SlintHost {
         let _ = slint::invoke_from_event_loop(move || {
             UI_REG.with(|cell| {
                 if let Some(reg) = cell.borrow_mut().as_mut() {
+                    if let Some(exp) = expected_hover_seq {
+                        if reg.ctx.state.hover.seq.load(Ordering::SeqCst) != exp {
+                            reg.cache.set_visible(WindowId::Hover, false);
+                            return;
+                        }
+                    }
                     reg.show_popup_at_now(id, px, py);
                 }
             });

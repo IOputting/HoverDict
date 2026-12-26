@@ -208,6 +208,8 @@ export component SettingsWindow inherits Window {
     in-out property <string> history-search: "";
     in-out property <string> vocab-status: "";
     in-out property <int> vocab-status-kind: 0; // 0=muted, 1=success, 2=danger
+    in-out property <string> vocab-count-summary: "";
+    in-out property <bool> vocab-has-more: false;
     in-out property <string> history-status: "";
     in-out property <int> history-status-kind: 0; // 0=muted, 1=success, 2=danger
     in-out property <bool> history-clear-confirm: false;
@@ -285,6 +287,7 @@ export component SettingsWindow inherits Window {
     callback vocab-delete(string);
     callback vocab-export(string);
     callback vocab-copy-all();
+    callback vocab-load-more();
     callback history-clear();
     callback review-option-changed();
     callback review-display-changed();
@@ -499,7 +502,7 @@ export component SettingsWindow inherits Window {
                                 title: "文本处理与结果显示";
                                 CheckRow { label: "PDF 自动去除句中断行"; checked <=> root.auto-remove-line-breaks; toggled(_) => { root.general-changed(); } }
                                 CheckRow { label: "自动拆分代码标识符（camelCase / snake_case）"; checked <=> root.auto-split-code-identifier; toggled(_) => { root.general-changed(); } }
-                                CheckRow { label: "翻译完成后自动复制首个译文"; checked <=> root.auto-copy-translation; toggled(_) => { root.general-changed(); } }
+                                CheckRow { label: "翻译完成后自动复制最快完成的译文"; checked <=> root.auto-copy-translation; toggled(_) => { root.general-changed(); } }
                                 CheckRow { label: "自动隐藏出错或未收录词条的服务"; checked <=> root.hide-failed-services; toggled(_) => { root.general-changed(); } }
                                 CheckRow { label: "已返回结果的服务优先置顶展示"; checked <=> root.prioritize-ready-results; toggled(_) => { root.general-changed(); } }
                             }
@@ -1601,6 +1604,11 @@ export component SettingsWindow inherits Window {
                                             : root.vocab-status-kind == 2 ? Theme.danger : Theme.muted;
                                         wrap: word-wrap;
                                     }
+                                    if root.vocab-count-summary != "": Text {
+                                        text: root.vocab-count-summary;
+                                        font-size: Theme.fs-xxs;
+                                        color: Theme.muted;
+                                    }
                                     if root.vocab-rows.length == 0: Text {
                                         text: root.vocab-total == 0 ? "生词本为空，点击悬停卡片或主窗口右上角 ★ 即可收藏生词。" : "没有匹配的生词。";
                                         font-size: Theme.fs-xs;
@@ -1645,6 +1653,14 @@ export component SettingsWindow inherits Window {
                                                 }
                                             }
                                             Text { text: row.meaning; font-size: Theme.fs-xs; color: Theme.text; wrap: word-wrap; }
+                                        }
+                                    }
+                                    if root.vocab-has-more: HorizontalLayout {
+                                        alignment: center;
+                                        padding-top: 4px;
+                                        PillBtn {
+                                            label: "加载更多 (+200)";
+                                            clicked => { root.vocab-load-more(); }
                                         }
                                     }
                                 }

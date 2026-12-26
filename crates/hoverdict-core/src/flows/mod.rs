@@ -15,7 +15,7 @@ use crate::platform::cursor::query_pointer_fast;
 use crate::platform::selection as sel_platform;
 #[cfg(target_os = "linux")]
 use crate::platform::send_notification;
-use crate::state::MAX_SELECTION_CHARS;
+use crate::state::{MAX_RAW_SELECTION_CHARS, MAX_SELECTION_CHARS};
 use crate::ui_host::{AppContext, UiEvent, WindowId};
 
 pub fn handle_selection_hotkey_tap(ctx: Arc<AppContext>) {
@@ -116,7 +116,7 @@ async fn run_translate_selection(ctx: Arc<AppContext>, allow_copy_fallback: bool
             let t = apply_linux_hotkey_filter(
                 t,
                 allow_copy_fallback,
-                MAX_SELECTION_CHARS,
+                MAX_RAW_SELECTION_CHARS,
                 |norm| {
                     st.selection
                         .accept_linux_hotkey_selection(norm, Duration::from_secs(6))
@@ -127,10 +127,11 @@ async fn run_translate_selection(ctx: Arc<AppContext>, allow_copy_fallback: bool
         }
     };
     if !txt.is_empty() {
-        let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
         if st.config_snapshot().selection_overlay_replace {
+            let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
             show_selection_overlay(&ctx, query, sel_rect).await;
         } else {
+            let query = truncate_chars(&txt, MAX_RAW_SELECTION_CHARS);
             ctx.query_in_mini(&query);
         }
     }

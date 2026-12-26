@@ -61,6 +61,7 @@ struct CardEntry {
     icon_ref: String,
     collapsed: bool,
     copy_flashed: bool,
+    attempt_id: u64,
     result: Option<TranslationResult>,
 }
 
@@ -725,6 +726,7 @@ impl MiniController {
                 if let Some(w) = weak.upgrade() {
                     w.set_query_text("".into());
                     w.set_lang_badge("中英自动".into());
+                    w.set_truncation_notice("".into());
                     w.set_global_error("".into());
                     w.set_no_services(false);
                     w.set_starred(false);
@@ -892,7 +894,9 @@ impl MiniController {
             if res.query_id != g.current_qid {
                 return;
             }
-            let prev_order: Vec<String> = if cfg.prioritize_ready_results {
+            let selection_active =
+                g.sel.dragging_flow_id.is_some() || g.sel.active_flow_id.is_some();
+            let prev_order: Vec<String> = if cfg.prioritize_ready_results && !selection_active {
                 g.cards.iter().map(|c| c.service_id.clone()).collect()
             } else {
                 Vec::new()
@@ -907,10 +911,14 @@ impl MiniController {
                 0
             };
 
-            let (hist, auto_copy) = apply_result_to_inner(&mut g, res, cfg.auto_copy_translation);
+            let (did_apply, hist, auto_copy) =
+                apply_result_to_inner(&mut g, res, cfg.auto_copy_translation);
+            if !did_apply {
+                return;
+            }
 
             let mut full_sync = false;
-            if cfg.prioritize_ready_results {
+            if cfg.prioritize_ready_results && !selection_active {
                 g.cards.sort_by_key(|c| (ready_rank(c), c.orig_idx));
                 if g.cards
                     .iter()
@@ -1498,6 +1506,7 @@ fn do_translate(
                         icon_ref: s.icon.clone(),
                         collapsed: !s.auto_translate,
                         copy_flashed: false,
+                        attempt_id: s.attempt_id,
                         result: None,
                     })
                     .collect();
@@ -1512,6 +1521,15 @@ fn do_translate(
             win.set_has_history(has_h);
             win.set_can_go_back(can_b);
             win.set_can_go_forward(can_f);
+            win.set_truncation_notice(if meta.truncated {
+                format!(
+                    "文本较长，当前仅翻译前 {} / {} 字符",
+                    meta.translated_chars, meta.original_chars
+                )
+                .into()
+            } else {
+                "".into()
+            });
             win.set_global_error("".into());
             win.set_no_services(meta.services.is_empty());
 
@@ -1521,7 +1539,7 @@ fn do_translate(
                 let cfg = ctx.state.config_snapshot();
                 if let Ok(mut g) = inner.lock() {
                     for res in buffered {
-                        let (hist, ac) =
+                        let (_, hist, ac) =
                             apply_result_to_inner(&mut g, res, cfg.auto_copy_translation);
                         if should_record_history.is_none() {
                             should_record_history = hist;
@@ -1587,7 +1605,7 @@ fn trigger_single_card(
         ))
     });
     if let Some((qid, text, from_lang, to_lang)) = params {
-        let _ = controller::translate_single_service(
+        if let Ok(new_attempt_id) = controller::translate_single_service(
             ctx,
             qid,
             service_id.to_string(),
@@ -1595,7 +1613,13 @@ fn trigger_single_card(
             from_lang,
             to_lang,
             bypass_cache,
-        );
+        ) {
+            if let Ok(mut g) = inner.lock() {
+                if let Some(card) = g.cards.iter_mut().find(|c| c.service_id == service_id) {
+                    card.attempt_id = new_attempt_id;
+                }
+            }
+        }
         if let Some(w) = weak.upgrade() {
             sync_single_card_to_ui(&w, ctx, inner, service_id);
         }
@@ -1663,7 +1687,7 @@ fn apply_result_to_inner(
     g: &mut MiniInner,
     res: TranslationResult,
     auto_copy_translation: bool,
-) -> (Option<(String, String, String)>, Option<String>) {
+) -> (bool, Option<(String, String, String)>, Option<String>) {
     let mut should_record_history = None;
     let mut should_auto_copy = None;
     let finished_ok = res.is_finished && !res.is_streaming && res.error.is_none();
@@ -1675,6 +1699,9 @@ fn apply_result_to_inner(
     let sid_for_copy = res.service_id.clone();
     let mut matched = false;
     if let Some(card) = g.cards.iter_mut().find(|c| c.service_id == res.service_id) {
+        if res.attempt_id != 0 && card.attempt_id != 0 && res.attempt_id != card.attempt_id {
+            return (false, None, None);
+        }
         card.collapsed = false;
         card.result = Some(res);
         matched = true;
@@ -1692,7 +1719,7 @@ fn apply_result_to_inner(
             should_auto_copy = Some(sid_for_copy);
         }
     }
-    (should_record_history, should_auto_copy)
+    (matched, should_record_history, should_auto_copy)
 }
 
 #[derive(Clone, Copy)]
