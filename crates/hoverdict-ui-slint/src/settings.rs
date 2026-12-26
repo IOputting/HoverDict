@@ -2278,7 +2278,11 @@ fn sync_hotkeys_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
     let Ok(g) = inner.lock() else { return };
     let get = |k: &str| g.cfg.hotkeys.get(k).cloned().unwrap_or_default();
     win.set_hk_toggle_mini(get("toggle_mini").into());
-    win.set_hk_translate_selection(get("translate_selection").into());
+    let selection_key = get("translate_selection");
+    win.set_single_selection_key(
+        hoverdict_core::platform::hotkeys::pure_modifier_hotkey(&selection_key).is_some(),
+    );
+    win.set_hk_translate_selection(selection_key.into());
     win.set_hk_ocr_translate(get("ocr_translate").into());
     win.set_hk_ocr_silent(get("ocr_silent").into());
 }

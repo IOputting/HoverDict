@@ -4,6 +4,58 @@ import {
     SettingsServiceItem, VocabRowItem, HistoryRowItem, BlacklistRow, OcrComponentItem
 } from "theme.slint";
 
+component TimeField inherits Rectangle {
+    in-out property <string> text;
+    in property <bool> enabled: true;
+    in property <int> minimum;
+    in property <int> maximum;
+    private property <string> previous;
+    callback edited();
+    horizontal-stretch: 1;
+    min-width: 94px;
+    height: max(32px, Theme.font-size + 18px);
+    border-radius: 8px;
+    background: root.enabled ? Theme.surface : Theme.surface-alt;
+    border-width: field.has-focus ? 2px : 1px;
+    border-color: field.has-focus ? Theme.primary-pressed : Theme.border;
+    forward-focus: field;
+    function commit() {
+        root.text = root.text.is-float()
+            ? "" + Math.round(min(root.maximum, max(root.minimum, root.text.to-float())))
+            : root.previous;
+        root.edited();
+    }
+    field := TextInput {
+        x: 10px;
+        width: parent.width - unit.width - 26px;
+        height: parent.height;
+        enabled: root.enabled;
+        text <=> root.text;
+        font-size: Theme.fs-sm;
+        color: root.enabled ? Theme.text : Theme.muted;
+        single-line: true;
+        input-type: number;
+        vertical-alignment: center;
+        selection-background-color: Theme.primary;
+        selection-foreground-color: Theme.on-primary;
+        edited => { root.edited(); }
+        accepted => { root.commit(); }
+        changed has-focus => {
+            if (self.has-focus) { root.previous = root.text; }
+            else if (root.previous != "") { root.commit(); }
+        }
+    }
+    unit := Text {
+        text: "ms";
+        x: parent.width - self.width - 10px;
+        width: self.preferred-width;
+        height: parent.height;
+        vertical-alignment: center;
+        font-size: Theme.fs-xs;
+        color: Theme.muted;
+    }
+}
+
 component SectionCard inherits Rectangle {
     in property <string> title: "";
     in property <string> badge: "";
@@ -150,6 +202,9 @@ export component SettingsWindow inherits Window {
     in-out property <int> hover-modifier-idx: 0; // 0=ctrl, 1=alt, 2=shift, 3=none
     in-out property <[string]> hover-service-labels: ["自动（首个启用服务）"];
     in-out property <int> hover-service-idx: 0;
+    in property <bool> single-selection-key;
+    private property <bool> selection-delay-active: root.single-selection-key && (root.selection-mode-idx == 0 || root.selection-mode-idx == 2);
+    private property <bool> hover-delay-active: root.enable-hover-lookup && root.hover-modifier-idx != 3;
     in-out property <string> selection-hold: "0";
     in-out property <string> hover-hold: "260";
     in-out property <string> hover-delay-str: "350";
@@ -838,11 +893,6 @@ export component SettingsWindow inherits Window {
                                     : "已关闭";
                                 badge-active: root.selection-mode-idx != 3;
 
-                                if root.selection-mode-idx == 0 || root.selection-mode-idx == 2: HorizontalLayout {
-                                    spacing: 8px;
-                                    Text { text: "单修饰键最短按住时间 (0–500 ms)，松开触发"; color: Theme.muted; font-size: Theme.fs-xs; }
-                                    LineEdit { text <=> root.selection-hold; edited(_) => { root.capture-changed(); } }
-                                }
                                 // 4 rich 2-line mode cards (matching docs/settings-lookup.png)
                                 HorizontalLayout {
                                     spacing: 8px;
@@ -923,8 +973,8 @@ export component SettingsWindow inherits Window {
 
                                 if root.selection-mode-idx == 0 || root.selection-mode-idx == 1: HorizontalLayout {
                                     spacing: 10px;
-                                    Text { text: "「译」图标自动隐去 (ms)"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(165px, Theme.font-size * 11.5); }
-                                    LineEdit { horizontal-stretch: 1; text <=> root.pop-auto-hide-str; edited(_) => { root.capture-changed(); } }
+                                    Text { text: "「译」图标自动隐去"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(165px, Theme.font-size * 11.5); }
+                                    TimeField { minimum: 500; maximum: 15000; text <=> root.pop-auto-hide-str; edited => { root.capture-changed(); } }
                                 }
 
                                 Text {
@@ -971,25 +1021,20 @@ export component SettingsWindow inherits Window {
                                     }
                                 }
 
-                                if root.hover-modifier-idx != 3: HorizontalLayout {
-                                    spacing: 8px;
-                                    Text { text: "单修饰键按住时间 (260–3000 ms)"; color: Theme.muted; font-size: Theme.fs-xs; }
-                                    LineEdit { enabled: root.enable-hover-lookup; text <=> root.hover-hold; edited(_) => { root.capture-changed(); } }
-                                }
                                 HorizontalLayout {
                                     spacing: 12px;
                                     opacity: root.enable-hover-lookup ? 1.0 : 0.48;
                                     VerticalLayout {
                                         horizontal-stretch: 1;
                                         spacing: 4px;
-                                        Text { text: "鼠标悬停时长 (ms)"; font-size: Theme.fs-xs; color: Theme.muted; }
-                                        LineEdit { enabled: root.enable-hover-lookup; text <=> root.hover-delay-str; edited(_) => { root.capture-changed(); } }
+                                        Text { text: "鼠标悬停时长"; font-size: Theme.fs-xs; color: Theme.muted; }
+                                        TimeField { minimum: 150; maximum: 3000; enabled: root.enable-hover-lookup; text <=> root.hover-delay-str; edited => { root.capture-changed(); } }
                                     }
                                     VerticalLayout {
                                         horizontal-stretch: 1;
                                         spacing: 4px;
-                                        Text { text: "悬浮卡片自动隐去 (ms)"; font-size: Theme.fs-xs; color: Theme.muted; }
-                                        LineEdit { enabled: root.enable-hover-lookup; text <=> root.hover-auto-hide-str; edited(_) => { root.capture-changed(); } }
+                                        Text { text: "悬浮卡片自动隐去"; font-size: Theme.fs-xs; color: Theme.muted; }
+                                        TimeField { minimum: 800; maximum: 30000; enabled: root.enable-hover-lookup; text <=> root.hover-auto-hide-str; edited => { root.capture-changed(); } }
                                     }
                                 }
 
@@ -1014,6 +1059,33 @@ export component SettingsWindow inherits Window {
                                         vertical-alignment: center;
                                         wrap: word-wrap;
                                     }
+                                }
+                            }
+
+                            if root.selection-delay-active || root.hover-delay-active: SectionCard {
+                                title: "单键触发延迟";
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    if root.selection-delay-active: VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 5px;
+                                        Text { text: "划词与双击 · " + root.hk-translate-selection; color: Theme.text; font-size: Theme.fs-sm; }
+                                        TimeField { minimum: 0; maximum: 500; text <=> root.selection-hold; edited => { root.capture-changed(); } }
+                                        Text { text: "按住后松开触发（0–500 ms）"; color: Theme.muted; font-size: Theme.fs-xxs; wrap: word-wrap; }
+                                    }
+                                    if root.hover-delay-active: VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 5px;
+                                        Text { text: "悬浮 OCR · " + (root.hover-modifier-idx == 0 ? "Ctrl" : root.hover-modifier-idx == 1 ? "Alt" : "Shift"); color: Theme.text; font-size: Theme.fs-sm; }
+                                        TimeField { minimum: 260; maximum: 3000; text <=> root.hover-hold; edited => { root.capture-changed(); } }
+                                        Text { text: "持续按住触发（260–3000 ms）"; color: Theme.muted; font-size: Theme.fs-xxs; wrap: word-wrap; }
+                                    }
+                                }
+                                Text {
+                                    text: "等待期间按下其他键会取消取词。" + (root.hover-delay-active ? "悬浮取词还需满足鼠标悬停时长。" : "");
+                                    color: Theme.muted;
+                                    font-size: Theme.fs-xs;
+                                    wrap: word-wrap;
                                 }
                             }
 
