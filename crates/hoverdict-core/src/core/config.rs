@@ -917,6 +917,10 @@ mod tests {
         assert_eq!(cfg.ocr.overlay.rec_model, PPOCR_REC_SMALL);
         assert_eq!(cfg.ocr.hover.rec_model, PPOCR_REC_TINY);
 
+        assert_eq!(cfg.ocr.formula_overlay, "off");
+        assert_eq!(cfg.ocr.formula_snip, "off");
+        cfg.ocr.formula_overlay = "display_inline".into();
+        cfg.ocr.formula_snip = "unknown".into();
         cfg.ocr.overlay.engine = "invalid".into();
         cfg.ocr.overlay.det_model = "bad_det".into();
         cfg.ocr.snip_text.rec_model = "bad_rec".into();
@@ -927,6 +931,8 @@ mod tests {
         assert_eq!(cfg.ocr.overlay.engine, OCR_ENGINE_SYSTEM);
         assert_eq!(cfg.ocr.overlay.det_model, PPOCR_DET_TINY);
         assert_eq!(cfg.ocr.snip_text.rec_model, PPOCR_REC_SMALL);
+        assert_eq!(cfg.ocr.formula_overlay, "display_inline");
+        assert_eq!(cfg.ocr.formula_snip, "off");
         assert_eq!(cfg.ocr.cpu_threads, 16);
         assert_eq!(cfg.ocr.download_mirror, "hf_mirror");
     }

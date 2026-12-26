@@ -952,7 +952,6 @@ fn mark_unmarked_vertical_lists(entries: &mut [LineEntry]) {
 
 /// Group OCR text lines into visual paragraphs / UI sections / options based on
 /// vertical spacing, horizontal alignment, and font height similarity.
-#[cfg(test)]
 pub(super) fn group_lines_into_blocks(lines: Vec<OcrBlock>) -> Vec<OcrBlock> {
     group_around_regions(lines, &[])
 }
@@ -1670,6 +1669,10 @@ mod tests {
             OcrBlock { text: "document and extracts diagrams from each".into(), x: 84, y: 70, w: 415, h: 21, line_count: 1, avg_line_h: 0 },
             OcrBlock { text: "section without modifying original layout.".into(), x: 84, y: 102, w: 425, h: 21, line_count: 1, avg_line_h: 0 },
         ];
+        let gap = super::super::ppocr::formula::Region {
+            left: 120, right: 190, top: 62, bottom: 68,
+        };
+        assert_eq!(group_around_regions(prose.clone(), &[gap]).len(), 2);
         assert_eq!(group_lines_into_blocks(prose).len(), 1);
 
         // Wide-leading 3-line prose paragraph (68%H leading, <= 85%H merge cap) also stays merged

@@ -76,6 +76,14 @@ jobs:
         if: matrix.name != 'macos-x86_64'
         run: cargo test --workspace
 
+      - name: Verify opt-in MFD download and CPU inference
+        if: github.event_name == 'workflow_dispatch' && github.ref_name == 'Great_alchemy' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP "mfd-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $env:HOVERDICT_MFD_SMOKE = '1'
+          cargo test -p hoverdict-core --lib mfd_download_and_infer -- --ignored --nocapture
+
       - name: Build release binary
         run: cargo build --release -p hoverdict --target ${{ matrix.target }}
 

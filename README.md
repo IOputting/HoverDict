@@ -117,6 +117,7 @@
 ## 核心特性
 
 - **全场景原地覆盖**：网页、PDF 论文/数据手册、英文软件界面、图片、电子书等任意屏幕区域均可框选（或划词）翻译；自动按段落、分栏与表格切块，采样局部底色与对比字色，支持多屏精确定位、电路/孔阵图形保护；对于框体过窄而保留原图的块，默认保留极淡下划线与角点提示，**单击即可展开清晰译文、再单击关闭**（状态栏亦支持一键全部展开/收起），按住 `Space` 或眼睛按钮随时透视原文。
+- **可选截图公式保护（实验）** 在 **设置 → OCR 设置 → 引擎与模型下载管理** 下载 [Pix2Text-MFD](https://huggingface.co/breezedeus/pix2text-mfd)（44.6 MB），缺少 ONNX Runtime 时会一并安装。系统 OCR 用户无需下载 PP-OCR。下载后在「截图公式保护」分别为原地覆盖和文字提取选择模式，默认均关闭。推荐先试“仅独立公式”，行内模式可能误遮短词。仅定位公式，不输出 LaTeX。原地覆盖保留公式和与其相交的文字行，提取与迷你窗口略过公式，纯公式截图不会写入空剪贴板。悬停取词不加载检测器。启用后会增加截图处理耗时及内存，检测失败时停止本次操作并提示。关闭两项可释放公式会话，删除模型可回收磁盘空间。
 - **系统 OCR + 可选 PP-OCRv6（ONNX Runtime CPU）**：开箱即用系统原生 OCR，同时支持在 **设置 → OCR 设置** 按需下载 **PP-OCRv6**（`Tiny / Small` 检测与识别模型支持并发下载与自由混搭，例如 `Tiny Det + Small Rec`，覆盖 50 语种、显著增强中文与多语种识别）；**截图覆盖翻译、截图提取文字、悬停取词**三大场景可各自独立指定 OCR 引擎与模型组合；动态加载运行库零静态体积膨胀，支持闲置自动释放内存与一键清空删除。
 - **本地离线悬浮 OCR 取词**：悬停单词（可配 `Ctrl` / `Alt` / `Shift` 或免修饰键）即可本地取词；针对中英混排、代码驼峰/下划线标识符、桌面图标与高分屏缩放专项优化，支持点击词头编辑重查、本地缓存及可选多源拼写纠错。
 - **灵活的划词触发**：提供 4 种触发方式（图标 + 快捷键 / 仅「译」图标 / 仅快捷键 / 关闭），支持单修饰键触发、防组合键误触及应用黑名单。
@@ -196,7 +197,7 @@ curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/un
 ## 隐私与安全说明
 
 - **本地优先、无账号、无遥测**：OCR 识别（系统原生 Windows `Windows.Media.Ocr` + UIA / macOS Apple Vision / Linux Tesseract，以及可选本地运行的 ONNX Runtime CPU + PP-OCRv6）、生词本、查词历史、配置与缓存均在本地完成。
-- **外部网络请求**：仅在查词翻译（可关闭在线服务仅用本地 Ollama）、在线朗读（优先词典音频或 Google TTS，**设置 → 常规**支持切换「仅本机离线语音」；仅启用本地服务时自动改用本机语音不联网）、已启用在线服务的启动连接预热（不含查询文本）、手动下载可选的 ONNX Runtime / PP-OCRv6 模型、手动开启试验性拼写纠错、获取自定义 AI 站点图标，以及在 **设置 → 网络与关于** 点击检查更新（启动静默更新默认关闭，更新包经 Minisign Ed25519 + SHA-256 校验）时发起。
+- **外部网络请求**：仅在查词翻译（可关闭在线服务仅用本地 Ollama）、在线朗读（优先词典音频或 Google TTS，**设置 → 常规**支持切换「仅本机离线语音」；仅启用本地服务时自动改用本机语音不联网）、已启用在线服务的启动连接预热（不含查询文本）、手动下载可选的 ONNX Runtime / PP-OCRv6 / Pix2Text-MFD 组件、手动开启试验性拼写纠错、获取自定义 AI 站点图标，以及在 **设置 → 网络与关于** 点击检查更新（启动静默更新默认关闭，更新包经 Minisign Ed25519 + SHA-256 校验）时发起。
 - **API Key 存储**：Windows 使用 Win32 DPAPI 加密；Linux / macOS 优先存入系统钥匙串（Secret Service / Keychain），不可用时回退至 `0600` 权限文件并在设置页标明。
 
 ---
@@ -222,6 +223,7 @@ curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/un
 
 ## 致谢与第三方组件声明
 
+- **[Pix2Text-MFD](https://huggingface.co/breezedeus/pix2text-mfd/tree/fc3797af79391c32ed0d56f8b5f437b5a49271be)** 提供可选公式定位模型。程序不内置权重。模型卡与 ONNX 文件元数据的许可标注有差异，再分发前请向上游核实。
 - **[PaddleOCR / PP-OCRv6](https://github.com/PaddlePaddle/PaddleOCR)**（Apache-2.0）：提供可选按需下载的 PP-OCRv6 Tiny / Small ONNX 多语种文字检测与识别模型（来自 [PaddlePaddle Hugging Face](https://huggingface.co/PaddlePaddle) 官方仓库）。
 - **[ONNX Runtime](https://github.com/microsoft/onnxruntime)**（MIT）与 **[ort](https://github.com/pykeio/ort)**（MIT / Apache-2.0）：提供可选动态加载的本地 CPU 推理运行库与 Rust 绑定。
 - **[Slint](https://slint.dev/)**（GPL-3.0）：提供原生跨平台 GUI 界面框架。
