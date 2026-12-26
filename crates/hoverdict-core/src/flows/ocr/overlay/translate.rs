@@ -243,6 +243,22 @@ pub(super) async fn translate_fastest_race(
         };
     }
     let candidates = rank_overlay_candidates(&raw_candidates);
+    let context = match &expected {
+        Expected::Context(plan) => Some(plan.cache_key()),
+        _ => None,
+    };
+    let context_key = |sid: &str, plan: &str| {
+        crate::services::ServiceEngine::context_key(&cfg, sid, plan, &from_lang, &target)
+    };
+    if let Some(plan) = &context {
+        for sid in &candidates {
+            if let Some(text) = state.engine.cached_context(&context_key(sid, plan)) {
+                if expected.accepts(&text) {
+                    return RaceOutcome { text, error: None, service_id: Some(sid.clone()) };
+                }
+            }
+        }
+    }
 
     let (tx, mut rx) =
         tokio::sync::mpsc::channel::<(String, u64, Result<String, String>)>(candidates.len().max(1));
@@ -325,6 +341,9 @@ pub(super) async fn translate_fastest_race(
             Ok(Some((sid, elapsed_ms, Ok(translated)))) => {
                 in_flight = in_flight.saturating_sub(1);
                 if expected.accepts(&translated) {
+                    if let Some(plan) = &context {
+                        state.engine.cache_context(context_key(&sid, plan), &translated);
+                    }
                     record_service_success(&sid, elapsed_ms);
                     for h in handles {
                         h.abort();

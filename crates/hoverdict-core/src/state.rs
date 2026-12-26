@@ -259,7 +259,8 @@ impl SelectionState {
     }
 
     /// Wait up to `timeout` for any in-flight selection probe to finish.
-    pub async fn wait_for_probe(&self, timeout: Duration) {
+    /// Returns false if a selection is still being resolved at the deadline.
+    pub async fn wait_for_probe(&self, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         while self.inflight_gen.load(Ordering::SeqCst) != 0 {
             let notified = self.probe_notify.notified();
@@ -271,6 +272,7 @@ impl SelectionState {
                 break;
             }
         }
+        self.inflight_gen.load(Ordering::SeqCst) == 0
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -664,6 +666,18 @@ pub struct SecretStatus {
 #[cfg(test)]
 mod selection_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unresolved_gesture_does_not_grant_hover_permission() {
+        let sel = SelectionState::new();
+        let id = sel.begin_gesture();
+        sel.begin_probe(id);
+        assert!(!sel.wait_for_probe(Duration::ZERO).await);
+        assert!(sel.finish_probe_ready(id, "selected".into(), None, false));
+        sel.end_probe(id);
+        assert!(sel.wait_for_probe(Duration::ZERO).await);
+        assert_eq!(sel.take_pending_for_trigger(Duration::from_secs(15)), Some(("selected".into(), None)));
+    }
 
     #[test]
     fn stale_probe_cannot_overwrite_newer_gesture_or_clear_inflight() {

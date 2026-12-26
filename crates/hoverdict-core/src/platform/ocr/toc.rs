@@ -12,12 +12,30 @@ static SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:[.·。…⋯．•]\s*){2,}[0-9]*\s*$").unwrap()
 });
 
+#[derive(Clone, Copy)]
 pub(crate) struct Leader {
     pub start: i32,
     pub end: i32,
 }
 
-pub(crate) fn leader(rgb: &RgbImage, b: &OcrBlock) -> Option<Leader> {
+// A capture owns its cache. Reuse both positive and negative pixel scans
+// only when the final block has the same footprint and unmodified scan row.
+#[derive(Default)]
+pub(crate) struct LeaderCache(std::collections::HashMap<[i32; 4], Option<Leader>>);
+
+impl LeaderCache {
+    pub(crate) fn lookup(&mut self, rgb: &RgbImage, b: &OcrBlock, regions: &[Region]) -> Option<Leader> {
+        if b.line_count > 1 || !b.text.chars().any(char::is_alphabetic) {
+            return None;
+        }
+        if regions.iter().any(|r| r.bottom > b.y - 1 && r.top < b.y + b.h + 2 && r.right > b.x) {
+            return leader(rgb, b);
+        }
+        *self.0.entry([b.x, b.y, b.w, b.h]).or_insert_with(|| leader(rgb, b))
+    }
+}
+
+fn leader(rgb: &RgbImage, b: &OcrBlock) -> Option<Leader> {
     if b.line_count > 1 || !(8..=96).contains(&b.h) || !b.text.chars().any(char::is_alphabetic) {
         return None;
     }
@@ -116,9 +134,9 @@ fn title(s: &str) -> &str {
     SUFFIX.find(s).map_or(s, |m| s[..m.start()].trim_end())
 }
 
-pub(super) fn group(rgb: &RgbImage, lines: Vec<OcrBlock>, regions: &[Region]) -> Vec<OcrBlock> {
+pub(super) fn group(rgb: &RgbImage, lines: Vec<OcrBlock>, regions: &[Region], cache: &mut LeaderCache) -> Vec<OcrBlock> {
     let (mut rows, ordinary): (Vec<_>, Vec<_>) =
-        lines.into_iter().partition(|b| leader(rgb, b).is_some());
+        lines.into_iter().partition(|b| cache.lookup(rgb, b, regions).is_some());
     let mut blocks = group_around_regions(ordinary, regions);
     if !rows.is_empty() {
         blocks.append(&mut rows);
@@ -143,7 +161,13 @@ mod tests {
         for y in 9..27 {
             img.put_pixel(264, y, image::Rgb([0; 3]));
         }
-        let dots = leader(&img, &b).unwrap();
+        let mut cache = LeaderCache::default();
+        let dots = cache.lookup(&img, &b, &[]).unwrap();
+        assert!(cache.lookup(&img, &b, &[]).is_some());
+        assert_eq!(cache.0.len(), 1);
+        let region = Region { left: 100, right: 290, top: 20, bottom: 30, inline: true };
+        let blank = RgbImage::from_pixel(300, 40, image::Rgb([255; 3]));
+        assert!(cache.lookup(&blank, &b, &[region]).is_none());
         assert_eq!(dots.start, 105);
         assert!(dots.end < 264 && dots.end > 240);
         assert_eq!(title("MPLAB IDE v8.00......12"), "MPLAB IDE v8.00");

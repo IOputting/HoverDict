@@ -290,7 +290,7 @@ fn refine_line_box_to_ink(rgb: &RgbImage, b: &mut OcrBlock) {
     }
 }
 
-fn ocr_rgb_tesseract_blocks(img: &RgbImage, regions: &[Region]) -> Result<OcrBlocksOutcome, String> {
+fn ocr_rgb_tesseract_blocks(img: &RgbImage, regions: &[Region], leaders: &mut toc::LeaderCache) -> Result<OcrBlocksOutcome, String> {
     let (ow, oh) = img.dimensions();
     if ow == 0 || oh == 0 {
         return Ok(OcrBlocksOutcome::Empty);
@@ -327,7 +327,7 @@ fn ocr_rgb_tesseract_blocks(img: &RgbImage, regions: &[Region]) -> Result<OcrBlo
     // Group lines into blocks BEFORE ink refinement so raw Tesseract line heights and
     // baselines drive paragraph grouping; then refine single-line blocks to exact ink bounds.
     let lines = ppocr::native_fragments(img, lines, regions)?;
-    let mut blocks = toc::group(img, lines, regions);
+    let mut blocks = toc::group(img, lines, regions, leaders);
     for b in &mut blocks {
         refine_line_box_to_ink(img, b);
     }
@@ -379,6 +379,7 @@ pub(crate) fn ocr_rgb_blocks_with_route(
     regions: &[Region],
     route: &crate::core::config::OcrRouteConfig,
     cpu_threads: u32,
+    leaders: &mut toc::LeaderCache,
 ) -> Result<OcrBlocksOutcome, String> {
     if route.uses_ppocr() {
         let started = std::time::Instant::now();
@@ -388,7 +389,7 @@ pub(crate) fn ocr_rgb_blocks_with_route(
         ) {
             Ok(lines) => {
                 let raw_count = lines.len();
-                let blocks = toc::group(rgb, lines, regions);
+                let blocks = toc::group(rgb, lines, regions, leaders);
                 crate::core::log::info(
                     "ocr",
                     &format!(
@@ -420,15 +421,15 @@ pub(crate) fn ocr_rgb_blocks_with_route(
             }
         }
     }
-    system_blocks(rgb, regions)
+    system_blocks(rgb, regions, leaders)
 }
 
 /// Perform OCR directly on an in-memory `RgbImage` (zero PNG encode/decode overhead).
 pub fn ocr_rgb_blocks(rgb: &RgbImage) -> Result<OcrBlocksOutcome, String> {
-    system_blocks(rgb, &[])
+    system_blocks(rgb, &[], &mut toc::LeaderCache::default())
 }
 
-fn system_blocks(rgb: &RgbImage, regions: &[Region]) -> Result<OcrBlocksOutcome, String> {
+fn system_blocks(rgb: &RgbImage, regions: &[Region], leaders: &mut toc::LeaderCache) -> Result<OcrBlocksOutcome, String> {
     #[cfg(target_os = "windows")]
     {
         let started = std::time::Instant::now();
@@ -436,7 +437,7 @@ fn system_blocks(rgb: &RgbImage, regions: &[Region]) -> Result<OcrBlocksOutcome,
             WinOcrLinesOutcome::Lines(lines, w, h) => {
                 let lines = ppocr::native_fragments(rgb, lines, regions)?;
                 let raw_count = lines.len();
-                let blocks = toc::group(rgb, lines, regions);
+                let blocks = toc::group(rgb, lines, regions, leaders);
                 crate::core::log::info(
                     "ocr",
                     &format!(
@@ -474,14 +475,14 @@ fn system_blocks(rgb: &RgbImage, regions: &[Region]) -> Result<OcrBlocksOutcome,
         match res {
             Err(e) => {
                 crate::core::log::warn("ocr", &e);
-                return ocr_rgb_tesseract_blocks(rgb, regions)
+                return ocr_rgb_tesseract_blocks(rgb, regions, leaders)
                     .map_err(|other| format!("{e} / {other}"));
             }
             Ok((lines, w, h)) => {
                 if lines.is_empty() { return Ok(OcrBlocksOutcome::Empty); }
                 let lines = ppocr::native_fragments(rgb, lines, regions)?;
                 let raw_count = lines.len();
-                let blocks = toc::group(rgb, lines, regions);
+                let blocks = toc::group(rgb, lines, regions, leaders);
                 crate::core::log::info(
                     "ocr",
                     &format!(
@@ -508,7 +509,7 @@ fn system_blocks(rgb: &RgbImage, regions: &[Region]) -> Result<OcrBlocksOutcome,
         }
     }
 
-    ocr_rgb_tesseract_blocks(rgb, regions)
+    ocr_rgb_tesseract_blocks(rgb, regions, leaders)
 }
 
 pub fn ocr_rgb_text_with_route(

@@ -4,6 +4,7 @@ use super::{select_overlay_candidates, BatchGroup, Work};
 use crate::core::config::AppConfig;
 use crate::platform::ocr::ppocr::formula::Region;
 use regex::Regex;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 static TERM: LazyLock<Regex> = LazyLock::new(|| Regex::new(
@@ -31,7 +32,7 @@ pub(super) fn parameter_only(text: &str) -> bool {
     pos > 0 && !text[pos..].chars().any(char::is_alphabetic)
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize)]
 pub(super) struct Plan {
     pub query: String,
     // None denotes a fixed formula, Some restores an exact technical literal.
@@ -39,6 +40,12 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn cache_key(&self) -> String {
+        // Include both positional anchors and exact literals, even when the
+        // service sees the same masked sentence for different measurements.
+        serde_json::to_string(self).expect("plan contains only strings and optional strings")
+    }
+
     pub(super) fn for_text(text: &str) -> Option<Self> {
         if text.contains("{{") || terms(text).next().is_none() {
             return None;
@@ -108,7 +115,7 @@ impl Plan {
     }
 }
 
-fn linked(a: [i32; 4], b: [i32; 4], formulas: &[Region]) -> bool {
+fn linked(a: [i32; 4], b: [i32; 4], formulas: &[&Region]) -> bool {
     let [x, y, w, h] = a;
     let [u, v, _, k] = b;
     if u <= x + w || (y + h).min(v + k) - y.max(v) < h.min(k) / 2 {
@@ -125,7 +132,15 @@ fn linked(a: [i32; 4], b: [i32; 4], formulas: &[Region]) -> bool {
 pub(super) fn prepare(
     work: &mut Vec<Work>, rects: &[[i32; 4]], formulas: &[Region], cfg: &AppConfig,
 ) -> Vec<BatchGroup> {
-    let mut batches = Vec::new();
+    let mut batches: Vec<BatchGroup> = Vec::new();
+    let mut by_plan = HashMap::<_, usize>::new();
+    let inline: Vec<_> = formulas.iter().filter(|r| r.inline).collect();
+    // Index only formulas that could follow this block on the same row.
+    let neighbors: Vec<Vec<_>> = rects.iter().map(|&[x, y, w, h]| {
+        inline.iter().copied().filter(|r| {
+            r.top < y + h && r.bottom > y && r.left >= x + w
+        }).collect()
+    }).collect();
     let mut used = vec![false; work.len()];
     let mut order: Vec<_> = (0..work.len()).collect();
     order.sort_by_key(|&i| rects[i][0]);
@@ -136,14 +151,17 @@ pub(super) fn prepare(
         let (_, text, from, target, _) = &work[i];
         let mut chain = vec![i];
         let mut tail = i;
-        if !formulas.is_empty() && work[i].4 == 1 {
+        if work[i].4 == 1 && !neighbors[i].is_empty() {
             for &j in &order {
+                if neighbors[tail].is_empty() {
+                    break;
+                }
                 if used[j] || work[j].4 != 1 || work[j].2 != *from || work[j].3 != *target
                     || work[j].1.contains("{{") || rects[j][0] <= rects[tail][0]
                 {
                     continue;
                 }
-                if linked(rects[tail], rects[j], formulas) {
+                if linked(rects[tail], rects[j], &neighbors[tail]) {
                     chain.push(j);
                     tail = j;
                 }
@@ -159,6 +177,14 @@ pub(super) fn prepare(
             plan.append(&work[j].1);
             items.push((vec![j], work[j].1.clone()));
         }
+        let key = (from.as_str(), target.as_str(), plan.cache_key());
+        if let Some(&index) = by_plan.get(&key) {
+            for ((indices, _), (more, _)) in batches[index].items.iter_mut().zip(items) {
+                indices.extend(more);
+            }
+            continue;
+        }
+        by_plan.insert(key, batches.len());
         batches.push(BatchGroup {
             from_lang: from.clone(),
             target: target.clone(),
@@ -203,6 +229,18 @@ mod tests {
     }
 
     #[test]
+    fn repeated_contexts_fan_out_only_for_identical_literals() {
+        let mut work = ["Set 10 MHz", "Set 20 MHz", "Set 10 MHz"].iter()
+            .enumerate().map(|(i, s)| (i, s.to_string(), "en".into(), "zh".into(), 1))
+            .collect();
+        let batches = prepare(&mut work, &[[0, 0, 50, 15]; 3], &[], &AppConfig::default());
+        assert!(work.is_empty());
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].items[0].0, [0, 2]);
+        assert_eq!(batches[1].items[0].0, [1]);
+    }
+
+    #[test]
     fn prepare_maps_a_real_two_formula_row_before_duplicate_lookup() {
         let rects = [[43, 100, 52, 17], [129, 100, 104, 17], [345, 100, 112, 17], [40, 200, 55, 17]];
         let formulas = [
@@ -226,9 +264,9 @@ mod tests {
         let a = [0, 10, 45, 17];
         let b = [104, 10, 65, 17];
         let mut r = Region { left: 49, top: 8, right: 101, bottom: 30, inline: true };
-        assert!(linked(a, b, &[r]));
-        assert!(!linked(a, [104, 40, 65, 17], &[r]));
+        assert!(linked(a, b, &[&r]));
+        assert!(!linked(a, [104, 40, 65, 17], &[&r]));
         r.inline = false;
-        assert!(!linked(a, b, &[r]));
+        assert!(!linked(a, b, &[&r]));
     }
 }

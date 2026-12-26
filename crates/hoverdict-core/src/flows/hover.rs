@@ -193,6 +193,12 @@ fn spawn_hover_move_watcher(
     });
 }
 
+fn shared_modifier(cfg: &crate::core::config::AppConfig) -> bool {
+    cfg.selection_hotkey_enabled()
+        && cfg.hotkeys.get("translate_selection").and_then(|s| pure_modifier_hotkey(s))
+            == Some(cfg.hover_lookup_modifier.as_str())
+}
+
 pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
     if ctx.state.snip.ocr_capturing.load(Ordering::SeqCst) {
         return;
@@ -229,21 +235,17 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
         }
         let (is_none_mode, sel_takes_priority) = {
             let cfg = st.config_snapshot();
-            let sel_same_mod = cfg.selection_hotkey_enabled()
-                && cfg
-                    .hotkeys
-                    .get("translate_selection")
-                    .and_then(|s| pure_modifier_hotkey(s))
-                    == Some(cfg.hover_lookup_modifier.as_str());
-            (cfg.hover_lookup_modifier == "none", sel_same_mod)
+            (cfg.hover_lookup_modifier == "none", shared_modifier(&cfg))
         };
 
         if sel_takes_priority {
             // Drag/double-click probes can still be waiting for accessibility
             // or clipboard restoration. Do not race them with a hover capture.
             let gesture = st.selection.current_gesture_id();
-            st.selection.wait_for_probe(Duration::from_secs(2)).await;
-            if st.hover.seq.load(Ordering::SeqCst) != gen {
+            if !st.selection.wait_for_probe(Duration::from_secs(2)).await
+                || st.hover.seq.load(Ordering::SeqCst) != gen
+                || st.selection.current_gesture_id() != gesture
+            {
                 return;
             }
             #[cfg(target_os = "macos")]
@@ -824,6 +826,26 @@ async fn lookup_and_emit_hover(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_priority_requires_a_shared_enabled_modifier() {
+        let mut cfg = crate::core::config::AppConfig {
+            selection_trigger_mode: "both".into(),
+            hover_lookup_modifier: "ctrl".into(),
+            ..Default::default()
+        };
+        cfg.hotkeys.insert("translate_selection".into(), "Ctrl".into());
+        assert!(shared_modifier(&cfg));
+        cfg.selection_trigger_mode = "popup".into();
+        assert!(!shared_modifier(&cfg));
+        cfg.selection_trigger_mode = "hotkey".into();
+        assert!(shared_modifier(&cfg));
+        cfg.hover_lookup_modifier = "alt".into();
+        assert!(!shared_modifier(&cfg));
+        cfg.hover_lookup_modifier = "ctrl".into();
+        cfg.hotkeys.insert("translate_selection".into(), "Ctrl+C".into());
+        assert!(!shared_modifier(&cfg));
+    }
 
     #[test]
     fn hover_candidates_respect_disabled_services_and_never_hardcode() {

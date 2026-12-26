@@ -154,12 +154,10 @@ pub(super) async fn run_ocr_blocks_overlay(
     blocks: Vec<OcrBlock>,
     img_w: u32,
     img_h: u32,
-    rgb_opt: Option<image::RgbImage>,
+    rgb: image::RgbImage,
+    mut leaders: toc::LeaderCache,
     regions: &[crate::platform::ocr::ppocr::formula::Region],
-    rx: i32,
-    ry: i32,
-    rw: i32,
-    rh: i32,
+    [rx, ry, rw, rh]: [i32; 4],
 ) {
     let st = &ctx.state;
     if st.overlay.seq.load(Ordering::SeqCst) != seq {
@@ -191,10 +189,10 @@ pub(super) async fn run_ocr_blocks_overlay(
         } else {
             b.text.trim().to_string()
         };
-        let leader = rgb_opt.as_ref().and_then(|rgb| toc::leader(rgb, &b));
-        if let (Some(dots), Some(rgb)) = (&leader, &rgb_opt) {
+        let leader = leaders.lookup(&rgb, &b, regions);
+        if let Some(dots) = leader {
             b.w = (dots.start - b.x).max(1);
-            cleaned = toc::label(rgb, &mut b, &cleaned).to_string();
+            cleaned = toc::label(&rgb, &mut b, &cleaned).to_string();
         }
         if b.line_count <= 1 {
             cleaned = strip_ui_bullet_ocr_artifacts(&cleaned);
@@ -208,14 +206,8 @@ pub(super) async fn run_ocr_blocks_overlay(
             continue;
         };
         let idx = work_items.len();
-        let (bg, fg, dark) = rgb_opt
-            .as_ref()
-            .map(|rgb| sample_subrect_border_color(rgb, b.x, b.y, b.w, b.h))
-            .unwrap_or_else(|| ("#ffffff".into(), "#0f172a".into(), false));
-        let mut clear_px = rgb_opt
-            .as_ref()
-            .map(|rgb| compute_safe_clear_margins(rgb, b.x, b.y, b.w, b.h, 160, 48))
-            .unwrap_or([0; 4]);
+        let (bg, fg, dark) = sample_subrect_border_color(&rgb, b.x, b.y, b.w, b.h);
+        let mut clear_px = compute_safe_clear_margins(&rgb, b.x, b.y, b.w, b.h, 160, 48);
         if let Some(dots) = leader {
             clear_px = [0, clear_px[1], (dots.end - b.x - b.w).max(0), clear_px[3]];
         }
@@ -245,7 +237,8 @@ pub(super) async fn run_ocr_blocks_overlay(
 
     // Release the full-screen/region RGB buffer immediately after border color & clearance
     // sampling so it is never held across async network translation awaits.
-    drop(rgb_opt);
+    drop(rgb);
+    drop(leaders);
 
     if work_items.is_empty() {
         if st.overlay.seq.load(Ordering::SeqCst) == seq {

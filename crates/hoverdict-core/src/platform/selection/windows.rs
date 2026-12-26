@@ -84,6 +84,14 @@ pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
             GetWindowThreadProcessId(hwnd, &mut pid);
         }
     }
+    // Keyboard triggers have no gesture coordinates. UIA focus is often on a
+    // browser container, so also try the text element under the pointer, but
+    // only if it belongs to the foreground window.
+    let cursor = cursor.or_else(|| {
+        let (x, y) = crate::platform::cursor::query_pointer_fast()?;
+        let child = unsafe { WindowFromPoint(SysPoint { x, y }) };
+        (!hwnd.is_null() && unsafe { GetAncestor(child, GA_ROOT) } == hwnd).then_some((x, y))
+    });
     TargetCtx {
         hwnd: hwnd as isize,
         pid,

@@ -68,6 +68,56 @@ fn blank_after_mask(rgb: &image::RgbImage) -> bool {
         .all(|p| (0..3).all(|i| p[i].abs_diff(bg[i]) <= 8))
 }
 
+// Save only masked pixels. Restore in reverse order because detections may
+// overlap. Cap the backup at one frame even on densely annotated pages.
+fn with_masked_capture<T>(
+    rgb: &mut image::RgbImage, regions: &[Region], read: impl FnOnce(&image::RgbImage) -> T,
+) -> T {
+    use image::imageops::{crop_imm, replace};
+    if regions.is_empty() {
+        return read(rgb);
+    }
+    let area: u64 = regions.iter().map(|r| {
+        (r.right - r.left) as u64 * (r.bottom - r.top) as u64
+    }).sum();
+    if area >= u64::from(rgb.width()) * u64::from(rgb.height()) {
+        let mut copy = rgb.clone();
+        for r in regions {
+            r.mask(&mut copy);
+        }
+        return read(&copy);
+    }
+    let mut saved = Vec::with_capacity(regions.len());
+    for r in regions {
+        let patch = crop_imm(
+            rgb, r.left as u32, r.top as u32,
+            (r.right - r.left) as u32, (r.bottom - r.top) as u32,
+        ).to_image();
+        saved.push((r.left, r.top, patch));
+        r.mask(rgb);
+    }
+    let result = read(rgb);
+    for (x, y, patch) in saved.into_iter().rev() {
+        replace(rgb, &patch, i64::from(x), i64::from(y));
+    }
+    result
+}
+
+#[test]
+fn overlapping_masks_restore_original_even_on_error() {
+    let mut rgb = image::RgbImage::from_pixel(30, 20, image::Rgb([255; 3]));
+    rgb.put_pixel(10, 8, image::Rgb([0; 3]));
+    let original = rgb.clone();
+    let a = Region { inline: true, left: 3, top: 2, right: 14, bottom: 15 };
+    let b = Region { left: 9, right: 18, ..a };
+    let res = with_masked_capture(&mut rgb, &[a, b], |masked| {
+        assert!(blank_after_mask(masked));
+        Err::<(), _>("failed")
+    });
+    assert!(res.is_err());
+    assert_eq!(rgb, original);
+}
+
 fn detect_regions(rgb: &image::RgbImage, mode: &str, threads: u32) -> Result<Vec<Region>, String> {
     match mode {
         "display" | "display_inline" => formula::detect(rgb, threads, mode == "display_inline")
@@ -157,7 +207,6 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
         });
         let cfg_snap = ctx.state.config_snapshot();
         let overlay_requested = !silent && cfg_snap.ocr_overlay_replace;
-        let use_overlay = overlay_requested && rect_opt.is_some();
         let overlay_route = cfg_snap.ocr.overlay.clone();
         let snip_route = if overlay_requested { overlay_route.clone() } else { cfg_snap.ocr.snip_text.clone() };
         let ocr_cpu_threads = cfg_snap.ocr.cpu_threads;
@@ -168,7 +217,7 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
             cfg_snap.ocr.formula_snip.clone()
         };
 
-        if use_overlay {
+        if let Some([rx, ry, rw, rh]) = rect_opt.filter(|_| overlay_requested) {
             // Allocate overlay generation BEFORE OCR starts so a newer capture immediately
             // supersedes any older in-flight OCR/translation pass.
             let seq = ctx.state.overlay.seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -176,7 +225,7 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
 
             // Show immediate non-blocking status pill right after mouse release so the user
             // gets instant feedback (<50ms) while the original screen remains 100% readable.
-            if let Some([rx, ry, rw, rh]) = rect_opt {
+            {
                 let dark = crate::ui_host::resolve_dark(&ctx.state.config_snapshot());
                 let layout = ctx.ui.show_overlay_rect(rx, ry, rw, rh);
                 ctx.emit_overlay_state(crate::ui_host::OverlayStatePayload {
@@ -204,28 +253,21 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                 let mode = formula_mode;
                 let current = Arc::clone(&ctx);
                 move || {
-                    let rgb = load_capture(rgb_opt, p)?;
+                    let mut rgb = load_capture(rgb_opt, p)?;
                     let regions = detect_regions(&rgb, &mode, ocr_cpu_threads)?;
                     if current.state.overlay.seq.load(Ordering::SeqCst) != seq {
                         return Err("已取消".into());
                     }
-                    let masked = (!regions.is_empty()).then(|| {
-                        let mut copy = rgb.clone();
-                        for &r in &regions {
-                            r.mask(&mut copy);
+                    let mut leaders = crate::platform::ocr::toc::LeaderCache::default();
+                    let outcome = with_masked_capture(&mut rgb, &regions, |masked| {
+                        if !regions.is_empty() && blank_after_mask(masked) {
+                            return Ok(OcrBlocksOutcome::Empty);
                         }
-                        copy
-                    });
-                    if masked.as_ref().is_some_and(blank_after_mask) {
-                        return Ok((OcrBlocksOutcome::Empty, rgb, regions));
-                    }
-                    let outcome = ocr_rgb_blocks_with_route(
-                        masked.as_ref().unwrap_or(&rgb),
-                        &regions,
-                        &overlay_route,
-                        ocr_cpu_threads,
-                    )?;
-                    Ok::<_, String>((outcome, rgb, regions))
+                        ocr_rgb_blocks_with_route(
+                            masked, &regions, &overlay_route, ocr_cpu_threads, &mut leaders,
+                        )
+                    })?;
+                    Ok::<_, String>((outcome, rgb, regions, leaders))
                 }
             })
             .await
@@ -247,6 +289,7 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                     },
                     rgb,
                     regions,
+                    leaders,
                 )) if !blocks.is_empty() => {
                     crate::core::log::info(
                         "ocr",
@@ -256,31 +299,16 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                             full_text.chars().count()
                         ),
                     );
-                    if let Some([rx, ry, rw, rh]) = rect_opt {
-                        overlay::run_ocr_blocks_overlay(
-                            &ctx,
-                            seq,
-                            full_text,
-                            blocks,
-                            img_w,
-                            img_h,
-                            Some(rgb),
-                            &regions,
-                            rx,
-                            ry,
-                            rw,
-                            rh,
-                        )
-                        .await;
-                    } else {
-                        ctx.query_in_mini(&full_text);
-                    }
+                    overlay::run_ocr_blocks_overlay(
+                        &ctx, seq, full_text, blocks, img_w, img_h, rgb, leaders, &regions,
+                        [rx, ry, rw, rh],
+                    ).await;
                 }
-                Ok((_, _, regions)) if !regions.is_empty() => {
+                Ok((_, _, regions, _)) if !regions.is_empty() => {
                     ctx.destroy_window(crate::ui_host::WindowId::Overlay);
                     send_notification("HoverDict OCR", "已保留公式，未检测到其他文字");
                 }
-                Ok((OcrBlocksOutcome::FilteredGraphicOnly, _, _)) => {
+                Ok((OcrBlocksOutcome::FilteredGraphicOnly, _, _, _)) => {
                     crate::core::log::info(
                         "ocr",
                         "interactive overlay skipped pure-graphic region",

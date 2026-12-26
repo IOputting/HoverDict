@@ -588,10 +588,11 @@ pub fn select_hover_services(cfg: &AppConfig, is_word: bool) -> Result<Vec<Strin
 enum CacheScope {
     Full,
     OverlayBatch,
+    OverlayContext,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct CacheKey {
+pub(crate) struct CacheKey {
     scope: CacheScope,
     service_id: String,
     config_fingerprint: u64,
@@ -732,6 +733,32 @@ impl ServiceEngine {
 
     pub fn purge_expired_cache(&self) -> usize {
         self.cache.lock_safe().purge_expired()
+    }
+
+    pub(crate) fn context_key(
+        cfg: &AppConfig, service_id: &str, plan: &str, from: &str, to: &str,
+    ) -> CacheKey {
+        let fingerprint = cfg.services.get(service_id)
+            .map(service_config_fingerprint)
+            .unwrap_or_else(|| service_config_fingerprint(&ServiceConfig::default()));
+        CacheKey {
+            scope: CacheScope::OverlayContext,
+            service_id: service_id.into(),
+            config_fingerprint: fingerprint,
+            text: plan.into(),
+            from_lang: from.into(),
+            to_lang: to.into(),
+        }
+    }
+
+    pub(crate) fn cached_context(&self, key: &CacheKey) -> Option<String> {
+        self.cache.lock_safe().get(key).map(|hit| hit.translated_text)
+    }
+
+    pub(crate) fn cache_context(&self, key: CacheKey, reply: &str) {
+        let mut hit = empty_result(&key.service_id, "", &key.to_lang);
+        hit.translated_text = reply.into();
+        self.cache.lock_safe().insert(key, hit);
     }
 
     pub fn evict_cache_entry(
@@ -1027,6 +1054,20 @@ mod tests {
         assert_eq!(select_overlay_services(&cfg, false), vec!["google".to_string()]);
         assert_eq!(select_mini_services(&cfg, true), vec!["youdao".to_string()]);
         assert_eq!(select_mini_services(&cfg, false), vec!["google".to_string()]);
+    }
+
+    #[test]
+    fn context_cache_is_scoped_and_invalidated_with_engine() {
+        let cfg = AppConfig::default();
+        let engine = ServiceEngine::new("none", "");
+        let key = ServiceEngine::context_key(&cfg, "youdao", "plan", "en", "zh");
+        engine.cache_context(key.clone(), "设置 {{HD1}}");
+        assert_eq!(engine.cached_context(&key).as_deref(), Some("设置 {{HD1}}"));
+        assert!(engine.lookup_cached_any(&["youdao".into()], &cfg, "plan", "en", "zh").is_none());
+        let other = ServiceEngine::context_key(&cfg, "youdao", "plan", "en", "ja");
+        assert!(engine.cached_context(&other).is_none());
+        engine.clear_cache();
+        assert!(engine.cached_context(&key).is_none());
     }
 
     #[test]

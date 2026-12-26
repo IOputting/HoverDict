@@ -51,33 +51,6 @@ pub fn get_secret_status() -> SecretStatus {
     }
 }
 
-pub async fn clear_service_api_key(
-    ctx: &AppContext,
-    service_id: String,
-) -> Result<SecretStatus, String> {
-    let _save_guard = ctx.state.config_save_lock.lock().await;
-    crate::core::secrets::clear_undecryptable(&service_id);
-    let (prev_cfg, cfg_to_persist) = ctx.state.replace_config(|cfg| {
-        let mut next = cfg.clone();
-        if let Some(svc) = next.services.get_mut(&service_id) {
-            svc.api_key.clear();
-        }
-        next
-    });
-    let save_res = tokio::task::spawn_blocking(move || {
-        cfg_to_persist
-            .save()
-            .map_err(|e| format!("保存配置文件失败: {e}"))
-    })
-    .await
-    .map_err(|e| format!("保存配置线程异常: {e}"))?;
-    if let Err(e) = save_res {
-        ctx.state.replace_config(|_| (*prev_cfg).clone());
-        return Err(e);
-    }
-    Ok(get_secret_status())
-}
-
 pub fn get_service_catalog() -> Vec<ServiceMeta> {
     builtin_service_catalog()
 }
