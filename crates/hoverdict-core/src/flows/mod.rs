@@ -76,6 +76,8 @@ fn apply_linux_hotkey_filter(
 }
 
 async fn run_translate_selection(ctx: Arc<AppContext>, allow_copy_fallback: bool) {
+    #[cfg(target_os = "macos")]
+    let origin = crate::platform::apple::pid();
     if ctx.ui.is_window_visible(WindowId::Pop) {
         ctx.ui.hide_window(WindowId::Pop);
     }
@@ -104,6 +106,10 @@ async fn run_translate_selection(ctx: Arc<AppContext>, allow_copy_fallback: bool
             let use_copy_fallback = matches!(plan, SelectionReadPlan::ReadWithCopyFallback);
             let t = tokio::task::spawn_blocking(move || {
                 let tctx = sel_platform::capture_target_ctx(None);
+                #[cfg(target_os = "macos")]
+                if origin == 0 || tctx.pid != origin {
+                    return String::new();
+                }
                 if use_copy_fallback {
                     sel_platform::read_with_copy_fallback(Some(&tctx)).unwrap_or_default()
                 } else {

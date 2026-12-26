@@ -16,6 +16,10 @@ fn key_to_macos_code(key: &str) -> Option<u16> {
         "5" => 23, "9" => 25, "7" => 26, "8" => 28, "0" => 29, "o" => 31, "u" => 32,
         "i" => 34, "p" => 35, "enter" => 36, "l" => 37, "j" => 38, "k" => 40, "n" => 45,
         "m" => 46, "tab" => 48, "space" => 49, "esc" | "escape" => 53,
+        "left" | "arrowleft" => 123, "right" | "arrowright" => 124,
+        "down" | "arrowdown" => 125, "up" | "arrowup" => 126,
+        "home" => 115, "end" => 119, "pageup" => 116, "pagedown" => 121,
+        "backspace" => 51, "delete" => 117,
         "f1" => 122, "f2" => 120, "f3" => 99, "f4" => 118, "f5" => 96, "f6" => 97,
         "f7" => 98, "f8" => 100, "f9" => 101, "f10" => 109, "f11" => 103, "f12" => 111,
         _ => return None,
@@ -57,6 +61,7 @@ where
             let snap = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut local_ver = LISTENER_CFG_VER.load(Ordering::Acquire);
             let mut sm = InputStateMachine::new(snap, Instant::now());
+            let mut down_pid = 0;
             let mut prev_lbtn = false;
             let mut prev_rbtn = false;
 
@@ -90,9 +95,11 @@ where
                 }
 
                 if lbtn && !prev_lbtn {
+                    down_pid = crate::platform::apple::pid();
                     emit_all(sm.on_lbutton_down(cur, false, recording));
                 } else if !lbtn && prev_lbtn {
-                    emit_all(sm.on_lbutton_up(cur, now, false, false, ctrl_or_alt_held, recording));
+                    let switched = down_pid == 0 || down_pid != crate::platform::apple::pid();
+                    emit_all(sm.on_lbutton_up(cur, now, switched, false, ctrl_or_alt_held, recording));
                 }
                 if rbtn && !prev_rbtn {
                     emit_all(sm.on_rbutton_down(cur, recording));
@@ -117,15 +124,13 @@ where
                 }
                 mods.sort_unstable();
 
-                // Avoid scanning 66 CGEventSourceKeyState IPC calls every 16ms at idle;
+                // Avoid scanning all CGEventSourceKeyState IPC calls every 16ms at idle;
                 // `any_other_key` is only needed to cancel modifier-only tap detection.
                 let any_other_key = if mods.is_empty() {
                     false
                 } else {
                     (0u16..=53).any(|kc| key_state(COMBINED, kc))
-                        || [96u16, 97, 98, 99, 100, 101, 103, 109, 111, 118, 120, 122]
-                            .iter()
-                            .any(|&kc| key_state(COMBINED, kc))
+                        || (64u16..=126).any(|kc| key_state(COMBINED, kc))
                 };
 
                 let suppressed = recording || is_synthetic_input_suppressed();

@@ -212,13 +212,15 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
         {
             return;
         }
+        #[cfg(target_os = "macos")]
+        let origin = crate::platform::apple::pid();
         let blacklist = st.config_snapshot().app_blacklist.clone();
         if !blacklist.is_empty() {
             let blocked = tokio::task::spawn_blocking(move || {
                 crate::platform::is_app_blacklisted(&blacklist)
             })
             .await
-            .unwrap_or(false);
+            .unwrap_or(cfg!(target_os = "macos"));
             if blocked || st.hover.seq.load(Ordering::SeqCst) != gen {
                 return;
             }
@@ -364,7 +366,11 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
             let cap_w = (480.0 * cap_scale).round() as i32;
             let cap_h = (160.0 * cap_scale).round() as i32;
             let cap_ox = (240.0 * cap_scale).round() as i32;
-            let cap_oy = (65.0 * cap_scale).round() as i32;
+            let cap_oy = if cfg!(target_os = "macos") { cap_h / 2 } else { (65.0 * cap_scale).round() as i32 };
+            #[cfg(target_os = "macos")]
+            if origin == 0 || crate::platform::apple::pid() != origin {
+                return;
+            }
             let crop_opt = st
                 .capturer
                 .capture_region(x - cap_ox, y - cap_oy, cap_w, cap_h, sw, sh)
@@ -435,6 +441,10 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
             return;
         }
 
+        #[cfg(target_os = "macos")]
+        if crate::platform::apple::pid() != origin {
+            return;
+        }
         let Some(word) = word_opt.filter(|w| !w.trim().is_empty()) else {
             crate::core::log::info("hover", &format!("miss at ({x},{y}) desktop={is_desktop}"));
             if !is_none_mode {

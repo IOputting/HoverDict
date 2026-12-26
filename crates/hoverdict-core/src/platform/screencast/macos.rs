@@ -53,31 +53,20 @@ impl SilentCapturer {
         y: i32,
         w: i32,
         h: i32,
-        sw: i32,
-        sh: i32,
+        _sw: i32,
+        _sh: i32,
     ) -> Option<(RgbImage, i32, i32, f32, f32)> {
         if !ensure_screen_capture_permission() {
             return None;
         }
-        // When the cursor is on the main display (0..sw, 0..sh), clamp the capture rect
-        // to display bounds so `screencapture -R` never clips silently and skews `sx`/`sy`.
-        let cx = x + w / 2;
-        let cy = y + h / 2;
-        let mut ax = x;
-        let mut ay = y;
-        let mut x2 = x + w.max(1);
-        let mut y2 = y + h.max(1);
-        if cx >= 0 && ax < 0 {
-            ax = 0;
-        }
-        if cy >= 0 && ay < 0 {
-            ay = 0;
-        }
-        if sw > 0 && cx < sw && x2 > sw {
-            x2 = sw;
-        }
-        if sh > 0 && cy < sh && y2 > sh {
-            y2 = sh;
+        // Global CoreGraphics points, including negative display origins.
+        let [left, top, width, height] = crate::platform::apple::display(x + w / 2, y + h / 2)?;
+        let ax = x.max(left);
+        let ay = y.max(top);
+        let x2 = (x + w).min(left + width);
+        let y2 = (y + h).min(top + height);
+        if ax >= x2 || ay >= y2 {
+            return None;
         }
         let aw = (x2 - ax).max(1);
         let ah = (y2 - ay).max(1);

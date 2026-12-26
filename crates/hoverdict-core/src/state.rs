@@ -565,7 +565,7 @@ impl AppState {
         let mut lc = self.listener_cfg.lock_safe();
         lc.hotkeys = cfg.effective_hotkeys();
         lc.enable_mouse_selection =
-            cfg.selection_popup_enabled() || cfg.selection_hotkey_enabled();
+            cfg.selection_popup_enabled() || (!cfg!(target_os = "macos") && cfg.selection_hotkey_enabled());
         lc.enable_hover_lookup = cfg.enable_hover_lookup;
         lc.hover_modifier = cfg.hover_lookup_modifier.clone();
         lc.hover_delay_ms = cfg.hover_lookup_delay_ms;

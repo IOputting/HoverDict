@@ -154,6 +154,8 @@ pub fn handle_selection_gesture(
     drag_span: Option<[i32; 4]>,
     #[allow(unused_variables)] evdev_delta: Option<(i32, i32)>,
 ) {
+    #[cfg(target_os = "macos")]
+    let origin = crate::platform::apple::pid();
     crate::runtime::spawn(async move {
         for own in [WindowId::Mini, WindowId::Settings] {
             if ctx.ui.is_window_visible(own) && ctx.ui.is_window_focused(own) {
@@ -188,7 +190,7 @@ pub fn handle_selection_gesture(
                 crate::platform::is_app_blacklisted(&blacklist)
             })
             .await
-            .unwrap_or(false);
+            .unwrap_or(cfg!(target_os = "macos"));
             if blocked {
                 return;
             }
@@ -295,6 +297,10 @@ pub fn handle_selection_gesture(
                 return;
             }
 
+            #[cfg(target_os = "macos")]
+            if origin == 0 || tctx.pid != origin {
+                return;
+            }
             let ctx_probe = tctx.clone();
             let mut passive = tokio::task::spawn_blocking(move || {
                 selection::read_passive_status(Some(&ctx_probe))
@@ -322,6 +328,10 @@ pub fn handle_selection_gesture(
                 }
             }
 
+            #[cfg(target_os = "macos")]
+            if crate::platform::apple::pid() != origin {
+                return;
+            }
             match passive {
                 selection::PassiveSelection::Selected(raw_text) => {
                     let text = truncate_chars(&raw_text, MAX_RAW_SELECTION_CHARS);
@@ -353,6 +363,9 @@ pub fn handle_selection_gesture(
                     }
                     return;
                 }
+                #[cfg(target_os = "macos")]
+                selection::PassiveSelection::Unavailable => return,
+                #[cfg(target_os = "windows")]
                 selection::PassiveSelection::Unavailable => {
                     if started_on_text || likely_text {
                         if st.selection.current_gesture_id() != gesture_id {

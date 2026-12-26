@@ -313,7 +313,7 @@ fn main() {
 
     let listener_cfg = Arc::new(Mutex::new(ListenerConfig {
         hotkeys: cfg.effective_hotkeys(),
-        enable_mouse_selection: cfg.selection_popup_enabled() || cfg.selection_hotkey_enabled(),
+        enable_mouse_selection: cfg.selection_popup_enabled() || (!cfg!(target_os = "macos") && cfg.selection_hotkey_enabled()),
         enable_hover_lookup: cfg.enable_hover_lookup,
         hover_modifier: cfg.hover_lookup_modifier.clone(),
         hover_delay_ms: cfg.hover_lookup_delay_ms,

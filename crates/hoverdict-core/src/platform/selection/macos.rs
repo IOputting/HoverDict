@@ -1,10 +1,7 @@
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
-
-use crate::platform::clipboard::{read_clipboard, write_clipboard};
+use crate::platform::apple;
 
 use super::{PassiveSelection, TargetCtx};
 
@@ -161,12 +158,12 @@ fn frontmost_pid() -> u32 {
 pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
     TargetCtx {
         hwnd: 0,
-        pid: frontmost_pid(),
+        pid: apple::pid(),
         cursor,
     }
 }
 
-pub fn read_passive_status(_ctx: Option<&TargetCtx>) -> PassiveSelection {
+pub fn read_passive_status(ctx: Option<&TargetCtx>) -> PassiveSelection {
     if !ensure_ax_trusted() {
         return PassiveSelection::Unavailable;
     }
@@ -190,6 +187,14 @@ pub fn read_passive_status(_ctx: Option<&TargetCtx>) -> PassiveSelection {
             return PassiveSelection::Unavailable;
         }
 
+        let mut pid = 0;
+        let target = ctx.map_or(0, |t| t.pid);
+        if target == 0 || AXUIElementGetPid(focused_elem, &mut pid) != K_AX_ERROR_SUCCESS
+            || pid <= 0 || pid as u32 != target || apple::pid() != target
+        {
+            CFRelease(focused_elem);
+            return PassiveSelection::Empty;
+        }
         let sel_attr = cf_string_new("AXSelectedText");
         let mut sel_val: CFTypeRef = std::ptr::null();
         let err2 = if !sel_attr.is_null() {
@@ -206,6 +211,9 @@ pub fn read_passive_status(_ctx: Option<&TargetCtx>) -> PassiveSelection {
         }
         let out = cf_string_to_rust(sel_val);
         CFRelease(sel_val);
+        if apple::pid() != target {
+            return PassiveSelection::Empty;
+        }
         match out {
             Some(s) => PassiveSelection::Selected(s),
             None => PassiveSelection::Empty,
@@ -219,51 +227,14 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
 
-    if let Some(c) = ctx {
-        if c.pid != 0 {
-            let mut matched = false;
-            for _ in 0..6 {
-                let cur = frontmost_pid();
-                if cur == 0 || cur == c.pid {
-                    matched = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            if !matched {
-                return None;
-            }
-        }
-    }
-
-    let prev = read_clipboard();
-    crate::platform::hotkeys::suppress_synthetic_input(350);
-    let _ = Command::new("osascript")
-        .args([
-            "-e",
-            "tell application \"System Events\" to keystroke \"c\" using {command down}",
-        ])
-        .output();
-
-    let mut copied_raw = String::new();
-    for _ in 0..10 {
-        std::thread::sleep(Duration::from_millis(20));
-        let now = read_clipboard();
-        if !now.trim().is_empty() && now != prev {
-            copied_raw = now;
-            break;
-        }
-    }
-    if copied_raw.is_empty() {
+    let target = ctx?.pid;
+    if target == 0 || target != frontmost_pid() {
         return None;
     }
-    if !prev.is_empty() && prev != copied_raw {
-        let _ = write_clipboard(&prev);
+    crate::platform::hotkeys::suppress_synthetic_input(450);
+    let result = crate::platform::apple::copy(target);
+    if result.is_none() {
+        crate::platform::send_notification("HoverDict", "无法安全复制选区，请检查辅助功能权限或手动复制");
     }
-    let trimmed = copied_raw.trim().to_string();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
-    }
+    result
 }

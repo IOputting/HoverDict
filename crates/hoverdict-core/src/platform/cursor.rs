@@ -523,6 +523,9 @@ mod imp {
             }
             let pt = (api.ev_loc)(ev);
             (api.cf_release)(ev);
+            if let Some([_, _, w, h]) = crate::platform::apple::display(pt.x.floor() as i32, pt.y.floor() as i32) {
+                return Some((pt.x.floor() as i32, pt.y.floor() as i32, w, h));
+            }
             let did = (api.main_id)();
             let sw = ((api.disp_w)(did) as i32).max(1);
             let sh = ((api.disp_h)(did) as i32).max(1);

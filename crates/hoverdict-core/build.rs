@@ -38,6 +38,19 @@ fn main() {
             "x86_64" => Some("x86_64-apple-macos12.0"),
             _ => None,
         };
+        println!("cargo:rerun-if-changed=src/platform/macos.m");
+        let obj = out_dir.join("macos.o");
+        let target = swift_target.expect("unsupported macOS architecture");
+        assert!(Command::new("clang")
+            .args(["-target", target, "-fobjc-arc", "-Wall", "-Werror", "-c", "src/platform/macos.m", "-o"])
+            .arg(&obj).status().expect("clang").success());
+        assert!(Command::new("ar").arg("rcs").arg(out_dir.join("libhdapple.a"))
+            .arg(obj).status().expect("ar").success());
+        println!("cargo:rustc-link-search=native={}", out_dir.display());
+        println!("cargo:rustc-link-lib=static=hdapple");
+        println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=ApplicationServices");
+        println!("cargo:rustc-link-lib=objc");
         let mut cmd = Command::new("swiftc");
         cmd.arg("-O");
         if let Some(t) = swift_target {

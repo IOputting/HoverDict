@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+pub(crate) mod apple;
 pub mod clipboard;
 pub mod cursor;
 pub mod hotkeys;
@@ -511,20 +513,7 @@ pub fn active_app_name() -> Option<String> {
 
     #[cfg(target_os = "macos")]
     {
-        let out = Command::new("osascript")
-            .args([
-                "-e",
-                "tell application \"System Events\" to get name of first application process whose frontmost is true",
-            ])
-            .output()
-            .ok()?;
-        if out.status.success() {
-            let norm = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
-            if !norm.is_empty() {
-                return Some(norm);
-            }
-        }
-        None
+        apple::identity()
     }
 }
 
@@ -534,7 +523,12 @@ pub fn is_app_blacklisted(blacklist: &[String]) -> bool {
         return false;
     }
     let Some(app) = active_app_name() else {
-        return false;
+        #[cfg(target_os = "macos")]
+        {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| send_notification("HoverDict", "无法确认前台应用，已暂停自动取词"));
+        }
+        return cfg!(target_os = "macos");
     };
     blacklist.iter().any(|entry| {
         let e = entry.trim().to_lowercase();
@@ -694,20 +688,10 @@ pub fn list_running_apps() -> Vec<String> {
 
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = Command::new("osascript")
-            .args([
-                "-e",
-                "tell application \"System Events\" to get name of every application process whose background only is false",
-            ])
-            .output()
-        {
-            if out.status.success() {
-                for part in String::from_utf8_lossy(&out.stdout).split(',') {
-                    let norm = part.trim().to_lowercase();
-                    if !norm.is_empty() && norm != "hoverdict" && norm != "finder" {
-                        set.insert(norm);
-                    }
-                }
+        for name in apple::apps().lines() {
+            let norm = name.trim().to_lowercase();
+            if !norm.is_empty() && norm != "hoverdict" {
+                set.insert(norm);
             }
         }
     }
