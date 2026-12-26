@@ -124,6 +124,12 @@ impl Layout {
     }
 
     fn decode(&self, raw: &[f32], n: usize, inline: bool) -> Vec<Region> {
+        // On a page with a confident display formula, recover weaker stacked
+        // expressions (limits/fractions) without relaxing thresholds on plain UI.
+        let math_page = (0..n).any(|i| {
+            let score = raw[5 * n + i];
+            score.is_finite() && score >= 0.75 && score > raw[4 * n + i]
+        });
         let mut candidates = Vec::new();
         let sx = self.w as f32 / self.nw as f32;
         let sy = self.h as f32 / self.nh as f32;
@@ -134,7 +140,9 @@ impl Layout {
             if !a.is_finite()
                 || !b.is_finite()
                 || if display {
-                    b < 0.75
+                    let stacked = raw[3 * n + i] >= 24.0
+                        && raw[2 * n + i] >= raw[3 * n + i] * 1.2;
+                    b < if math_page && stacked { 0.60 } else { 0.75 }
                 } else {
                     !inline || a < 0.50
                 }
@@ -262,6 +270,15 @@ mod tests {
     }
 
     #[test]
+    fn weak_stacked_limit_requires_another_confident_formula() {
+        let layout = Layout::new(1204, 793);
+        let mut data = [500., 600., 400., 650., 130., 110., 46., 48., 0., 0., 0.84, 0.72];
+        assert_eq!(layout.decode(&data, 2, false).len(), 2);
+        data[10] = 0.1;
+        assert!(layout.decode(&data, 2, true).is_empty());
+    }
+
+    #[test]
     fn masking_preserves_adjacent_ink_and_handles_edge_boxes() {
         let mut rgb = RgbImage::from_pixel(10, 10, image::Rgb([235; 3]));
         rgb.put_pixel(1, 1, image::Rgb([0; 3]));
@@ -302,9 +319,28 @@ mod tests {
         assert!(display.iter().any(|r| r.intersects(520, 199, 8, 4)));
         assert!(display.iter().any(|r| r.intersects(520, 439, 8, 4)));
         assert!(mixed.iter().any(|r| r.intersects(260, 105, 8, 4)));
-        let mut dark = rgb;
+        use crate::core::config::{PPOCR_DET_SMALL, PPOCR_REC_SMALL};
+        for id in [PPOCR_DET_SMALL, PPOCR_REC_SMALL] {
+            manager::download_component(&http, id, "huggingface").await.unwrap();
+        }
+        let mut dark = rgb.clone();
         imageops::invert(&mut dark);
         assert_eq!(detect(&dark, 2, false).unwrap().len(), 2);
+        for mut page in [rgb, dark] {
+            let regions = detect(&page, 2, true).unwrap();
+            for r in &regions {
+                r.mask(&mut page);
+            }
+            let lines = super::super::recognize_protected_lines(
+                &page, PPOCR_DET_SMALL, PPOCR_REC_SMALL, 2, &regions,
+            ).unwrap();
+            println!("MFD text: {lines:?}");
+            let readable = lines.iter().filter(|b| {
+                !regions.iter().any(|r| r.intersects(b.x, b.y, b.w, b.h))
+            }).map(|b| b.text.as_str()).collect::<String>();
+            assert!(readable.contains("参数") && readable.contains("对应"));
+            assert!(readable.contains("变量") && readable.contains("范围"));
+        }
         unload(0);
         assert!(DETECTOR.lock_safe().is_none());
         manager::delete_component(COMP_MFD).unwrap();

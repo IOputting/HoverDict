@@ -232,8 +232,9 @@ pub(super) fn compute_safe_clear_margins(
     }
 
     // Scan top/bottom across the horizontal band [scan_x0, scan_x1)
-    let scan_x0 = x0.saturating_sub(2);
-    let scan_x1 = (x1 + 2).min(iw);
+    // Include corners when borrowing both width and height.
+    let scan_x0 = x0.saturating_sub((clear_l as u32).max(2));
+    let scan_x1 = (x1 + (clear_r as u32).max(2)).min(iw);
     let mut clear_t = 0i32;
     let lim_t = (max_dy.max(0) as u32).min(y0);
     for d in 1..=lim_t {

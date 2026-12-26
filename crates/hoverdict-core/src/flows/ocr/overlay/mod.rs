@@ -202,7 +202,7 @@ pub(super) async fn run_ocr_blocks_overlay(
             .unwrap_or_else(|| ("#ffffff".into(), "#0f172a".into(), false));
         let clear_px = rgb_opt
             .as_ref()
-            .map(|rgb| compute_safe_clear_margins(rgb, b.x, b.y, b.w, b.h, 48, 12))
+            .map(|rgb| compute_safe_clear_margins(rgb, b.x, b.y, b.w, b.h, 160, 48))
             .unwrap_or([0; 4]);
         if first_dark.is_none() {
             first_dark = Some(dark);
@@ -238,7 +238,7 @@ pub(super) async fn run_ocr_blocks_overlay(
         if regions.is_empty() {
             send_notification("HoverDict OCR", "未检测到可翻译文字");
         } else {
-            send_notification("HoverDict OCR", "已保留公式及相交的文字行");
+            send_notification("HoverDict OCR", "已保留公式，未找到可安全覆盖的正文");
         }
         return;
     }
@@ -295,7 +295,10 @@ pub(super) async fn run_ocr_blocks_overlay(
                         max_x = max_x.min(mid);
                     }
                 }
-                let x_ov = (rx_n + rw_n).min(bx + bw) > rx_n.max(bx) - gap_x;
+                // A diagonal pair can collide after both expand into blank space.
+                // Divide the vertical gap even if initial x spans do not overlap.
+                let x_ov = (rx_n + rw_n).min(bx + bw) > rx_n.max(bx) - gap_x
+                    || !y_ov;
                 if x_ov {
                     if by + bh <= ry_n {
                         let mid = ((by + bh + ry_n) * 0.5 + gap_y).min(ry_n);

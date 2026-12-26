@@ -267,7 +267,7 @@ pub(super) fn extract_db_boxes_from_prob_map(
     boxes
 }
 
-fn sort_boxes_reading_order(boxes: &mut [DetBox]) {
+pub(super) fn sort_boxes_reading_order(boxes: &mut [DetBox]) {
     if boxes.len() <= 1 {
         return;
     }

@@ -1,6 +1,8 @@
 //! Optional dynamically-loaded ONNX Runtime CPU + PP-OCRv6 (Tiny / Small) OCR backend.
 
 mod det;
+mod fragments;
+pub(crate) use fragments::native_fragments;
 pub mod formula;
 mod manager;
 mod rec;
@@ -31,6 +33,16 @@ pub fn recognize_line_blocks(
     rec_model: &str,
     cpu_threads: u32,
 ) -> Result<Vec<OcrBlock>, String> {
+    recognize_protected_lines(rgb, det_model, rec_model, cpu_threads, &[])
+}
+
+pub(super) fn recognize_protected_lines(
+    rgb: &RgbImage,
+    det_model: &str,
+    rec_model: &str,
+    cpu_threads: u32,
+    regions: &[formula::Region],
+) -> Result<Vec<OcrBlock>, String> {
     let (ow, oh) = rgb.dimensions();
     if ow == 0 || oh == 0 {
         return Ok(Vec::new());
@@ -38,7 +50,10 @@ pub fn recognize_line_blocks(
     let started = std::time::Instant::now();
     let max_side = if ow.max(oh) > 1920 { 1600 } else { 1280 };
     runtime::with_session_pair(det_model, rec_model, cpu_threads, |det_entry, rec_entry| {
-        let boxes = det::run_det(det_entry, rgb, max_side)?;
+        let mut boxes = det::run_det(det_entry, rgb, max_side)?;
+        if !regions.is_empty() {
+            boxes = fragments::split_for_recognition(rgb, boxes, regions);
+        }
         let det_count = boxes.len();
         if boxes.is_empty() {
             crate::core::log::info(

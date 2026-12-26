@@ -629,10 +629,37 @@ fn fit_or_expand_block(
         line_h_px,
     );
     if fits2 {
-        ((ex, ey, ew, eh), f2, cv2, true, final_compact)
-    } else {
-        ((b.x, b.y, b.w, b.h), font_px, center_v, false, compact)
+        return ((ex, ey, ew, eh), f2, cv2, true, final_compact);
     }
+
+    // Long translations can wrap even when a formula blocks horizontal growth.
+    // Use only the verified vertical clearance, preferring a centred second line.
+    let room = (st + sb) * ch;
+    if room > 0.5 {
+        let width = final_w_px;
+        let max_h = (h_px + room).min(h_px + 48.0);
+        let mut height = h_px;
+        while height < max_h {
+            height = (height + 2.0).min(max_h);
+            let tight = height < 22.0 || width < 48.0;
+            let (font, center, fits) = fit_block_font(
+                display_text, width, height, b.lines, tight, line_h_px,
+            );
+            if !fits {
+                continue;
+            }
+            // Leave room for word boundaries and the renderer's line metrics.
+            let height = (height + 5.0).min(max_h);
+            let extra = height - h_px;
+            let top = (extra * 0.5).max(extra - sb * ch).min(st * ch);
+            let y = (b.y - top / ch).max(0.0);
+            return (
+                (ex, y, ew, (height / ch).min(1.0 - y)),
+                font, center, true, tight,
+            );
+        }
+    }
+    ((b.x, b.y, b.w, b.h), font_px, center_v, false, compact)
 }
 
 #[derive(Clone, Copy)]
@@ -1066,6 +1093,17 @@ mod tests {
         let (eff2, _, _, fits2, _) = fit_or_expand_block(&clear, "文件", 740.0, 190.0);
         assert!(fits2);
         assert!(eff2.2 * 740.0 >= 22.0 && eff2.2 * 740.0 <= 25.0);
+
+        let mut between = mk(90.0, 17.0, 0.0);
+        between.safe_expand = [0.0, 14.0 / 190.0, 0.0, 18.0 / 190.0];
+        let (rect, _, shown, fits, _) = fit_or_expand_block(
+            &between, "Find the corresponding solution", 740.0, 190.0,
+        );
+        assert!(shown && fits);
+        assert_eq!(rect.0, between.x);
+        assert_eq!(rect.2, between.w);
+        assert!(rect.1 * 190.0 >= 25.99 && (rect.1 + rect.3) * 190.0 <= 75.01);
+        assert!(rect.3 > between.h);
 
         let (eff4, _, _, fits4, _) = fit_or_expand_block(&clear, "系统设置", 740.0, 190.0);
         assert!(fits4);
