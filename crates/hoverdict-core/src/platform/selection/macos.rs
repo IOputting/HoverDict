@@ -21,6 +21,8 @@ extern "C" {
     static kCFTypeDictionaryValueCallBacks: c_void;
 
     fn CFRelease(cf: CFTypeRef);
+    fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    fn CFStringGetTypeID() -> usize;
     fn CFStringCreateWithCString(
         alloc: CFAllocatorRef,
         c_str: *const c_char,
@@ -209,7 +211,11 @@ pub fn read_passive_status(ctx: Option<&TargetCtx>) -> PassiveSelection {
         if err2 != K_AX_ERROR_SUCCESS || sel_val.is_null() {
             return PassiveSelection::Unavailable;
         }
-        let out = cf_string_to_rust(sel_val);
+        let out = if CFGetTypeID(sel_val) == CFStringGetTypeID() {
+            cf_string_to_rust(sel_val)
+        } else {
+            None
+        };
         CFRelease(sel_val);
         if apple::pid() != target {
             return PassiveSelection::Empty;

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Run after quitting HoverDict. Preview by default.
 set -euo pipefail
-apply=0 data=0 credentials=0
+apply=0 data=0 credentials=0 preview=0
 for arg in "$@"; do
   case "$arg" in
     --apply) apply=1 ;;
-    --dry-run) apply=0 ;;
+    --dry-run) preview=1 ;;
     --purge-data) data=1 ;;
     --purge-credentials) credentials=1 ;;
     *) echo "Usage: uninstall.sh [--apply] [--purge-data] [--purge-credentials]" >&2; exit 2 ;;
@@ -41,13 +41,43 @@ esac
 [[ "$cfg" == /* && "$cache" == /* ]] || exit 2
 printf 'Program and launch entries (shared across installations)\n  %s\n' "$bin"
 printf '  %s\n' "${entries[@]}"
+if [[ "$(uname -s)" == Linux ]]; then echo "Check GNOME shortcuts targeting $bin for removal"; fi
 if ((credentials)); then echo "Delete keyring accounts referenced in $cfg/config.json"; fi
 if ((data)); then printf 'Delete user data and cache\n  %s\n  %s\n' "$cfg" "$cache"; fi
-if ((!apply)); then echo "Preview only. Quit HoverDict and pass --apply to proceed."; exit 0; fi
+if ((!apply || preview)); then echo "Preview only. Quit HoverDict and pass --apply to proceed."; exit 0; fi
 if command -v pgrep >/dev/null && pgrep -u "$(id -u)" -x hoverdict >/dev/null; then
   echo "Quit HoverDict before uninstalling." >&2; exit 1
 fi
 if ((credentials)); then "$bin" "$flag" "$cfg/config.json"; fi
+# Remove only the known GNOME actions that still point at this exact executable.
+if [[ "$(uname -s)" == Linux && -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]] &&
+   command -v gsettings >/dev/null && command -v python3 >/dev/null; then
+  python3 - "$bin" <<'PY'
+import ast, subprocess, sys
+schema = "org.gnome.settings-daemon.plugins.media-keys"
+base = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
+def read(key, name):
+    raw = subprocess.check_output(["gsettings","get",key,name], text=True).strip()
+    return [] if raw == "@as []" else ast.literal_eval(raw)
+try:
+    paths = read(schema, "custom-keybindings")
+    remove = {}
+    for action in ("toggle_mini", "translate_selection", "ocr_translate", "ocr_silent"):
+        path = f"{base}/hoverdict-{action}/"
+        if path not in paths:
+            continue
+        key = f"{schema}.custom-keybinding:{path}"
+        if read(key,"command") in (f"{sys.argv[1]} --ctl {action}", f'"{sys.argv[1]}" --ctl {action}'):
+            remove[path] = key
+    if remove:
+        subprocess.run(["gsettings","set",schema,"custom-keybindings",
+                        repr([p for p in paths if p not in remove])], check=True)
+        for key in remove.values():
+            subprocess.run(["gsettings","reset-recursively",key], check=True)
+except (subprocess.CalledProcessError, ValueError, SyntaxError):
+    print("Check GNOME shortcuts manually.", file=sys.stderr)
+PY
+fi
 rm -f -- "${entries[@]}"
 if ((data)); then rm -rf -- "$cfg" "$cache"; fi
 rm -f -- "$bin"

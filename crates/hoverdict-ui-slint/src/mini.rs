@@ -257,6 +257,7 @@ pub(crate) fn handle_flow_cancel(sel: &mut SelectionState) -> Option<(i32, i32, 
 
 struct MiniInner {
     current_qid: u64,
+    manual_order: bool,
     query_text: String,
     from_lang: String,
     to_lang: String,
@@ -277,6 +278,7 @@ impl Default for MiniInner {
     fn default() -> Self {
         Self {
             current_qid: 0,
+            manual_order: false,
             query_text: String::new(),
             from_lang: "auto".into(),
             to_lang: "auto".into(),
@@ -897,7 +899,7 @@ impl MiniController {
             }
             let selection_active =
                 g.sel.dragging_flow_id.is_some() || g.sel.active_flow_id.is_some();
-            let prev_order: Vec<String> = if cfg.prioritize_ready_results && !selection_active {
+            let prev_order: Vec<String> = if cfg.prioritize_ready_results && !selection_active && !g.manual_order {
                 g.cards.iter().map(|c| c.service_id.clone()).collect()
             } else {
                 Vec::new()
@@ -919,7 +921,7 @@ impl MiniController {
             }
 
             let mut full_sync = false;
-            if cfg.prioritize_ready_results && !selection_active {
+            if cfg.prioritize_ready_results && !selection_active && !g.manual_order {
                 g.cards.sort_by_key(|c| (ready_rank(c), c.orig_idx));
                 if g.cards
                     .iter()
@@ -1477,6 +1479,7 @@ fn do_translate(
         Ok(meta) => {
             win.set_pending_service("".into());
             win.set_reveal_service("".into());
+            win.set_reset_scroll(!win.get_reset_scroll());
             let (has_h, can_b, can_f, buffered) = {
                 let Ok(mut g) = inner.lock() else { return };
                 if push_history {
@@ -1502,6 +1505,7 @@ fn do_translate(
                 g.target_lang = meta.target_lang.clone();
                 g.flows.clear();
                 g.sel.clear_all();
+                g.manual_order = false;
                 g.cards = meta
                     .services
                     .iter()
@@ -1604,6 +1608,8 @@ fn trigger_single_card(
         let card = g.cards.iter_mut().find(|c| c.service_id == service_id)?;
         card.collapsed = false;
         card.result = None;
+        // Manual expansion pins the reading order until the next query.
+        g.manual_order = true;
         Some((
             g.current_qid,
             g.query_text.clone(),

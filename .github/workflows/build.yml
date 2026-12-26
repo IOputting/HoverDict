@@ -128,14 +128,22 @@ jobs:
         if: runner.os != 'Windows' && matrix.name != 'macos-x86_64'
         run: |
           export HOME="$(mktemp -d)"
-          unset HOVERDICT_INSTALL_DIR XDG_CONFIG_HOME XDG_CACHE_HOME
+          unset HOVERDICT_INSTALL_DIR XDG_CONFIG_HOME XDG_CACHE_HOME DBUS_SESSION_BUS_ADDRESS
           cp -R dist/HoverDict "$HOME/"
           cd "$HOME/HoverDict"
           touch "$HOME/hd_other"
-          ./uninstall.sh --dry-run
+          if [[ "$RUNNER_OS" == macOS ]]; then cfg="$HOME/Library/Application Support/HoverDict"; else cfg="$HOME/.config/hoverdict"; fi
+          mkdir -p "$cfg"
+          echo '{"services":{}}' > "$cfg/config.json"
+          ./uninstall.sh --dry-run --apply --purge-data
           test -x hoverdict
+          test -f "$cfg/config.json"
           ./uninstall.sh --apply --purge-credentials
           test ! -e hoverdict
+          test -f "$cfg/config.json"
+          cp "$GITHUB_WORKSPACE/dist/HoverDict/hoverdict" .
+          ./uninstall.sh --apply --purge-data
+          test ! -d "$cfg"
           test -f "$HOME/hd_other"
 
       - name: Package Windows archive

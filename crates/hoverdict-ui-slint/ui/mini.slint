@@ -460,6 +460,7 @@ export component MiniWindow inherits Window {
     in-out property <bool> no-services: false;
     in-out property <string> truncation-notice: "";
     in-out property <string> global-error: "";
+    in-out property <bool> reset-scroll;
     in-out property <string> pending-service;
     in-out property <string> reveal-service;
     in-out property <[ServiceCardItem]> cards: [];
@@ -709,6 +710,8 @@ export component MiniWindow inherits Window {
                 // Results list
                 res-sv-v := ScrollView {
                     vertical-stretch: 1;
+                    private property <bool> reset-request: root.reset-scroll;
+                    changed reset-request => { self.viewport-y = 0px; }
                     callback scroll-card(length);
                     scroll-card(top) => {
                         self.viewport-y = -min(top, max(0px, self.viewport-height - self.visible-height));
@@ -839,6 +842,8 @@ export component MiniWindow inherits Window {
 
                 res-sv-w := ScrollView {
                     horizontal-stretch: 1;
+                    private property <bool> reset-request: root.reset-scroll;
+                    changed reset-request => { self.viewport-y = 0px; }
                     callback scroll-card(length);
                     scroll-card(top) => {
                         self.viewport-y = -min(top, max(0px, self.viewport-height - self.visible-height));

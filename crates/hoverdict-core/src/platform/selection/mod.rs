@@ -294,12 +294,11 @@ pub fn probe_copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
 /// Read selected text when the user explicitly confirms (clicking 「译」 or pressing hotkey).
 /// Tries passive native API first, then falls back to terminal-safe copy + clipboard restore.
 pub fn read_with_copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
-    if let Some(txt) = read_passive(ctx) {
-        if !txt.is_empty() {
-            return Some(txt);
-        }
+    match read_passive_status(ctx) {
+        PassiveSelection::Selected(txt) => Some(txt),
+        PassiveSelection::Empty if cfg!(target_os = "macos") => None,
+        _ => probe_copy_fallback(ctx),
     }
-    probe_copy_fallback(ctx)
 }
 
 #[cfg(test)]

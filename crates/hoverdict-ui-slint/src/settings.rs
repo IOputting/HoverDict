@@ -2024,6 +2024,16 @@ fn schedule_save(
                     }
                 }
                 Err(e) => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let saved = ctx.state.config_snapshot();
+                        if let Ok(mut g) = inner.lock() {
+                            g.cfg.auto_start = saved.auto_start;
+                            g.cfg.start_hidden = saved.start_hidden;
+                        }
+                        w.set_auto_start(saved.auto_start);
+                        w.set_start_hidden(saved.start_hidden);
+                    }
                     w.set_footer_status(format!("保存失败：{e}").into());
                     w.set_footer_status_kind(2);
                 }

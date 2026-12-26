@@ -469,38 +469,41 @@ fn system_blocks(rgb: &RgbImage, regions: &[Region]) -> Result<OcrBlocksOutcome,
     #[cfg(target_os = "macos")]
     if let Ok(tmp) = crate::core::cache::create_owned_temp_path("hd_macblk", "png") {
         let started = std::time::Instant::now();
-        let saved = rgb.save(&tmp).is_ok();
-        let res = if saved {
-            run_macos_ocr_lines(&tmp).inspect_err(|e| crate::core::log::warn("ocr", e)).ok()
-        } else {
-            None
-        };
+        let res = rgb.save(&tmp).map_err(|e| e.to_string()).and_then(|_| run_macos_ocr_lines(&tmp));
         let _ = std::fs::remove_file(&tmp);
-        if let Some((lines, w, h)) = res {
-            if lines.is_empty() { return Ok(OcrBlocksOutcome::Empty); }
-            let lines = ppocr::native_fragments(rgb, lines, regions);
-            let raw_count = lines.len();
-            let blocks = toc::group(rgb, lines, regions);
-            crate::core::log::info(
-                "ocr",
-                &format!(
-                    "overlay engine=macos_vision raw_lines={raw_count} grouped_blocks={} elapsed_ms={}",
-                    blocks.len(),
-                    started.elapsed().as_millis()
-                ),
-            );
-            if !blocks.is_empty() {
-                let full_text = blocks
-                    .iter()
-                    .map(|b| b.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                return Ok(OcrBlocksOutcome::Blocks {
-                    full_text,
-                    blocks,
-                    img_w: w,
-                    img_h: h,
-                });
+        match res {
+            Err(e) => {
+                crate::core::log::warn("ocr", &e);
+                return ocr_rgb_tesseract_blocks(rgb, regions)
+                    .map_err(|other| format!("{e} / {other}"));
+            }
+            Ok((lines, w, h)) => {
+                if lines.is_empty() { return Ok(OcrBlocksOutcome::Empty); }
+                let lines = ppocr::native_fragments(rgb, lines, regions);
+                let raw_count = lines.len();
+                let blocks = toc::group(rgb, lines, regions);
+                crate::core::log::info(
+                    "ocr",
+                    &format!(
+                        "overlay engine=macos_vision raw_lines={raw_count} grouped_blocks={} elapsed_ms={}",
+                        blocks.len(),
+                        started.elapsed().as_millis()
+                    ),
+                );
+                if !blocks.is_empty() {
+                    let full_text = blocks
+                        .iter()
+                        .map(|b| b.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return Ok(OcrBlocksOutcome::Blocks {
+                        full_text,
+                        blocks,
+                        img_w: w,
+                        img_h: h,
+                    });
+                }
+                return Ok(OcrBlocksOutcome::Empty);
             }
         }
     }
@@ -573,13 +576,17 @@ pub fn ocr_image_file(path: &PathBuf) -> Result<String, String> {
         return Ok(clean_ocr_text(&raw));
     }
 
+    let fallback = || {
+        let img = image::open(path).map_err(|e| e.to_string())?.to_rgb8();
+        ocr_rgb_tesseract_text(&img)
+    };
     #[cfg(target_os = "macos")]
-    if let Ok(raw) = run_macos_ocr(path).inspect_err(|e| crate::core::log::warn("ocr", e)) {
-        return Ok(clean_ocr_text(&raw));
+    {
+        run_macos_ocr(path).map(|raw| clean_ocr_text(&raw))
+            .or_else(|e| fallback().map_err(|other| format!("{e} / {other}")))
     }
-
-    let img = image::open(path).map_err(|e| e.to_string())?.to_rgb8();
-    ocr_rgb_tesseract_text(&img)
+    #[cfg(not(target_os = "macos"))]
+    fallback()
 }
 
 

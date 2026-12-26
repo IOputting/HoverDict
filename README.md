@@ -130,7 +130,7 @@
 
 ## 安装与卸载
 
-可在 [Releases](https://github.com/IOputting/HoverDict/releases) 手动下载压缩包，或直接运行下方一键命令安装 / 卸载（卸载会一并清理程序、配置与缓存）。
+可在 [Releases](https://github.com/IOputting/HoverDict/releases) 手动下载压缩包，也可使用下面的安装命令。实验分支请使用同一构建包里的卸载脚本。
 
 ### Windows（PowerShell）
 
@@ -161,14 +161,27 @@ curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/in
 
 **卸载：**
 ```bash
-curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/uninstall | bash
+# 退出程序，在本实验构建的解压目录运行
+./uninstall.sh --dry-run
+./uninstall.sh --apply
+# 如需同时删除配置、历史、生词本、模型缓存和当前配置引用的钥匙串凭据，
+# 请用下一行代替上面的 --apply。两个清理选项可以分别使用。
+# ./uninstall.sh --apply --purge-data --purge-credentials
 ```
+
+卸载脚本默认只预览。优先识别同目录的程序，其次查找 `~/.local/bin/hoverdict`，可用 `HOVERDICT_INSTALL_DIR` 指向受信任的实际目录。多份安装共享启动项、配置和凭据。只删数据可能留下无法再从配置定位的凭据，只删凭据不会删除配置中已有的明文密钥。旧版程序、手工快捷键和已经移除的服务请单独检查。
+
+### 单修饰键和翻译窗口
+
+设置中的划词与双击取词可设置最短按住时间（0–500 ms，默认 0）。单键松开触发，超过 650 ms 不再视作轻按。悬浮 OCR 的单键按住时间为 260–3000 ms，默认 260，还需满足鼠标悬停时长。共用修饰键时，刚划词后悬浮至少等待 650 ms，并给划词阈值留出至少 150 ms 的松键时间。经常使用 Ctrl+C 时可先试划词 150 ms、悬浮 500 ms。等待期间按其他键会取消本次单键取词。
+
+展开或重试翻译时，本次查询保留当前服务顺序。结果完成后定位到最近点击的服务，下一次查询恢复原排序设置并从顶部开始。
 
 <details>
 <summary>Linux Wayland 与 macOS 权限说明</summary>
 
 - **Linux Wayland**：GNOME Wayland 首次使用悬浮/截图 OCR 会弹出一次「共享屏幕」授权，勾选所有显示器后会保存恢复令牌（重启无需重复授权）；若需在 Wayland 下使用修饰键悬停，可在托盘菜单点击「授权悬停取词权限」。窗口层在检测到 `DISPLAY` 时默认通过 XWayland 运行以保证跨屏绝对坐标与弹窗置顶稳定，静默截屏仍走原生 PipeWire Portal，托盘采用纯 Rust `ksni`。
-- **macOS**：首次运行需在 **系统设置 → 隐私与安全性** 中允许 **辅助功能** 与 **屏幕录制**。若从浏览器手动下载 `.tar.gz` 被 Gatekeeper 拦截，执行一次 `xattr -cr /path/to/HoverDict` 即可。
+- **macOS**：首次运行需在 **系统设置 → 隐私与安全性** 中允许 **辅助功能** 与 **屏幕录制**。鼠标拖动和双击仅通过辅助功能读取选区。应用不提供选区时，可以显式使用划词翻译组合快捷键。复制回退会检查前台进程、备份剪贴板并核对变更次数，无法区分所有并发复制，处理敏感内容时建议使用黑名单。框选限定在起始显示器，Esc 或右键取消。助手不可用时使用系统框选，缺少位置时在翻译窗口显示结果。
 
 </details>
 

@@ -203,6 +203,8 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
     }
     // Allocate sequence synchronously at trigger entry so an Esc dismiss or newer trigger
     // during any subsequent async wait immediately invalidates this hover flow.
+    #[cfg(target_os = "macos")]
+    let origin = crate::platform::apple::pid();
     let gen = ctx.state.hover.seq.fetch_add(1, Ordering::SeqCst) + 1;
 
     crate::runtime::spawn(async move {
@@ -212,8 +214,6 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
         {
             return;
         }
-        #[cfg(target_os = "macos")]
-        let origin = crate::platform::apple::pid();
         let blacklist = st.config_snapshot().app_blacklist.clone();
         if !blacklist.is_empty() {
             let blocked = tokio::task::spawn_blocking(move || {
@@ -243,14 +243,21 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
             if st.hover.seq.load(Ordering::SeqCst) != gen {
                 return;
             }
+            #[cfg(target_os = "macos")]
+            if origin == 0 || crate::platform::apple::pid() != origin { return; }
+            #[cfg(target_os = "macos")]
+            let pending_txt = None;
+            #[cfg(not(target_os = "macos"))]
             let pending_txt = st
                 .selection
                 .take_pending_for_trigger(Duration::from_secs(15));
             let selected = if let Some((t, r)) = pending_txt {
                 Some((t, r))
             } else {
-                let raw = tokio::task::spawn_blocking(|| {
+                let raw = tokio::task::spawn_blocking(move || {
                     let tctx = selection::capture_target_ctx(None);
+                    #[cfg(target_os = "macos")]
+                    if tctx.pid != origin { return None; }
                     selection::read_passive(Some(&tctx))
                 })
                 .await

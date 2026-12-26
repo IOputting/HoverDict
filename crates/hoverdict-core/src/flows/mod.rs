@@ -19,8 +19,14 @@ use crate::state::{MAX_RAW_SELECTION_CHARS, MAX_SELECTION_CHARS};
 use crate::ui_host::{AppContext, UiEvent, WindowId};
 
 pub fn handle_selection_hotkey_tap(ctx: Arc<AppContext>) {
+    start_selection(ctx, false);
+}
+
+fn start_selection(ctx: Arc<AppContext>, allow_copy_fallback: bool) {
+    #[cfg(target_os = "macos")]
+    let origin = crate::platform::apple::pid();
     crate::runtime::spawn(async move {
-        run_translate_selection(ctx, false).await;
+        run_translate_selection(ctx, allow_copy_fallback, #[cfg(target_os = "macos")] origin).await;
     });
 }
 
@@ -75,9 +81,17 @@ fn apply_linux_hotkey_filter(
     }
 }
 
-async fn run_translate_selection(ctx: Arc<AppContext>, allow_copy_fallback: bool) {
+async fn run_translate_selection(
+    ctx: Arc<AppContext>,
+    allow_copy_fallback: bool,
+    #[cfg(target_os = "macos")] origin: u32,
+) {
     #[cfg(target_os = "macos")]
-    let origin = crate::platform::apple::pid();
+    if origin == 0 || origin != crate::platform::apple::pid()
+        || crate::platform::is_app_blacklisted(&ctx.state.config_snapshot().app_blacklist)
+    {
+        return;
+    }
     if ctx.ui.is_window_visible(WindowId::Pop) {
         ctx.ui.hide_window(WindowId::Pop);
     }
@@ -86,6 +100,7 @@ async fn run_translate_selection(ctx: Arc<AppContext>, allow_copy_fallback: bool
     st.selection
         .wait_for_probe(Duration::from_millis(220))
         .await;
+    #[cfg(not(target_os = "macos"))]
     let cached_pending = st
         .selection
         .take_pending_for_trigger(Duration::from_secs(15));
@@ -93,6 +108,9 @@ async fn run_translate_selection(ctx: Arc<AppContext>, allow_copy_fallback: bool
     let recent_gesture = st.selection.last_gesture_within(Duration::from_secs(3));
     #[cfg(target_os = "linux")]
     let recent_gesture = false;
+    // A keyboard action must not reuse an earlier selection from another app.
+    #[cfg(target_os = "macos")]
+    let cached_pending = None;
     let plan = plan_selection_read(
         cached_pending,
         allow_copy_fallback,
@@ -132,6 +150,8 @@ async fn run_translate_selection(ctx: Arc<AppContext>, allow_copy_fallback: bool
             (t, None)
         }
     };
+    #[cfg(target_os = "macos")]
+    if origin != crate::platform::apple::pid() { return; }
     if !txt.is_empty() {
         if st.config_snapshot().selection_overlay_replace {
             let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
@@ -149,10 +169,7 @@ pub fn handle_action(ctx: &Arc<AppContext>, action: &str, payload: Option<String
         "toggle_mini" => ctx.ui.toggle_mini(),
         "show_mini" => ctx.ui.show_managed_window(WindowId::Mini),
         "translate_selection" => {
-            let ctx_c = Arc::clone(ctx);
-            crate::runtime::spawn(async move {
-                run_translate_selection(ctx_c, true).await;
-            });
+            start_selection(Arc::clone(ctx), true);
         }
         "ocr_translate" => run_ocr_flow(Arc::clone(ctx), false),
         "ocr_silent" => run_ocr_flow(Arc::clone(ctx), true),

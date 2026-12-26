@@ -252,6 +252,7 @@ pub struct InputStateMachine {
     hover_none_armed: bool,
     hover_none_anchor: (i32, i32),
 
+    modifier_chord: bool,
     sel_mod_down: bool,
     sel_mod_contaminated: bool,
     sel_mod_since: Option<Instant>,
@@ -302,6 +303,7 @@ impl InputStateMachine {
             hover_triggered: false,
             hover_none_armed: true,
             hover_none_anchor: (0, 0),
+            modifier_chord: false,
             sel_mod_down: false,
             sel_mod_contaminated: false,
             sel_mod_since: None,
@@ -356,6 +358,13 @@ impl InputStateMachine {
         now: Instant,
         out: &mut Vec<InputAction>,
     ) {
+        // Releasing one key of Ctrl+Shift must not arm a fresh Ctrl press.
+        if mod_mask == 0 {
+            self.modifier_chord = false;
+        } else if mod_mask.count_ones() > 1 {
+            self.modifier_chord = true;
+        }
+        let any_other = any_other || self.modifier_chord;
         let target_bit = self.sel_single_mod_bit;
         if target_bit != 0 {
             let pure_sel_mod = !self.lbtn && !self.rbtn && mod_mask == target_bit;
@@ -410,6 +419,7 @@ impl InputStateMachine {
         now: Instant,
         out: &mut Vec<InputAction>,
     ) {
+        let any_other = any_other || self.modifier_chord;
         if self.snap.enable_hover_lookup && self.snap.hover_modifier == "none" {
             if mod_mask != 0 || any_other {
                 self.hover_none_armed = false;
@@ -913,6 +923,21 @@ mod tests {
             hover_hold_ms: 0,
             hover_delay_ms: 200,
             hotkeys,
+        }
+    }
+
+    #[test]
+    fn releasing_a_chord_does_not_rearm_modifier_lookup() {
+        let start = Instant::now();
+        let mut sm = InputStateMachine::new(default_cfg(), start);
+        for (ms, mods) in [
+            (0, &["ctrl", "shift"][..]),
+            (50, &["ctrl"][..]),
+            (400, &["ctrl"][..]),
+            (500, &[][..]),
+        ] {
+            assert!(sm.on_poll_keys(mods, false, false, false, |_| false,
+                start + Duration::from_millis(ms), false).is_empty());
         }
     }
 
