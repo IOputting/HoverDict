@@ -207,6 +207,21 @@ pub(super) fn compute_safe_clear_margins(
         dr.max(dg).max(db) <= 22
     };
 
+    // Ignore at most one faint outlier per scan line. Even one strong
+    // pixel still blocks expansion (thin rules, punctuation and arrows).
+    let clear = |pixels: &mut dyn Iterator<Item = [u8; 3]>| {
+        let mut faint = false;
+        for p in pixels {
+            if !is_bg(p) {
+                if faint || (0..3).any(|i| p[i].abs_diff(bg[i]) > 40) {
+                    return false;
+                }
+                faint = true;
+            }
+        }
+        true
+    };
+
     // Scan left/right across the vertical band [scan_y0, scan_y1)
     let scan_y0 = y0.saturating_sub(2);
     let scan_y1 = (y1 + 2).min(ih);
@@ -214,7 +229,7 @@ pub(super) fn compute_safe_clear_margins(
     let lim_l = (max_dx.max(0) as u32).min(x0);
     for d in 1..=lim_l {
         let x = x0 - d;
-        if (scan_y0..scan_y1).all(|y| is_bg(rgb.get_pixel(x, y).0)) {
+        if clear(&mut (scan_y0..scan_y1).map(|y| rgb.get_pixel(x, y).0)) {
             clear_l = d as i32;
         } else {
             break;
@@ -224,7 +239,7 @@ pub(super) fn compute_safe_clear_margins(
     let lim_r = (max_dx.max(0) as u32).min(iw.saturating_sub(x1));
     for d in 0..lim_r {
         let x = x1 + d;
-        if (scan_y0..scan_y1).all(|y| is_bg(rgb.get_pixel(x, y).0)) {
+        if clear(&mut (scan_y0..scan_y1).map(|y| rgb.get_pixel(x, y).0)) {
             clear_r = (d + 1) as i32;
         } else {
             break;
@@ -239,7 +254,7 @@ pub(super) fn compute_safe_clear_margins(
     let lim_t = (max_dy.max(0) as u32).min(y0);
     for d in 1..=lim_t {
         let y = y0 - d;
-        if (scan_x0..scan_x1).all(|x| is_bg(rgb.get_pixel(x, y).0)) {
+        if clear(&mut (scan_x0..scan_x1).map(|x| rgb.get_pixel(x, y).0)) {
             clear_t = d as i32;
         } else {
             break;
@@ -249,7 +264,7 @@ pub(super) fn compute_safe_clear_margins(
     let lim_b = (max_dy.max(0) as u32).min(ih.saturating_sub(y1));
     for d in 0..lim_b {
         let y = y1 + d;
-        if (scan_x0..scan_x1).all(|x| is_bg(rgb.get_pixel(x, y).0)) {
+        if clear(&mut (scan_x0..scan_x1).map(|x| rgb.get_pixel(x, y).0)) {
             clear_b = (d + 1) as i32;
         } else {
             break;

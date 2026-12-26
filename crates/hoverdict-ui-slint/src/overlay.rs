@@ -570,6 +570,13 @@ fn fit_or_expand_block(
     };
     let (font_px, center_v, fits) =
         fit_block_font(display_text, w_px, h_px, b.lines, compact, line_h_px);
+    if !fits && !compact && b.lines > 1 {
+        let (small, center, ok) =
+            fit_block_font(display_text, w_px, h_px, b.lines, true, line_h_px);
+        if ok {
+            return ((ex, ey, ew, eh), small, center, true, true);
+        }
+    }
     if fits || display_text.trim().is_empty() || b.w <= 1e-4 || b.h <= 1e-4 {
         return ((ex, ey, ew, eh), font_px, center_v, fits, compact);
     }
@@ -600,7 +607,7 @@ fn fit_or_expand_block(
         .split('\n')
         .map(|para| {
             para.chars()
-                .map(|c| if c.is_ascii() { 0.56 } else { 1.02 })
+                .map(glyph_units)
                 .sum::<f64>()
         })
         .fold(0.0f64, f64::max);
@@ -932,6 +939,52 @@ fn sync_overlay_region(win: &OverlayWindow, inner: &Arc<Mutex<OverlayInner>>) {
     crate::win_native::apply_overlay_region(win.window(), &rects);
 }
 
+// Match word-wrap boundaries and estimate glyph advances in ems. Keep long
+// identifiers breakable and allow CJK text to wrap between characters.
+fn glyph_units(c: char) -> f64 {
+    match c {
+        ' ' | '.' | ',' | ':' | ';' | '!' | 'i' | 'l' | 'I' | '|' => 0.30,
+        'f' | 'j' | 'r' | 't' | '(' | ')' | '-' | '/' => 0.39,
+        'm' | 'w' | 'M' | 'W' | '@' => 0.88,
+        _ if c.is_ascii_uppercase() => 0.67,
+        '0'..='9' => 0.57,
+        _ if c.is_ascii() => 0.54,
+        _ => 1.02,
+    }
+}
+
+fn wrapped_lines(text: &str, capacity: f64) -> usize {
+    let mut lines = 1;
+    let mut used = 0.0;
+    let mut gap = 0.0;
+    for token in text.split_inclusive(|c: char| !c.is_ascii_alphanumeric()) {
+        let word = token.trim_end();
+        let width: f64 = word.chars().map(glyph_units).sum();
+        if width > 0.0 {
+            if used > 0.0 && used + gap + width > capacity && width <= capacity {
+                lines += 1;
+                used = 0.0;
+            }
+            if used > 0.0 {
+                used += gap;
+            }
+            gap = 0.0;
+            for c in word.chars() {
+                let advance = glyph_units(c);
+                if used + advance > capacity {
+                    lines += 1;
+                    used = 0.0;
+                }
+                used += advance;
+            }
+        }
+        if token.len() != word.len() {
+            gap += 0.30;
+        }
+    }
+    lines
+}
+
 /// Binary-search font size in 0.5px steps (8.5..=hi).
 /// Returns `(font_size, center_v, fits)` where `fits == false` signals that even the
 /// minimum readable font size overflows the box so the original pixels should be preserved.
@@ -970,13 +1023,7 @@ fn fit_block_font(
     let fits = |fs: f64| -> bool {
         let mut total_lines = 0usize;
         for para in text.split('\n') {
-            let units: f64 = para
-                .chars()
-                .map(|c| if c.is_ascii() { 0.56 } else { 1.02 })
-                .sum();
-            let line_w = units * fs;
-            let wrapped = (line_w / avail_w).ceil().max(1.0) as usize;
-            total_lines += wrapped;
+            total_lines += wrapped_lines(para, avail_w / fs);
         }
         (total_lines as f64) * fs * line_height_factor <= avail_h
     };
@@ -1034,6 +1081,14 @@ fn parse_css_color(raw: &str, fallback: Color) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapping_distinguishes_glyph_width_and_word_boundaries() {
+        assert_eq!(wrapped_lines("iiiiiiiiii", 4.0), 1);
+        assert_eq!(wrapped_lines("WWWWWWWWWW", 4.0), 3);
+        assert_eq!(wrapped_lines("test test test", 3.3), 3);
+        assert_eq!(wrapped_lines("中文测试", 2.1), 2);
+    }
 
     #[test]
     fn fit_block_font_rejects_unreadable_tiny_box() {

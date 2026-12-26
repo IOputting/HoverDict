@@ -415,9 +415,31 @@ fn starts_with_list_marker(s: &str) -> bool {
     if matches!(first, '-' | '*' | '+') && chars.next().map(|c| c == ' ').unwrap_or(false) {
         return true;
     }
+    let numeral = |c: char| "一二三四五六七八九十百零".contains(c);
+    if numeral(first) && t.trim_start_matches(numeral).starts_with('、') {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix('（') {
+        let tail = rest.trim_start_matches(|c: char| numeral(c) || c.is_ascii_digit());
+        if tail.len() < rest.len() && tail.starts_with('）') {
+            return true;
+        }
+    }
+    if let Some(rest) = t.strip_prefix('第') {
+        let tail = rest.trim_start_matches(|c: char| numeral(c) || c.is_ascii_digit());
+        if tail.len() < rest.len() && tail.starts_with(['章', '节', '篇']) {
+            return true;
+        }
+    }
     // Numbered or lettered option prefix like "1. ", "2) ", "(1) ", "A. ", "B) "
     if first.is_ascii_digit() {
         let rest = t.trim_start_matches(|c: char| c.is_ascii_digit());
+        if let Some(sub) = rest.strip_prefix('.') {
+            let tail = sub.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+            if tail.len() < sub.len() && tail.starts_with(char::is_whitespace) {
+                return true;
+            }
+        }
         if rest.starts_with(". ") || rest.starts_with(") ") || rest.starts_with("、") {
             return true;
         }
@@ -1682,6 +1704,14 @@ mod tests {
             OcrBlock { text: "section without modifying original layout.".into(), x: 84, y: 110, w: 425, h: 21, line_count: 1, avg_line_h: 0 },
         ];
         assert_eq!(group_lines_into_blocks(wide_prose).len(), 1);
+    }
+
+    #[test]
+    fn chapter_boundaries_do_not_merge_into_the_previous_entry() {
+        for text in ["一、前言", "（十二）设置", "第12章 参数", "2.3.1 Power"] {
+            assert!(starts_with_list_marker(text));
+        }
+        assert!(!starts_with_list_marker("3.3V 输入"));
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::core::lang::{detect_language, resolve_target_language};
 use crate::core::text::remove_pdf_line_breaks;
 use crate::platform::clipboard::write_clipboard;
-use crate::platform::ocr::OcrBlock;
+use crate::platform::ocr::{toc, OcrBlock};
 use crate::platform::send_notification;
 use crate::ui_host::{
     resolve_dark, AppContext, OverlayBlockData, OverlayBlockUpdate, OverlayStatePayload, WindowId,
@@ -171,7 +171,7 @@ pub(super) async fn run_ocr_blocks_overlay(
     let mut work_items: Vec<(usize, String, String, String, usize)> = Vec::new();
     let mut first_dark: Option<bool> = None;
 
-    for b in blocks.iter() {
+    for mut b in blocks {
         // A native OCR line may straddle an inline formula. Keep that line on screen.
         if regions.iter().any(|r| r.intersects(b.x, b.y, b.w, b.h)) {
             continue;
@@ -184,6 +184,11 @@ pub(super) async fn run_ocr_blocks_overlay(
         } else {
             b.text.trim().to_string()
         };
+        let leader = rgb_opt.as_ref().and_then(|rgb| toc::leader(rgb, &b));
+        if let Some(ref dots) = leader {
+            cleaned = toc::title(&cleaned).to_string();
+            b.w = (dots.start - b.x).max(1);
+        }
         if b.line_count <= 1 {
             cleaned = strip_ui_bullet_ocr_artifacts(&cleaned);
         }
@@ -200,10 +205,13 @@ pub(super) async fn run_ocr_blocks_overlay(
             .as_ref()
             .map(|rgb| sample_subrect_border_color(rgb, b.x, b.y, b.w, b.h))
             .unwrap_or_else(|| ("#ffffff".into(), "#0f172a".into(), false));
-        let clear_px = rgb_opt
+        let mut clear_px = rgb_opt
             .as_ref()
             .map(|rgb| compute_safe_clear_margins(rgb, b.x, b.y, b.w, b.h, 160, 48))
             .unwrap_or([0; 4]);
+        if let Some(dots) = leader {
+            clear_px = [0, clear_px[1], (dots.end - b.x - b.w).max(0), clear_px[3]];
+        }
         if first_dark.is_none() {
             first_dark = Some(dark);
         }
@@ -295,10 +303,12 @@ pub(super) async fn run_ocr_blocks_overlay(
                         max_x = max_x.min(mid);
                     }
                 }
-                // A diagonal pair can collide after both expand into blank space.
-                // Divide the vertical gap even if initial x spans do not overlap.
-                let x_ov = (rx_n + rw_n).min(bx + bw) > rx_n.max(bx) - gap_x
-                    || !y_ov;
+                // Limit vertical growth only when the two possible horizontal
+                // footprints can meet. A distant diagram cannot block this column.
+                let (jx, _, jw, _) = orig_rects[j];
+                let [jl, _, jr, _] = clear_px_list[j];
+                let x_ov = max_x.max(rx_n + rw_n).min((jx + jw + jr as f64 / iw).max(bx + bw))
+                    > min_x.min(rx_n).max((jx - jl as f64 / iw).min(bx)) - gap_x;
                 if x_ov {
                     if by + bh <= ry_n {
                         let mid = ((by + bh + ry_n) * 0.5 + gap_y).min(ry_n);

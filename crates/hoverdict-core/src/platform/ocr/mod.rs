@@ -10,6 +10,7 @@ pub mod ppocr;
 mod preprocess;
 mod tesseract;
 mod text_score;
+pub(crate) mod toc;
 #[cfg(target_os = "windows")]
 mod windows;
 mod word_hit;
@@ -326,7 +327,7 @@ fn ocr_rgb_tesseract_blocks(img: &RgbImage, regions: &[Region]) -> Result<OcrBlo
     // Group lines into blocks BEFORE ink refinement so raw Tesseract line heights and
     // baselines drive paragraph grouping; then refine single-line blocks to exact ink bounds.
     let lines = ppocr::native_fragments(img, lines, regions);
-    let mut blocks = group_around_regions(lines, regions);
+    let mut blocks = toc::group(img, lines, regions);
     for b in &mut blocks {
         refine_line_box_to_ink(img, b);
     }
@@ -387,7 +388,7 @@ pub(crate) fn ocr_rgb_blocks_with_route(
         ) {
             Ok(lines) => {
                 let raw_count = lines.len();
-                let blocks = group_around_regions(lines, regions);
+                let blocks = toc::group(rgb, lines, regions);
                 crate::core::log::info(
                     "ocr",
                     &format!(
@@ -435,7 +436,7 @@ fn system_blocks(rgb: &RgbImage, regions: &[Region]) -> Result<OcrBlocksOutcome,
             WinOcrLinesOutcome::Lines(lines, w, h) => {
                 let lines = ppocr::native_fragments(rgb, lines, regions);
                 let raw_count = lines.len();
-                let blocks = group_around_regions(lines, regions);
+                let blocks = toc::group(rgb, lines, regions);
                 crate::core::log::info(
                     "ocr",
                     &format!(
@@ -478,7 +479,7 @@ fn system_blocks(rgb: &RgbImage, regions: &[Region]) -> Result<OcrBlocksOutcome,
         if let Some((lines, w, h)) = res {
             let lines = ppocr::native_fragments(rgb, lines, regions);
             let raw_count = lines.len();
-            let blocks = group_around_regions(lines, regions);
+            let blocks = toc::group(rgb, lines, regions);
             crate::core::log::info(
                 "ocr",
                 &format!(
