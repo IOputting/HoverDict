@@ -106,7 +106,7 @@ jobs:
           if [[ "${{ matrix.name }}" == macos-arm64 ]]; then arch=arm64; fi
           for f in target/${{ matrix.target }}/release/{hoverdict,build/hoverdict-core-*/out/macos_ocr_helper}; do
             file "$f"
-            lipo -verify_arch "$arch" "$f"
+            lipo "$f" -verify_arch "$arch"
             xcrun vtool -show-build "$f"
           done
 

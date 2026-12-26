@@ -711,10 +711,10 @@ export component MiniWindow inherits Window {
                 res-sv-v := ScrollView {
                     vertical-stretch: 1;
                     private property <bool> reset-request: root.reset-scroll;
-                    changed reset-request => { self.viewport-y = 0px; }
+                    changed reset-request => { self.content-y = 0px; }
                     callback scroll-card(length);
                     scroll-card(top) => {
-                        self.viewport-y = -min(top, max(0px, self.viewport-height - self.visible-height));
+                        self.content-y = -min(top, max(0px, self.content-height - self.visible-height));
                         root.reveal-service = "";
                     }
                     content-width: self.visible-width;
@@ -843,10 +843,10 @@ export component MiniWindow inherits Window {
                 res-sv-w := ScrollView {
                     horizontal-stretch: 1;
                     private property <bool> reset-request: root.reset-scroll;
-                    changed reset-request => { self.viewport-y = 0px; }
+                    changed reset-request => { self.content-y = 0px; }
                     callback scroll-card(length);
                     scroll-card(top) => {
-                        self.viewport-y = -min(top, max(0px, self.viewport-height - self.visible-height));
+                        self.content-y = -min(top, max(0px, self.content-height - self.visible-height));
                         root.reveal-service = "";
                     }
                     content-width: self.visible-width;
