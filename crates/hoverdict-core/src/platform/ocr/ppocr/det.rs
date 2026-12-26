@@ -7,10 +7,16 @@ use super::runtime::{DetConfig, DetEntry};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DetBox {
+    /// Unclipped bounding box (safe margin for Rec cropping).
     pub x0: i32,
     pub y0: i32,
     pub x1: i32,
     pub y1: i32,
+    /// Pre-unclip DBNet core probability-map bounding box (used for layout ink refinement).
+    pub core_x0: i32,
+    pub core_y0: i32,
+    pub core_x1: i32,
+    pub core_y1: i32,
 }
 
 impl DetBox {
@@ -232,8 +238,27 @@ pub(super) fn extract_db_boxes_from_prob_map(
             let y0 = uy0.clamp(0, orig_h as i32 - 1);
             let x1 = ux1.clamp(x0 + 1, orig_w as i32);
             let y1 = uy1.clamp(y0 + 1, orig_h as i32);
+
+            let cx0 = ((min_x as f32).max(0.0) * scale_x).floor() as i32;
+            let cy0 = ((min_y as f32).max(0.0) * scale_y).floor() as i32;
+            let cx1 = (((max_x + 1) as f32).min(map_w as f32) * scale_x).ceil() as i32;
+            let cy1 = (((max_y + 1) as f32).min(map_h as f32) * scale_y).ceil() as i32;
+            let core_x0 = cx0.clamp(0, orig_w as i32 - 1);
+            let core_y0 = cy0.clamp(0, orig_h as i32 - 1);
+            let core_x1 = cx1.clamp(core_x0 + 1, orig_w as i32);
+            let core_y1 = cy1.clamp(core_y0 + 1, orig_h as i32);
+
             if x1 - x0 >= 4 && y1 - y0 >= 4 {
-                boxes.push(DetBox { x0, y0, x1, y1 });
+                boxes.push(DetBox {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    core_x0,
+                    core_y0,
+                    core_x1,
+                    core_y1,
+                });
             }
         }
     }
@@ -292,30 +317,36 @@ mod tests {
         let boxes = extract_db_boxes_from_prob_map(&prob, map_w, map_h, 128, 64, &cfg);
         assert_eq!(boxes.len(), 1);
         let b = boxes[0];
-        // Scaled 2x from [12..36, 10..16] => [24..72, 20..32], then unclipped slightly outward
+        // Scaled 2x from [12..36, 10..16] => core [24..72, 20..32], unclipped slightly outward
+        assert_eq!((b.core_x0, b.core_y0, b.core_x1, b.core_y1), (24, 20, 72, 32));
         assert!(b.x0 < 24 && b.x1 > 72);
         assert!(b.y0 < 20 && b.y1 > 32);
     }
 
     #[test]
     fn reading_order_sort_handles_staggered_boxes_without_panic() {
+        let mk = |x0, y0, x1, y1| DetBox {
+            x0,
+            y0,
+            x1,
+            y1,
+            core_x0: x0,
+            core_y0: y0,
+            core_x1: x1,
+            core_y1: y1,
+        };
         // Staggered y-coordinates that violate transitivity in approximate comparators.
         let mut boxes: Vec<DetBox> = (0..32)
-            .map(|i| DetBox {
-                x0: ((31 - i) * 17) % 400,
-                y0: i * 4,
-                x1: ((31 - i) * 17) % 400 + 60,
-                y1: i * 4 + 20,
-            })
+            .map(|i| mk(((31 - i) * 17) % 400, i * 4, ((31 - i) * 17) % 400 + 60, i * 4 + 20))
             .collect();
         sort_boxes_reading_order(&mut boxes);
         assert_eq!(boxes.len(), 32);
 
         // Two boxes on the same horizontal band sort left-to-right; lower band comes after.
         let mut simple = vec![
-            DetBox { x0: 200, y0: 10, x1: 260, y1: 30 },
-            DetBox { x0: 20, y0: 13, x1: 80, y1: 33 },
-            DetBox { x0: 10, y0: 60, x1: 90, y1: 80 },
+            mk(200, 10, 260, 30),
+            mk(20, 13, 80, 33),
+            mk(10, 60, 90, 80),
         ];
         sort_boxes_reading_order(&mut simple);
         assert_eq!(simple[0].x0, 20);

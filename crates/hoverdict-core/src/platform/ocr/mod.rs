@@ -374,10 +374,20 @@ pub fn ocr_rgb_blocks_with_route(
     cpu_threads: u32,
 ) -> Result<OcrBlocksOutcome, String> {
     if route.uses_ppocr() {
+        let started = std::time::Instant::now();
         let (ow, oh) = rgb.dimensions();
         match ppocr::recognize_line_blocks(rgb, &route.det_model, &route.rec_model, cpu_threads) {
             Ok(lines) => {
+                let raw_count = lines.len();
                 let blocks = group_lines_into_blocks(lines);
+                crate::core::log::info(
+                    "ocr",
+                    &format!(
+                        "overlay engine=ppocr_v6 raw_lines={raw_count} grouped_blocks={} elapsed_ms={}",
+                        blocks.len(),
+                        started.elapsed().as_millis()
+                    ),
+                );
                 if blocks.is_empty() {
                     return Ok(OcrBlocksOutcome::Empty);
                 }
@@ -407,31 +417,44 @@ pub fn ocr_rgb_blocks_with_route(
 /// Perform OCR directly on an in-memory `RgbImage` (zero PNG encode/decode overhead).
 pub fn ocr_rgb_blocks(rgb: &RgbImage) -> Result<OcrBlocksOutcome, String> {
     #[cfg(target_os = "windows")]
-    match run_windows_ocr_rgb_lines(rgb) {
-        WinOcrLinesOutcome::Lines(lines, w, h) => {
-            let blocks = group_lines_into_blocks(lines);
-            if !blocks.is_empty() {
-                let full_text = blocks
-                    .iter()
-                    .map(|b| b.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                return Ok(OcrBlocksOutcome::Blocks {
-                    full_text,
-                    blocks,
-                    img_w: w,
-                    img_h: h,
-                });
+    {
+        let started = std::time::Instant::now();
+        match run_windows_ocr_rgb_lines(rgb) {
+            WinOcrLinesOutcome::Lines(lines, w, h) => {
+                let raw_count = lines.len();
+                let blocks = group_lines_into_blocks(lines);
+                crate::core::log::info(
+                    "ocr",
+                    &format!(
+                        "overlay engine=windows_ocr raw_lines={raw_count} grouped_blocks={} elapsed_ms={}",
+                        blocks.len(),
+                        started.elapsed().as_millis()
+                    ),
+                );
+                if !blocks.is_empty() {
+                    let full_text = blocks
+                        .iter()
+                        .map(|b| b.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return Ok(OcrBlocksOutcome::Blocks {
+                        full_text,
+                        blocks,
+                        img_w: w,
+                        img_h: h,
+                    });
+                }
             }
+            WinOcrLinesOutcome::FilteredGraphicOnly => {
+                return Ok(OcrBlocksOutcome::FilteredGraphicOnly);
+            }
+            WinOcrLinesOutcome::Empty => {}
         }
-        WinOcrLinesOutcome::FilteredGraphicOnly => {
-            return Ok(OcrBlocksOutcome::FilteredGraphicOnly);
-        }
-        WinOcrLinesOutcome::Empty => {}
     }
 
     #[cfg(target_os = "macos")]
     if let Ok(tmp) = crate::core::cache::create_owned_temp_path("hd_macblk", "png") {
+        let started = std::time::Instant::now();
         let saved = rgb.save(&tmp).is_ok();
         let res = if saved {
             run_macos_ocr_lines(&tmp)
@@ -440,7 +463,16 @@ pub fn ocr_rgb_blocks(rgb: &RgbImage) -> Result<OcrBlocksOutcome, String> {
         };
         let _ = std::fs::remove_file(&tmp);
         if let Some((lines, w, h)) = res {
+            let raw_count = lines.len();
             let blocks = group_lines_into_blocks(lines);
+            crate::core::log::info(
+                "ocr",
+                &format!(
+                    "overlay engine=macos_vision raw_lines={raw_count} grouped_blocks={} elapsed_ms={}",
+                    blocks.len(),
+                    started.elapsed().as_millis()
+                ),
+            );
             if !blocks.is_empty() {
                 let full_text = blocks
                     .iter()

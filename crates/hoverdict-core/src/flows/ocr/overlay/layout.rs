@@ -7,7 +7,7 @@ use crate::core::lang::{detect_language, resolve_target_language};
 /// translation engines don't translate `O` as "氧" or `o` as "哦".
 pub(super) fn strip_ui_bullet_ocr_artifacts(s: &str) -> String {
     let t = s.trim();
-    if t.chars().count() > 48 || t.contains('\n') {
+    if t.chars().count() > 96 || t.contains('\n') {
         return t.to_string();
     }
     for prefix in ["C) ", "c) ", "O) ", "o) ", "0) ", "() ", "[] ", "[ ] "] {
@@ -21,12 +21,9 @@ pub(super) fn strip_ui_bullet_ocr_artifacts(s: &str) -> String {
     let mut parts = t.split_whitespace();
     if let (Some(first), Some(second)) = (parts.next(), parts.next()) {
         let word_count = 2 + parts.count();
-        let is_radio_glyph = matches!(
+        let is_unambiguous_icon = matches!(
             first,
-            "O" | "o"
-                | "0"
-                | "○"
-                | "●"
+            "○" | "●"
                 | "◎"
                 | "◉"
                 | "◯"
@@ -40,17 +37,18 @@ pub(super) fn strip_ui_bullet_ocr_artifacts(s: &str) -> String {
                 | "✓"
                 | "✔"
                 | "✗"
-                | "×"
+                | "✘"
                 | "•"
                 | "·"
         );
+        let is_ambiguous_radio = matches!(first, "O" | "o" | "0" | "×");
         let second_is_cap_label = second
             .chars()
             .next()
             .map(|c| c.is_ascii_uppercase())
             .unwrap_or(false)
             && second.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2;
-        if is_radio_glyph && second_is_cap_label && word_count <= 4 {
+        if second_is_cap_label && (is_unambiguous_icon || (is_ambiguous_radio && word_count <= 4)) {
             if let Some(idx) = t.find(second) {
                 return t[idx..].trim().to_string();
             }
@@ -262,9 +260,21 @@ mod tests {
         assert_eq!(strip_ui_bullet_ocr_artifacts("O Dark"), "Dark");
         assert_eq!(strip_ui_bullet_ocr_artifacts("0 Wide"), "Wide");
         assert_eq!(strip_ui_bullet_ocr_artifacts("C) Automatic"), "Automatic");
-        // Must never strip real English prose
+        assert_eq!(
+            strip_ui_bullet_ocr_artifacts("@ Inspect PDF page dimensions and rotations"),
+            "Inspect PDF page dimensions and rotations"
+        );
+        assert_eq!(
+            strip_ui_bullet_ocr_artifacts("✓ Extract and straighten all original diagrams"),
+            "Extract and straighten all original diagrams"
+        );
+        // Must never strip real English prose or long ambiguous "O ..." sentences
         assert_eq!(strip_ui_bullet_ocr_artifacts("A wiki is a publication"), "A wiki is a publication");
         assert_eq!(strip_ui_bullet_ocr_artifacts("I am testing"), "I am testing");
+        assert_eq!(
+            strip_ui_bullet_ocr_artifacts("O Captain my Captain our fearful trip is done"),
+            "O Captain my Captain our fearful trip is done"
+        );
     }
 
     #[test]

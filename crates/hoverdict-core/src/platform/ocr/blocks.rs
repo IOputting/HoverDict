@@ -262,10 +262,13 @@ pub(super) fn build_line_blocks_from_spans(mut spans: Vec<WordSpan>) -> Vec<OcrB
     }
     spans.sort_by_key(|s| (s.line_id, s.x0));
 
-    // Pre-scan for vertically aligned leading radio/checkbox glyphs (e.g. `O` + 21px gap + text)
-    // that OCR placed on the same `line_id`. Only split a leading glyph when >= 2 lines share
-    // an aligned leading radio glyph with a clear gap to the next word, so prose `"O my"` is untouched.
-    let mut leading_radio_lines: Vec<(usize, i32, i32, i32)> = Vec::new();
+    // Pre-scan for leading UI icon/radio/checkbox glyphs (e.g. `@` / `O` + 21px gap + text)
+    // that OCR placed on the same `line_id`. Split a leading glyph when:
+    //   (a) >= 2 lines share an aligned leading icon glyph with a clear gap, OR
+    //   (b) another nearby line starts left-aligned with `spans[i+1].x0` (task row text column).
+    // Prose like `"O my"` has normal word spacing and aligns with `first.x0`, never triggering.
+    let mut line_heads: Vec<(usize, i32, i32, i32)> = Vec::new(); // (lid, x0, y0, h)
+    let mut leading_radio_lines: Vec<(usize, i32, i32, i32, i32)> = Vec::new(); // (lid, first_x0, second_x0, y0, h)
     {
         let mut i = 0;
         while i < spans.len() {
@@ -274,14 +277,17 @@ pub(super) fn build_line_blocks_from_spans(mut spans: Vec<WordSpan>) -> Vec<OcrB
             while j < spans.len() && spans[j].line_id == lid {
                 j += 1;
             }
-            if j - i >= 2 && is_standalone_radio_glyph(&spans[i].text) {
-                let first = &spans[i];
+            let first = &spans[i];
+            let fh = (first.y1 - first.y0).max(12);
+            line_heads.push((lid, first.x0, first.y0, fh));
+            if j - i >= 2 && is_standalone_ui_icon_glyph(&first.text) {
                 let second = &spans[i + 1];
-                let h = (first.y1 - first.y0).max(second.y1 - second.y0).max(12);
+                let h = fh.max(second.y1 - second.y0).max(12);
+                let fw = (first.x1 - first.x0).max(1);
                 let gap_x = second.x0 - first.x1;
                 let min_marker_gap = ((h as f32) * 0.65).round().max(10.0) as i32;
-                if gap_x >= min_marker_gap {
-                    leading_radio_lines.push((lid, first.x0, first.y0, h));
+                if gap_x >= min_marker_gap && fw * 100 <= h * 165 {
+                    leading_radio_lines.push((lid, first.x0, second.x0, first.y0, h));
                 }
             }
             i = j;
@@ -289,14 +295,23 @@ pub(super) fn build_line_blocks_from_spans(mut spans: Vec<WordSpan>) -> Vec<OcrB
     }
     let confirmed_leading_radio_lids: std::collections::HashSet<usize> = leading_radio_lines
         .iter()
-        .filter(|&&(lid, x0, y0, h)| {
+        .filter(|&&(lid, x0, second_x0, y0, h)| {
             let x_tol = h.max(12);
+            let col_tol = (h / 2).max(8);
             let max_dy = (h * 12).max(160);
-            leading_radio_lines.iter().any(|&(olid, ox0, oy0, _)| {
+            let peer_icon = leading_radio_lines.iter().any(|&(olid, ox0, _, oy0, _)| {
                 olid != lid && (x0 - ox0).abs() <= x_tol && (y0 - oy0).abs() <= max_dy
-            })
+            });
+            let aligned_text_col = line_heads.iter().any(|&(olid, head_x0, oy0, oh)| {
+                olid != lid
+                    && (head_x0 - second_x0).abs() <= col_tol
+                    && (y0 - oy0).abs() <= max_dy
+                    && oh * 100 >= h * 75
+                    && oh * 100 <= h * 135
+            });
+            peer_icon || aligned_text_col
         })
-        .map(|&(lid, _, _, _)| lid)
+        .map(|&(lid, _, _, _, _)| lid)
         .collect();
 
     let mut out = Vec::new();
@@ -423,7 +438,7 @@ fn starts_with_unit_sentence_break(s: &str) -> bool {
     UNITS.iter().any(|u| t.starts_with(u))
 }
 
-fn is_standalone_radio_glyph(s: &str) -> bool {
+fn is_standalone_ui_icon_glyph(s: &str) -> bool {
     let mut chars = s.trim().chars();
     let Some(ch) = chars.next() else {
         return false;
@@ -433,7 +448,25 @@ fn is_standalone_radio_glyph(s: &str) -> bool {
     }
     matches!(
         ch,
-        'O' | 'o' | '0' | '○' | '●' | '◎' | '◉' | '◯' | '☐' | '☑' | '□' | '■'
+        'O' | 'o'
+            | '0'
+            | '○'
+            | '●'
+            | '◎'
+            | '◉'
+            | '◯'
+            | '☐'
+            | '☑'
+            | '□'
+            | '■'
+            | '@'
+            | '©'
+            | '®'
+            | '✓'
+            | '✔'
+            | '✗'
+            | '✘'
+            | '×'
     )
 }
 
@@ -447,9 +480,14 @@ struct LineEntry {
 /// nearest same-baseline right-hand text label, remove the marker glyphs so they are never
 /// translated, and preserve `is_list_start = true` on each paired label so list items stay
 /// independent during paragraph grouping.
-/// Requires `>= 2` aligned markers so standalone `O`, `O-ring`, or prose is never touched.
+///
+/// Accepts either:
+/// - `>= 2` vertically aligned icon markers, OR
+/// - a single square-ish standalone icon glyph directly to the left of a text line belonging
+///   to a `>= 2`-row strictly left-aligned column where peer rows have an empty icon column
+///   (protects periodic tables / two-column key-value tables and standalone prose `O`).
 fn extract_lines_with_marker_evidence(lines: Vec<OcrBlock>) -> Vec<LineEntry> {
-    if lines.len() < 4 {
+    if lines.len() < 3 {
         return lines
             .into_iter()
             .map(|block| LineEntry {
@@ -459,11 +497,11 @@ fn extract_lines_with_marker_evidence(lines: Vec<OcrBlock>) -> Vec<LineEntry> {
             .collect();
     }
 
-    // For each candidate radio glyph, find the nearest same-baseline right-hand text block.
+    // For each candidate icon glyph, find the nearest same-baseline right-hand text block.
     let mut radio_pairs: Vec<(usize, usize)> = Vec::new();
     let mut label_claimed = vec![false; lines.len()];
     for (i, a) in lines.iter().enumerate() {
-        if !is_standalone_radio_glyph(&a.text) {
+        if !is_standalone_ui_icon_glyph(&a.text) {
             continue;
         }
         let max_gap = ((a.h as f32) * 3.5).round().max(36.0) as i32;
@@ -473,7 +511,7 @@ fn extract_lines_with_marker_evidence(lines: Vec<OcrBlock>) -> Vec<LineEntry> {
             .iter()
             .enumerate()
             .filter_map(|(j, b)| {
-                if i == j || label_claimed[j] || is_standalone_radio_glyph(&b.text) {
+                if i == j || label_claimed[j] || is_standalone_ui_icon_glyph(&b.text) {
                     return None;
                 }
                 let gap_x = b.x - a_right;
@@ -496,7 +534,7 @@ fn extract_lines_with_marker_evidence(lines: Vec<OcrBlock>) -> Vec<LineEntry> {
         }
     }
 
-    if radio_pairs.len() < 2 {
+    if radio_pairs.is_empty() {
         return lines
             .into_iter()
             .map(|block| LineEntry {
@@ -508,6 +546,7 @@ fn extract_lines_with_marker_evidence(lines: Vec<OcrBlock>) -> Vec<LineEntry> {
 
     let mut to_remove = vec![false; lines.len()];
     let mut list_start = vec![false; lines.len()];
+
     for &(i, label_idx) in &radio_pairs {
         let a = &lines[i];
         let x_tol = a.h.max(12);
@@ -525,6 +564,65 @@ fn extract_lines_with_marker_evidence(lines: Vec<OcrBlock>) -> Vec<LineEntry> {
         if aligned_peers >= 1 {
             to_remove[i] = true;
             list_start[label_idx] = true;
+            continue;
+        }
+
+        // Single-icon fallback: only remove when the icon is square-ish with a clear gap
+        // directly left of a strictly left-aligned column of >= 2 text rows whose icon
+        // slots are empty (never strips "O" beside "Oxygen" in a table where "N"/"C" sit left).
+        let label = &lines[label_idx];
+        let ref_h = a.h.max(label.h).max(12);
+        let gap_x = label.x - (a.x + a.w);
+        let min_gap = ((ref_h as f32) * 0.35).round().max(6.0) as i32;
+        let square_icon = a.w * 100 <= a.h.max(1) * 165;
+        if square_icon && gap_x >= min_gap {
+            let col_tol = (ref_h / 2).max(8);
+            let max_col_dy = (ref_h * 6).max(120);
+            let icon_slot_lo = a.x - x_tol;
+            let icon_slot_hi = a.x + a.w + x_tol;
+            let col_peers: Vec<usize> = lines
+                .iter()
+                .enumerate()
+                .filter_map(|(k, c)| {
+                    if k == i
+                        || k == label_idx
+                        || is_standalone_ui_icon_glyph(&c.text)
+                        || c.text.trim().chars().count() < 2
+                    {
+                        return None;
+                    }
+                    let aligned_x = (c.x - label.x).abs() <= col_tol;
+                    let near_y = (c.y - label.y).abs() <= max_col_dy;
+                    let similar_h = c.h * 100 >= ref_h * 75 && c.h * 100 <= ref_h * 135;
+                    if aligned_x && near_y && similar_h {
+                        Some(k)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let peer_has_left_content = col_peers.iter().any(|&pk| {
+                let p = &lines[pk];
+                let p_bot = p.y + p.h;
+                lines.iter().enumerate().any(|(m, other)| {
+                    if m == i || m == pk || m == label_idx {
+                        return false;
+                    }
+                    let y_ov = p_bot.min(other.y + other.h) - p.y.max(other.y);
+                    let min_h = p.h.min(other.h).max(1);
+                    y_ov * 100 >= min_h * 40
+                        && other.x < icon_slot_hi
+                        && other.x + other.w > icon_slot_lo
+                        && !is_standalone_ui_icon_glyph(&other.text)
+                })
+            });
+            if !col_peers.is_empty() && !peer_has_left_content {
+                to_remove[i] = true;
+                list_start[label_idx] = true;
+                for pk in col_peers {
+                    list_start[pk] = true;
+                }
+            }
         }
     }
 
@@ -577,12 +675,77 @@ fn is_prose_continuation_pair(prev_text: &str, next_text: &str) -> bool {
     hyphen_wrap || unit_cont
 }
 
+fn is_task_list_item_start(text: &str) -> bool {
+    let Some(ch) = text.trim_start().chars().next() else {
+        return false;
+    };
+    ch.is_ascii_uppercase() || ch.is_ascii_digit() || is_cjk(ch)
+}
+
+fn ends_mid_sentence_or_connector(text: &str) -> bool {
+    let trimmed = text.trim_end();
+    let Some(last_ch) = trimmed.chars().last() else {
+        return false;
+    };
+    if matches!(
+        last_ch,
+        ',' | ';' | ':' | '(' | '[' | '-' | '—' | '–' | '，' | '；' | '：' | '、' | '（' | '【'
+    ) {
+        return true;
+    }
+    let Some(last_word) = trimmed.split_whitespace().last() else {
+        return false;
+    };
+    let clean = last_word
+        .trim_end_matches(['"', '\'', '”', '’', ')'])
+        .to_ascii_lowercase();
+    matches!(
+        clean.as_str(),
+        "the"
+            | "a"
+            | "an"
+            | "of"
+            | "to"
+            | "in"
+            | "on"
+            | "at"
+            | "by"
+            | "for"
+            | "with"
+            | "from"
+            | "and"
+            | "or"
+            | "but"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "that"
+            | "which"
+            | "as"
+            | "into"
+            | "this"
+            | "these"
+            | "those"
+            | "its"
+            | "their"
+            | "your"
+            | "our"
+            | "not"
+            | "no"
+    )
+}
+
 /// Detect unmarked vertical UI/task lists (e.g. text-only crops without checkbox circles)
-/// using local same-column geometry: >= 4 consecutive left-aligned rows with uniform
-/// top-to-top rhythm, generous vertical gaps (>= 0.70H), and ragged/alternating right edges
-/// (>= 4H span and >= 2 adjacent right-edge jumps >= 3H).
+/// using local same-column geometry:
+/// - `>= 4` consecutive left-aligned rows with uniform rhythm, generous gaps (`>= 0.70H`),
+///   and ragged/alternating right edges (`>= 4H` span and `>= 2` adjacent jumps `>= 3H`), OR
+/// - a conservative `3`-row task-list fallback requiring uniform rhythm, wide gaps (`>= 0.78H`),
+///   moderate width (`<= 30H`), independent capitalized/digit/CJK row starts, and no
+///   mid-sentence punctuation or trailing English connectors on the first two rows.
 fn mark_unmarked_vertical_lists(entries: &mut [LineEntry]) {
-    if entries.len() < 4 {
+    if entries.len() < 3 {
         return;
     }
     let mut visited = vec![false; entries.len()];
@@ -621,7 +784,7 @@ fn mark_unmarked_vertical_lists(entries: &mut [LineEntry]) {
             last_h = b.h.max(12);
         }
 
-        if chain.len() < 4 {
+        if chain.len() < 3 {
             continue;
         }
 
@@ -702,6 +865,71 @@ fn mark_unmarked_vertical_lists(entries: &mut [LineEntry]) {
                 for &idx in win {
                     mark_list[idx] = true;
                 }
+            }
+        }
+
+        // Conservative 3-row task-list check for near-equal-width checklists (e.g. 3 status rows
+        // with cropped icons) without disturbing normal 3-line prose paragraphs.
+        for win in chain.windows(3) {
+            if win.iter().any(|&idx| mark_list[idx]) {
+                continue;
+            }
+            let hs: Vec<i32> = win.iter().map(|&i| entries[i].block.h.max(1)).collect();
+            let med_h = median_i32(&hs).max(12);
+            if hs
+                .iter()
+                .any(|&h| h * 100 < med_h * 80 || h * 100 > med_h * 125)
+            {
+                continue;
+            }
+            let xs: Vec<i32> = win.iter().map(|&i| entries[i].block.x).collect();
+            let x_min = *xs.iter().min().unwrap_or(&0);
+            let x_max = *xs.iter().max().unwrap_or(&0);
+            if x_max - x_min > (med_h / 2).max(8) {
+                continue;
+            }
+            let max_w = win.iter().map(|&i| entries[i].block.w).max().unwrap_or(0);
+            if max_w > med_h * 30 {
+                continue;
+            }
+            let b0 = &entries[win[0]].block;
+            let b1 = &entries[win[1]].block;
+            let b2 = &entries[win[2]].block;
+            if !is_task_list_item_start(&b0.text)
+                || !is_task_list_item_start(&b1.text)
+                || !is_task_list_item_start(&b2.text)
+            {
+                continue;
+            }
+            if ends_mid_sentence_or_connector(&b0.text)
+                || ends_mid_sentence_or_connector(&b1.text)
+            {
+                continue;
+            }
+            if is_prose_continuation_pair(&b0.text, &b1.text)
+                || is_prose_continuation_pair(&b1.text, &b2.text)
+            {
+                continue;
+            }
+            let s0 = b1.y - b0.y;
+            let s1 = b2.y - b1.y;
+            if s0 <= 0 || s1 <= 0 {
+                continue;
+            }
+            let med_step = (s0 + s1) / 2;
+            if (s0 - med_step).abs() * 100 > med_step * 15
+                || (s1 - med_step).abs() * 100 > med_step * 15
+            {
+                continue;
+            }
+            let g0 = b1.y - (b0.y + b0.h);
+            let g1 = b2.y - (b1.y + b1.h);
+            let med_gap = g0.min(g1);
+            if med_gap * 100 < med_h * 78 {
+                continue;
+            }
+            for &idx in win {
+                mark_list[idx] = true;
             }
         }
     }
@@ -1345,5 +1573,74 @@ mod tests {
         assert_eq!(blocks[1].text, "Second task with a wrapped continuation line here");
         assert_eq!(blocks[1].line_count, 2);
         assert_eq!(blocks[2].text, "Third task item");
+    }
+
+    #[test]
+    fn three_row_task_list_single_o_and_native_at_icon_stay_clean() {
+        // PP-OCR case: only row 3 emitted standalone "O"; rows 1 & 2 icons were skipped.
+        let ppocr_lines = vec![
+            OcrBlock { text: "Inspect PDF page dimensions and rotations".into(), x: 84, y: 38, w: 409, h: 22, line_count: 1 },
+            OcrBlock { text: "Extract and straighten all original diagrams".into(), x: 84, y: 81, w: 402, h: 21, line_count: 1 },
+            OcrBlock { text: "O".into(), x: 42, y: 124, w: 19, h: 19, line_count: 1 },
+            OcrBlock { text: "Rebuild PDF with embedded diagrams and verify".into(), x: 84, y: 123, w: 459, h: 21, line_count: 1 },
+            OcrBlock { text: "Rendering gridded page previews to locate exact diagram bounds 2m 7s >".into(), x: 34, y: 187, w: 735, h: 21, line_count: 1 },
+        ];
+        let grouped_ppocr = group_lines_into_blocks(ppocr_lines);
+        assert_eq!(grouped_ppocr.len(), 4);
+        assert!(!grouped_ppocr.iter().any(|b| b.text == "O"));
+        assert_eq!(grouped_ppocr[0].x, 84);
+        assert_eq!(grouped_ppocr[1].x, 84);
+        assert_eq!(grouped_ppocr[2].x, 84);
+
+        // Windows Native case: row 1 starts with "@" on same line_id, row 3 starts with "O".
+        let spans = vec![
+            WordSpan { text: "@".into(), x0: 42, y0: 39, x1: 61, y1: 58, line_id: 1 },
+            WordSpan { text: "Inspect".into(), x0: 84, y0: 38, x1: 150, y1: 60, line_id: 1 },
+            WordSpan { text: "PDF".into(), x0: 156, y0: 38, x1: 196, y1: 60, line_id: 1 },
+            WordSpan { text: "Extract".into(), x0: 84, y0: 81, x1: 150, y1: 102, line_id: 2 },
+            WordSpan { text: "diagrams".into(), x0: 156, y0: 81, x1: 245, y1: 102, line_id: 2 },
+            WordSpan { text: "O".into(), x0: 42, y0: 124, x1: 61, y1: 143, line_id: 3 },
+            WordSpan { text: "Rebuild".into(), x0: 84, y0: 123, x1: 155, y1: 144, line_id: 3 },
+            WordSpan { text: "PDF".into(), x0: 161, y0: 123, x1: 201, y1: 144, line_id: 3 },
+        ];
+        let native_lines = build_line_blocks_from_spans(spans);
+        let grouped_native = group_lines_into_blocks(native_lines);
+        assert_eq!(grouped_native.len(), 3);
+        assert_eq!(grouped_native[0].text, "Inspect PDF");
+        assert_eq!(grouped_native[0].x, 84);
+        assert_eq!(grouped_native[2].text, "Rebuild PDF");
+        assert_eq!(grouped_native[2].x, 84);
+    }
+
+    #[test]
+    fn unmarked_three_row_task_list_splits_but_three_line_prose_merges() {
+        // 3 near-equal-width task rows without any icons
+        let tasks = vec![
+            OcrBlock { text: "Inspect PDF page dimensions and rotations".into(), x: 84, y: 38, w: 409, h: 22, line_count: 1 },
+            OcrBlock { text: "Extract and straighten all original diagrams".into(), x: 84, y: 81, w: 402, h: 21, line_count: 1 },
+            OcrBlock { text: "Rebuild PDF with embedded diagrams and verify".into(), x: 84, y: 123, w: 459, h: 21, line_count: 1 },
+        ];
+        assert_eq!(group_lines_into_blocks(tasks).len(), 3);
+
+        // Normal 3-line prose paragraph with trailing connector & lowercase continuation stays merged
+        let prose = vec![
+            OcrBlock { text: "This tool inspects every page of the".into(), x: 84, y: 38, w: 410, h: 22, line_count: 1 },
+            OcrBlock { text: "document and extracts diagrams from each".into(), x: 84, y: 81, w: 415, h: 21, line_count: 1 },
+            OcrBlock { text: "section without modifying original layout.".into(), x: 84, y: 123, w: 425, h: 21, line_count: 1 },
+        ];
+        assert_eq!(group_lines_into_blocks(prose).len(), 1);
+    }
+
+    #[test]
+    fn single_o_in_two_column_table_is_not_stripped() {
+        let table = vec![
+            OcrBlock { text: "O".into(), x: 40, y: 20, w: 16, h: 18, line_count: 1 },
+            OcrBlock { text: "Oxygen".into(), x: 80, y: 20, w: 72, h: 18, line_count: 1 },
+            OcrBlock { text: "N".into(), x: 40, y: 50, w: 16, h: 18, line_count: 1 },
+            OcrBlock { text: "Nitrogen".into(), x: 80, y: 50, w: 80, h: 18, line_count: 1 },
+        ];
+        let grouped = group_lines_into_blocks(table);
+        assert!(grouped.iter().any(|b| b.text == "O"));
+        assert!(grouped.iter().any(|b| b.text == "N"));
     }
 }
