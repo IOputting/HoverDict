@@ -66,5 +66,10 @@ fn main() {
             status.success() && out_bin.is_file(),
             "swiftc failed to compile macos_helper.swift (status: {status})"
         );
+        // Keep CI independent of Cargo's private build directory layout.
+        println!("cargo:rerun-if-env-changed=HOVERDICT_HELPER_AUDIT");
+        if let Some(dest) = std::env::var_os("HOVERDICT_HELPER_AUDIT") {
+            std::fs::copy(&out_bin, dest).expect("export embedded helper for architecture check");
+        }
     }
 }

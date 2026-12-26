@@ -44,6 +44,10 @@ jobs:
         run: |
           git clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
 
+      - name: Align macOS executable with native helper
+        if: runner.os == 'macOS'
+        run: echo 'MACOSX_DEPLOYMENT_TARGET=12.0' >> "$GITHUB_ENV"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -94,6 +98,8 @@ jobs:
           find "$HOME/Library/Caches/HoverDict/ocr" -name '*.dylib' -exec file {} \; -exec xcrun vtool -show-build {} \;
 
       - name: Build release binary
+        env:
+          HOVERDICT_HELPER_AUDIT: ${{ runner.temp }}/macos_ocr_helper
         run: cargo build --release -p hoverdict --target ${{ matrix.target }}
 
       - name: Verify macOS architecture and deployment targets
@@ -104,7 +110,8 @@ jobs:
           swiftc --version
           arch=x86_64
           if [[ "${{ matrix.name }}" == macos-arm64 ]]; then arch=arm64; fi
-          for f in target/${{ matrix.target }}/release/{hoverdict,build/hoverdict-core-*/out/macos_ocr_helper}; do
+          for f in "target/${{ matrix.target }}/release/hoverdict" "$RUNNER_TEMP/macos_ocr_helper"; do
+            test -s "$f"
             file "$f"
             lipo "$f" -verify_arch "$arch"
             xcrun vtool -show-build "$f"

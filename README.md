@@ -181,6 +181,7 @@ curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/in
 <summary>Linux Wayland 与 macOS 权限说明</summary>
 
 - **Linux Wayland**：GNOME Wayland 首次使用悬浮/截图 OCR 会弹出一次「共享屏幕」授权，勾选所有显示器后会保存恢复令牌（重启无需重复授权）；若需在 Wayland 下使用修饰键悬停，可在托盘菜单点击「授权悬停取词权限」。窗口层在检测到 `DISPLAY` 时默认通过 XWayland 运行以保证跨屏绝对坐标与弹窗置顶稳定，静默截屏仍走原生 PipeWire Portal，托盘采用纯 Rust `ksni`。
+- **macOS 实验构建**的主程序与 Vision 助手以 12.0 为部署目标。ARM64 按需下载的 ONNX Runtime 1.23.2 标注最低 13.4，低版本建议使用系统 Vision。部署目标不代表最低版本已经实机验收。Intel 包由 ARM 主机交叉编译。
 - **macOS**：首次运行需在 **系统设置 → 隐私与安全性** 中允许 **辅助功能** 与 **屏幕录制**。鼠标拖动和双击仅通过辅助功能读取选区。应用不提供选区时，可以显式使用划词翻译组合快捷键。复制回退会检查前台进程、备份剪贴板并核对变更次数，无法区分所有并发复制，处理敏感内容时建议使用黑名单。框选限定在起始显示器，Esc 或右键取消。助手不可用时使用系统框选，缺少位置时在翻译窗口显示结果。
 
 </details>
