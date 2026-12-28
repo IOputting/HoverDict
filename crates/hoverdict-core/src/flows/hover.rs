@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use crate::core::lang::{detect_language, resolve_target_language};
 use crate::core::sync::LockExt;
-#[cfg(target_os = "linux")]
 use crate::core::text::truncate_chars;
 use crate::geometry::{monitor_scale_at, place_avoiding_cursor};
 use crate::platform::cursor::{probe_exact_cursor, query_pointer_fast};
@@ -552,6 +551,78 @@ pub fn handle_hover_manual_lookup(ctx: Arc<AppContext>, raw_word: String) {
     });
 }
 
+fn clean_selection_for_lookup(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\''
+                | '`'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | ','
+                | '.'
+                | ';'
+                | ':'
+                | '!'
+                | '?'
+                | '，'
+                | '。'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+        )
+    });
+    truncate_chars(trimmed.trim(), 120)
+}
+
+/// Look up a user-selected word/phrase directly in the compact dictionary card (`HoverWindow`),
+/// independent from `translate_selection` (which defaults to sentence translation / overlay).
+pub fn handle_hover_selection_lookup(
+    ctx: Arc<AppContext>,
+    raw_text: String,
+    sel_rect: Option<[i32; 4]>,
+) {
+    let word = clean_selection_for_lookup(&raw_text);
+    if word.is_empty() {
+        return;
+    }
+    let gen = ctx.state.hover.seq.fetch_add(1, Ordering::SeqCst) + 1;
+    crate::runtime::spawn(async move {
+        let cursor = tokio::task::spawn_blocking(probe_exact_cursor)
+            .await
+            .ok()
+            .flatten();
+        let (origin, popup_pos) = if let Some((cx, cy, sw, sh)) = cursor {
+            let (hx, hy) = place_avoiding_cursor(ctx.ui.as_ref(), cx, cy, 320, 140, sw, sh);
+            (Some((cx, cy)), Some((hx, hy)))
+        } else if let Some([rx, ry, rw, rh]) = sel_rect {
+            let ax = rx + rw / 2;
+            let ay = ry + rh;
+            let (hx, hy) = place_avoiding_cursor(ctx.ui.as_ref(), ax, ay, 320, 140, 1920, 1080);
+            (Some((ax, ay)), Some((hx, hy)))
+        } else {
+            (None, Some((420, 300)))
+        };
+        lookup_and_emit_hover(&ctx, gen, word, origin, popup_pos, true, true).await;
+    });
+}
+
 fn modifier_display_name(modifier: &str) -> &'static str {
     match modifier {
         "alt" => {
@@ -1029,5 +1100,13 @@ mod tests {
         assert_eq!(cands.len(), 2);
         assert_eq!(cands[0], "youdao");
         assert_ne!(cands[1], "youdao");
+    }
+
+    #[test]
+    fn clean_selection_for_lookup_trims_outer_punctuation_but_keeps_inner_word_chars() {
+        assert_eq!(clean_selection_for_lookup("  \"ephemeral,\" \n"), "ephemeral");
+        assert_eq!(clean_selection_for_lookup("（well-known）"), "well-known");
+        assert_eq!(clean_selection_for_lookup("don't!"), "don't");
+        assert_eq!(clean_selection_for_lookup("   ...  "), "");
     }
 }

@@ -262,10 +262,11 @@ export component SettingsWindow inherits Window {
     private property <string> shift-label: root.mac-keys ? "⇧ Shift" : "Shift";
     in-out property <string> hk-toggle-mini: "Ctrl+Alt+N";
     in-out property <string> hk-translate-selection: "Ctrl";
+    in-out property <string> hk-lookup-selection: "Ctrl+Alt+D";
     in-out property <string> hk-ocr-translate: "Ctrl+Shift+Z";
     in-out property <string> hk-ocr-silent: "Ctrl+Alt+Z";
     in-out property <string> hk-toggle-hover-free: "Ctrl+Alt+H";
-    // -1=none, 0=toggle_mini, 1=translate_selection, 2=ocr_translate, 3=ocr_silent, 4=toggle_hover_free
+    // -1=none, 0=toggle_mini, 1=translate_selection, 2=lookup_selection, 3=ocr_translate, 4=ocr_silent, 5=toggle_hover_free
     in-out property <int> recording-hk-idx: -1;
 
     // --- Tab 5: Vocab & History ---
@@ -334,6 +335,7 @@ export component SettingsWindow inherits Window {
         "显示 / 隐藏翻译窗口",
         "OCR 截图翻译",
         "静默 OCR 仅复制",
+        "查词（选中单词）",
     ];
 
     // Callbacks
@@ -1663,6 +1665,7 @@ export component SettingsWindow inherits Window {
                                 for hk[idx] in [
                                     { label: "显示 / 隐藏翻译窗口", val: root.hk-toggle-mini },
                                     { label: "划词与双击翻译", val: root.hk-translate-selection },
+                                    { label: "划词查词（选中单词）", val: root.hk-lookup-selection },
                                     { label: "OCR 截图翻译", val: root.hk-ocr-translate },
                                     { label: "静默 OCR 仅复制", val: root.hk-ocr-silent },
                                     { label: "开关免按键悬停取词", val: root.hk-toggle-hover-free },

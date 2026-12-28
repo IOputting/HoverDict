@@ -2,7 +2,10 @@ mod hover;
 mod ocr;
 mod selection;
 
-pub use hover::{handle_hover_manual_lookup, handle_hover_trigger, handle_toggle_hover_free};
+pub use hover::{
+    handle_hover_manual_lookup, handle_hover_selection_lookup, handle_hover_trigger,
+    handle_toggle_hover_free,
+};
 pub use ocr::{run_ocr_flow, show_selection_overlay};
 pub use selection::handle_selection_gesture;
 
@@ -27,6 +30,18 @@ fn start_selection(ctx: Arc<AppContext>, allow_copy_fallback: bool) {
     let origin = crate::platform::apple::pid();
     crate::runtime::spawn(async move {
         run_translate_selection(ctx, allow_copy_fallback, #[cfg(target_os = "macos")] origin).await;
+    });
+}
+
+fn start_lookup_selection(ctx: Arc<AppContext>) {
+    #[cfg(target_os = "macos")]
+    let origin = crate::platform::apple::pid();
+    crate::runtime::spawn(async move {
+        if let Some((txt, sel_rect)) =
+            read_selected_text(&ctx, true, #[cfg(target_os = "macos")] origin).await
+        {
+            handle_hover_selection_lookup(Arc::clone(&ctx), txt, sel_rect);
+        }
     });
 }
 
@@ -81,16 +96,16 @@ fn apply_linux_hotkey_filter(
     }
 }
 
-async fn run_translate_selection(
-    ctx: Arc<AppContext>,
+async fn read_selected_text(
+    ctx: &Arc<AppContext>,
     allow_copy_fallback: bool,
     #[cfg(target_os = "macos")] origin: u32,
-) {
+) -> Option<(String, Option<[i32; 4]>)> {
     #[cfg(target_os = "macos")]
     if origin == 0 || origin != crate::platform::apple::pid()
         || crate::platform::is_app_blacklisted(&ctx.state.config_snapshot().app_blacklist)
     {
-        return;
+        return None;
     }
     if ctx.ui.is_window_visible(WindowId::Pop) {
         ctx.ui.hide_window(WindowId::Pop);
@@ -147,8 +162,24 @@ async fn run_translate_selection(
         }
     };
     #[cfg(target_os = "macos")]
-    if origin != crate::platform::apple::pid() { return; }
-    if !txt.is_empty() {
+    if origin != crate::platform::apple::pid() {
+        return None;
+    }
+    if txt.is_empty() {
+        None
+    } else {
+        Some((txt, sel_rect))
+    }
+}
+
+async fn run_translate_selection(
+    ctx: Arc<AppContext>,
+    allow_copy_fallback: bool,
+    #[cfg(target_os = "macos")] origin: u32,
+) {
+    if let Some((txt, sel_rect)) =
+        read_selected_text(&ctx, allow_copy_fallback, #[cfg(target_os = "macos")] origin).await
+    {
         present_selection(&ctx, &txt, sel_rect).await;
     }
 }
@@ -188,6 +219,9 @@ pub fn handle_action(ctx: &Arc<AppContext>, action: &str, payload: Option<String
         "show_mini" => ctx.ui.show_managed_window(WindowId::Mini),
         "translate_selection" => {
             start_selection(Arc::clone(ctx), true);
+        }
+        "lookup_selection" => {
+            start_lookup_selection(Arc::clone(ctx));
         }
         "ocr_translate" => run_ocr_flow(Arc::clone(ctx), false),
         "ocr_silent" => run_ocr_flow(Arc::clone(ctx), true),

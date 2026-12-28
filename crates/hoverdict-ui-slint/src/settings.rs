@@ -1973,8 +1973,9 @@ fn hotkey_key_for_idx(idx: i32) -> &'static str {
     match idx {
         0 => "toggle_mini",
         1 => "translate_selection",
-        2 => "ocr_translate",
-        3 => "ocr_silent",
+        2 => "lookup_selection",
+        3 => "ocr_translate",
+        4 => "ocr_silent",
         _ => "toggle_hover_free",
     }
 }
@@ -2410,6 +2411,7 @@ fn sync_hotkeys_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
         hoverdict_core::platform::hotkeys::pure_modifier_hotkey(&get("translate_selection")).is_some(),
     );
     win.set_hk_translate_selection(label("translate_selection"));
+    win.set_hk_lookup_selection(label("lookup_selection"));
     win.set_hk_ocr_translate(label("ocr_translate"));
     win.set_hk_ocr_silent(label("ocr_silent"));
     win.set_hk_toggle_hover_free(label("toggle_hover_free"));
@@ -2422,6 +2424,7 @@ fn gesture_action_to_idx(act: &str) -> i32 {
         "toggle_mini" => 3,
         "ocr_translate" => 4,
         "ocr_silent" => 5,
+        "lookup_selection" => 6,
         _ => 0,
     }
 }
@@ -2433,6 +2436,7 @@ fn idx_to_gesture_action(idx: i32) -> &'static str {
         3 => "toggle_mini",
         4 => "ocr_translate",
         5 => "ocr_silent",
+        6 => "lookup_selection",
         _ => "",
     }
 }

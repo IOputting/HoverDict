@@ -391,6 +391,7 @@ impl MouseGestureConfig {
             if !matches!(
                 val.as_str(),
                 "" | "translate_selection"
+                    | "lookup_selection"
                     | "toggle_hover_free"
                     | "toggle_mini"
                     | "ocr_translate"
@@ -410,6 +411,7 @@ pub fn default_hotkeys() -> HashMap<String, String> {
         } else {
             "Ctrl"
         }.into()),
+        ("lookup_selection".into(), "Ctrl+Alt+D".into()),
         ("ocr_translate".into(), "Ctrl+Shift+Z".into()),
         ("ocr_silent".into(), "Ctrl+Alt+Z".into()),
         ("toggle_hover_free".into(), "Ctrl+Alt+H".into()),
@@ -1128,5 +1130,34 @@ mod tests {
         .unwrap();
         clean.normalize();
         assert_eq!(clean.hotkeys.get("toggle_hover_free").map(String::as_str), Some("Ctrl+Alt+H"));
+        assert_eq!(clean.hotkeys.get("lookup_selection").map(String::as_str), Some("Ctrl+Alt+D"));
+    }
+
+    #[test]
+    fn lookup_selection_default_and_upgrade_conflict_guard() {
+        let fresh = AppConfig::default();
+        assert_eq!(
+            fresh.hotkeys.get("lookup_selection").map(String::as_str),
+            Some("Ctrl+Alt+D")
+        );
+
+        let mut legacy: AppConfig = serde_json::from_str(
+            r#"{"hotkeys":{"toggle_mini":"Ctrl+Alt+D","translate_selection":"Ctrl","ocr_translate":"Ctrl+Shift+Z","ocr_silent":"Ctrl+Alt+Z","toggle_hover_free":"Ctrl+Alt+H"}}"#,
+        )
+        .unwrap();
+        legacy.normalize();
+        assert_eq!(
+            legacy.hotkeys.get("lookup_selection").map(String::as_str),
+            Some("")
+        );
+        assert!(crate::platform::hotkeys::check_hotkey_conflicts(&legacy.effective_hotkeys()).is_empty());
+
+        let mut gest = MouseGestureConfig::default();
+        gest.actions.insert("R".into(), "lookup_selection".into());
+        gest.normalize();
+        assert_eq!(
+            gest.actions.get("R").map(String::as_str),
+            Some("lookup_selection")
+        );
     }
 }
