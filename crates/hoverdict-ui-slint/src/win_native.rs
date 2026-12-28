@@ -230,7 +230,7 @@ pub fn apply_rounded_region_phys(
         let _ = win.with_winit_window(|w| {
             if let Some(raw) = win32_hwnd(w) {
                 use windows_sys::Win32::Graphics::Gdi::{
-                    CreateRoundRectRgn, DeleteObject, SetWindowRgn,
+                    CreateRoundRectRgn, DeleteObject, InvalidateRect, SetWindowRgn,
                 };
                 let sf = w.scale_factor().max(0.5);
                 let inset = (inset_logical * sf).round() as i32;
@@ -241,13 +241,16 @@ pub fn apply_rounded_region_phys(
                     let rgn = CreateRoundRectRgn(inset, inset, right, bottom, diam, diam);
                     if !rgn.is_null() {
                         // Ownership of `rgn` transfers to OS only when SetWindowRgn succeeds (non-zero).
-                        if SetWindowRgn(raw, rgn, 1) == 0 {
+                        // Pass bRedraw=0 so Win32 doesn't synchronously paint a GDI frame before Slint redraws.
+                        if SetWindowRgn(raw, rgn, 0) == 0 {
                             let _ = DeleteObject(rgn);
                         }
                     }
+                    let _ = InvalidateRect(raw, std::ptr::null(), 0);
                 }
             }
         });
+        win.request_redraw();
     }
     #[cfg(target_os = "linux")]
     {

@@ -42,9 +42,13 @@ unsafe extern "system" fn popup_proc(
     let activatable = (flags & 1) != 0;
     let click_through = (flags & 2) != 0;
     match msg {
-        // Slint owns every pixel, including the top row of buttons. Preserve
-        // activation handling but tell DefWindowProc not to paint a caption or white background.
-        WM_NCACTIVATE => return DefSubclassProc(hwnd, msg, wp, -1),
+        // Slint owns every pixel, including the top row of buttons. On Windows 10/11
+        // windows with SetWindowRgn, forwarding WM_NCACTIVATE to DefWindowProc (even
+        // with lParam == -1) can trigger uxtheme to paint a classic inactive caption bar
+        // (#D7E4F2) over the top row. Returning 1 allows activation state changes without
+        // painting any non-client frame, and WM_NCCALCSIZE => 0 keeps the NC area empty.
+        WM_NCCALCSIZE => return 0,
+        WM_NCACTIVATE => return 1,
         WM_NCPAINT => return 0,
         WM_ERASEBKGND => return 1,
         WM_STYLECHANGING if lp != 0 => {
@@ -150,7 +154,8 @@ mod tests {
                     (WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS) as i32,
                 );
                 SetWindowLongW(hwnd, GWL_EXSTYLE, (WS_EX_APPWINDOW | WS_EX_TOPMOST) as i32);
-                SendMessageW(hwnd, WM_NCACTIVATE, editing as usize, 0);
+                assert_eq!(SendMessageW(hwnd, WM_NCACTIVATE, editing as usize, 0), 1);
+                assert_eq!(SendMessageW(hwnd, WM_NCCALCSIZE, 0, 0), 0);
                 let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
                 let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
                 assert_eq!(style & (WS_CAPTION | WS_THICKFRAME | WS_SYSMENU), 0);

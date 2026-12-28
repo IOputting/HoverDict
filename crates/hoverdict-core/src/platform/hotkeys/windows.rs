@@ -26,6 +26,13 @@ use super::{
 const LLKHF_INJECTED_FLAG: u32 = 0x0000_0010;
 const LLMHF_INJECTED_FLAG: u32 = 0x0000_0001;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MouseHookOutcome {
+    Pass,
+    Suppress,
+    SuppressAndReplay(&'static str),
+}
+
 struct HookAdapter {
     cfg: Arc<Mutex<ListenerConfig>>,
     local_ver: u64,
@@ -115,6 +122,84 @@ fn ctrl_zoom_hook_accepts_both_wheels_and_injected_touchpad_deltas() {
     }
 }
 
+#[test]
+fn gesture_short_click_replays_after_hook_borrow_and_drag_emits_gesture() {
+    let mut actions = std::collections::HashMap::new();
+    actions.insert("R".into(), "toggle_hover_free".into());
+    let snap = ListenerConfig {
+        hotkeys: Default::default(),
+        enable_mouse_selection: false,
+        enable_hover_lookup: true,
+        hover_modifier: "ctrl".into(),
+        selection_hold_ms: 0,
+        hover_hold_ms: 0,
+        hover_delay_ms: 350,
+        enable_mouse_gestures: true,
+        gesture_button: "right".into(),
+        gesture_min_distance_px: 50,
+        gesture_actions: actions,
+    };
+    let now = Instant::now();
+    let (tx, rx) = mpsc::channel();
+    let mut adapter = HookAdapter {
+        cfg: Arc::new(Mutex::new(snap.clone())),
+        local_ver: LISTENER_CFG_VER.load(Ordering::Acquire),
+        tx,
+        timer_id: 0,
+        down_fg_hwnd: 0,
+        down_fg_rect: (0, 0, 0, 0),
+        gesture_btn_active: None,
+        sm: InputStateMachine::new(snap, now),
+    };
+    let make_mouse = |x: i32, y: i32, flags: u32| {
+        // SAFETY: MSLLHOOKSTRUCT only contains integer fields and a POINT.
+        let mut ms: MSLLHOOKSTRUCT = unsafe { std::mem::zeroed() };
+        ms.pt.x = x;
+        ms.pt.y = y;
+        ms.flags = flags;
+        ms
+    };
+
+    // Short right-click: returns SuppressAndReplay so SendInput runs AFTER RefCell borrow ends.
+    assert_eq!(
+        adapter.on_mouse(WM_RBUTTONDOWN, &make_mouse(100, 100, 0)),
+        MouseHookOutcome::Suppress
+    );
+    assert_eq!(
+        adapter.on_mouse(WM_RBUTTONUP, &make_mouse(104, 102, 0)),
+        MouseHookOutcome::SuppressAndReplay("right")
+    );
+    assert!(matches!(rx.try_recv(), Ok(InputAction::OutsideClick)));
+
+    // Synthetic replayed right-click must pass through untouched.
+    assert_eq!(
+        adapter.on_mouse(WM_RBUTTONDOWN, &make_mouse(104, 102, LLMHF_INJECTED_FLAG)),
+        MouseHookOutcome::Pass
+    );
+    assert_eq!(
+        adapter.on_mouse(WM_RBUTTONUP, &make_mouse(104, 102, LLMHF_INJECTED_FLAG)),
+        MouseHookOutcome::Pass
+    );
+
+    // Right-drag gesture: suppresses without replaying and emits MouseGesture.
+    assert_eq!(
+        adapter.on_mouse(WM_RBUTTONDOWN, &make_mouse(100, 100, 0)),
+        MouseHookOutcome::Suppress
+    );
+    assert_eq!(
+        adapter.on_mouse(WM_MOUSEMOVE, &make_mouse(200, 100, 0)),
+        MouseHookOutcome::Pass
+    );
+    assert_eq!(
+        adapter.on_mouse(WM_RBUTTONUP, &make_mouse(200, 100, 0)),
+        MouseHookOutcome::Suppress
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(InputAction::MouseGesture(ref s)) if s == "toggle_hover_free"
+    ));
+}
+
 impl HookAdapter {
     fn sync_cfg(&mut self) {
         let cur_ver = LISTENER_CFG_VER.load(Ordering::Acquire);
@@ -183,7 +268,7 @@ impl HookAdapter {
         self.sync_timer();
     }
 
-    fn on_mouse(&mut self, msg: u32, ms: &MSLLHOOKSTRUCT) -> bool {
+    fn on_mouse(&mut self, msg: u32, ms: &MSLLHOOKSTRUCT) -> MouseHookOutcome {
         // Precision touchpads may inject wheel messages. They can cancel an
         // existing physical Ctrl hold, but never synthesize a new trigger.
         if matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
@@ -192,10 +277,10 @@ impl HookAdapter {
                 self.emit_all(acts);
                 self.sync_timer();
             }
-            return false;
+            return MouseHookOutcome::Pass;
         }
         if (ms.flags & LLMHF_INJECTED_FLAG) != 0 {
-            return false;
+            return MouseHookOutcome::Pass;
         }
         self.sync_cfg();
         let now = Instant::now();
@@ -211,7 +296,7 @@ impl HookAdapter {
             {
                 self.sync_timer();
             }
-            return false;
+            return MouseHookOutcome::Pass;
         }
 
         let recording = is_hotkey_recording();
@@ -282,7 +367,7 @@ impl HookAdapter {
                 if self.sm.on_gesture_button_down(pos, "right", recording) {
                     self.gesture_btn_active = Some("right");
                     self.sync_timer();
-                    return true;
+                    return MouseHookOutcome::Suppress;
                 }
                 let acts = self.sm.on_rbutton_down(pos, recording);
                 self.emit_all(acts);
@@ -297,10 +382,11 @@ impl HookAdapter {
                         if !recording {
                             let _ = self.tx.send(InputAction::OutsideClick);
                         }
-                        send_synthetic_mouse_click("right");
+                        self.sync_timer();
+                        return MouseHookOutcome::SuppressAndReplay("right");
                     }
                     self.sync_timer();
-                    return true;
+                    return MouseHookOutcome::Suppress;
                 }
                 let acts = self.sm.on_rbutton_up(recording);
                 self.emit_all(acts);
@@ -309,21 +395,21 @@ impl HookAdapter {
             WM_MBUTTONDOWN if self.sm.on_gesture_button_down(pos, "middle", recording) => {
                 self.gesture_btn_active = Some("middle");
                 self.sync_timer();
-                return true;
+                return MouseHookOutcome::Suppress;
             }
             WM_MBUTTONUP if self.gesture_btn_active == Some("middle") => {
                 self.gesture_btn_active = None;
                 let (moved, acts) = self.sm.on_gesture_button_up(pos, recording);
                 self.emit_all(acts);
-                if !moved {
-                    send_synthetic_mouse_click("middle");
-                }
                 self.sync_timer();
-                return true;
+                if !moved {
+                    return MouseHookOutcome::SuppressAndReplay("middle");
+                }
+                return MouseHookOutcome::Suppress;
             }
             _ => {}
         }
-        false
+        MouseHookOutcome::Pass
     }
 }
 
@@ -339,7 +425,8 @@ unsafe extern "system" fn keyboard_hook_proc(
     if code >= 0 && lparam != 0 {
         let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
         HOOK_ADAPTER.with(|cell| {
-            if let Some(st) = cell.borrow_mut().as_mut() {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                let Some(st) = guard.as_mut() else { return };
                 st.on_keyboard(wparam as u32, kb);
             }
         });
@@ -348,19 +435,30 @@ unsafe extern "system" fn keyboard_hook_proc(
 }
 
 unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let mut suppress = false;
+    let mut outcome = MouseHookOutcome::Pass;
     if code >= 0 && lparam != 0 {
+        let msg = wparam as u32;
         let ms = &*(lparam as *const MSLLHOOKSTRUCT);
+        if !matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) && (ms.flags & LLMHF_INJECTED_FLAG) != 0 {
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
         HOOK_ADAPTER.with(|cell| {
-            if let Some(st) = cell.borrow_mut().as_mut() {
-                suppress = st.on_mouse(wparam as u32, ms);
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                let Some(st) = guard.as_mut() else { return };
+                outcome = st.on_mouse(msg, ms);
             }
         });
     }
-    if suppress {
-        return 1;
+    match outcome {
+        MouseHookOutcome::Pass => CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam),
+        MouseHookOutcome::Suppress => 1,
+        MouseHookOutcome::SuppressAndReplay(btn) => {
+            // Replaying via SendInput synchronously re-enters WH_MOUSE_LL on this thread,
+            // so it must run strictly after HOOK_ADAPTER's RefCell borrow has been dropped.
+            send_synthetic_mouse_click(btn);
+            1
+        }
     }
-    CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
 }
 
 pub fn start_input_listener<F>(cfg: Arc<Mutex<ListenerConfig>>, on_event: F)
@@ -421,7 +519,8 @@ where
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                     if msg.message == WM_TIMER {
                         HOOK_ADAPTER.with(|cell| {
-                            if let Some(st) = cell.borrow_mut().as_mut() {
+                            if let Ok(mut guard) = cell.try_borrow_mut() {
+                                let Some(st) = guard.as_mut() else { return };
                                 st.on_timer();
                             }
                         });
