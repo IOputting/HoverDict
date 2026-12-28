@@ -1,0 +1,50 @@
+import { Theme } from "theme.slint";
+
+export component ToastWindow inherits Window {
+    title: "";
+    width: 260px;
+    height: 36px;
+    no-frame: true;
+    always-on-top: true;
+    in property <bool> opaque-card: false;
+    background: root.opaque-card ? Theme.popup : transparent;
+    default-font-family: Theme.font-family;
+
+    in-out property <string> message: "";
+    in-out property <bool> active: true;
+
+    Rectangle {
+        x: root.opaque-card ? 0px : 2px;
+        y: root.opaque-card ? 0px : 2px;
+        width: root.opaque-card ? parent.width : parent.width - 4px;
+        height: root.opaque-card ? parent.height : parent.height - 4px;
+        border-radius: root.opaque-card ? 0px : 16px;
+        border-width: 1px;
+        border-color: root.active ? Theme.accent.transparentize(0.45) : Theme.border;
+        background: Theme.popup;
+
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 8px;
+            alignment: center;
+
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 4px;
+                background: root.active ? Theme.success : Theme.muted;
+            }
+
+            Text {
+                text: root.message;
+                font-size: Theme.fs-xs;
+                font-weight: 600;
+                color: Theme.text;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}

@@ -8,24 +8,61 @@ extern "C" {
     fn CGRequestScreenCaptureAccess() -> bool;
 }
 
+pub fn capture_granted() -> bool {
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
 /// Check macOS Screen Recording permission; on first denial per session, trigger the
 /// native macOS permission prompt and notify the user where to grant it.
 pub fn ensure_screen_capture_permission() -> bool {
+    check_capture_permission(true)
+}
+
+fn check_capture_permission(explicit: bool) -> bool {
     if unsafe { CGPreflightScreenCaptureAccess() } {
         return true;
     }
     static PROMPTED: AtomicBool = AtomicBool::new(false);
-    if !PROMPTED.swap(true, Ordering::SeqCst) {
+    let first = !PROMPTED.swap(true, Ordering::SeqCst);
+    if first {
         let granted = unsafe { CGRequestScreenCaptureAccess() };
         if granted {
             return true;
         }
+    }
+    if first || explicit {
         crate::platform::send_notification(
             "HoverDict 需要屏幕录制权限",
             "请在「系统设置 → 隐私与安全性 → 屏幕录制」中允许 HoverDict，授权后重启生效",
         );
     }
     false
+}
+
+// Always reap a timed-out child so a hung system tool cannot hold the capture lock.
+pub(crate) fn run_capture(cmd: &mut Command, timeout_secs: u64) -> Result<bool, String> {
+    let mut child = cmd.spawn().map_err(|e| format!("无法启动系统截图工具：{e}"))?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.success()),
+            Ok(None) if start.elapsed().as_secs() < timeout_secs => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(result.err().map_or_else(|| "系统截图超时，请重试".into(), |e| e.to_string()));
+            }
+        }
+    }
+}
+
+#[test]
+fn capture_command_deadline() {
+    assert!(run_capture(Command::new("/bin/sleep").arg("5"), 0)
+        .unwrap_err().contains("超时"));
+    assert!(run_capture(Command::new("/bin/sleep").arg("0"), 2).unwrap());
 }
 
 pub struct SilentCapturer;
@@ -56,7 +93,7 @@ impl SilentCapturer {
         _sw: i32,
         _sh: i32,
     ) -> Option<(RgbImage, i32, i32, f32, f32)> {
-        if !ensure_screen_capture_permission() {
+        if !check_capture_permission(false) {
             return None;
         }
         // Global CoreGraphics points, including negative display origins.
@@ -81,12 +118,11 @@ impl SilentCapturer {
             let tmp = crate::core::cache::create_owned_temp_path("hd_hov", "png").ok()?;
             let _cleanup = TempCleanup(tmp.clone());
             let rect = format!("{ax},{ay},{aw},{ah}");
-            let ok = Command::new("screencapture")
-                .args(["-x", "-R", &rect])
-                .arg(&tmp)
-                .status()
-                .ok()?
-                .success();
+            let ok = run_capture(
+                Command::new("/usr/sbin/screencapture")
+                    .args(["-x", "-t", "png"]).arg(format!("-R{rect}")).arg(&tmp),
+                4,
+            ).inspect_err(|e| crate::core::log::warn("hover", e)).ok()?;
             if !ok || !tmp.exists() {
                 return None;
             }

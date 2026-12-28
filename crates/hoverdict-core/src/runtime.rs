@@ -1,5 +1,5 @@
 //! Global Tokio runtime handle so non-Tokio threads (UI event loop, OS input hooks, tray)
-//! can spawn async tasks without requiring Tauri's runtime wrapper.
+//! can spawn async tasks cleanly.
 
 use std::future::Future;
 use std::sync::OnceLock;

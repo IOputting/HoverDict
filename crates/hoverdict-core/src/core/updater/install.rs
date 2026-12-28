@@ -126,6 +126,192 @@ pub(super) fn extract_archive(archive_path: &Path, extract_dir: &Path) -> Result
     Err(format!("更新包中未找到 {bin}"))
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn enclosing_app(exe: &Path) -> Option<&Path> {
+    let bundle = exe.ancestors().nth(3)?;
+    (bundle.extension()? == "app" && exe.ends_with("Contents/MacOS/hoverdict")).then_some(bundle)
+}
+
+#[cfg(target_os = "macos")]
+fn matches_bundle(app: &Path, version: Option<&str>) -> bool {
+    let plist = app.join("Contents/Info.plist");
+    let has = |field: &str, expected: &str| {
+        std::process::Command::new("/usr/bin/plutil")
+            .args(["-extract", field, "raw", "-o", "-"])
+            .arg(&plist)
+            .output()
+            .is_ok_and(|out| out.status.success()
+                && String::from_utf8_lossy(&out.stdout).trim() == expected)
+    };
+    has("CFBundleIdentifier", "io.github.hoverdict.macos")
+        && has("CFBundleExecutable", "hoverdict")
+        && version.is_none_or(|v| has("CFBundleShortVersionString", v))
+}
+
+#[cfg(target_os = "macos")]
+fn swap_apps(staged: &Path, target: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let a = std::ffi::CString::new(staged.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    let b = std::ffi::CString::new(target.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    // SAFETY: both paths are NUL-terminated and valid for this syscall.
+    if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } == 0 {
+        Ok(())
+    } else {
+        Err(format!("无法交换应用包，请将应用移至可写目录: {}", std::io::Error::last_os_error()))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn replace_app(target: &Path, source: &Path, version: &str, show: bool) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::{Command, Stdio};
+
+    // The archive passed Minisign + SHA-256 verification upstream. Copy and
+    // validate the entire app on the destination volume before swapping names.
+    let parent = target.parent().ok_or("无法定位应用目录")?;
+    let staged = parent.join(format!(".hoverdict-{}.app", uuid::Uuid::new_v4()));
+    if !matches_bundle(target, None) {
+        return Err("当前应用标识不匹配，已取消自动更新".into());
+    }
+    let valid = source.join("Contents/MacOS/hoverdict").is_file()
+        && source.join("Contents/Helpers/macos_ocr_helper").is_file()
+        && Command::new("/usr/bin/ditto").arg(source).arg(&staged)
+            .status().is_ok_and(|s| s.success())
+        && matches_bundle(&staged, Some(version))
+        && Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"])
+            .arg(&staged).status().is_ok_and(|s| s.success());
+    if !valid {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err("未找到完整可验证的应用包，原版已保留，请从 Releases 手动更新".into());
+    }
+    let inode = staged.symlink_metadata().map_err(|e| e.to_string())?.ino();
+    if let Err(e) = swap_apps(&staged, target) {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(e);
+    }
+    let flag = if show { "--updated" } else { "--updated-silent" };
+    // Run the old, known-working executable as the independent watchdog.
+    if let Err(e) = Command::new(staged.join("Contents/MacOS/hoverdict"))
+        .arg("--watch-app-update").arg(target).arg(flag).arg(version)
+        .arg(std::process::id().to_string()).arg(inode.to_string())
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+    {
+        swap_apps(&staged, target)?;
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(format!("安排重启失败，已恢复原应用: {e}"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn launch_and_probe(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+    probe: impl Fn(&str) -> bool,
+) -> bool {
+    use std::time::{Duration, Instant};
+    let Ok(mut child) = command.spawn() else { return false };
+    let pid = child.id().to_string();
+    let start = Instant::now();
+    let mut ready = false;
+    while start.elapsed() < timeout {
+        std::thread::sleep(Duration::from_millis(250));
+        if !matches!(child.try_wait(), Ok(None)) {
+            return false;
+        }
+        if probe(&pid) {
+            if ready && matches!(child.try_wait(), Ok(None)) {
+                // Leave the healthy app running after this short-lived watchdog exits.
+                return true;
+            }
+            ready = true;
+        } else {
+            ready = false;
+        }
+    }
+    // Only terminate our own failed child, never an unrelated IPC owner.
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn finish_app_update(backup: &Path, target: &Path, healthy: bool) -> Result<(), String> {
+    if !healthy {
+        swap_apps(backup, target)?;
+    }
+    // On rollback the backup path now contains the failed build.
+    std::fs::remove_dir_all(backup).map_err(|e| format!("无法清理 {}: {e}", backup.display()))
+}
+
+#[cfg(target_os = "macos")]
+pub fn watch_app_update() -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+    let args: Vec<_> = std::env::args_os().skip(2).collect();
+    let [path, flag, version, pid, inode] = args.as_slice() else {
+        return Err("更新参数不完整".into());
+    };
+    let exe = resolve_target_exe()?;
+    let backup = enclosing_app(&exe).ok_or("无法定位备份应用")?;
+    let target = Path::new(path);
+    let is_backup = backup.file_stem().and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix(".hoverdict-"))
+        .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok());
+    let old_pid = pid.to_str().and_then(|s| s.parse::<i32>().ok())
+        .filter(|p| *p > 1).ok_or("无效的进程号")?;
+    let version = version.to_str().ok_or("无效的版本号")?;
+    let expected = inode.to_str().and_then(|s| s.parse::<u64>().ok()).ok_or("无效的应用标识")?;
+    let previous = backup.symlink_metadata().map_err(|e| e.to_string())?.ino();
+    let unchanged = || {
+        target.symlink_metadata().is_ok_and(|m| m.is_dir() && m.ino() == expected)
+            && backup.symlink_metadata().is_ok_and(|m| m.is_dir() && m.ino() == previous)
+    };
+    // SAFETY: getppid has no arguments. A fast parent exit reparents us to launchd.
+    let parent = unsafe { libc::getppid() };
+    if parent != old_pid && parent != 1 {
+        return Err("更新进程不匹配".into());
+    }
+    if !is_backup || backup.parent() != target.parent() || target == backup
+        || target.extension() != Some(std::ffi::OsStr::new("app"))
+        || !matches!(flag.to_str(), Some("--updated" | "--updated-silent"))
+        || !unchanged() || !matches_bundle(backup, None) || !matches_bundle(target, Some(version))
+    {
+        return Err(format!("应用路径或版本已改变，保留备份 {}", backup.display()));
+    }
+    let start = Instant::now();
+    // SAFETY: signal zero checks existence without sending a signal.
+    while unsafe { libc::kill(old_pid, 0) } == 0 {
+        if start.elapsed() >= Duration::from_secs(30) {
+            if unchanged() {
+                swap_apps(backup, target)?;
+            }
+            return Err("旧进程未退出，已停止更新，请检查应用目录".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !unchanged() {
+        return Err("应用已被移动，保留备份".into());
+    }
+    let healthy = launch_and_probe(
+        Command::new(target.join("Contents/MacOS/hoverdict")).arg(flag).arg(version),
+        Duration::from_secs(30),
+        |pid| crate::platform::ipc::send_command("update_probe", Some(pid)),
+    );
+    if !unchanged() {
+        return Err("启动期间应用被替换，保留备份".into());
+    }
+    finish_app_update(backup, target, healthy)?;
+    if !healthy {
+        if !Command::new("/usr/bin/open").arg(target).status().is_ok_and(|s| s.success()) {
+            return Err("旧版已恢复，请手动启动".into());
+        }
+        return Err("新版未正常启动，已恢复旧版".into());
+    }
+    Ok(())
+}
+
 pub(super) fn stage_and_schedule_replace(
     extracted_bin: &Path,
     tmp_dir: &Path,
@@ -133,6 +319,13 @@ pub(super) fn stage_and_schedule_replace(
     open_settings_after: bool,
 ) -> Result<(), String> {
     let target_exe = resolve_target_exe()?;
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = enclosing_app(&target_exe) {
+        let source = extracted_bin.with_file_name("HoverDict.app");
+        replace_app(bundle, &source, new_version, open_settings_after)?;
+        let _ = std::fs::remove_dir_all(tmp_dir);
+        return Ok(());
+    }
     let parent = target_exe
         .parent()
         .ok_or_else(|| "无法确定当前应用所在目录".to_string())?;
@@ -252,6 +445,57 @@ pub(super) fn stage_and_schedule_replace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_failed_launch_restores_old_bundle_and_success_retires_backup() {
+        use std::process::Command;
+        use std::time::Duration;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let backup = root.join("old.app");
+        let target = root.join("Test App.app");
+        for healthy in [false, true] {
+            std::fs::create_dir_all(&backup).unwrap();
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(backup.join("version"), "old").unwrap();
+            std::fs::write(target.join("version"), "new").unwrap();
+            finish_app_update(&backup, &target, healthy).unwrap();
+            assert_eq!(std::fs::read_to_string(target.join("version")).unwrap(),
+                if healthy { "new" } else { "old" });
+            assert!(!backup.exists());
+        }
+        assert!(!launch_and_probe(&mut Command::new("/usr/bin/false"), Duration::from_secs(2), |_| false));
+        assert!(!launch_and_probe(Command::new("/bin/sleep").arg("5"), Duration::from_millis(300), |_| false));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_update_checks_identity_and_version_before_swapping() {
+        let root = std::env::temp_dir().join(format!("hd_bundle_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("Contents")).unwrap();
+        let plist = root.join("Contents/Info.plist");
+        let metadata = r#"<plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>io.github.hoverdict.macos</string>
+            <key>CFBundleExecutable</key><string>hoverdict</string>
+            <key>CFBundleShortVersionString</key><string>1.2.3</string>
+        </dict></plist>"#;
+        std::fs::write(&plist, metadata).unwrap();
+        assert!(matches_bundle(&root, None));
+        assert!(matches_bundle(&root, Some("1.2.3")));
+        assert!(!matches_bundle(&root, Some("1.2.4")));
+        std::fs::write(&plist, metadata.replace("io.github.hoverdict.macos", "other.app")).unwrap();
+        assert!(!matches_bundle(&root, None));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bundle_updates_only_replace_an_enclosing_application() {
+        let app = Path::new("/Applications/Renamed HoverDict.app");
+        assert_eq!(enclosing_app(&app.join("Contents/MacOS/hoverdict")), Some(app));
+        assert_eq!(enclosing_app(Path::new("/Users/me/.local/bin/hoverdict")), None);
+        assert_eq!(enclosing_app(&app.join("hoverdict")), None);
+    }
 
     #[test]
     fn test_strip_windows_verbatim_prefix() {

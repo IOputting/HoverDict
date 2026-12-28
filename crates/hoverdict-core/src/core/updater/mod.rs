@@ -1,6 +1,9 @@
 mod install;
 mod verify;
 
+#[cfg(target_os = "macos")]
+pub use install::watch_app_update;
+
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 

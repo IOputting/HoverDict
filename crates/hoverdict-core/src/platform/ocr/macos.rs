@@ -29,11 +29,47 @@ fn install_helper(dir: &std::path::Path) -> std::io::Result<PathBuf> {
     result.map(|_| bin)
 }
 
+fn bundle_helper(exe: &std::path::Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    if !macos.ends_with("MacOS") || !contents.ends_with("Contents")
+        || contents.parent()?.extension()? != "app"
+    {
+        return None;
+    }
+    Some(contents.join("Helpers/macos_ocr_helper"))
+}
+
+#[test]
+fn helper_only_resolves_in_an_application_bundle() {
+    assert_eq!(
+        bundle_helper(std::path::Path::new("/Applications/My App.app/Contents/MacOS/hoverdict")),
+        Some(PathBuf::from("/Applications/My App.app/Contents/Helpers/macos_ocr_helper")),
+    );
+    assert!(bundle_helper(std::path::Path::new("/usr/local/bin/hoverdict")).is_none());
+    assert!(bundle_helper(std::path::Path::new("/tmp/Contents/MacOS/hoverdict")).is_none());
+}
+
 pub(super) fn get_macos_ocr_helper() -> Result<PathBuf, String> {
+    let bundled = std::env::current_exe().ok().and_then(|p| bundle_helper(&p));
+    if let Some(helper) = bundled.filter(|path| {
+        path.symlink_metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }) {
+        return Ok(helper);
+    }
     install_helper(&crate::core::config::cache_dir()).map_err(|e| format!("无法安装 Vision 助手: {e}"))
 }
 
 fn run(mode: &str, path: &std::path::Path, extra: &[String]) -> Result<String, String> {
+    run_cancellable(mode, path, extra, &|| false)
+}
+
+fn run_cancellable(
+    mode: &str,
+    path: &std::path::Path,
+    extra: &[String],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
     use std::io::Read;
     use std::process::Stdio;
     let launch = || Command::new(get_macos_ocr_helper()?).arg(mode).arg(path).args(extra)
@@ -45,8 +81,17 @@ fn run(mode: &str, path: &std::path::Path, extra: &[String]) -> Result<String, S
         pipe.read_to_string(&mut text).map(|_| text)
     });
     let start = std::time::Instant::now();
-    let timeout = if mode == "select" { 120 } else { 20 };
+    let timeout = match mode {
+        "select" => 120,
+        "boxes" => 4,
+        _ => 20,
+    };
     let status = loop {
+        if cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("识别已取消".into());
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if start.elapsed().as_secs() < timeout =>
@@ -105,11 +150,16 @@ pub(super) fn run_macos_ocr_boxes(
     img_w: u32,
     img_h: u32,
     scale: i32,
+    cancelled: &dyn Fn() -> bool,
 ) -> Option<Vec<OcrBox>> {
+    if cancelled() {
+        return None;
+    }
     let tmp = crate::core::cache::create_owned_temp_path("hd_macocr", "png").ok()?;
     let result = std::fs::write(&tmp, png_bytes).map_err(|e| e.to_string())
-        .and_then(|_| run("boxes", &tmp, &[img_w.to_string(), img_h.to_string()]));
+        .and_then(|_| run_cancellable("boxes", &tmp, &[img_w.to_string(), img_h.to_string()], cancelled));
     let _ = std::fs::remove_file(&tmp);
+    if cancelled() { return None; }
     let raw = result.inspect_err(|e| crate::core::log::warn("ocr", e)).ok()?;
     let mut boxes = Vec::new();
     for line in raw.lines() {

@@ -18,6 +18,28 @@ if [[ -z "${HOVERDICT_INSTALL_DIR:-}" && -f "${BASH_SOURCE[0]:-}" ]]; then
   if [[ -f "$here/hoverdict" ]]; then dir="$here"; fi
 fi
 bin="$dir/hoverdict"
+bundle=""
+if [[ "$(uname -s)" == Darwin ]]; then
+  if [[ -z "${HOVERDICT_INSTALL_DIR:-}" ]]; then
+    if [[ -n "${here:-}" && ( -f "$here/hoverdict" || -d "$here/HoverDict.app" ) ]]; then
+      dir="$here"
+    elif [[ -d "$HOME/Applications/HoverDict.app" && -d /Applications/HoverDict.app ]]; then
+      echo "Multiple Mac installations found. Set HOVERDICT_INSTALL_DIR to the intended Applications directory." >&2
+      exit 1
+    elif [[ -d "$HOME/Applications/HoverDict.app" ]]; then
+      dir="$HOME/Applications"
+    elif [[ -d "/Applications/HoverDict.app" ]]; then
+      dir="/Applications"
+    fi
+  fi
+  bin="$dir/hoverdict"
+  if [[ -d "$dir/HoverDict.app" ]]; then
+    bundle="$dir/HoverDict.app"
+    [[ ! -L "$bundle" && "$dir" == /* && "$dir" != / ]] || exit 1
+    [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bundle/Contents/Info.plist")" == io.github.hoverdict.macos ]] || exit 1
+    bin="$bundle/Contents/MacOS/hoverdict"
+  fi
+fi
 flag=--hoverdict-purge-referenced-credentials
 if [[ "$dir" != /* || -L "$bin" || ! -f "$bin" || ! -x "$bin" ]] ||
    ! LC_ALL=C grep -aFq -- "$flag" "$bin"; then
@@ -39,7 +61,7 @@ case "$(uname -s)" in
   *) exit 2 ;;
 esac
 [[ "$cfg" == /* && "$cache" == /* ]] || exit 2
-printf 'Program and launch entries (shared across installations)\n  %s\n' "$bin"
+printf 'Program and launch entries\n  %s\n' "${bundle:-$bin}"
 printf '  %s\n' "${entries[@]}"
 if [[ "$(uname -s)" == Linux ]]; then echo "Check GNOME shortcuts targeting $bin for removal"; fi
 if ((credentials)); then echo "Delete keyring accounts referenced in $cfg/config.json"; fi
@@ -78,7 +100,16 @@ except (subprocess.CalledProcessError, ValueError, SyntaxError):
     print("Check GNOME shortcuts manually.", file=sys.stderr)
 PY
 fi
-rm -f -- "${entries[@]}"
+if [[ "$(uname -s)" == Darwin && -f "${entries[0]}" ]]; then
+  target=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "${entries[0]}" 2>/dev/null || true)
+  if [[ "$target" == "$bin" ]]; then rm -f -- "${entries[0]}"; fi
+else
+  rm -f -- "${entries[@]}"
+fi
 if ((data)); then rm -rf -- "$cfg" "$cache"; fi
-rm -f -- "$bin"
+if [[ -n "$bundle" ]]; then
+  rm -rf -- "$bundle"
+else
+  rm -f -- "$bin"
+fi
 echo "Removed the listed items. Check custom shortcuts and older installations separately."

@@ -425,7 +425,7 @@ fn speak_impl(
             return;
         }
 
-        let url = match audio_url.filter(|u| !u.is_empty()) {
+        let url = match audio_url {
             Some(u) => u,
             None => {
                 let short: String = clean.chars().take(180).collect();

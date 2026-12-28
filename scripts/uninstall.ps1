@@ -23,7 +23,9 @@ Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "io.github.hoverdict") -Re
 Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "io.github.hoverdict.linux") -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Host "Removing temporary files..."
-Get-ChildItem -Path $env:TEMP -Filter "hd_*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath (Join-Path $env:TEMP "hoverdict-tmp") -Recurse -Force -ErrorAction SilentlyContinue
+Get-ChildItem -Path $env:TEMP -Filter "hd_update_*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+Get-ChildItem -Path $env:TEMP -Filter "hd_install_*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Host ""
 Write-Host "HoverDict and all configuration/cache files have been completely removed."

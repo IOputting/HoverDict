@@ -151,6 +151,8 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
+        #[cfg(target_os = "macos")]
+        send_notification("HoverDict OCR", "截图正在进行，请先完成框选或按 Esc 取消");
         return;
     }
 

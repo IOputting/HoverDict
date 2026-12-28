@@ -166,6 +166,26 @@ pub fn configure_popup_window(win: &slint::Window, is_overlay: bool) {
     });
 }
 
+pub fn configure_toast_window(win: &slint::Window) {
+    let _ = win.with_winit_window(|w| {
+        #[cfg(not(target_os = "windows"))]
+        {
+            w.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
+            w.set_decorations(false);
+        }
+
+        #[cfg(target_os = "windows")]
+        if let Some(raw) = win32_hwnd(w) {
+            popup::configure_click_through(raw);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            configure_popup_x11(w, false);
+        }
+    });
+}
+
 /// Hint the OS allocator to release freed heap / softbuffer / GDI pages from the process
 /// working set when heavy windows are hidden or destroyed. Zero impact on active rendering.
 pub fn trim_process_working_set() {
@@ -218,7 +238,7 @@ pub fn apply_rounded_region_phys(
                 let right = (pw - inset).max(inset + 4);
                 let bottom = (ph - inset).max(inset + 4);
                 unsafe {
-                    let rgn = CreateRoundRectRgn(inset, inset, right + 1, bottom + 1, diam, diam);
+                    let rgn = CreateRoundRectRgn(inset, inset, right, bottom, diam, diam);
                     if !rgn.is_null() {
                         // Ownership of `rgn` transfers to OS only when SetWindowRgn succeeds (non-zero).
                         if SetWindowRgn(raw, rgn, 1) == 0 {
@@ -416,20 +436,6 @@ pub fn position_popup_window(
     });
 }
 
-/// Focus a window safely on Linux X11/XWayland without calling winit's raw `focus_window()`
-/// (which calls `XSetInputFocus` on winit's display connection and panics with `BadMatch` if
-/// the window is still mapping).
-#[cfg(target_os = "linux")]
-pub fn safe_focus_window(win: &slint::Window) {
-    let _ = win.with_winit_window(|w| {
-        if x11_window_id(w).is_some() {
-            force_activate_x11(w);
-        } else {
-            w.focus_window();
-        }
-    });
-}
-
 pub fn force_activate_overlay(win: &slint::Window) {
     let _ = win.with_winit_window(|w| {
         #[cfg(target_os = "windows")]
@@ -577,12 +583,30 @@ pub fn read_window_outer_rect(win: &slint::Window) -> Option<(i32, i32, i32, i32
     out
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn geometry_in_points(physical: [i32; 4], scale: f64) -> [i32; 4] {
+    physical.map(|v| (v as f64 / scale.max(0.5)).round() as i32)
+}
+
+#[test]
+fn retina_save_restore_is_stable_on_negative_origin_screens() {
+    let original = [-1210, -53, 361, 231];
+    let mut saved = original;
+    for scale in [2, 2, 1, 2].into_iter().cycle().take(20) {
+        saved = geometry_in_points(saved.map(|v| v * scale), scale as f64);
+        assert_eq!(saved, original);
+    }
+}
+
 pub fn read_window_inner_geom(win: &slint::Window) -> Option<[i32; 4]> {
     let mut out = None;
     let _ = win.with_winit_window(|ww| {
         if let Ok(pos) = ww.outer_position() {
             let sz = ww.inner_size();
-            out = Some([pos.x, pos.y, sz.width as i32, sz.height as i32]);
+            let geometry = [pos.x, pos.y, sz.width as i32, sz.height as i32];
+            #[cfg(target_os = "macos")]
+            let geometry = geometry_in_points(geometry, ww.scale_factor());
+            out = Some(geometry);
         }
     });
     out
@@ -786,6 +810,19 @@ mod linux_x11 {
             unsafe extern "C" fn(*mut c_void, c_ulong, c_int, *mut c_int) -> *mut XRRMonitorInfo,
         >,
         pub xrr_free_monitors: Option<unsafe extern "C" fn(*mut XRRMonitorInfo)>,
+        pub xshape_combine_rectangles: Option<
+            unsafe extern "C" fn(
+                *mut c_void,
+                c_ulong,
+                c_int,
+                c_int,
+                c_int,
+                *const super::XRectangle,
+                c_int,
+                c_int,
+                c_int,
+            ),
+        >,
     }
 
     unsafe impl Send for X11Fns {}
@@ -813,6 +850,12 @@ mod linux_x11 {
             } else {
                 (None, None)
             };
+            let xext = libc::dlopen(c"libXext.so.6".as_ptr(), libc::RTLD_LAZY);
+            let xshape_combine_rectangles = if !xext.is_null() {
+                sym(xext, c"XShapeCombineRectangles")
+            } else {
+                None
+            };
             Some(X11Fns {
                 open_display: sym(x11, c"XOpenDisplay")?,
                 close_display: sym(x11, c"XCloseDisplay")?,
@@ -830,6 +873,7 @@ mod linux_x11 {
                 flush: sym(x11, c"XFlush")?,
                 xrr_get_monitors,
                 xrr_free_monitors,
+                xshape_combine_rectangles,
             })
         })
         .as_ref()
@@ -898,7 +942,72 @@ pub fn enumerate_monitors_os() -> Vec<MonitorRect> {
     }
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+// Query the current topology even before the first winit window is mapped.
+// CGDisplayBounds uses the same top-left global point space as CGEventGetLocation.
+#[cfg(target_os = "macos")]
+pub fn enumerate_monitors_os() -> Vec<MonitorRect> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Rect {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGGetActiveDisplayList(max: u32, ids: *mut u32, count: *mut u32) -> i32;
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(id: u32) -> Rect;
+        fn CGDisplayCopyDisplayMode(id: u32) -> *const c_void;
+        fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
+        fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
+        fn CGDisplayModeRelease(mode: *const c_void);
+    }
+
+    let mut ids = [0u32; 32];
+    let mut count = 0;
+    let mut monitors = Vec::new();
+    // SAFETY: the output buffer holds max IDs. Each non-null copied mode is
+    // inspected before release, and no borrowed display data escapes.
+    unsafe {
+        if CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) != 0 {
+            return monitors;
+        }
+        let primary = CGMainDisplayID();
+        for id in ids.into_iter().take(count as usize) {
+            let bounds = CGDisplayBounds(id);
+            let (x, y) = (bounds.x.round() as i32, bounds.y.round() as i32);
+            let (w, h) = (bounds.w.round() as i32, bounds.h.round() as i32);
+            if w <= 0 || h <= 0 {
+                continue;
+            }
+            let mode = CGDisplayCopyDisplayMode(id);
+            let scale = if mode.is_null() {
+                1.0
+            } else {
+                let width = CGDisplayModeGetWidth(mode).max(1);
+                let pixels = CGDisplayModeGetPixelWidth(mode);
+                CGDisplayModeRelease(mode);
+                (pixels as f64 / width as f64).max(1.0)
+            };
+            monitors.push(MonitorRect {
+                x, y, w, h,
+                work_x: x,
+                work_y: y,
+                work_w: w,
+                work_h: h,
+                scale,
+                is_primary: id == primary,
+            });
+        }
+    }
+    monitors
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 pub fn enumerate_monitors_os() -> Vec<MonitorRect> {
     Vec::new()
 }
@@ -906,7 +1015,6 @@ pub fn enumerate_monitors_os() -> Vec<MonitorRect> {
 pub fn read_available_monitors(win: &slint::Window) -> Vec<MonitorRect> {
     #[cfg(target_os = "windows")]
     {
-        let _ = win;
         let os_mons = enumerate_monitors_os();
         if !os_mons.is_empty() {
             return os_mons;
@@ -1198,61 +1306,6 @@ fn rounded_rect_scanlines(x0: i32, y0: i32, x1: i32, y1: i32, radius: i32) -> Ve
 }
 
 #[cfg(target_os = "linux")]
-type XShapeOpenDisplayFn = unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_void;
-#[cfg(target_os = "linux")]
-type XShapeCloseDisplayFn = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
-#[cfg(target_os = "linux")]
-type XShapeFlushFn = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
-#[cfg(target_os = "linux")]
-type XShapeCombineRectsFn = unsafe extern "C" fn(
-    *mut std::ffi::c_void,
-    std::ffi::c_ulong,
-    std::ffi::c_int,
-    std::ffi::c_int,
-    std::ffi::c_int,
-    *const XRectangle,
-    std::ffi::c_int,
-    std::ffi::c_int,
-    std::ffi::c_int,
-);
-
-#[cfg(target_os = "linux")]
-struct XShapeFns {
-    open: XShapeOpenDisplayFn,
-    close: XShapeCloseDisplayFn,
-    flush: XShapeFlushFn,
-    combine_rects: XShapeCombineRectsFn,
-}
-
-#[cfg(target_os = "linux")]
-fn load_xshape_fns() -> Option<&'static XShapeFns> {
-    use std::ffi::c_void;
-    use std::sync::OnceLock;
-    static FNS: OnceLock<Option<XShapeFns>> = OnceLock::new();
-    FNS.get_or_init(|| unsafe {
-        let x11 = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_LAZY);
-        let xext = libc::dlopen(c"libXext.so.6".as_ptr(), libc::RTLD_LAZY);
-        if x11.is_null() || xext.is_null() {
-            return None;
-        }
-        let p_open = libc::dlsym(x11, c"XOpenDisplay".as_ptr());
-        let p_close = libc::dlsym(x11, c"XCloseDisplay".as_ptr());
-        let p_flush = libc::dlsym(x11, c"XFlush".as_ptr());
-        let p_shape = libc::dlsym(xext, c"XShapeCombineRectangles".as_ptr());
-        if p_open.is_null() || p_close.is_null() || p_flush.is_null() || p_shape.is_null() {
-            return None;
-        }
-        Some(XShapeFns {
-            open: std::mem::transmute::<*mut c_void, XShapeOpenDisplayFn>(p_open),
-            close: std::mem::transmute::<*mut c_void, XShapeCloseDisplayFn>(p_close),
-            flush: std::mem::transmute::<*mut c_void, XShapeFlushFn>(p_flush),
-            combine_rects: std::mem::transmute::<*mut c_void, XShapeCombineRectsFn>(p_shape),
-        })
-    })
-    .as_ref()
-}
-
-#[cfg(target_os = "linux")]
 fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) {
     use std::sync::{Mutex, OnceLock};
     let Some(xid) = x11_window_id(w) else {
@@ -1261,15 +1314,17 @@ fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) {
     type LastShapeCache = Mutex<Option<(u64, Vec<XRectangle>)>>;
     static LAST_SHAPE: OnceLock<LastShapeCache> = OnceLock::new();
     let cache = LAST_SHAPE.get_or_init(|| Mutex::new(None));
-    if let Ok(mut g) = cache.lock() {
+    if let Ok(g) = cache.lock() {
         if let Some((prev_id, prev_rects)) = g.as_ref() {
             if *prev_id == xid && prev_rects.as_slice() == rects {
                 return;
             }
         }
-        *g = Some((xid, rects.to_vec()));
     }
-    let Some(fns) = load_xshape_fns() else {
+    let Some(fns) = linux_x11::load() else {
+        return;
+    };
+    let Some(combine_rects) = fns.xshape_combine_rectangles else {
         return;
     };
     const SHAPE_BOUNDING: std::ffi::c_int = 0;
@@ -1277,7 +1332,7 @@ fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) {
     const SHAPE_SET: std::ffi::c_int = 0;
     const UNSORTED: std::ffi::c_int = 0;
     unsafe {
-        let dpy = (fns.open)(std::ptr::null());
+        let dpy = (fns.open_display)(std::ptr::null());
         if dpy.is_null() {
             return;
         }
@@ -1287,7 +1342,7 @@ fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) {
             rects.as_ptr()
         };
         let len = rects.len().min(i32::MAX as usize) as std::ffi::c_int;
-        (fns.combine_rects)(
+        combine_rects(
             dpy,
             xid as std::ffi::c_ulong,
             SHAPE_BOUNDING,
@@ -1298,7 +1353,7 @@ fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) {
             SHAPE_SET,
             UNSORTED,
         );
-        (fns.combine_rects)(
+        combine_rects(
             dpy,
             xid as std::ffi::c_ulong,
             SHAPE_INPUT,
@@ -1310,7 +1365,10 @@ fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) {
             UNSORTED,
         );
         (fns.flush)(dpy);
-        (fns.close)(dpy);
+        (fns.close_display)(dpy);
+    }
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((xid, rects.to_vec()));
     }
 }
 

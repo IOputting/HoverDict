@@ -141,13 +141,14 @@ pub fn is_likely_text_surface(x: i32, y: i32) -> bool {
     {
         return false;
     }
-    // Known browser / Electron / terminal / editor / reader / chat window classes
+    // Known browser / Electron / terminal / editor / Office / Qt / WPF / reader / chat classes
     matches!(
         root_cls.as_str(),
         "Chrome_WidgetWin_1"
             | "Chrome_WidgetWin_0"
             | "MozillaWindowClass"
             | "ApplicationFrameWindow"
+            | "WinUIDesktopWin32WindowClass"
             | "CASCADIA_HOSTING_WINDOW_CLASS"
             | "ConsoleWindowClass"
             | "mintty"
@@ -159,11 +160,23 @@ pub fn is_likely_text_surface(x: i32, y: i32) -> bool {
             | "TXGuiFoundation"
             | "SUMATRA_PDF_FRAME"
             | "AcrobatSDIWindow"
-    ) || cls.starts_with("Chrome_RenderWidgetHostHWND")
+            | "OpusApp"
+            | "XLMAIN"
+            | "PPTFrameClass"
+            | "WPSOffice"
+    ) || root_cls.starts_with("Qt5QWindow")
+        || root_cls.starts_with("Qt6QWindow")
+        || root_cls.starts_with("HwndWrapper[")
+        || root_cls.starts_with("Foxit")
+        || root_cls.starts_with("CAJViewer")
+        || root_cls.starts_with("KSO")
+        || cls.starts_with("Chrome_RenderWidgetHostHWND")
         || cls.contains("Edit")
         || cls.contains("RichEdit")
         || cls.contains("Scintilla")
         || cls.contains("WebView")
+        || cls.contains("Document")
+        || cls.contains("RenderWidget")
 }
 
 enum UiaRequest {
@@ -461,7 +474,7 @@ fn wait_modifiers_released(max_wait: Duration) {
     }
 }
 
-fn send_ctrl_insert() {
+fn send_ctrl_key(vk_key: u16) {
     let make = |vk: u16, flags: u32| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -476,8 +489,8 @@ fn send_ctrl_insert() {
     };
     let inputs = [
         make(VK_CONTROL, 0),
-        make(VK_INSERT, 0),
-        make(VK_INSERT, KEYEVENTF_KEYUP),
+        make(vk_key, 0),
+        make(vk_key, KEYEVENTF_KEYUP),
         make(VK_CONTROL, KEYEVENTF_KEYUP),
     ];
     unsafe {
@@ -487,6 +500,79 @@ fn send_ctrl_insert() {
             std::mem::size_of::<INPUT>() as i32,
         );
     }
+}
+
+fn process_stem_for_hwnd(hwnd: HWND) -> String {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if hwnd.is_null() {
+        return String::new();
+    }
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid == 0 {
+        return String::new();
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return String::new();
+    }
+    let mut buf = [0u16; 512];
+    let mut size = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok == 0 || size == 0 {
+        return String::new();
+    }
+    let full = String::from_utf16_lossy(&buf[..size as usize]);
+    std::path::Path::new(&full)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim()
+        .to_lowercase()
+}
+
+fn is_terminal_window(hwnd: HWND) -> bool {
+    let cls = hwnd_class_name(hwnd);
+    if matches!(
+        cls.as_str(),
+        "CASCADIA_HOSTING_WINDOW_CLASS"
+            | "ConsoleWindowClass"
+            | "mintty"
+            | "VirtualConsoleClass"
+            | "PuTTY"
+            | "Alacritty"
+            | "org.wezfurlong.wezterm"
+    ) {
+        return true;
+    }
+    let proc_name = process_stem_for_hwnd(hwnd);
+    matches!(
+        proc_name.as_str(),
+        "cmd"
+            | "powershell"
+            | "pwsh"
+            | "windowsterminal"
+            | "wt"
+            | "mintty"
+            | "conhost"
+            | "alacritty"
+            | "wezterm-gui"
+            | "putty"
+            | "xshell"
+            | "tabby"
+            | "warp"
+            | "mobaxterm"
+            | "hyper"
+            | "kitty"
+    )
 }
 
 pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
@@ -523,19 +609,37 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
     }
     let seq_before = unsafe { GetClipboardSequenceNumber() };
 
-    // Ctrl+Insert copies in standard Win32 apps and terminals (including Git Bash / mintty)
-    // without ever sending Ctrl+C (SIGINT). Suppress modifier-tap detection across the
-    // synthetic Ctrl keystroke so the hotkey poller never mistakes it for a manual Ctrl tap.
+    // 1. Try Ctrl+Insert first: copies in standard Win32 apps and terminals without
+    //    ever sending Ctrl+C (SIGINT).
     crate::platform::hotkeys::suppress_synthetic_input(260);
-    send_ctrl_insert();
+    send_ctrl_key(VK_INSERT);
 
     let mut seq_after = seq_before;
-    for _ in 0..12 {
+    for _ in 0..8 {
         std::thread::sleep(Duration::from_millis(12));
         let cur = unsafe { GetClipboardSequenceNumber() };
         if cur != seq_before {
             seq_after = cur;
             break;
+        }
+    }
+
+    // 2. Many modern apps (Electron, WebView2, Typora, Notion, Qt, WinUI3, PDF readers)
+    //    do not bind Ctrl+Insert to Copy. Fall back to Ctrl+C for non-terminal windows.
+    if seq_after == seq_before && target_matches() {
+        let fg = unsafe { GetForegroundWindow() };
+        if !is_terminal_window(fg) {
+            const VK_C: u16 = 0x43;
+            crate::platform::hotkeys::suppress_synthetic_input(260);
+            send_ctrl_key(VK_C);
+            for _ in 0..12 {
+                std::thread::sleep(Duration::from_millis(12));
+                let cur = unsafe { GetClipboardSequenceNumber() };
+                if cur != seq_before {
+                    seq_after = cur;
+                    break;
+                }
+            }
         }
     }
     if seq_after == seq_before {

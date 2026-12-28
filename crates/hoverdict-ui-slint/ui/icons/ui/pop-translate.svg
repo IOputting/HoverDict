@@ -1,8 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M4 6h10"/>
-  <path d="M9 4v2"/>
-  <path d="M12.5 6c-.8 3.6-3.1 6.7-6.5 8.6"/>
-  <path d="M6.8 9.2c1.2 2 2.9 3.6 5 4.8"/>
-  <path d="M14 19l3-8 3 8"/>
-  <path d="M15 16.5h4"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M10 30 C6 18 11 8 20 6 Q38 2 39 27 L26 35Z" fill="#FFF9EF" stroke="#351E12" stroke-width="2.3"/>
+    <path d="M17 18 l.65 3 M28 15.5 l.65 3" fill="none" stroke="#351E12" stroke-width="4.2"/>
+    <path d="M13 23 l2 -.4 M32 19 l2 -.4" fill="none" stroke="#FFAA71" stroke-width="2.4"/>
+    <path d="M22 22 q2 2 4 -1" fill="none" stroke="#351E12" stroke-width="1.6"/>
+    <path d="M6 28 Q15 25 24 30 Q33 24 42 24 L40 37 Q32 37 25 42 Q17 39 10 41Z" fill="#FF7714" stroke="#351E12" stroke-width="2.3"/>
+    <path d="M24 30 L25 41" fill="none" stroke="#351E12" stroke-width="2.3"/>
+    <path d="M9 28 l.6 2 M38 25 l-.3 2" fill="none" stroke="#351E12" stroke-width="6.6"/>
+    <path d="M9 28 l.6 2 M38 25 l-.3 2" fill="none" stroke="#FFF9EF" stroke-width="3.6"/>
 </svg>

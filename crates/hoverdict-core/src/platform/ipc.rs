@@ -43,6 +43,11 @@ where
         .get("text")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    #[cfg(target_os = "macos")]
+    if action == "update_probe" {
+        // A different copy may already own the shared IPC socket.
+        return text.as_deref().and_then(|s| s.parse::<u32>().ok()) == Some(std::process::id());
+    }
     if action != "ping" {
         on_command(action, text);
     }
@@ -530,6 +535,12 @@ mod tests {
         ));
         // Ping is accepted without dispatching a command
         assert!(dispatch_line(r#"{"action":"ping"}"#, &handler));
+        #[cfg(target_os = "macos")]
+        {
+            let pid = std::process::id().to_string();
+            assert!(dispatch_line(&format_request("update_probe", Some(&pid)), &handler));
+            assert!(!dispatch_line(&format_request("update_probe", Some("0")), &handler));
+        }
         // Missing or empty action is rejected
         assert!(!dispatch_line(r#"{"text":"orphan"}"#, &handler));
         assert!(!dispatch_line(r#"{"action":"   "}"#, &handler));

@@ -509,7 +509,7 @@ pub fn create_owned_temp_path(prefix: &str, ext: &str) -> std::io::Result<PathBu
     )))
 }
 
-const OWNED_TEMP_PREFIXES: &[&str] = &["hd_ocr_", "hd_hov_", "hd_macocr_"];
+const OWNED_TEMP_PREFIXES: &[&str] = &["hd_ocr_", "hd_hov_", "hd_macocr_", "hd_macblk_", "hd_mactext_"];
 
 fn purge_temp_files_in(dir: &std::path::Path, max_age: Duration) {
     if ensure_private_temp_dir(dir).is_err() {

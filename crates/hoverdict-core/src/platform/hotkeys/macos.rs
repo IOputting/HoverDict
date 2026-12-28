@@ -8,6 +8,12 @@ use super::{
     LISTENER_CFG_VER,
 };
 
+static USING_EVENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn using_key_events() -> bool {
+    USING_EVENTS.load(Ordering::Acquire)
+}
+
 fn key_to_macos_code(key: &str) -> Option<u16> {
     Some(match key {
         "a" => 0, "s" => 1, "d" => 2, "f" => 3, "h" => 4, "g" => 5, "z" => 6, "x" => 7,
@@ -30,40 +36,35 @@ pub fn start_input_listener<F>(cfg: Arc<Mutex<ListenerConfig>>, on_event: F)
 where
     F: Fn(InputAction) + Send + 'static,
 {
-    use std::ffi::c_char;
+    extern "C" {
+        fn hd_start_key_events() -> bool;
+        fn hd_scroll_count() -> u32;
+        fn hd_wait_key_event(flags: *mut u64) -> i32;
+        fn CGEventSourceKeyState(state: i32, code: u16) -> bool;
+        fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+        fn CGEventSourceFlagsState(state: i32) -> u64;
+    }
 
-    type KeyStateFn = unsafe extern "C" fn(i32, u16) -> bool;
-    type ButtonStateFn = unsafe extern "C" fn(i32, u32) -> bool;
-    type FlagsStateFn = unsafe extern "C" fn(i32) -> u64;
-
-    std::thread::Builder::new()
+    if let Err(err) = std::thread::Builder::new()
         .name("hoverdict-mac-input".into())
         .spawn(move || unsafe {
-            let cg = libc::dlopen(
-                c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics".as_ptr(),
-                libc::RTLD_LAZY,
-            );
-            if cg.is_null() {
-                return;
-            }
-            let load = |name: &[u8]| libc::dlsym(cg, name.as_ptr() as *const c_char);
-            let p_key = load(b"CGEventSourceKeyState\0");
-            let p_btn = load(b"CGEventSourceButtonState\0");
-            let p_flg = load(b"CGEventSourceFlagsState\0");
-            if p_key.is_null() || p_btn.is_null() || p_flg.is_null() {
-                return;
-            }
-            let key_state: KeyStateFn = std::mem::transmute_copy(&p_key);
-            let btn_state: ButtonStateFn = std::mem::transmute_copy(&p_btn);
-            let flags_state: FlagsStateFn = std::mem::transmute_copy(&p_flg);
-
+            let events = hd_start_key_events();
+            USING_EVENTS.store(events, Ordering::Release);
+            crate::core::log::info("input", if events {
+                "Using read-only macOS key events"
+            } else {
+                "Using keyboard snapshots (event monitoring unavailable)"
+            });
             const COMBINED: i32 = 0; // kCGEventSourceStateCombinedSessionState
             let snap = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut local_ver = LISTENER_CFG_VER.load(Ordering::Acquire);
             let mut sm = InputStateMachine::new(snap, Instant::now());
+            let mut scroll_count = hd_scroll_count();
+            let mut ctrl_was_down = false;
             let mut down_pid = 0;
             let mut prev_lbtn = false;
             let mut prev_rbtn = false;
+            let mut prev_mbtn = false;
 
             let emit_all = |acts: Vec<InputAction>| {
                 for act in acts {
@@ -72,7 +73,20 @@ where
             };
 
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(16));
+                let mut flags = 0;
+                let change = if events {
+                    hd_wait_key_event(&mut flags)
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    i32::MIN
+                };
+                if change == i32::MIN {
+                    flags = CGEventSourceFlagsState(COMBINED);
+                }
+                let down = |kc: u16| {
+                    let code = i32::from(kc) + 1;
+                    change == code || (change != -code && CGEventSourceKeyState(COMBINED, kc))
+                };
                 let now = Instant::now();
                 let cur_ver = LISTENER_CFG_VER.load(Ordering::Acquire);
                 if cur_ver != local_ver {
@@ -81,16 +95,19 @@ where
                     local_ver = cur_ver;
                 }
 
-                let lbtn = btn_state(COMBINED, 0);
-                let rbtn = btn_state(COMBINED, 1);
-                let esc = key_state(COMBINED, 53);
-                let space = key_state(COMBINED, 49);
+                let lbtn = CGEventSourceButtonState(COMBINED, 0);
+                let rbtn = CGEventSourceButtonState(COMBINED, 1);
+                let mbtn = CGEventSourceButtonState(COMBINED, 2);
+                let esc = down(53);
+                let space = down(49);
                 let recording = is_hotkey_recording();
-                let flags = flags_state(COMBINED);
                 let ctrl_or_alt_held = (flags & ((1 << 18) | (1 << 19) | (1 << 20))) != 0;
 
                 let cur = crate::platform::cursor::query_pointer_fast().unwrap_or((0, 0));
                 if !recording {
+                    if sm.is_gesture_active() {
+                        sm.on_gesture_move(cur);
+                    }
                     sm.on_mouse_move(cur, now, || false);
                 }
 
@@ -102,12 +119,30 @@ where
                     emit_all(sm.on_lbutton_up(cur, now, switched, false, ctrl_or_alt_held, recording));
                 }
                 if rbtn && !prev_rbtn {
-                    emit_all(sm.on_rbutton_down(cur, recording));
+                    if !sm.on_gesture_button_down(cur, "right", recording) {
+                        emit_all(sm.on_rbutton_down(cur, recording));
+                    }
                 } else if !rbtn && prev_rbtn {
-                    emit_all(sm.on_rbutton_up(recording));
+                    if sm.is_gesture_active() && sm.gesture_button_is("right") {
+                        let (_, acts) = sm.on_gesture_button_up(cur, recording);
+                        emit_all(acts);
+                    } else {
+                        emit_all(sm.on_rbutton_up(recording));
+                    }
+                }
+                if mbtn && !prev_mbtn {
+                    let _ = sm.on_gesture_button_down(cur, "middle", recording);
+                } else if !mbtn
+                    && prev_mbtn
+                    && sm.is_gesture_active()
+                    && sm.gesture_button_is("middle")
+                {
+                    let (_, acts) = sm.on_gesture_button_up(cur, recording);
+                    emit_all(acts);
                 }
                 prev_lbtn = lbtn;
                 prev_rbtn = rbtn;
+                prev_mbtn = mbtn;
 
                 let mut mods: Vec<&'static str> = Vec::new();
                 if (flags & (1 << 17)) != 0 {
@@ -124,27 +159,37 @@ where
                 }
                 mods.sort_unstable();
 
-                // Avoid scanning all CGEventSourceKeyState IPC calls every 16ms at idle;
-                // `any_other_key` is only needed to cancel modifier-only tap detection.
-                let any_other_key = if mods.is_empty() {
-                    false
-                } else {
-                    (0u16..=53).any(|kc| key_state(COMBINED, kc))
-                        || (64u16..=126).any(|kc| key_state(COMBINED, kc))
-                };
+                // Only a single modifier can trigger a tap or hold. Multi-key
+                // chords are already marked contaminated by the state machine.
+                let any_other_key = change > 0 || (mods.len() == 1
+                    && ((0u16..=53).any(down) || (64u16..=126).any(down)));
 
-                let suppressed = recording || is_synthetic_input_suppressed();
+                // Synthetic copy uses Command+C. Do not swallow unrelated
+                // screenshot shortcuts during the clipboard recovery interval.
+                let suppressed = recording || (is_synthetic_input_suppressed()
+                    && (mods.contains(&"super") || down(8)));
+                // A counter works with both the read-only tap and snapshot fallback.
+                let ctrl_down = mods.contains(&"ctrl");
+                let count = hd_scroll_count();
+                if scroll_count != count && (ctrl_down || ctrl_was_down) {
+                    emit_all(sm.on_ctrl_scroll());
+                }
+                scroll_count = count;
+                ctrl_was_down = ctrl_down;
                 let acts = sm.on_poll_keys(
                     &mods,
                     any_other_key,
                     esc,
                     space,
-                    |hkey| key_to_macos_code(hkey).is_some_and(|kc| key_state(COMBINED, kc)),
+                    |hkey| key_to_macos_code(hkey).is_some_and(down),
                     now,
                     suppressed,
                 );
                 emit_all(acts);
             }
         })
-        .ok();
+    {
+        crate::core::log::warn("input", &format!("Cannot start macOS listener: {err}"));
+        crate::platform::send_notification("HoverDict", "无法启动快捷键监听，请重启应用");
+    }
 }

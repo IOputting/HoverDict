@@ -1,6 +1,6 @@
 slint::include_modules!();
 
-pub mod host;
+mod host;
 mod hover;
 mod icons;
 mod mini;
@@ -74,7 +74,15 @@ pub fn init_slint_backend() -> Result<(), slint::PlatformError> {
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         slint::BackendSelector::new()
-            .with_winit_window_attributes_hook(|attrs| attrs.with_transparent(true))
+            .with_winit_window_attributes_hook(|attrs| {
+                let attrs = attrs.with_transparent(true);
+                // Popup creation must not invalidate the foreground AX selection.
+                if cfg!(target_os = "macos") && !attrs.decorations {
+                    attrs.with_active(false)
+                } else {
+                    attrs
+                }
+            })
             .select()
     }
 }

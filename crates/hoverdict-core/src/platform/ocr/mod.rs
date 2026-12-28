@@ -425,7 +425,8 @@ pub(crate) fn ocr_rgb_blocks_with_route(
 }
 
 /// Perform OCR directly on an in-memory `RgbImage` (zero PNG encode/decode overhead).
-pub fn ocr_rgb_blocks(rgb: &RgbImage) -> Result<OcrBlocksOutcome, String> {
+#[cfg(test)]
+pub(crate) fn ocr_rgb_blocks(rgb: &RgbImage) -> Result<OcrBlocksOutcome, String> {
     system_blocks(rgb, &[], &mut toc::LeaderCache::default())
 }
 
@@ -632,38 +633,51 @@ pub async fn capture_interactive_area() -> Option<CapturedArea> {
         if !crate::platform::screencast::ensure_screen_capture_permission() {
             return None;
         }
-        tokio::task::spawn_blocking(|| {
+        let result = tokio::task::spawn_blocking(|| -> Result<Option<CapturedArea>, String> {
             let rect = match macos::select_rect() {
-                Ok(None) => return None,
+                Ok(None) => return Ok(None),
                 Ok(Some(r)) => Some(r),
+                Err(e) if e.contains("超时") => return Err(e),
                 Err(e) => {
                     crate::core::log::warn("ocr", &e);
-                    if e.contains("超时") { return None; }
+                    crate::platform::send_notification("HoverDict OCR", "框选助手不可用，改用系统截图，无法原位覆盖");
                     None
                 }
             };
-            let out = crate::core::cache::create_owned_temp_path("hd_ocr", "png").ok()?;
+            let out = crate::core::cache::create_owned_temp_path("hd_ocr", "png")
+                .map_err(|e| format!("无法创建截图临时文件：{e}"))?;
             let mut cmd = Command::new("/usr/sbin/screencapture");
-            cmd.arg("-x");
-            if let Some([x,y,w,h]) = rect {
+            cmd.args(["-x", "-t", "png"]);
+            if let Some([x, y, w, h]) = rect {
                 std::thread::sleep(std::time::Duration::from_millis(90));
                 cmd.arg(format!("-R{x},{y},{w},{h}"));
             } else {
                 cmd.arg("-i");
             }
-            if cmd.arg(&out).status().is_ok_and(|s| s.success()) && image::image_dimensions(&out).is_ok() {
-                Some(CapturedArea {
+            let timeout = if rect.is_some() { 8 } else { 120 };
+            let capture = crate::platform::screencast::run_capture(cmd.arg(&out), timeout);
+            if matches!(capture, Ok(true)) && image::image_dimensions(&out).is_ok() {
+                return Ok(Some(CapturedArea {
                     path: Some(out),
                     file_ownership: CapturedFileOwnership::OwnedTemp,
                     rgb: None,
                     rect,
                     rect_is_logical: true,
-                })
-            } else {
-                let _ = std::fs::remove_file(out);
-                None
+                }));
             }
-        }).await.ok().flatten()
+            let _ = std::fs::remove_file(out);
+            match capture {
+                Err(e) => Err(e),
+                Ok(false) if rect.is_none() => Ok(None), // System picker cancelled.
+                Ok(false) => Err("系统截图失败，请检查屏幕录制权限".into()),
+                Ok(true) => Err("无法读取截图，请重新框选".into()),
+            }
+        }).await.unwrap_or_else(|e| Err(format!("截图任务异常：{e}")));
+        result.unwrap_or_else(|e| {
+            crate::core::log::warn("ocr", &e);
+            crate::platform::send_notification("HoverDict OCR", &e);
+            None
+        })
     }
 
     #[cfg(target_os = "windows")]

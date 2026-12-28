@@ -70,12 +70,6 @@ impl OverlayController {
         win.set_external_space_peek(hoverdict_core::platform::hotkeys::has_evdev_access());
 
         {
-            let ctx_c = Arc::clone(&ctx);
-            win.on_internal_click(move || {
-                controller::mark_internal_click(&ctx_c, "overlay");
-            });
-        }
-        {
             let inner_c = Arc::clone(&inner);
             let weak = win.as_weak();
             win.on_copy_all_clicked(move || {
@@ -126,7 +120,6 @@ impl OverlayController {
                         }
                     })
                     .unwrap_or_default();
-                controller::set_overlay_pinned(&ctx_c, false);
                 if !query.is_empty() {
                     controller::open_window(&ctx_c, WindowId::Mini, Some(query));
                 }
@@ -154,14 +147,13 @@ impl OverlayController {
         {
             let ctx_c = Arc::clone(&ctx);
             win.on_close_clicked(move || {
-                controller::set_overlay_pinned(&ctx_c, false);
                 controller::hide_window(&ctx_c, WindowId::Overlay);
             });
         }
         {
             let inner_c = Arc::clone(&inner);
             let weak = win.as_weak();
-            win.on_peek_changed(move |_p| {
+            win.on_peek_changed(move || {
                 if let Some(w) = weak.upgrade() {
                     sync_overlay_region(&w, &inner_c);
                 }
@@ -471,7 +463,7 @@ impl OverlayController {
                                             false,
                                         );
                                         sync_overlay_region(&w, &inner_c);
-                                        crate::win_native::safe_focus_window(w.window());
+                                        crate::win_native::force_activate_overlay(w.window());
                                         w.invoke_focus_root();
                                     }
                                 }
@@ -479,7 +471,7 @@ impl OverlayController {
                         });
                     }
                     sync_overlay_region(win, &self.inner);
-                    crate::win_native::safe_focus_window(win.window());
+                    crate::win_native::force_activate_overlay(win.window());
                     win.invoke_focus_root();
                 }
                 return;
@@ -762,26 +754,18 @@ fn compute_preserved_popup_rect(
     let max_card_w = (geom.win_w - 8.0).clamp(64.0, 320.0);
     let max_line_units = display_text
         .split('\n')
-        .map(|para| {
-            para.chars()
-                .map(|c| if c.is_ascii() { 0.58 } else { 1.04 })
-                .sum::<f64>()
-        })
+        .map(|para| para.chars().map(glyph_units).sum::<f64>())
         .fold(0.0f64, f64::max);
     let ideal_w = (max_line_units * pop_fs + pad_x + 4.0).ceil();
     let orig_w = (b.w * geom.content_w).max(16.0);
     let pop_w = ideal_w.max(orig_w.min(max_card_w)).clamp(44.0, max_card_w);
 
     let avail_w = (pop_w - pad_x).max(20.0);
-    let mut total_lines = 0usize;
-    for para in display_text.split('\n') {
-        let units: f64 = para
-            .chars()
-            .map(|c| if c.is_ascii() { 0.58 } else { 1.04 })
-            .sum();
-        let wrapped = ((units * pop_fs) / avail_w).ceil().max(1.0) as usize;
-        total_lines += wrapped;
-    }
+    let capacity = (avail_w / pop_fs).max(1.0);
+    let total_lines: usize = display_text
+        .split('\n')
+        .map(|para| wrapped_lines(para, capacity))
+        .sum();
     let top_min = if geom.tools_pos == 0 { 32.0 } else { 4.0 };
     let bot_max = if geom.tools_pos == 1 {
         (geom.win_h - 32.0).max(top_min + 26.0)

@@ -179,11 +179,8 @@ pub fn save_screencast_token(token: &str) {
     }
     let tmp = path.with_extension("tmp");
     if fs::write(&tmp, clean).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        }
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         if fs::rename(&tmp, &path).is_err() {
             let _ = fs::remove_file(&tmp);
         }
@@ -345,12 +342,77 @@ impl Default for ServiceConfig {
     }
 }
 
+pub fn default_mouse_gestures() -> HashMap<String, String> {
+    HashMap::from([
+        ("R".into(), "translate_selection".into()),
+        ("U".into(), "toggle_hover_free".into()),
+        ("L".into(), "toggle_mini".into()),
+        ("D".into(), "ocr_translate".into()),
+        ("DR".into(), "ocr_silent".into()),
+    ])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MouseGestureConfig {
+    /// Experimental opt-in mouse gestures (default false = zero overhead).
+    pub enabled: bool,
+    /// Trigger button: "right" | "middle"
+    pub button: String,
+    /// Minimum stroke distance in pixels (40..=200).
+    pub min_distance_px: u32,
+    /// Pattern ("R" | "L" | "U" | "D" | "DR") -> action id ("" = disabled).
+    pub actions: HashMap<String, String>,
+}
+
+impl Default for MouseGestureConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            button: "right".into(),
+            min_distance_px: 60,
+            actions: default_mouse_gestures(),
+        }
+    }
+}
+
+impl MouseGestureConfig {
+    pub fn normalize(&mut self) {
+        if !matches!(self.button.as_str(), "right" | "middle") {
+            self.button = "right".into();
+        }
+        self.min_distance_px = self.min_distance_px.clamp(40, 200);
+        let defaults = default_mouse_gestures();
+        self.actions.retain(|k, _| defaults.contains_key(k));
+        for (k, v) in defaults {
+            self.actions.entry(k).or_insert(v);
+        }
+        for val in self.actions.values_mut() {
+            if !matches!(
+                val.as_str(),
+                "" | "translate_selection"
+                    | "toggle_hover_free"
+                    | "toggle_mini"
+                    | "ocr_translate"
+                    | "ocr_silent"
+            ) {
+                val.clear();
+            }
+        }
+    }
+}
+
 pub fn default_hotkeys() -> HashMap<String, String> {
     HashMap::from([
         ("toggle_mini".into(), "Ctrl+Alt+N".into()),
-        ("translate_selection".into(), "Ctrl".into()),
+        ("translate_selection".into(), if cfg!(target_os = "macos") {
+            "Ctrl+Alt+T"
+        } else {
+            "Ctrl"
+        }.into()),
         ("ocr_translate".into(), "Ctrl+Shift+Z".into()),
         ("ocr_silent".into(), "Ctrl+Alt+Z".into()),
+        ("toggle_hover_free".into(), "Ctrl+Alt+H".into()),
     ])
 }
 
@@ -537,6 +599,8 @@ pub struct AppConfig {
     pub window_geometry: HashMap<String, [i32; 4]>,
     #[serde(default)]
     pub ocr: OcrConfig,
+    #[serde(default)]
+    pub mouse_gestures: MouseGestureConfig,
 }
 
 impl Default for AppConfig {
@@ -583,6 +647,7 @@ impl Default for AppConfig {
             services: default_services(),
             window_geometry: HashMap::new(),
             ocr: OcrConfig::default(),
+            mouse_gestures: MouseGestureConfig::default(),
         }
     }
 }
@@ -693,8 +758,21 @@ impl AppConfig {
 
         let valid_hk = default_hotkeys();
         self.hotkeys.retain(|k, _| valid_hk.contains_key(k));
+        let existing_norms: std::collections::HashSet<String> = self
+            .hotkeys
+            .values()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| crate::platform::hotkeys::to_gnome_accel(s).to_lowercase())
+            .collect();
         for (k, v) in valid_hk {
-            self.hotkeys.entry(k).or_insert(v);
+            self.hotkeys.entry(k).or_insert_with(|| {
+                let norm = crate::platform::hotkeys::to_gnome_accel(&v).to_lowercase();
+                if !v.is_empty() && existing_norms.contains(&norm) {
+                    String::new()
+                } else {
+                    v
+                }
+            });
         }
 
         self.service_order.retain(|id| self.services.contains_key(id));
@@ -717,6 +795,12 @@ impl AppConfig {
             self.hover_lookup_delay_ms = 350;
         }
         self.hover_lookup_delay_ms = self.hover_lookup_delay_ms.clamp(150, 3000);
+        if !matches!(
+            self.hover_lookup_modifier.as_str(),
+            "ctrl" | "alt" | "shift" | "none"
+        ) {
+            self.hover_lookup_modifier = "ctrl".into();
+        }
         self.pop_auto_hide_ms = self.pop_auto_hide_ms.clamp(500, 15000);
         self.hover_auto_hide_ms = self.hover_auto_hide_ms.clamp(800, 30000);
         if self.hover_service != "auto" && !self.services.contains_key(&self.hover_service) {
@@ -749,6 +833,7 @@ impl AppConfig {
         }
         self.app_blacklist = bl;
         self.ocr.normalize();
+        self.mouse_gestures.normalize();
     }
 
     pub fn selection_popup_enabled(&self) -> bool {
@@ -883,6 +968,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mac_shortcuts_split_new_installs_but_preserve_saved_bindings() {
+        let fresh = AppConfig::default();
+        let expected = if cfg!(target_os = "macos") { "Ctrl+Alt+T" } else { "Ctrl" };
+        assert_eq!(fresh.hotkeys["translate_selection"], expected);
+        assert_eq!(fresh.hover_lookup_modifier, "ctrl");
+        for key in ["Ctrl", "Super+T", ""] {
+            let mut saved = fresh.clone();
+            saved.hotkeys.insert("translate_selection".into(), key.into());
+            saved.normalize();
+            assert_eq!(saved.hotkeys["translate_selection"], key);
+        }
+    }
+
+    #[test]
     fn test_selection_trigger_mode_migration_and_effective_hotkeys() {
         let mut legacy_on: AppConfig =
             serde_json::from_str(r#"{"enable_mouse_selection_popup": true}"#).unwrap();
@@ -1005,5 +1104,29 @@ mod tests {
         assert!(save_corrupt);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggle_hover_free_default_and_upgrade_conflict_guard() {
+        let fresh = AppConfig::default();
+        assert_eq!(fresh.hotkeys.get("toggle_hover_free").map(String::as_str), Some("Ctrl+Alt+H"));
+
+        // Legacy config missing `toggle_hover_free` where user bound another action to Ctrl+Alt+H:
+        // normalize() must leave `toggle_hover_free` empty instead of introducing a conflict.
+        let mut legacy: AppConfig = serde_json::from_str(
+            r#"{"hotkeys":{"toggle_mini":"Alt+Ctrl+h","translate_selection":"Ctrl","ocr_translate":"Ctrl+Shift+Z","ocr_silent":"Ctrl+Alt+Z"}}"#,
+        )
+        .unwrap();
+        legacy.normalize();
+        assert_eq!(legacy.hotkeys.get("toggle_hover_free").map(String::as_str), Some(""));
+        assert!(crate::platform::hotkeys::check_hotkey_conflicts(&legacy.effective_hotkeys()).is_empty());
+
+        // Legacy config without conflict gets the default Ctrl+Alt+H binding.
+        let mut clean: AppConfig = serde_json::from_str(
+            r#"{"hotkeys":{"toggle_mini":"Ctrl+Alt+N","translate_selection":"Ctrl","ocr_translate":"Ctrl+Shift+Z","ocr_silent":"Ctrl+Alt+Z"}}"#,
+        )
+        .unwrap();
+        clean.normalize();
+        assert_eq!(clean.hotkeys.get("toggle_hover_free").map(String::as_str), Some("Ctrl+Alt+H"));
     }
 }

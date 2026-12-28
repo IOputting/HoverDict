@@ -50,7 +50,12 @@ pub fn parse_iso8601_utc(s: &str) -> Option<u64> {
     let hour: i64 = tp.next()?.parse().ok()?;
     let min: i64 = tp.next()?.parse().ok()?;
     let sec: i64 = tp.next()?.split('.').next()?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
         return None;
     }
     // Howard Hinnant's civil_from_days inverse (days since 1970-01-01)

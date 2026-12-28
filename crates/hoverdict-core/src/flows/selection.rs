@@ -147,6 +147,14 @@ fn compute_selection_rect(
     Some(estimate_selection_rect(cx, cy, text))
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn intersects_gesture([x, y, w, h]: [i32; 4], [ax, ay, bx, by]: [i32; 4]) -> bool {
+    // AX can still report the previous selection when focus is outside an editor.
+    // Permit line padding and a mouse-up just beyond the final character.
+    x <= ax.max(bx).saturating_add(24) && x + w >= ax.min(bx).saturating_sub(24)
+        && y <= ay.max(by).saturating_add(24) && y + h >= ay.min(by).saturating_sub(24)
+}
+
 pub fn handle_selection_gesture(
     ctx: Arc<AppContext>,
     is_multi_click: bool,
@@ -170,6 +178,9 @@ pub fn handle_selection_gesture(
             return;
         }
         let gesture_id = st.selection.begin_gesture();
+        if ctx.ui.is_window_visible(WindowId::Pop) {
+            ctx.ui.hide_window(WindowId::Pop);
+        }
         struct ProbeGuard<'a> {
             sel: &'a crate::state::SelectionState,
             gesture_id: u64,
@@ -284,6 +295,8 @@ pub fn handle_selection_gesture(
             let Some((x, y, sw, sh)) = pos else {
                 return;
             };
+            #[cfg(target_os = "macos")]
+            let (x, y) = drag_span.map(|[_, _, x, y]| (x, y)).unwrap_or((x, y));
             let (tctx, likely_text) = tokio::task::spawn_blocking(move || {
                 (
                     selection::capture_target_ctx(Some((x, y))),
@@ -301,28 +314,36 @@ pub fn handle_selection_gesture(
             if origin == 0 || tctx.pid != origin {
                 return;
             }
-            let ctx_probe = tctx.clone();
-            let mut passive = tokio::task::spawn_blocking(move || {
-                selection::read_passive_status(Some(&ctx_probe))
-            })
-            .await
-            .unwrap_or(selection::PassiveSelection::Unavailable);
+            let probe = move |target: TargetCtx| {
+                tokio::task::spawn_blocking(move || {
+                    let snapshot = selection::read_snapshot(Some(&target));
+                    #[cfg(target_os = "macos")]
+                    if let (Some(rect), Some(span)) = (snapshot.1, drag_span) {
+                        if !intersects_gesture(rect, span) {
+                            return (selection::PassiveSelection::Empty, None);
+                        }
+                    }
+                    snapshot
+                })
+            };
+            let mut snapshot = probe(tctx.clone())
+                .await
+                .unwrap_or((selection::PassiveSelection::Unavailable, None));
 
             if st.selection.current_gesture_id() != gesture_id {
                 return;
             }
 
-            if is_multi_click && !matches!(passive, selection::PassiveSelection::Selected(_)) {
+            if (is_multi_click || cfg!(target_os = "macos"))
+                && !matches!(snapshot.0, selection::PassiveSelection::Selected(_))
+            {
                 tokio::time::sleep(Duration::from_millis(45)).await;
                 if st.selection.current_gesture_id() != gesture_id {
                     return;
                 }
-                let ctx_retry = tctx.clone();
-                passive = tokio::task::spawn_blocking(move || {
-                    selection::read_passive_status(Some(&ctx_retry))
-                })
-                .await
-                .unwrap_or(selection::PassiveSelection::Unavailable);
+                snapshot = probe(tctx.clone())
+                    .await
+                    .unwrap_or((selection::PassiveSelection::Unavailable, None));
                 if st.selection.current_gesture_id() != gesture_id {
                     return;
                 }
@@ -332,24 +353,33 @@ pub fn handle_selection_gesture(
             if crate::platform::apple::pid() != origin {
                 return;
             }
+            let (passive, exact_rect) = snapshot;
             match passive {
                 selection::PassiveSelection::Selected(raw_text) => {
                     let text = truncate_chars(&raw_text, MAX_RAW_SELECTION_CHARS);
-                    let allow_same = started_on_text || (!is_multi_click && likely_text);
+                    // A fresh macOS AX selection may repeat the same word at another location.
+                    let allow_same = cfg!(target_os = "macos")
+                        || started_on_text || (!is_multi_click && likely_text);
                     if !st.selection.accept_if_changed(&text, allow_same) {
                         return;
                     }
-                    let container_rect = {
-                        let ctx_b = tctx.clone();
-                        tokio::task::spawn_blocking(move || {
-                            selection::read_selection_container_rect(Some(&ctx_b))
-                        })
-                        .await
-                        .ok()
-                        .flatten()
+                    let sel_rect = if let Some(rect) = exact_rect {
+                        Some(rect)
+                    } else {
+                        #[cfg(target_os = "macos")]
+                        let container_rect = None;
+                        #[cfg(not(target_os = "macos"))]
+                        let container_rect = {
+                            let ctx_b = tctx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                selection::read_selection_container_rect(Some(&ctx_b))
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                        };
+                        compute_selection_rect(drag_span, Some((x, y)), container_rect, &text)
                     };
-                    let sel_rect =
-                        compute_selection_rect(drag_span, Some((x, y)), container_rect, &text);
                     if !st
                         .selection
                         .finish_probe_ready(gesture_id, text, sel_rect, true)
@@ -357,6 +387,7 @@ pub fn handle_selection_gesture(
                         return;
                     }
                 }
+                #[cfg(target_os = "macos")]
                 selection::PassiveSelection::Empty => {
                     if st.selection.current_gesture_id() == gesture_id {
                         st.selection.clear_last_primary_text();
@@ -366,8 +397,19 @@ pub fn handle_selection_gesture(
                 #[cfg(target_os = "macos")]
                 selection::PassiveSelection::Unavailable => return,
                 #[cfg(target_os = "windows")]
-                selection::PassiveSelection::Unavailable => {
-                    if started_on_text || likely_text {
+                selection::PassiveSelection::Empty | selection::PassiveSelection::Unavailable => {
+                    // Many modern Windows apps (Electron, WebView2, Typora, PDF viewers)
+                    // expose a stub UIA TextPattern that returns Empty or Unavailable even
+                    // when text is highlighted. Fall back to clipboard-preserving copy probe
+                    // when the user dragged or started on an I-beam / text-bearing surface.
+                    let can_probe = match passive {
+                        selection::PassiveSelection::Unavailable => started_on_text || likely_text,
+                        selection::PassiveSelection::Empty => {
+                            (!is_multi_click || started_on_text) && (started_on_text || likely_text)
+                        }
+                        _ => false,
+                    };
+                    if can_probe {
                         if st.selection.current_gesture_id() != gesture_id {
                             return;
                         }
@@ -406,16 +448,26 @@ pub fn handle_selection_gesture(
                                 return;
                             }
                         } else {
-                            st.selection.clear_last_primary_text();
+                            if st.selection.current_gesture_id() == gesture_id {
+                                st.selection.clear_last_primary_text();
+                            }
                             return;
                         }
                     } else {
+                        if st.selection.current_gesture_id() == gesture_id {
+                            st.selection.clear_last_primary_text();
+                        }
                         return;
                     }
                 }
             }
 
             if st.selection.current_gesture_id() != gesture_id {
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            if crate::platform::apple::pid() != origin {
+                st.selection.clear_pending_for_gesture(gesture_id);
                 return;
             }
             if st.config_snapshot().selection_popup_enabled() {
@@ -435,6 +487,15 @@ pub fn handle_selection_gesture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_ax_rejects_distant_old_selection_and_accepts_reverse_drag() {
+        let rect = [-900, 100, 180, 30];
+        assert!(intersects_gesture(rect, [-700, 120, -901, 110]));
+        assert!(intersects_gesture(rect, [-801, 119, -801, 119]));
+        assert!(!intersects_gesture(rect, [100, 100, 101, 100]));
+        assert!(!intersects_gesture(rect, [-800, 200, -870, 230]));
+    }
 
     #[test]
     fn selection_rect_preserves_negative_secondary_monitor_coords() {

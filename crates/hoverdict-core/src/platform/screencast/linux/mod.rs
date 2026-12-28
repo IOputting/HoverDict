@@ -183,15 +183,7 @@ impl SilentCapturer {
             let mut last_err = String::new();
             for attempt in 0..2 {
                 match self.start_portal_session().await {
-                    Ok(new_tok) => {
-                        if !new_tok.is_empty() {
-                            let _ = tokio::task::spawn_blocking(move || {
-                                crate::core::config::save_screencast_token(&new_tok);
-                            })
-                            .await;
-                        }
-                        return Some(());
-                    }
+                    Ok(_) => return Some(()),
                     Err(e) => {
                         last_err = e;
                         if last_err.contains("Portal rejected") {

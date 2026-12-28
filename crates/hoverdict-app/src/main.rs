@@ -11,8 +11,9 @@ use hoverdict_core::core::cache::{
 };
 use hoverdict_core::core::config::AppConfig;
 use hoverdict_core::flows::{
-    handle_action, handle_dismiss, handle_hover_trigger, handle_outside_click,
-    handle_overlay_peek, handle_selection_gesture, handle_selection_hotkey_tap,
+    handle_action, handle_dismiss, handle_hover_trigger, handle_mouse_gesture,
+    handle_outside_click, handle_overlay_peek, handle_selection_gesture,
+    handle_selection_hotkey_tap,
 };
 #[cfg(target_os = "linux")]
 use hoverdict_core::platform::hotkeys::{has_evdev_access, sync_gnome_hotkeys};
@@ -30,6 +31,11 @@ use hoverdict_ui_slint::{init_slint_backend, run_event_loop_until_quit, SlintHos
 // ---- CLI --ctl mode (fast local IPC) ----
 fn try_handle_cli() -> Option<i32> {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && args[1] == "--version" {
+        println!("HoverDict {} {}", env!("CARGO_PKG_VERSION"),
+            hoverdict_core::core::updater::BUILD_COMMIT);
+        return Some(0);
+    }
     #[cfg(unix)]
     if args.len() == 3 && args[1] == "--hoverdict-purge-referenced-credentials" {
         return Some(match hoverdict_core::core::secrets::purge_referenced_credentials(
@@ -115,10 +121,18 @@ fn spawn_input_listener(ctx: Arc<AppContext>, listener_cfg: Arc<Mutex<ListenerCo
                 evdev_delta,
             ),
             InputAction::HoverTrigger => handle_hover_trigger(ctx_c),
+            InputAction::CancelHover => {
+                use std::sync::atomic::Ordering;
+                if !ctx_c.state.hover.editing.load(Ordering::SeqCst) {
+                    ctx_c.state.hover.seq.fetch_add(1, Ordering::SeqCst);
+                    hoverdict_core::controller::hide_window(&ctx_c, WindowId::Hover);
+                }
+            }
             InputAction::HoverRelease => ctx_c.ui.emit(UiEvent::HoverRelease),
             InputAction::OverlayPeek(peeking) => handle_overlay_peek(ctx_c, peeking),
             InputAction::OutsideClick => handle_outside_click(ctx_c),
             InputAction::Dismiss => handle_dismiss(ctx_c),
+            InputAction::MouseGesture(action) => handle_mouse_gesture(ctx_c, action),
         }
     });
 }
@@ -250,7 +264,6 @@ fn handle_post_update_launch(
     updated_silent_ver: Option<String>,
     auto_update_enabled: bool,
 ) {
-    let just_updated_any = updated_open_ver.is_some() || updated_silent_ver.is_some();
     if let Some(ver) = updated_open_ver {
         send_notification("HoverDict 更新完成", &format!("已成功更新至 v{ver}"));
         let ctx_u = Arc::clone(ctx);
@@ -260,7 +273,7 @@ fn handle_post_update_launch(
         });
     } else if let Some(ver) = updated_silent_ver {
         send_notification("HoverDict 已自动更新", &format!("当前已是最新版本 v{ver}"));
-    } else if auto_update_enabled && !just_updated_any {
+    } else if auto_update_enabled {
         let ctx_a = Arc::clone(ctx);
         hoverdict_core::runtime::spawn(async move {
             tokio::time::sleep(Duration::from_secs(8)).await;
@@ -278,6 +291,14 @@ fn handle_post_update_launch(
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--watch-app-update")) {
+        if let Err(error) = hoverdict_core::core::updater::watch_app_update() {
+            send_notification("HoverDict 更新未完成", &error);
+            std::process::exit(1);
+        }
+        return;
+    }
     hoverdict_core::platform::ocr::ppocr::cleanup_pending_deletes();
     install_panic_hook();
 
@@ -320,6 +341,15 @@ fn main() {
         .and_then(|p| p.to_str().map(|s| s.to_string()))
         .unwrap_or_else(|| "hoverdict".into());
 
+    #[cfg(target_os = "macos")]
+    if cfg.auto_start && exe_path.ends_with(".app/Contents/MacOS/hoverdict")
+        && !exe_path.starts_with("/Volumes/") && !exe_path.contains("/AppTranslocation/")
+    {
+        if let Err(e) = hoverdict_core::platform::sync_autostart(true, &exe_path, cfg.start_hidden) {
+            hoverdict_core::core::log::warn("autostart", &e);
+        }
+    }
+
     let listener_cfg = Arc::new(Mutex::new(ListenerConfig {
         hotkeys: cfg.effective_hotkeys(),
         enable_mouse_selection: cfg.selection_popup_enabled() || (!cfg!(target_os = "macos") && cfg.selection_hotkey_enabled()),
@@ -328,6 +358,10 @@ fn main() {
         selection_hold_ms: cfg.selection_hold_ms,
         hover_hold_ms: cfg.hover_hold_ms,
         hover_delay_ms: cfg.hover_lookup_delay_ms,
+        enable_mouse_gestures: cfg.mouse_gestures.enabled,
+        gesture_button: cfg.mouse_gestures.button.clone(),
+        gesture_min_distance_px: cfg.mouse_gestures.min_distance_px,
+        gesture_actions: cfg.mouse_gestures.actions.clone(),
     }));
 
     let initial_sc_token =

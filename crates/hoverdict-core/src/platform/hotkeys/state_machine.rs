@@ -256,6 +256,21 @@ pub struct InputStateMachine {
     sel_mod_down: bool,
     sel_mod_contaminated: bool,
     sel_mod_since: Option<Instant>,
+
+    gesture_active: bool,
+    gesture_strokes: [u8; 2],
+    gesture_len: u8,
+    gesture_moved: bool,
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
+    gesture_start: (i32, i32),
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
+    gesture_anchor: (i32, i32),
+    #[cfg(any(target_os = "linux", test))]
+    gesture_rel_dx: i32,
+    #[cfg(any(target_os = "linux", test))]
+    gesture_rel_dy: i32,
+    #[cfg(any(target_os = "linux", test))]
+    gesture_rel_total: i32,
 }
 
 impl InputStateMachine {
@@ -307,15 +322,211 @@ impl InputStateMachine {
             sel_mod_down: false,
             sel_mod_contaminated: false,
             sel_mod_since: None,
+            gesture_active: false,
+            gesture_strokes: [0; 2],
+            gesture_len: 0,
+            gesture_moved: false,
+            #[cfg(any(target_os = "windows", target_os = "macos", test))]
+            gesture_start: (0, 0),
+            #[cfg(any(target_os = "windows", target_os = "macos", test))]
+            gesture_anchor: (0, 0),
+            #[cfg(any(target_os = "linux", test))]
+            gesture_rel_dx: 0,
+            #[cfg(any(target_os = "linux", test))]
+            gesture_rel_dy: 0,
+            #[cfg(any(target_os = "linux", test))]
+            gesture_rel_total: 0,
         }
     }
 
     pub fn update_config(&mut self, snap: ListenerConfig) {
+        let was_none = self.snap.enable_hover_lookup && self.snap.hover_modifier == "none";
+        let now_none = snap.enable_hover_lookup && snap.hover_modifier == "none";
         let (parsed_hotkeys, sel_single_mod_bit) = compile_hotkeys(&snap.hotkeys);
         self.hover_mod_bit = mod_name_bit(&snap.hover_modifier);
         self.parsed_hotkeys = parsed_hotkeys;
         self.sel_single_mod_bit = sel_single_mod_bit;
         self.snap = snap;
+        if was_none != now_none {
+            self.hover_none_armed = false;
+            self.hover_none_anchor = self.cur_pos;
+            #[cfg(any(target_os = "linux", test))]
+            {
+                self.hover_none_moved = 0;
+            }
+            self.hover_since = None;
+            self.hover_contaminated = false;
+            self.hover_triggered = false;
+        }
+        if !self.snap.enable_mouse_gestures {
+            self.gesture_active = false;
+            self.gesture_len = 0;
+            self.gesture_moved = false;
+        }
+    }
+
+    pub fn gesture_button_is(&self, btn: &str) -> bool {
+        self.snap.enable_mouse_gestures && self.snap.gesture_button == btn
+    }
+
+    pub fn is_gesture_active(&self) -> bool {
+        self.gesture_active
+    }
+
+    fn push_gesture_stroke(&mut self, dir: u8) {
+        let len = self.gesture_len as usize;
+        if len > 0 && self.gesture_strokes[len - 1] == dir {
+            return;
+        }
+        if len < self.gesture_strokes.len() {
+            self.gesture_strokes[len] = dir;
+            self.gesture_len += 1;
+        }
+    }
+
+    fn finish_gesture_action(&mut self) -> Option<InputAction> {
+        let len = self.gesture_len as usize;
+        if len == 0 {
+            return None;
+        }
+        let pat = std::str::from_utf8(&self.gesture_strokes[..len]).ok()?;
+        let act = self.snap.gesture_actions.get(pat)?;
+        if act.is_empty() {
+            None
+        } else {
+            Some(InputAction::MouseGesture(act.clone()))
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
+    pub fn on_gesture_button_down(&mut self, pos: (i32, i32), btn: &str, recording: bool) -> bool {
+        if recording || !self.gesture_button_is(btn) {
+            return false;
+        }
+        self.gesture_active = true;
+        self.gesture_start = pos;
+        self.gesture_anchor = pos;
+        self.gesture_len = 0;
+        self.gesture_moved = false;
+        self.hover_none_armed = false;
+        self.hover_none_anchor = pos;
+        true
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
+    pub fn on_gesture_move(&mut self, pos: (i32, i32)) {
+        if !self.gesture_active {
+            return;
+        }
+        let total_dist =
+            (pos.0 - self.gesture_start.0).abs().max((pos.1 - self.gesture_start.1).abs());
+        if total_dist >= 20 {
+            self.gesture_moved = true;
+        }
+        let min_d = self.snap.gesture_min_distance_px.clamp(40, 200) as i32;
+        let dx = pos.0 - self.gesture_anchor.0;
+        let dy = pos.1 - self.gesture_anchor.1;
+        if dx.abs().max(dy.abs()) >= min_d {
+            let dir = if dx.abs() >= dy.abs() {
+                if dx > 0 { b'R' } else { b'L' }
+            } else if dy > 0 {
+                b'D'
+            } else {
+                b'U'
+            };
+            self.push_gesture_stroke(dir);
+            self.gesture_anchor = pos;
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
+    pub fn on_gesture_button_up(
+        &mut self,
+        pos: (i32, i32),
+        recording: bool,
+    ) -> (bool, Vec<InputAction>) {
+        if !self.gesture_active {
+            return (false, Vec::new());
+        }
+        self.on_gesture_move(pos);
+        self.gesture_active = false;
+        let moved = self.gesture_moved;
+        let mut out = Vec::new();
+        if !recording && moved {
+            if let Some(act) = self.finish_gesture_action() {
+                out.push(act);
+            }
+        }
+        self.gesture_len = 0;
+        self.gesture_moved = false;
+        (moved, out)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub fn on_evdev_gesture_button(
+        &mut self,
+        btn: &str,
+        is_down: bool,
+        recording: bool,
+    ) -> Vec<InputAction> {
+        if is_down {
+            if !recording && self.gesture_button_is(btn) {
+                self.gesture_active = true;
+                self.gesture_len = 0;
+                self.gesture_moved = false;
+                self.gesture_rel_dx = 0;
+                self.gesture_rel_dy = 0;
+                self.gesture_rel_total = 0;
+                self.hover_none_armed = false;
+                self.hover_none_moved = 0;
+            }
+            return Vec::new();
+        }
+        if !self.gesture_active {
+            return Vec::new();
+        }
+        self.gesture_active = false;
+        let mut out = Vec::new();
+        if !recording && self.gesture_moved {
+            if let Some(act) = self.finish_gesture_action() {
+                out.push(act);
+            }
+        }
+        self.gesture_len = 0;
+        self.gesture_moved = false;
+        self.gesture_rel_dx = 0;
+        self.gesture_rel_dy = 0;
+        self.gesture_rel_total = 0;
+        out
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub fn on_evdev_gesture_motion(&mut self, dx: i32, dy: i32) {
+        if !self.gesture_active {
+            return;
+        }
+        self.gesture_rel_dx = self.gesture_rel_dx.saturating_add(dx);
+        self.gesture_rel_dy = self.gesture_rel_dy.saturating_add(dy);
+        self.gesture_rel_total = self
+            .gesture_rel_total
+            .saturating_add(dx.abs().saturating_add(dy.abs()));
+        if self.gesture_rel_total >= 30 {
+            self.gesture_moved = true;
+        }
+        // Evdev raw mouse deltas are typically ~1.5x screen pixels.
+        let min_d = ((self.snap.gesture_min_distance_px.clamp(40, 200) as i32) * 3) / 2;
+        if self.gesture_rel_dx.abs().max(self.gesture_rel_dy.abs()) >= min_d {
+            let dir = if self.gesture_rel_dx.abs() >= self.gesture_rel_dy.abs() {
+                if self.gesture_rel_dx > 0 { b'R' } else { b'L' }
+            } else if self.gesture_rel_dy > 0 {
+                b'D'
+            } else {
+                b'U'
+            };
+            self.push_gesture_stroke(dir);
+            self.gesture_rel_dx = 0;
+            self.gesture_rel_dy = 0;
+        }
     }
 
     #[cfg(any(target_os = "windows", target_os = "linux", test))]
@@ -482,7 +693,7 @@ impl InputStateMachine {
                 }
             } else if self.hover_none_armed
                 && now.duration_since(self.last_mouse_move).as_millis() as u64
-                    >= self.snap.hover_delay_ms.max(250)
+                    >= self.snap.hover_delay_ms.max(150)
             {
                 self.hover_none_armed = false;
                 self.hover_none_anchor = self.cur_pos;
@@ -541,6 +752,7 @@ impl InputStateMachine {
     pub fn sync_pressed_codes(&mut self, codes: &HashSet<u32>) {
         self.down_codes = codes.clone();
         if self.down_codes.is_empty() {
+            self.modifier_chord = false;
             let mut unused = Vec::new();
             self.reset_mod_trackers(false, &mut unused);
         }
@@ -655,7 +867,14 @@ impl InputStateMachine {
             self.poll_prev_esc = esc_down;
             self.poll_prev_space = space_down;
             self.reset_mod_trackers(true, &mut out);
-            self.active_hotkeys = self.snap.hotkeys.keys().cloned().collect();
+            // Only keys held during recording/copy need a release. The very
+            // next event may already be a different, legitimate shortcut.
+            self.active_hotkeys.clear();
+            for hk in &self.parsed_hotkeys {
+                if is_key_down(&hk.key) {
+                    self.active_hotkeys.insert(hk.action.clone());
+                }
+            }
             return out;
         }
 
@@ -672,22 +891,12 @@ impl InputStateMachine {
         self.poll_prev_space = space_down;
 
         for hk in &self.parsed_hotkeys {
-            let pressed_now = hk.mod_mask == mod_mask && is_key_down(&hk.key);
-            if pressed_now {
-                if !self.active_hotkeys.contains(&hk.action) {
-                    self.active_hotkeys.insert(hk.action.clone());
-                    let ok = self
-                        .last_fire
-                        .get(&hk.action)
-                        .map(|t| now.duration_since(*t).as_millis() > 350)
-                        .unwrap_or(true);
-                    if ok {
-                        self.last_fire.insert(hk.action.clone(), now);
-                        out.push(InputAction::Hotkey(hk.action.clone()));
-                    }
-                }
-            } else {
+            // A key-up rearms the shortcut immediately. A modifier change while
+            // holding the main key must not turn key repeat into another action.
+            if !is_key_down(&hk.key) {
                 self.active_hotkeys.remove(&hk.action);
+            } else if hk.mod_mask == mod_mask && self.active_hotkeys.insert(hk.action.clone()) {
+                out.push(InputAction::Hotkey(hk.action.clone()));
             }
         }
 
@@ -832,6 +1041,25 @@ impl InputStateMachine {
         }
     }
 
+    /// A zoom gesture consumes this modifier hold, including the release tap.
+    /// Leave unrelated shortcuts, overlays and the foreground app alone.
+    pub fn on_ctrl_scroll(&mut self) -> Vec<InputAction> {
+        self.modifier_chord = true;
+        self.sel_mod_contaminated = true;
+        self.hover_contaminated = true;
+        self.hover_none_armed = false;
+        if std::mem::take(&mut self.hover_triggered) {
+            vec![InputAction::CancelHover]
+        } else {
+            Vec::new()
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
+    pub fn ctrl_held<M: KeyMap>(&self) -> bool {
+        self.active_mod_mask::<M>() & MOD_CTRL != 0
+    }
+
     #[cfg(any(target_os = "linux", test))]
     pub fn on_scroll_wheel(&mut self, recording: bool) -> Vec<InputAction> {
         self.hover_none_armed = false;
@@ -925,6 +1153,10 @@ mod tests {
             hover_hold_ms: 0,
             hover_delay_ms: 200,
             hotkeys,
+            enable_mouse_gestures: false,
+            gesture_button: "right".into(),
+            gesture_min_distance_px: 60,
+            gesture_actions: crate::core::config::default_mouse_gestures(),
         }
     }
 
@@ -979,6 +1211,62 @@ mod tests {
             false,
         );
         assert!(matches!(a2.as_slice(), [InputAction::SelectionHotkeyTap]));
+    }
+
+    #[test]
+    fn ctrl_wheel_consumes_only_the_current_hold() {
+        fn exercise<M: KeyMap>(ctrl: u32) {
+            let start = Instant::now();
+            let mut sm = InputStateMachine::new(default_cfg(), start);
+            let key = |sm: &mut InputStateMachine, down, ms| {
+                sm.on_key::<M>(ctrl, down, start + Duration::from_millis(ms),
+                    false, |_| true, None, false)
+            };
+            assert!(!sm.ctrl_held::<M>());
+            assert!(key(&mut sm, true, 0).is_empty());
+            assert!(sm.ctrl_held::<M>());
+            assert!(sm.on_ctrl_scroll().is_empty());
+            assert!(key(&mut sm, true, 100).is_empty());
+            assert!(!sm.needs_timer());
+            assert!(sm.on_timer::<M>(start + Duration::from_secs(2), false).is_empty());
+            assert!(key(&mut sm, false, 2100).is_empty());
+            assert!(!sm.ctrl_held::<M>());
+            assert!(key(&mut sm, true, 2200).is_empty());
+            assert_eq!(sm.on_timer::<M>(start + Duration::from_secs(3), false),
+                vec![InputAction::HoverTrigger]);
+            assert_eq!(sm.on_ctrl_scroll(), vec![InputAction::CancelHover]);
+            assert!(sm.on_ctrl_scroll().is_empty());
+            assert!(key(&mut sm, false, 3100).is_empty());
+            assert!(key(&mut sm, true, 3200).is_empty());
+            assert_eq!(key(&mut sm, false, 3250), vec![InputAction::SelectionHotkeyTap]);
+        }
+        exercise::<WinKeyMap>(VK_LCONTROL);
+        exercise::<WinKeyMap>(win_keys::VK_RCONTROL);
+        exercise::<evdev_keys::EvdevKeyMap>(evdev_keys::KEY_LEFTCTRL);
+        exercise::<evdev_keys::EvdevKeyMap>(evdev_keys::KEY_RIGHTCTRL);
+    }
+
+    #[test]
+    fn evdev_disconnect_clears_zoom_without_breaking_the_next_ctrl_press() {
+        let now = Instant::now();
+        let mut sm = InputStateMachine::new(default_cfg(), now);
+        sm.on_key::<EvdevKeyMap>(KEY_LEFTCTRL, true, now, false, |_| true, None, true);
+        sm.on_ctrl_scroll();
+        sm.sync_pressed_codes(&HashSet::new());
+        sm.on_key::<EvdevKeyMap>(KEY_LEFTCTRL, true, now, false, |_| true, None, true);
+        assert_eq!(sm.on_timer::<EvdevKeyMap>(now + Duration::from_secs(1), false),
+            vec![InputAction::HoverTrigger]);
+    }
+
+    #[test]
+    fn mac_scroll_before_first_ctrl_sample_blocks_hold_and_tap() {
+        let now = Instant::now();
+        let mut sm = InputStateMachine::new(default_cfg(), now);
+        sm.on_ctrl_scroll();
+        for (ms, mods) in [(0, &["ctrl"][..]), (1000, &["ctrl"][..]), (1050, &[][..])] {
+            assert!(sm.on_poll_keys(mods, false, false, false, |_| false,
+                now + Duration::from_millis(ms), false).is_empty());
+        }
     }
 
     #[test]
@@ -1454,6 +1742,34 @@ mod tests {
     }
 
     #[test]
+    fn macos_copy_does_not_disarm_the_next_screenshot() {
+        let now = Instant::now();
+        let mut sm = InputStateMachine::new(default_cfg(), now);
+        assert!(sm.on_poll_keys(&["super"], true, false, false, |key| key == "c",
+            now, true).is_empty());
+        let shot = sm.on_poll_keys(&["ctrl", "shift"], true, false, false, |key| key == "z",
+            now + Duration::from_millis(5), false);
+        assert_eq!(shot, vec![InputAction::Hotkey("ocr_translate".into())]);
+    }
+
+    #[test]
+    fn macos_shortcuts_rearm_on_key_up_not_on_timer_or_modifier_change() {
+        let start = Instant::now();
+        let mut sm = InputStateMachine::new(default_cfg(), start);
+        let mut sample = |mods: &[&'static str], down: bool, ms| {
+            sm.on_poll_keys(mods, down, false, false, |k| k == "z" && down,
+                start + Duration::from_millis(ms), false)
+        };
+        let chord = &["ctrl", "shift"];
+        let expected = vec![InputAction::Hotkey("ocr_translate".into())];
+        assert_eq!(sample(chord, true, 0), expected);
+        assert!(sample(&["ctrl"], true, 12).is_empty());
+        assert!(sample(chord, true, 25).is_empty());
+        assert!(sample(chord, false, 45).is_empty());
+        assert_eq!(sample(chord, true, 80), expected);
+    }
+
+    #[test]
     fn macos_poll_snapshot_handles_tap_combo_and_hover_race() {
         let t0 = Instant::now();
         let mut sm = InputStateMachine::new(default_cfg(), t0);
@@ -1592,5 +1908,110 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn toggle_hover_free_hotkey_and_configured_delay_ms() {
+        let t0 = Instant::now();
+        let mut cfg = default_cfg();
+        cfg.hotkeys.insert("toggle_hover_free".into(), "Ctrl+Alt+H".into());
+        cfg.hover_delay_ms = 180;
+        let mut sm = InputStateMachine::new(cfg.clone(), t0);
+        let vk_h = WinKeyMap::key_to_code("h").unwrap();
+
+        sm.on_key::<WinKeyMap>(VK_LCONTROL, true, t0, false, |_| true, None, false);
+        sm.on_key::<WinKeyMap>(
+            VK_LMENU,
+            true,
+            t0 + Duration::from_millis(10),
+            false,
+            |_| true,
+            None,
+            false,
+        );
+        let fired = sm.on_key::<WinKeyMap>(
+            vk_h,
+            true,
+            t0 + Duration::from_millis(20),
+            false,
+            |_| true,
+            None,
+            false,
+        );
+        assert_eq!(fired, vec![InputAction::Hotkey("toggle_hover_free".into())]);
+
+        // Release hotkey and switch to modifier-free hover mode
+        sm.on_key::<WinKeyMap>(vk_h, false, t0 + Duration::from_millis(40), false, |_| true, None, false);
+        sm.on_key::<WinKeyMap>(VK_LMENU, false, t0 + Duration::from_millis(45), false, |_| true, None, false);
+        sm.on_key::<WinKeyMap>(VK_LCONTROL, false, t0 + Duration::from_millis(50), false, |_| false, None, false);
+
+        let mut free_cfg = cfg.clone();
+        free_cfg.hover_modifier = "none".into();
+        sm.update_config(free_cfg);
+        assert!(!sm.needs_timer());
+
+        // Move pointer onto a word: respects the configured 180ms hover_delay_ms
+        assert!(sm.on_mouse_move((100, 100), t0 + Duration::from_millis(100), || false));
+        assert!(sm.needs_timer());
+        assert!(sm
+            .on_timer::<WinKeyMap>(t0 + Duration::from_millis(240), false)
+            .is_empty());
+        assert_eq!(
+            sm.on_timer::<WinKeyMap>(t0 + Duration::from_millis(290), false),
+            vec![InputAction::HoverTrigger]
+        );
+        assert!(!sm.needs_timer());
+
+        // Switching back to Ctrl modifier disarms modifier-free timer
+        sm.update_config(cfg);
+        assert!(!sm.needs_timer());
+        assert!(sm.on_mouse_move((120, 120), t0 + Duration::from_millis(400), || false));
+        assert!(!sm.needs_timer());
+        assert!(sm
+            .on_timer::<WinKeyMap>(t0 + Duration::from_millis(700), false)
+            .is_empty());
+    }
+
+    #[test]
+    fn mouse_gestures_disabled_by_default_and_recognize_strokes_when_enabled() {
+        let t0 = Instant::now();
+        let mut cfg = default_cfg();
+        let mut sm = InputStateMachine::new(cfg.clone(), t0);
+
+        // Disabled by default: button down is never intercepted
+        assert!(!sm.on_gesture_button_down((100, 100), "right", false));
+
+        // Enable right-button gestures
+        cfg.enable_mouse_gestures = true;
+        sm.update_config(cfg);
+
+        // Short right click -> moved=false, no gesture action
+        assert!(sm.on_gesture_button_down((100, 100), "right", false));
+        let (moved, acts) = sm.on_gesture_button_up((104, 102), false);
+        assert!(!moved);
+        assert!(acts.is_empty());
+
+        // Right drag -> translate_selection
+        assert!(sm.on_gesture_button_down((100, 100), "right", false));
+        sm.on_gesture_move((170, 105));
+        let (moved, acts) = sm.on_gesture_button_up((175, 105), false);
+        assert!(moved);
+        assert_eq!(acts, vec![InputAction::MouseGesture("translate_selection".into())]);
+
+        // Down then Right -> ocr_silent
+        assert!(sm.on_gesture_button_down((100, 100), "right", false));
+        sm.on_gesture_move((105, 170));
+        sm.on_gesture_move((175, 172));
+        let (moved, acts) = sm.on_gesture_button_up((180, 172), false);
+        assert!(moved);
+        assert_eq!(acts, vec![InputAction::MouseGesture("ocr_silent".into())]);
+
+        // Evdev relative gesture path (Linux) -> toggle_hover_free on Up
+        assert!(sm.on_evdev_gesture_button("right", true, false).is_empty());
+        sm.on_evdev_gesture_motion(0, -100);
+        assert_eq!(
+            sm.on_evdev_gesture_button("right", false, false),
+            vec![InputAction::MouseGesture("toggle_hover_free".into())]
+        );
     }
 }

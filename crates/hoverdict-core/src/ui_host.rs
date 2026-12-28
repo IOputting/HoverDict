@@ -108,6 +108,11 @@ pub struct OverlayBlockUpdate {
 #[derive(Clone, Debug)]
 pub enum UiEvent {
     ThemeChanged(ThemeInfo),
+    ConfigChanged,
+    ShowToast {
+        message: String,
+        active: bool,
+    },
     TranslateResult(TranslationResult),
     SetMiniQuery(String),
     PopShow,
@@ -150,7 +155,7 @@ pub trait UiHost: Send + Sync + 'static {
     fn quit(&self);
 }
 
-/// Shared application handle replacing `tauri::AppHandle` across `hoverdict-core`.
+/// Shared application handle passed across `hoverdict-core` flows and controllers.
 pub struct AppContext {
     pub state: Arc<AppState>,
     pub ui: Arc<dyn UiHost>,
@@ -252,10 +257,7 @@ pub fn compute_overlay_layout(
     let ch = rh.clamp(1, 4320);
     let (mon_x, mon_y, mon_w, mon_h, coord_scale, is_primary) =
         if let Some(m) = crate::geometry::pick_monitor_rect(monitors, rx + cw / 2, ry + ch / 2) {
-            #[cfg(target_os = "macos")]
-            let cs: f64 = 1.0;
-            #[cfg(not(target_os = "macos"))]
-            let cs: f64 = m.scale.max(0.5);
+            let cs = crate::geometry::platform_coord_scale(m.scale);
             (m.work_x, m.work_y, m.work_w, m.work_h, cs, m.is_primary)
         } else {
             (0, 0, 7680, 4320, 1.0, true)

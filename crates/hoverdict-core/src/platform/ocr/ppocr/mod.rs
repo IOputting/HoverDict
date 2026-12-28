@@ -15,9 +15,8 @@ use super::word_hit::{is_cjk, split_mixed_script_boxes, OcrBox};
 
 pub use manager::{
     cancel_active_download, cancel_component_download, cleanup_pending_deletes, delete_all_ppocr,
-    delete_component, download_component, get_storage_status, has_active_downloads,
-    is_model_installed, is_pair_ready, is_runtime_installed, OcrComponentStatus, OcrStorageStatus,
-    COMP_ORT_RUNTIME, COMP_MFD,
+    delete_component, download_component, get_storage_status, has_active_downloads, is_pair_ready,
+    OcrComponentStatus, OcrStorageStatus, COMP_MFD, COMP_ORT_RUNTIME,
 };
 pub use runtime::{unload_all_sessions, unload_if_idle};
 

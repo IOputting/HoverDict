@@ -7,7 +7,7 @@ use super::{
     empty_result, sanitize_reqwest_error, ExampleSentence, Phonetic, TranslationResult,
     WordExchange, WordPart,
 };
-use crate::core::text::decode_html_entities;
+use crate::core::text::{decode_html_entities, encode_query_component};
 
 static POS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([a-zA-Z]+\.)\s*(.*)$").unwrap());
@@ -16,10 +16,6 @@ static MOBILE_LIST_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?s)<ul\s+id="translateResult"[^>]*>(.*?)</ul>"#).unwrap());
 static MOBILE_LI_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<li>(.*?)</li>").unwrap());
-
-fn encode_query_component(s: &str) -> String {
-    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
-}
 
 /// Returns true when `text` looks like a sentence or paragraph rather than a single dictionary
 /// headword / short idiom.

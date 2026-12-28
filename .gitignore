@@ -1,6 +1,5 @@
 /target/
-src-tauri/target/
-src-tauri/gen/schemas/
+Cargo.lock
 dist/
 video/
 pic/

@@ -9,13 +9,13 @@ use crate::core::sync::LockExt;
 use crate::core::text::truncate_chars;
 use crate::geometry::{monitor_scale_at, place_avoiding_cursor};
 use crate::platform::cursor::{probe_exact_cursor, query_pointer_fast};
-use crate::platform::hotkeys::pure_modifier_hotkey;
+use crate::platform::hotkeys::{notify_listener_config_changed, pure_modifier_hotkey};
 use crate::platform::ocr::{ocr_word_at_crop_cancellable, HoverOcrHints};
 use crate::platform::selection;
 use crate::platform::tts::speak_start;
 #[cfg(target_os = "linux")]
 use crate::state::MAX_RAW_SELECTION_CHARS;
-use crate::ui_host::{AppContext, HoverStatePayload, WindowId};
+use crate::ui_host::{AppContext, HoverStatePayload, UiEvent, WindowId};
 
 /// Short cooldown tracker for hover lookup services that fail/timeout repeatedly.
 /// When `hover_service == "auto"`, a service in cooldown (2+ consecutive failures within 30s)
@@ -213,6 +213,8 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
     // during any subsequent async wait immediately invalidates this hover flow.
     #[cfg(target_os = "macos")]
     let origin = crate::platform::apple::pid();
+    #[cfg(target_os = "macos")]
+    let started = Instant::now();
     let gen = ctx.state.hover.seq.fetch_add(1, Ordering::SeqCst) + 1;
 
     crate::runtime::spawn(async move {
@@ -263,12 +265,17 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
                     let tctx = selection::capture_target_ctx(None);
                     #[cfg(target_os = "macos")]
                     if tctx.pid != origin { return None; }
-                    selection::read_passive(Some(&tctx))
+                    #[cfg(target_os = "macos")]
+                    {
+                        let (text, rect) = selection::read_for_trigger(Some(&tctx), false);
+                        (!text.is_empty()).then_some((text, rect))
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    selection::read_passive(Some(&tctx)).filter(|t| !t.is_empty())
                 })
                 .await
                 .ok()
-                .flatten()
-                .filter(|t| !t.is_empty());
+                .flatten();
 
                 #[cfg(target_os = "linux")]
                 let raw = raw.and_then(|t| {
@@ -280,7 +287,9 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
                     }
                 });
 
-                raw.map(|t| (t, None))
+                #[cfg(not(target_os = "macos"))]
+                let raw = raw.map(|t| (t, None));
+                raw
             };
             if st.hover.seq.load(Ordering::SeqCst) != gen
                 || st.selection.current_gesture_id() != gesture
@@ -383,6 +392,8 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
             if origin == 0 || crate::platform::apple::pid() != origin {
                 return;
             }
+            #[cfg(target_os = "macos")]
+            let capture_start = Instant::now();
             let crop_opt = st
                 .capturer
                 .capture_region(x - cap_ox, y - cap_oy, cap_w, cap_h, sw, sh)
@@ -391,9 +402,25 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
                 return;
             }
 
+            #[cfg(target_os = "macos")]
+            crate::core::log::info("hover", &format!(
+                "request={gen} pre_capture_ms={} capture_ms={} captured={}",
+                capture_start.duration_since(started).as_millis(),
+                capture_start.elapsed().as_millis(), crop_opt.is_some(),
+            ));
             if !is_none_mode {
                 ctx.ui.show_popup_at(WindowId::Hover, hx, hy);
                 ctx.emit_hover_state(gen, HoverStatePayload::Focusing);
+            }
+
+            #[cfg(target_os = "macos")]
+            if crop_opt.is_none() {
+                if !is_none_mode {
+                    ctx.emit_hover_state(gen, HoverStatePayload::Miss {
+                        message: Some("截图失败，请检查屏幕录制权限".into()),
+                    });
+                }
+                return;
             }
 
             if crop_opt.is_none()
@@ -433,7 +460,7 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
                     let rx = ((x - ax) as f32 * sx).round() as i32;
                     let ry = ((y - ay) as f32 * sy).round() as i32;
                     let st_ocr = Arc::clone(&ctx.state);
-                    tokio::task::spawn_blocking(move || {
+                    let task = tokio::task::spawn_blocking(move || {
                         ocr_word_at_crop_cancellable(
                             &crop,
                             rx,
@@ -441,10 +468,27 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
                             &hints,
                             Some((&st_ocr.hover.seq, gen)),
                         )
-                    })
-                    .await
-                    .ok()
-                    .flatten()
+                    });
+                    #[cfg(target_os = "macos")]
+                    match tokio::time::timeout(Duration::from_secs(6), task).await {
+                        Ok(result) => result.ok().flatten(),
+                        Err(_) => {
+                            // Invalidate the blocking worker too, so it stops its Vision child.
+                            let next = gen.wrapping_add(1);
+                            if st.hover.seq.compare_exchange(
+                                gen, next, Ordering::SeqCst, Ordering::SeqCst,
+                            ).is_ok() && !is_none_mode {
+                                ctx.emit_hover_state(next, HoverStatePayload::Miss {
+                                    message: Some("取词超时，请重试".into()),
+                                });
+                            }
+                            return;
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        task.await.ok().flatten()
+                    }
                 }
                 None => None,
             }
@@ -455,8 +499,19 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
 
         #[cfg(target_os = "macos")]
         if crate::platform::apple::pid() != origin {
+            // A focus change during Vision must not strand the focusing card.
+            if !is_none_mode && st.hover.seq.compare_exchange(
+                gen, gen.wrapping_add(1), Ordering::SeqCst, Ordering::SeqCst,
+            ).is_ok() {
+                crate::controller::hide_window(&ctx, WindowId::Hover);
+            }
             return;
         }
+        #[cfg(target_os = "macos")]
+        crate::core::log::info("hover", &format!(
+            "request={gen} recognition_complete_ms={} hit={}",
+            started.elapsed().as_millis(), word_opt.is_some(),
+        ));
         let Some(word) = word_opt.filter(|w| !w.trim().is_empty()) else {
             crate::core::log::info("hover", &format!("miss at ({x},{y}) desktop={is_desktop}"));
             if !is_none_mode {
@@ -494,6 +549,100 @@ pub fn handle_hover_manual_lookup(ctx: Arc<AppContext>, raw_word: String) {
     let gen = ctx.state.hover.seq.fetch_add(1, Ordering::SeqCst) + 1;
     crate::runtime::spawn(async move {
         lookup_and_emit_hover(&ctx, gen, word, None, None, false, false).await;
+    });
+}
+
+fn modifier_display_name(modifier: &str) -> &'static str {
+    match modifier {
+        "alt" => {
+            if cfg!(target_os = "macos") {
+                "⌥ Option"
+            } else {
+                "Alt"
+            }
+        }
+        "shift" => {
+            if cfg!(target_os = "macos") {
+                "⇧ Shift"
+            } else {
+                "Shift"
+            }
+        }
+        _ => {
+            if cfg!(target_os = "macos") {
+                "⌃ Control"
+            } else {
+                "Ctrl"
+            }
+        }
+    }
+}
+
+/// Toggle modifier-free hover lookup ("hover only, using `hover_lookup_delay_ms`").
+/// Turning it on remembers the previous hover enabled flag and modifier; turning it off restores them.
+pub fn handle_toggle_hover_free(ctx: &Arc<AppContext>) {
+    let cur = ctx.state.config_snapshot();
+    let is_free_active = cur.enable_hover_lookup && cur.hover_lookup_modifier == "none";
+
+    let (next, msg) = if !is_free_active {
+        let prev_mod = match cur.hover_lookup_modifier.as_str() {
+            "alt" => "alt",
+            "shift" => "shift",
+            _ => "ctrl",
+        };
+        ctx.state
+            .hover
+            .save_free_restore(cur.enable_hover_lookup, prev_mod.to_string());
+        let next = ctx.state.update_config(|c| {
+            c.enable_hover_lookup = true;
+            c.hover_lookup_modifier = "none".into();
+        });
+        let msg = format!(
+            "免按键悬停已开启 · {} ms",
+            next.hover_lookup_delay_ms
+        );
+        (next, msg)
+    } else {
+        let restore = ctx.state.hover.take_free_restore().unwrap_or(
+            crate::state::HoverFreeRestore {
+                enable_hover_lookup: true,
+                modifier: "ctrl".into(),
+            },
+        );
+        let next = ctx.state.update_config(|c| {
+            c.enable_hover_lookup = restore.enable_hover_lookup;
+            c.hover_lookup_modifier = restore.modifier.clone();
+        });
+        if !ctx.state.hover.editing.load(Ordering::SeqCst) {
+            ctx.state.hover.seq.fetch_add(1, Ordering::SeqCst);
+            if !next.enable_hover_lookup {
+                ctx.destroy_window(WindowId::Hover);
+            } else {
+                crate::controller::hide_window(ctx, WindowId::Hover);
+            }
+        }
+        let msg = if next.enable_hover_lookup {
+            format!(
+                "免按键悬停已关闭 · 恢复 {}",
+                modifier_display_name(&next.hover_lookup_modifier)
+            )
+        } else {
+            "免按键悬停已关闭".into()
+        };
+        (next, msg)
+    };
+
+    ctx.state.sync_listener_config(&next);
+    notify_listener_config_changed();
+    ctx.ui.emit(UiEvent::ConfigChanged);
+    ctx.ui.emit(UiEvent::ShowToast {
+        message: msg,
+        active: !is_free_active,
+    });
+
+    let st = Arc::clone(&ctx.state);
+    crate::runtime::spawn(async move {
+        let _ = st.persist_current_config_serialized().await;
     });
 }
 

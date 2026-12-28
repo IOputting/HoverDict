@@ -28,12 +28,11 @@ export component OverlayWindow inherits Window {
     property <bool> any-peeking: root.space-peeking || root.eye-peeking;
     property <bool> tools-visible: false;
 
-    callback internal-click();
     callback copy-all-clicked();
     callback open-in-mini-clicked();
     callback toggle-pin-clicked();
     callback close-clicked();
-    callback peek-changed(bool);
+    callback peek-changed();
     callback toggle-preserved-block(int);
     callback toggle-all-preserved();
 
@@ -53,7 +52,7 @@ export component OverlayWindow inherits Window {
             if (ev.text == " ") {
                 if (!root.external-space-peek && !root.space-peeking) {
                     root.space-peeking = true;
-                    root.peek-changed(true);
+                    root.peek-changed();
                 }
                 return accept;
             }
@@ -64,7 +63,7 @@ export component OverlayWindow inherits Window {
             if (ev.text == " ") {
                 if (!root.external-space-peek && root.space-peeking) {
                     root.space-peeking = false;
-                    root.peek-changed(false);
+                    root.peek-changed();
                 }
                 return accept;
             }
@@ -74,14 +73,6 @@ export component OverlayWindow inherits Window {
         stage-ta := TouchArea {
             width: 100%;
             height: 100%;
-            pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.down) {
-                    root.internal-click();
-                    if (ev.button == PointerEventButton.right) {
-                        root.close-clicked();
-                    }
-                }
-            }
             moved => {
                 let near-x = self.mouse-x >= toolbar.x - 36px && self.mouse-x <= toolbar.x + toolbar.width + 36px;
                 let near-y = self.mouse-y >= toolbar.y - 36px && self.mouse-y <= toolbar.y + toolbar.height + 36px;
@@ -167,13 +158,8 @@ export component OverlayWindow inherits Window {
                     height: 100%;
                     mouse-cursor: pointer;
                     pointer-event(ev) => {
-                        if (ev.kind == PointerEventKind.down) {
-                            root.internal-click();
-                            if (ev.button == PointerEventButton.right) {
-                                root.close-clicked();
-                            } else if (ev.button == PointerEventButton.left) {
-                                root.toggle-preserved-block(blk.idx);
-                            }
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                            root.toggle-preserved-block(blk.idx);
                         }
                     }
                 }
@@ -213,13 +199,8 @@ export component OverlayWindow inherits Window {
                 height: 100%;
                 mouse-cursor: pointer;
                 pointer-event(ev) => {
-                    if (ev.kind == PointerEventKind.down) {
-                        root.internal-click();
-                        if (ev.button == PointerEventButton.right) {
-                            root.close-clicked();
-                        } else if (ev.button == PointerEventButton.left) {
-                            root.toggle-preserved-block(blk.idx);
-                        }
+                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                        root.toggle-preserved-block(blk.idx);
                     }
                 }
             }
@@ -263,13 +244,8 @@ export component OverlayWindow inherits Window {
                 enabled: root.has-preserved-original;
                 mouse-cursor: root.has-preserved-original ? pointer : default;
                 pointer-event(ev) => {
-                    if (ev.kind == PointerEventKind.down) {
-                        root.internal-click();
-                        if (ev.button == PointerEventButton.right) {
-                            root.close-clicked();
-                        } else if (ev.button == PointerEventButton.left && root.has-preserved-original) {
-                            root.toggle-all-preserved();
-                        }
+                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left && root.has-preserved-original) {
+                        root.toggle-all-preserved();
                     }
                 }
             }
@@ -323,12 +299,11 @@ export component OverlayWindow inherits Window {
                         mouse-cursor: pointer;
                         pointer-event(ev) => {
                             if (ev.kind == PointerEventKind.down) {
-                                root.internal-click();
                                 root.eye-peeking = true;
-                                root.peek-changed(true);
+                                root.peek-changed();
                             } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
                                 root.eye-peeking = false;
-                                root.peek-changed(false);
+                                root.peek-changed();
                             }
                         }
                     }

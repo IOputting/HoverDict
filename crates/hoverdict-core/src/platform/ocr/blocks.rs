@@ -15,7 +15,7 @@ pub struct OcrBlock {
     pub avg_line_h: i32,
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct WordSpan {
     pub text: String,
@@ -26,7 +26,7 @@ pub(super) struct WordSpan {
     pub line_id: usize,
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 fn is_circle_like_glyph(s: &str) -> bool {
     let mut chars = s.trim().chars();
     let Some(ch) = chars.next() else {
@@ -38,7 +38,7 @@ fn is_circle_like_glyph(s: &str) -> bool {
     matches!(ch, 'O' | 'o' | '0' | '○' | '〇' | '◎' | '●' | '◯' | '◦' | '°')
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 fn is_circle_array_run(s: &str) -> bool {
     let t = s.trim();
     let total = t.chars().count();
@@ -52,7 +52,7 @@ fn is_circle_array_run(s: &str) -> bool {
     circle_cnt * 100 >= total * 85
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 fn is_single_axis_label(s: &str) -> bool {
     let mut chars = s.trim().chars();
     let Some(ch) = chars.next() else {
@@ -72,7 +72,7 @@ fn is_single_axis_label(s: &str) -> bool {
 /// Normal text (including multi-character words like `OK`, `CPU`, `USB`, and prose
 /// containing standalone `O`/`A`/`I`/`十`) is completely unaffected because suppression
 /// requires a dense local neighborhood of `>= 8` similar-height circle-like glyphs.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 pub(super) fn filter_dense_graphic_words(spans: Vec<WordSpan>) -> (Vec<WordSpan>, bool) {
     if spans.len() < 3 {
         return (spans, false);
@@ -258,7 +258,7 @@ pub(super) fn filter_dense_graphic_words(spans: Vec<WordSpan>) -> (Vec<WordSpan>
 
 /// Split word spans within each OCR line across wide horizontal gaps (multi-column / buttons)
 /// to produce visual line-level `OcrBlock`s.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 pub(super) fn build_line_blocks_from_spans(mut spans: Vec<WordSpan>) -> Vec<OcrBlock> {
     if spans.is_empty() {
         return Vec::new();
@@ -1040,7 +1040,6 @@ pub(super) fn group_around_regions(
         sum_line_h: i32,
         last_line_y: i32,
         sum_y_step: i32,
-        last_line_h: i32,
         last_line_w: i32,
         last_line_text: String,
         last_line_siblings: usize,
@@ -1219,7 +1218,6 @@ pub(super) fn group_around_regions(
                         b.sum_y_step = b.sum_y_step.saturating_add(y_step);
                     }
                     b.last_line_y = line.y;
-                    b.last_line_h = line.h;
                     b.last_line_w = line.w;
                     b.last_line_text = trimmed_line.to_string();
                     b.last_line_siblings = line_siblings;
@@ -1243,7 +1241,6 @@ pub(super) fn group_around_regions(
                 sum_line_h: line.h,
                 last_line_y: line.y,
                 sum_y_step: 0,
-                last_line_h: line.h,
                 last_line_w: line.w,
                 last_line_text: trimmed_line,
                 last_line_siblings: line_siblings,

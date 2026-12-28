@@ -107,7 +107,7 @@ pub fn create_snip_windows(
             });
         }
         if geom.has_cursor {
-            crate::win_native::safe_focus_window(win.window());
+            crate::win_native::force_activate_overlay(win.window());
             win.invoke_focus_root();
         }
 

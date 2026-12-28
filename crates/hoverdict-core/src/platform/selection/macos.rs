@@ -21,8 +21,9 @@ extern "C" {
     static kCFTypeDictionaryValueCallBacks: c_void;
 
     fn CFRelease(cf: CFTypeRef);
-    fn CFGetTypeID(cf: CFTypeRef) -> usize;
-    fn CFStringGetTypeID() -> usize;
+    fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> u8;
+    fn hd_selection(element: AXUIElementRef, text: *mut CFStringRef, bounds: *mut f64) -> i32;
+    fn hd_selection_at(pid: i32, x: i32, y: i32, text: *mut CFStringRef, bounds: *mut f64) -> i32;
     fn CFStringCreateWithCString(
         alloc: CFAllocatorRef,
         c_str: *const c_char,
@@ -99,7 +100,11 @@ unsafe fn cf_string_to_rust(cf: CFStringRef) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn ensure_ax_trusted() -> bool {
+pub fn ax_granted() -> bool {
+    unsafe { AXIsProcessTrusted() }
+}
+
+pub fn ensure_ax_trusted() -> bool {
     unsafe {
         if AXIsProcessTrusted() {
             return true;
@@ -165,64 +170,72 @@ pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
     }
 }
 
-pub fn read_passive_status(ctx: Option<&TargetCtx>) -> PassiveSelection {
+unsafe fn focused_element() -> AXUIElementRef {
+    let sys = AXUIElementCreateSystemWide();
+    if sys.is_null() {
+        return std::ptr::null();
+    }
+    let attr = cf_string_new("AXFocusedUIElement");
+    let mut element = std::ptr::null();
+    if !attr.is_null() {
+        AXUIElementCopyAttributeValue(sys, attr, &mut element);
+        CFRelease(attr);
+    }
+    CFRelease(sys);
+    element
+}
+
+pub fn read_snapshot(ctx: Option<&TargetCtx>) -> (PassiveSelection, Option<[i32; 4]>) {
+    let target = ctx.map_or(0, |t| t.pid);
+    if target == 0 || target == std::process::id() || apple::pid() != target {
+        return (PassiveSelection::Empty, None);
+    }
     if !ensure_ax_trusted() {
-        return PassiveSelection::Unavailable;
+        return (PassiveSelection::Unavailable, None);
     }
     unsafe {
-        let sys = AXUIElementCreateSystemWide();
-        if sys.is_null() {
-            return PassiveSelection::Unavailable;
+        let element = focused_element();
+        if element.is_null() {
+            return (PassiveSelection::Unavailable, None);
         }
-        let focused_attr = cf_string_new("AXFocusedUIElement");
-        let mut focused_elem: CFTypeRef = std::ptr::null();
-        let err1 = if !focused_attr.is_null() {
-            let e = AXUIElementCopyAttributeValue(sys, focused_attr, &mut focused_elem);
-            CFRelease(focused_attr);
-            e
-        } else {
-            -1
-        };
-        CFRelease(sys);
-
-        if err1 != K_AX_ERROR_SUCCESS || focused_elem.is_null() {
-            return PassiveSelection::Unavailable;
-        }
-
         let mut pid = 0;
-        let target = ctx.map_or(0, |t| t.pid);
-        if target == 0 || AXUIElementGetPid(focused_elem, &mut pid) != K_AX_ERROR_SUCCESS
-            || pid <= 0 || pid as u32 != target || apple::pid() != target
-        {
-            CFRelease(focused_elem);
-            return PassiveSelection::Empty;
+        if AXUIElementGetPid(element, &mut pid) != K_AX_ERROR_SUCCESS || pid as u32 != target {
+            CFRelease(element);
+            return (PassiveSelection::Empty, None);
         }
-        let sel_attr = cf_string_new("AXSelectedText");
-        let mut sel_val: CFTypeRef = std::ptr::null();
-        let err2 = if !sel_attr.is_null() {
-            let e = AXUIElementCopyAttributeValue(focused_elem, sel_attr, &mut sel_val);
-            CFRelease(sel_attr);
-            e
-        } else {
-            -1
-        };
-        CFRelease(focused_elem);
-
-        if err2 != K_AX_ERROR_SUCCESS || sel_val.is_null() {
-            return PassiveSelection::Unavailable;
+        let mut value = std::ptr::null();
+        let mut bounds = [0.0; 4];
+        let mut status = hd_selection(element, &mut value, bounds.as_mut_ptr());
+        if status == -1 {
+            if let Some((x, y)) = ctx.and_then(|t| t.cursor) {
+                // Require actual range bounds so a secondary hit cannot reuse
+                // stale text elsewhere in the same process.
+                status = hd_selection_at(pid, x, y, &mut value, bounds.as_mut_ptr());
+                if super::ax_rect(bounds).is_none() {
+                    status = 0;
+                }
+            }
         }
-        let out = if CFGetTypeID(sel_val) == CFStringGetTypeID() {
-            cf_string_to_rust(sel_val)
-        } else {
+        let text = if value.is_null() {
             None
+        } else {
+            let result = cf_string_to_rust(value);
+            CFRelease(value);
+            result
         };
-        CFRelease(sel_val);
-        if apple::pid() != target {
-            return PassiveSelection::Empty;
+        let current = focused_element();
+        let same = !current.is_null() && CFEqual(current, element) != 0;
+        if !current.is_null() {
+            CFRelease(current);
         }
-        match out {
-            Some(s) => PassiveSelection::Selected(s),
-            None => PassiveSelection::Empty,
+        CFRelease(element);
+        if !same || apple::pid() != target {
+            return (PassiveSelection::Empty, None);
+        }
+        match (status, text) {
+            (1, Some(s)) => (PassiveSelection::Selected(s), super::ax_rect(bounds)),
+            (-1, _) => (PassiveSelection::Unavailable, None),
+            _ => (PassiveSelection::Empty, None),
         }
     }
 }

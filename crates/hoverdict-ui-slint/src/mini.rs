@@ -258,6 +258,7 @@ pub(crate) fn handle_flow_cancel(sel: &mut SelectionState) -> Option<(i32, i32, 
 struct MiniInner {
     current_qid: u64,
     manual_order: bool,
+    pending_service: Option<String>,
     query_text: String,
     from_lang: String,
     to_lang: String,
@@ -279,6 +280,7 @@ impl Default for MiniInner {
         Self {
             current_qid: 0,
             manual_order: false,
+            pending_service: None,
             query_text: String::new(),
             from_lang: "auto".into(),
             to_lang: "auto".into(),
@@ -459,14 +461,16 @@ impl MiniController {
                     let saved = if word.is_empty() {
                         false
                     } else {
-                        controller::is_vocab_saved(word).await
+                        controller::is_vocab_saved(word.clone()).await
                     };
                     if edit_gen_c.load(std::sync::atomic::Ordering::SeqCst) != gen {
                         return;
                     }
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_c.upgrade() {
-                            w.set_starred(saved);
+                            if w.get_query_text().trim() == word {
+                                w.set_starred(saved);
+                            }
                         }
                     });
                 });
@@ -719,6 +723,7 @@ impl MiniController {
             win.on_clear_all(move || {
                 if let Ok(mut g) = inner_c.lock() {
                     g.current_qid += 1;
+                    g.pending_service = None;
                     g.query_text.clear();
                     g.cards.clear();
                     g.flows.clear();
@@ -888,7 +893,7 @@ impl MiniController {
         let cfg = ctx.state.config_snapshot();
         let target_sid = res.service_id.clone();
         let finished = res.is_finished && !res.is_streaming;
-        let (should_record_history, should_auto_copy, needs_full_sync) = {
+        let (should_record_history, should_auto_copy, needs_full_sync, should_reveal) = {
             let Ok(mut g) = self.inner.lock() else { return };
             if res.query_id > g.current_qid {
                 g.pending.entry(res.query_id).or_default().push(res);
@@ -942,11 +947,14 @@ impl MiniController {
                     full_sync = true;
                 }
             }
-            (hist, auto_copy, full_sync)
+            let reveal = finished && g.pending_service.as_deref() == Some(target_sid.as_str());
+            if reveal {
+                g.pending_service = None;
+            }
+            (hist, auto_copy, full_sync, reveal)
         };
 
-        if finished && win.get_pending_service().as_str() == target_sid {
-            win.set_pending_service("".into());
+        if should_reveal {
             win.set_reveal_service(target_sid.clone().into());
         }
         if needs_full_sync {
@@ -1477,11 +1485,11 @@ fn do_translate(
 
     match controller::start_translate(ctx, trimmed.clone(), from_lang, to_lang, bypass_cache) {
         Ok(meta) => {
-            win.set_pending_service("".into());
             win.set_reveal_service("".into());
             win.set_reset_scroll(!win.get_reset_scroll());
             let (has_h, can_b, can_f, buffered) = {
                 let Ok(mut g) = inner.lock() else { return };
+                g.pending_service = None;
                 if push_history {
                     let same_as_cur = g
                         .history_idx
@@ -1633,8 +1641,10 @@ fn trigger_single_card(
                 }
             }
         }
+        if let Ok(mut g) = inner.lock() {
+            g.pending_service = Some(service_id.to_string());
+        }
         if let Some(w) = weak.upgrade() {
-            w.set_pending_service(service_id.into());
             w.set_reveal_service("".into());
             sync_single_card_to_ui(&w, ctx, inner, service_id);
         }
@@ -1912,8 +1922,6 @@ fn build_card_item(
                     tokenize_glosses_to_rows(&p.pos, &p.means, m.def_units, m.def_px);
                 flows.insert(fid, fmeta);
                 PartItem {
-                    pos: p.pos.clone().into(),
-                    means: p.means.join("；").into(),
                     flow_id: fid,
                     token_rows: rows,
                 }

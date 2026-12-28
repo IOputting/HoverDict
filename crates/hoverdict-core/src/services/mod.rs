@@ -270,7 +270,7 @@ fn detect_image_mime(bytes: &[u8], header_ct: &str) -> Option<&'static str> {
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some("image/webp");
     }
-    // Reject remote SVG documents to avoid active-content attack surface in WebView
+    // Reject remote SVG documents to avoid active-content / parser attack surface
     let ct = header_ct.to_lowercase();
     if ct.starts_with("image/png") {
         return Some("image/png");
@@ -291,7 +291,7 @@ fn detect_image_mime(bytes: &[u8], header_ct: &str) -> Option<&'static str> {
 pub struct FetchedIcon {
     /// Compact value persisted into `config.json` (e.g. `icons/DeepSeek.png` or `local-icon:<file>`).
     pub stored: String,
-    /// WebView-ready URI (e.g. `icons/DeepSeek.png` or `data:image/png;base64,...`).
+    /// Display-ready icon reference (e.g. `icons/DeepSeek.png` or `data:image/png;base64,...`).
     pub display: String,
 }
 
@@ -324,34 +324,10 @@ pub async fn fetch_service_icon(
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
-    let host = parsed.host_str()?.to_lowercase();
-    let is_private_host = |h: &str| -> bool {
-        if h == "localhost" || h.ends_with(".local") || h.ends_with(".internal") {
-            return true;
-        }
-        let stripped = h.trim_start_matches('[').trim_end_matches(']');
-        if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
-            return match ip {
-                std::net::IpAddr::V4(v4) => {
-                    v4.is_loopback()
-                        || v4.is_private()
-                        || v4.is_link_local()
-                        || v4.is_unspecified()
-                        || v4.is_broadcast()
-                }
-                std::net::IpAddr::V6(v6) => {
-                    v6.is_loopback()
-                        || v6.is_unspecified()
-                        || (v6.segments()[0] & 0xfe00) == 0xfc00
-                        || (v6.segments()[0] & 0xffc0) == 0xfe80
-                }
-            };
-        }
-        false
-    };
-    if is_private_host(&host) {
+    if crate::core::config::is_local_endpoint(endpoint) {
         return None;
     }
+    let host = parsed.host_str()?.to_lowercase();
     let root = extract_root_domain(&host);
     let mut candidates = vec![
         format!("https://{root}/favicon.ico"),

@@ -28,6 +28,23 @@ struct HoverCardMeta {
     sel: SelectionState,
 }
 
+fn can_hide_on_leave(kind: i32, editing: bool, dragging: bool) -> bool {
+    matches!(kind, 2 | 4) && !editing && !dragging
+}
+
+#[test]
+fn leave_only_dismisses_idle_results_and_misses() {
+    for kind in [0, 1, 3] {
+        assert!(!can_hide_on_leave(kind, false, false));
+    }
+    for kind in [2, 4] {
+        assert!(can_hide_on_leave(kind, false, false));
+        assert!(!can_hide_on_leave(kind, true, false));
+        assert!(!can_hide_on_leave(kind, false, true));
+    }
+}
+
+#[derive(Clone)]
 pub struct HoverController {
     timer_gen: Arc<AtomicU64>,
     hovered: Arc<AtomicBool>,
@@ -39,6 +56,11 @@ impl HoverController {
         let timer_gen = Arc::new(AtomicU64::new(0));
         let hovered = Arc::new(AtomicBool::new(false));
         let meta = Arc::new(Mutex::new(HoverCardMeta::default()));
+        let ctrl = Self {
+            timer_gen: Arc::clone(&timer_gen),
+            hovered,
+            meta: Arc::clone(&meta),
+        };
 
         {
             let ctx_c = Arc::clone(&ctx);
@@ -97,6 +119,7 @@ impl HoverController {
             let ctx_c = Arc::clone(&ctx);
             let tg = Arc::clone(&timer_gen);
             let weak = win.as_weak();
+            let pointer = ctrl.clone();
             win.on_flow_pointer_up(move |flow_id, x, y, flow_h| {
                 let (outcome, cur_word) = {
                     let Ok(mut g) = m.lock() else { return };
@@ -123,11 +146,14 @@ impl HoverController {
                         }
                     }
                 }
+                pointer.resume_leave_timer(&ctx_c);
             });
         }
         {
             let m = Arc::clone(&meta);
             let weak = win.as_weak();
+            let pointer = ctrl.clone();
+            let ctx_c = Arc::clone(&ctx);
             win.on_flow_pointer_cancel(move || {
                 let restore = {
                     let Ok(mut g) = m.lock() else { return };
@@ -139,6 +165,7 @@ impl HoverController {
                         None => clear_hover_selection_ui(&w),
                     }
                 }
+                pointer.resume_leave_timer(&ctx_c);
             });
         }
         {
@@ -247,7 +274,7 @@ impl HoverController {
                     // Use `is_overlay = true` so `WS_EX_NOACTIVATE` / X11 `TOOLTIP` is cleared while inline editing.
                     crate::win_native::configure_popup_window(w.window(), true);
                     crate::win_native::force_activate_overlay(w.window());
-                    #[cfg(not(target_os = "windows"))]
+                    #[cfg(target_os = "linux")]
                     crate::win_native::apply_rounded_region(w.window(), 12.0, 2.0);
                     w.window().request_redraw();
                 }
@@ -256,20 +283,18 @@ impl HoverController {
         {
             let ctx_c = Arc::clone(&ctx);
             let weak = win.as_weak();
+            let pointer = ctrl.clone();
             win.on_editing_ended(move || {
                 controller::mark_internal_click(&ctx_c, "hover");
                 controller::set_hover_editing(&ctx_c, false);
+                pointer.resume_leave_timer(&ctx_c);
                 if let Some(w) = weak.upgrade() {
                     crate::win_native::configure_popup_window(w.window(), false);
                 }
             });
         }
 
-        Self {
-            timer_gen,
-            hovered,
-            meta,
-        }
+        ctrl
     }
 
     pub fn apply_state(
@@ -334,18 +359,22 @@ impl HoverController {
                 hoverdict_core::runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(12)).await;
                     if tg.load(Ordering::SeqCst) == gen {
-                        let ctx_ui = Arc::clone(&ctx_c);
                         let _ = slint::invoke_from_event_loop(move || {
+                            // A result, hide or new request may have run while this
+                            // callback was queued. Never replace a newer card.
+                            if tg.load(Ordering::SeqCst) != gen {
+                                return;
+                            }
                             if let Ok(mut g) = meta_t.lock() {
                                 g.state_kind = 2;
                             }
                             if let Some(w) = weak.upgrade() {
                                 w.set_status_message("查询超时，请重试".into());
                                 w.set_card_state(2);
-                                request_hover_fit(&w, &ctx_ui);
+                                request_hover_fit(&w, &ctx_c);
+                                schedule_hide(ctx_c, tg, 1400);
                             }
                         });
-                        schedule_hide(ctx_c, tg, 1400);
                     }
                 });
             }
@@ -397,14 +426,11 @@ impl HoverController {
                                 last.push('…');
                             }
                         }
-                        let means = means_slice.join("；");
                         let fid = 10 + p_idx as i32;
                         let (rows, fmeta) =
                             tokenize_glosses_to_rows(&p.pos, &means_slice, def_units, def_px);
                         new_flows.insert(fid, fmeta);
                         PartItem {
-                            pos: p.pos.clone().into(),
-                            means: means.into(),
                             flow_id: fid,
                             token_rows: rows,
                         }
@@ -447,7 +473,6 @@ impl HoverController {
                 win.set_service_name(result.service_name.into());
                 win.set_phonetics_line(phonetics_line.into());
                 win.set_error_text(result.error.unwrap_or_default().into());
-                win.set_translated_text(result.translated_text.into());
                 win.set_text_flow_id(text_flow_id);
                 win.set_text_rows(text_rows);
                 win.set_parts(ModelRc::from(Rc::new(VecModel::from(parts_vec))));
@@ -480,19 +505,38 @@ impl HoverController {
         }
     }
 
+    pub fn reset_pointer(&self, ctx: &Arc<AppContext>) {
+        self.timer_gen.fetch_add(1, Ordering::SeqCst);
+        self.hovered.store(false, Ordering::SeqCst);
+        controller::set_hover_card_hovered(ctx, false);
+        if let Ok(mut meta) = self.meta.lock() {
+            meta.sel.clear_drag();
+            meta.state_kind = 0;
+        }
+    }
+
     pub fn set_hovered(&self, ctx: &Arc<AppContext>, is_hov: bool) {
         let prev = self.hovered.swap(is_hov, Ordering::SeqCst);
-        if prev != is_hov {
-            controller::set_hover_card_hovered(ctx, is_hov);
+        if prev == is_hov {
+            return;
         }
+        controller::set_hover_card_hovered(ctx, is_hov);
         let state_kind = self.meta.lock().map(|g| g.state_kind).unwrap_or(0);
         if is_hov {
             if state_kind != 3 {
                 self.timer_gen.fetch_add(1, Ordering::SeqCst);
             }
-        } else if !matches!(state_kind, 0 | 1 | 3)
-            && !ctx.state.hover.editing.load(Ordering::SeqCst)
-        {
+        } else {
+            self.resume_leave_timer(ctx);
+        }
+    }
+
+    fn resume_leave_timer(&self, ctx: &Arc<AppContext>) {
+        let editing = ctx.state.hover.editing.load(Ordering::SeqCst);
+        let eligible = self.meta.lock().is_ok_and(|m| {
+            can_hide_on_leave(m.state_kind, editing, m.sel.dragging_flow_id.is_some())
+        });
+        if eligible && !self.hovered.load(Ordering::SeqCst) {
             let ms = ctx
                 .state
                 .config_snapshot()
@@ -566,14 +610,30 @@ fn request_hover_fit(win: &HoverWindow, ctx: &Arc<AppContext>) {
     });
 }
 
+fn hide_is_current(timer: u64, request: u64, current_timer: u64, current_request: u64, editing: bool) -> bool {
+    timer == current_timer && request == current_request && !editing
+}
+
+#[test]
+fn pending_hide_cannot_close_a_new_card_or_an_editor() {
+    assert!(hide_is_current(3, 7, 3, 7, false));
+    assert!(!hide_is_current(3, 7, 4, 7, false));
+    assert!(!hide_is_current(3, 7, 3, 8, false));
+    assert!(!hide_is_current(3, 7, 3, 7, true));
+}
+
 fn schedule_hide(ctx: Arc<AppContext>, timer_gen: Arc<AtomicU64>, ms: u64) {
     let gen = timer_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    hoverdict_core::runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(ms)).await;
-        if timer_gen.load(Ordering::SeqCst) == gen
-            && !ctx.state.hover.editing.load(Ordering::SeqCst)
-        {
-            controller::hide_window(&ctx, WindowId::Hover);
+    let request = ctx.state.hover.seq.load(Ordering::SeqCst);
+    // All callers run on the Slint thread. Check and hide in the same turn,
+    // without posting a second, unconditional hide behind a new show event.
+    slint::Timer::single_shot(Duration::from_millis(ms), move || {
+        if hide_is_current(
+            gen, request, timer_gen.load(Ordering::SeqCst),
+            ctx.state.hover.seq.load(Ordering::SeqCst),
+            ctx.state.hover.editing.load(Ordering::SeqCst),
+        ) {
+            crate::host::hide_hover_on_ui_thread();
         }
     });
 }

@@ -55,31 +55,7 @@ pub(super) fn keys_equivalent(a: &str, b: &str) -> bool {
     canon(a) == canon(b)
 }
 
-pub(super) fn levenshtein_ascii_ci(a: &str, b: &str) -> usize {
-    let aa: Vec<u8> = a.bytes().map(|c| c.to_ascii_lowercase()).collect();
-    let bb: Vec<u8> = b.bytes().map(|c| c.to_ascii_lowercase()).collect();
-    let m = aa.len();
-    let n = bb.len();
-    if m == 0 {
-        return n;
-    }
-    if n == 0 {
-        return m;
-    }
-    let mut prev: Vec<usize> = (0..=n).collect();
-    let mut curr = vec![0usize; n + 1];
-    for i in 1..=m {
-        curr[0] = i;
-        for j in 1..=n {
-            let cost = if aa[i - 1] == bb[j - 1] { 0 } else { 1 };
-            curr[j] = (prev[j] + 1)
-                .min(curr[j - 1] + 1)
-                .min(prev[j - 1] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[n]
-}
+use crate::core::text::levenshtein_ascii_ci;
 
 pub(super) fn pick_preferred_surface(current: &str, candidate: &str, cur_w: i32, cand_w: i32) -> bool {
     // Prefer leading 'I' over leading 'l' when words are otherwise identical (e.g. "Internet" > "lnternet")

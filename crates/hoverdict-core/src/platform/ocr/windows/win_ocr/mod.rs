@@ -16,7 +16,6 @@ use windows::Storage::Streams::DataWriter;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 use super::super::preprocess::{binarize_crop_adaptive, extract_white_text_mask};
-use super::super::word_hit::is_cjk;
 use super::super::{looks_garbled_latin, score_ocr_text};
 
 struct CachedEngines {
@@ -150,86 +149,44 @@ fn bitmap_from_gray(gray: &image::GrayImage) -> Option<SoftwareBitmap> {
     SoftwareBitmap::CreateCopyFromBuffer(&ibuf, BitmapPixelFormat::Gray8, w as i32, h as i32).ok()
 }
 
-fn recognize_bitmap(bitmap: &SoftwareBitmap, try_all_langs: bool) -> Option<OcrResult> {
+fn recognize_bitmap(bitmap: &SoftwareBitmap) -> Option<OcrResult> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let engines = get_engines();
     let primary = engines.primary.as_ref()?;
 
-    if try_all_langs {
-        // Launch all installed language engines concurrently on the shared immutable SoftwareBitmap.
-        let primary_op = primary.RecognizeAsync(bitmap).ok()?;
-        let en_op = engines
-            .english
-            .as_ref()
-            .and_then(|eng| eng.RecognizeAsync(bitmap).ok());
-        let zh_op = engines
-            .chinese
-            .as_ref()
-            .and_then(|eng| eng.RecognizeAsync(bitmap).ok());
+    // Launch all installed language engines concurrently on the shared immutable SoftwareBitmap.
+    let primary_op = primary.RecognizeAsync(bitmap).ok()?;
+    let en_op = engines
+        .english
+        .as_ref()
+        .and_then(|eng| eng.RecognizeAsync(bitmap).ok());
+    let zh_op = engines
+        .chinese
+        .as_ref()
+        .and_then(|eng| eng.RecognizeAsync(bitmap).ok());
 
-        let mut best_res = primary_op.join().ok()?;
-        let mut best_score = score_ocr_text(&ocr_result_text(&best_res));
+    let mut best_res = primary_op.join().ok()?;
+    let mut best_score = score_ocr_text(&ocr_result_text(&best_res));
 
-        if let Some(op) = en_op {
-            if let Ok(en_res) = op.join() {
-                let en_txt = ocr_result_text(&en_res);
-                let en_score = score_ocr_text(&en_txt);
-                if !en_txt.is_empty() && en_score >= best_score {
-                    best_res = en_res;
-                    best_score = en_score;
-                }
-            }
-        }
-
-        if let Some(op) = zh_op {
-            if let Ok(zh_res) = op.join() {
-                let zh_txt = ocr_result_text(&zh_res);
-                let zh_score = score_ocr_text(&zh_txt);
-                if !zh_txt.is_empty() && zh_score > best_score {
-                    best_res = zh_res;
-                }
-            }
-        }
-
-        return Some(best_res);
-    }
-
-    let mut best_res = primary.RecognizeAsync(bitmap).ok()?.join().ok()?;
-    let mut best_text = ocr_result_text(&best_res);
-    let mut best_score = score_ocr_text(&best_text);
-
-    let cjk_count = best_text.chars().filter(|&c| is_cjk(c)).count();
-    let latin_count = best_text.chars().filter(|c| c.is_ascii_alphabetic()).count();
-    if cjk_count == 0 || latin_count >= cjk_count || looks_garbled_latin(&best_text) {
-        if let Some(ref en_eng) = engines.english {
-            if let Ok(op) = en_eng.RecognizeAsync(bitmap) {
-                if let Ok(en_res) = op.join() {
-                    let en_txt = ocr_result_text(&en_res);
-                    let en_score = score_ocr_text(&en_txt);
-                    if !en_txt.is_empty() && en_score >= best_score {
-                        best_res = en_res;
-                        best_text = en_txt;
-                        best_score = en_score;
-                    }
-                }
+    if let Some(op) = en_op {
+        if let Ok(en_res) = op.join() {
+            let en_txt = ocr_result_text(&en_res);
+            let en_score = score_ocr_text(&en_txt);
+            if !en_txt.is_empty() && en_score >= best_score {
+                best_res = en_res;
+                best_score = en_score;
             }
         }
     }
 
-    // If profile language is non-Chinese (e.g. en-GB) and zh-Hans is installed,
-    // also try Chinese when primary output is empty or looks garbled.
-    if let Some(ref zh_eng) = engines.chinese {
-        if best_text.is_empty() || looks_garbled_latin(&best_text) {
-            if let Ok(op) = zh_eng.RecognizeAsync(bitmap) {
-                if let Ok(zh_res) = op.join() {
-                    let zh_txt = ocr_result_text(&zh_res);
-                    let zh_score = score_ocr_text(&zh_txt);
-                    if !zh_txt.is_empty() && zh_score > best_score {
-                        best_res = zh_res;
-                    }
-                }
+    if let Some(op) = zh_op {
+        if let Ok(zh_res) = op.join() {
+            let zh_txt = ocr_result_text(&zh_res);
+            let zh_score = score_ocr_text(&zh_txt);
+            if !zh_txt.is_empty() && zh_score > best_score {
+                best_res = zh_res;
             }
         }
     }
@@ -237,14 +194,14 @@ fn recognize_bitmap(bitmap: &SoftwareBitmap, try_all_langs: bool) -> Option<OcrR
     Some(best_res)
 }
 
-fn recognize_rgb(rgb: &image::RgbImage, try_all_langs: bool) -> Option<OcrResult> {
+fn recognize_rgb(rgb: &image::RgbImage) -> Option<OcrResult> {
     let bitmap = bitmap_from_rgb(rgb)?;
-    recognize_bitmap(&bitmap, try_all_langs)
+    recognize_bitmap(&bitmap)
 }
 
-fn recognize_gray(gray: &image::GrayImage, try_all_langs: bool) -> Option<OcrResult> {
+fn recognize_gray(gray: &image::GrayImage) -> Option<OcrResult> {
     let bitmap = bitmap_from_gray(gray)?;
-    recognize_bitmap(&bitmap, try_all_langs)
+    recognize_bitmap(&bitmap)
 }
 
 pub fn ocr_rgb(rgb_in: &image::RgbImage) -> Option<String> {
@@ -277,7 +234,7 @@ pub fn ocr_rgb(rgb_in: &image::RgbImage) -> Option<String> {
         rgb_in
     };
 
-    let mut best_text = recognize_rgb(rgb, true)
+    let mut best_text = recognize_rgb(rgb)
         .map(|r| ocr_result_text(&r))
         .unwrap_or_default();
     let mut best_score = score_ocr_text(&best_text);
@@ -289,7 +246,7 @@ pub fn ocr_rgb(rgb_in: &image::RgbImage) -> Option<String> {
             extract_white_text_mask(rgb, 1),
             binarize_crop_adaptive(rgb, 1),
         ] {
-            if let Some(res) = recognize_gray(&candidate_gray, true) {
+            if let Some(res) = recognize_gray(&candidate_gray) {
                 let txt = ocr_result_text(&res);
                 let sc = score_ocr_text(&txt);
                 if !txt.is_empty() && sc > best_score {

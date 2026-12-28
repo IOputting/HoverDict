@@ -4,12 +4,16 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowRect, KillTimer,
     SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG,
     MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
 };
 
 use super::state_machine::win_keys::WinKeyMap;
@@ -29,7 +33,86 @@ struct HookAdapter {
     timer_id: usize,
     down_fg_hwnd: isize,
     down_fg_rect: (i32, i32, i32, i32),
+    gesture_btn_active: Option<&'static str>,
     sm: InputStateMachine,
+}
+
+fn send_synthetic_mouse_click(btn: &str) {
+    let (down_flag, up_flag) = match btn {
+        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        _ => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+    };
+    let make = |flags: u32| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [make(down_flag), make(up_flag)];
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+    }
+}
+
+#[test]
+fn ctrl_zoom_hook_accepts_both_wheels_and_injected_touchpad_deltas() {
+    use super::state_machine::win_keys::VK_LCONTROL;
+    use std::time::Duration;
+
+    for (msg, delta, flags) in [
+        (WM_MOUSEWHEEL, 120_i16, 0),
+        (WM_MOUSEWHEEL, -120, 0),
+        (WM_MOUSEHWHEEL, 1, LLMHF_INJECTED_FLAG),
+    ] {
+        let snap = ListenerConfig {
+            hotkeys: [("translate_selection".into(), "Ctrl".into())].into(),
+            enable_mouse_selection: true,
+            enable_hover_lookup: true,
+            hover_modifier: "ctrl".into(),
+            selection_hold_ms: 0,
+            hover_hold_ms: 0,
+            hover_delay_ms: 350,
+            enable_mouse_gestures: false,
+            gesture_button: "right".into(),
+            gesture_min_distance_px: 60,
+            gesture_actions: Default::default(),
+        };
+        let now = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        let mut adapter = HookAdapter {
+            cfg: Arc::new(Mutex::new(snap.clone())),
+            local_ver: 0,
+            tx,
+            timer_id: 0,
+            down_fg_hwnd: 0,
+            down_fg_rect: (0, 0, 0, 0),
+            gesture_btn_active: None,
+            sm: InputStateMachine::new(snap, now),
+        };
+        // SAFETY: MSLLHOOKSTRUCT only contains integer fields and a POINT.
+        let mut mouse: MSLLHOOKSTRUCT = unsafe { std::mem::zeroed() };
+        mouse.mouseData = (delta as u32) << 16;
+        mouse.flags = flags;
+        adapter.on_mouse(msg, &mouse);
+        assert!(rx.try_recv().is_err());
+        adapter.sm.on_key::<WinKeyMap>(VK_LCONTROL, true, now, false, |_| true, None, false);
+        assert!(adapter.sm.needs_timer());
+        adapter.on_mouse(msg, &mouse);
+        assert!(!adapter.sm.needs_timer());
+        assert!(adapter.sm.on_timer::<WinKeyMap>(now + Duration::from_secs(1), false).is_empty());
+        assert!(rx.try_recv().is_err());
+    }
 }
 
 impl HookAdapter {
@@ -100,22 +183,35 @@ impl HookAdapter {
         self.sync_timer();
     }
 
-    fn on_mouse(&mut self, msg: u32, ms: &MSLLHOOKSTRUCT) {
+    fn on_mouse(&mut self, msg: u32, ms: &MSLLHOOKSTRUCT) -> bool {
+        // Precision touchpads may inject wheel messages. They can cancel an
+        // existing physical Ctrl hold, but never synthesize a new trigger.
+        if matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
+            if ms.mouseData >> 16 != 0 && self.sm.ctrl_held::<WinKeyMap>() {
+                let acts = self.sm.on_ctrl_scroll();
+                self.emit_all(acts);
+                self.sync_timer();
+            }
+            return false;
+        }
         if (ms.flags & LLMHF_INJECTED_FLAG) != 0 {
-            return;
+            return false;
         }
         self.sync_cfg();
         let now = Instant::now();
         let pos = (ms.pt.x, ms.pt.y);
 
         if msg == WM_MOUSEMOVE {
+            if self.sm.is_gesture_active() {
+                self.sm.on_gesture_move(pos);
+            }
             if self
                 .sm
                 .on_mouse_move(pos, now, crate::platform::selection::is_text_cursor)
             {
                 self.sync_timer();
             }
-            return;
+            return false;
         }
 
         let recording = is_hotkey_recording();
@@ -183,17 +279,51 @@ impl HookAdapter {
                 self.sync_timer();
             }
             WM_RBUTTONDOWN => {
+                if self.sm.on_gesture_button_down(pos, "right", recording) {
+                    self.gesture_btn_active = Some("right");
+                    self.sync_timer();
+                    return true;
+                }
                 let acts = self.sm.on_rbutton_down(pos, recording);
                 self.emit_all(acts);
                 self.sync_timer();
             }
             WM_RBUTTONUP => {
+                if self.gesture_btn_active == Some("right") {
+                    self.gesture_btn_active = None;
+                    let (moved, acts) = self.sm.on_gesture_button_up(pos, recording);
+                    self.emit_all(acts);
+                    if !moved {
+                        if !recording {
+                            let _ = self.tx.send(InputAction::OutsideClick);
+                        }
+                        send_synthetic_mouse_click("right");
+                    }
+                    self.sync_timer();
+                    return true;
+                }
                 let acts = self.sm.on_rbutton_up(recording);
                 self.emit_all(acts);
                 self.sync_timer();
             }
+            WM_MBUTTONDOWN if self.sm.on_gesture_button_down(pos, "middle", recording) => {
+                self.gesture_btn_active = Some("middle");
+                self.sync_timer();
+                return true;
+            }
+            WM_MBUTTONUP if self.gesture_btn_active == Some("middle") => {
+                self.gesture_btn_active = None;
+                let (moved, acts) = self.sm.on_gesture_button_up(pos, recording);
+                self.emit_all(acts);
+                if !moved {
+                    send_synthetic_mouse_click("middle");
+                }
+                self.sync_timer();
+                return true;
+            }
             _ => {}
         }
+        false
     }
 }
 
@@ -218,13 +348,17 @@ unsafe extern "system" fn keyboard_hook_proc(
 }
 
 unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let mut suppress = false;
     if code >= 0 && lparam != 0 {
         let ms = &*(lparam as *const MSLLHOOKSTRUCT);
         HOOK_ADAPTER.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
-                st.on_mouse(wparam as u32, ms);
+                suppress = st.on_mouse(wparam as u32, ms);
             }
         });
+    }
+    if suppress {
+        return 1;
     }
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
 }
@@ -254,6 +388,7 @@ where
                 timer_id: 0,
                 down_fg_hwnd: 0,
                 down_fg_rect: (0, 0, 0, 0),
+                gesture_btn_active: None,
                 sm: InputStateMachine::new(snap, Instant::now()),
             };
             HOOK_ADAPTER.with(|cell| {

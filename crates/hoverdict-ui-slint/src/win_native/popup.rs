@@ -16,13 +16,19 @@ fn popup_style(style: u32) -> u32 {
         | WS_POPUP
 }
 
-fn popup_ex_style(style: u32, activatable: bool) -> u32 {
-    let style = (style & !(WS_EX_APPWINDOW | WS_EX_WINDOWEDGE)) | WS_EX_TOOLWINDOW;
+fn popup_ex_style(style: u32, activatable: bool, click_through: bool) -> u32 {
+    let mut style = (style & !(WS_EX_APPWINDOW | WS_EX_WINDOWEDGE)) | WS_EX_TOOLWINDOW;
     if activatable {
-        style & !WS_EX_NOACTIVATE
+        style &= !WS_EX_NOACTIVATE;
     } else {
-        style | WS_EX_NOACTIVATE
+        style |= WS_EX_NOACTIVATE;
     }
+    if click_through {
+        style |= WS_EX_TRANSPARENT;
+    } else {
+        style &= !WS_EX_TRANSPARENT;
+    }
+    style
 }
 
 unsafe extern "system" fn popup_proc(
@@ -31,19 +37,24 @@ unsafe extern "system" fn popup_proc(
     wp: WPARAM,
     lp: LPARAM,
     id: usize,
-    activatable: usize,
+    flags: usize,
 ) -> LRESULT {
+    let activatable = (flags & 1) != 0;
+    let click_through = (flags & 2) != 0;
     match msg {
         // Slint owns every pixel, including the top row of buttons. Preserve
-        // activation handling but tell DefWindowProc not to paint a caption.
+        // activation handling but tell DefWindowProc not to paint a caption or white background.
         WM_NCACTIVATE => return DefSubclassProc(hwnd, msg, wp, -1),
         WM_NCPAINT => return 0,
+        WM_ERASEBKGND => return 1,
         WM_STYLECHANGING if lp != 0 => {
             // Windows supplies a writable STYLESTRUCT for this synchronous message.
             let change = &mut *(lp as *mut STYLESTRUCT);
             match wp as i32 {
                 GWL_STYLE => change.styleNew = popup_style(change.styleNew),
-                GWL_EXSTYLE => change.styleNew = popup_ex_style(change.styleNew, activatable != 0),
+                GWL_EXSTYLE => {
+                    change.styleNew = popup_ex_style(change.styleNew, activatable, click_through);
+                }
                 _ => {}
             }
         }
@@ -56,18 +67,27 @@ unsafe extern "system" fn popup_proc(
 }
 
 pub(super) fn configure(hwnd: HWND, activatable: bool) {
-    // Called on the owning event-loop thread. The subclass stores only a bool,
+    configure_ex(hwnd, activatable, false);
+}
+
+pub(super) fn configure_click_through(hwnd: HWND) {
+    configure_ex(hwnd, false, true);
+}
+
+fn configure_ex(hwnd: HWND, activatable: bool, click_through: bool) {
+    // Called on the owning event-loop thread. The subclass stores only small bitflags,
     // never a pointer into a Slint component that may be dropped on hide.
+    let flags = (activatable as usize) | ((click_through as usize) << 1);
     unsafe {
         // The same callback/id pair updates the existing mode in place.
         // GetWindowSubclass is not exported by name in comctl32 v5.
-        if SetWindowSubclass(hwnd, Some(popup_proc), SUBCLASS_ID, activatable as usize) == 0 {
+        if SetWindowSubclass(hwnd, Some(popup_proc), SUBCLASS_ID, flags) == 0 {
             hoverdict_core::core::log::error("ui", "Failed to install frameless popup handler");
         }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         let next = popup_style(style);
-        let next_ex = popup_ex_style(ex, activatable);
+        let next_ex = popup_ex_style(ex, activatable, click_through);
         if style != next {
             SetWindowLongW(hwnd, GWL_STYLE, next as i32);
         }

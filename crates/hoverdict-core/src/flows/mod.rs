@@ -2,7 +2,7 @@ mod hover;
 mod ocr;
 mod selection;
 
-pub use hover::{handle_hover_manual_lookup, handle_hover_trigger};
+pub use hover::{handle_hover_manual_lookup, handle_hover_trigger, handle_toggle_hover_free};
 pub use ocr::{run_ocr_flow, show_selection_overlay};
 pub use selection::handle_selection_gesture;
 
@@ -105,7 +105,7 @@ async fn run_translate_selection(
         .selection
         .take_pending_for_trigger(Duration::from_secs(15));
     #[cfg(not(target_os = "linux"))]
-    let recent_gesture = st.selection.last_gesture_within(Duration::from_secs(3));
+    let recent_gesture = st.selection.last_gesture_within(Duration::from_secs(15));
     #[cfg(target_os = "linux")]
     let recent_gesture = false;
     // A keyboard action must not reuse an earlier selection from another app.
@@ -122,17 +122,13 @@ async fn run_translate_selection(
         SelectionReadPlan::UseCached(t, r) => (t, r),
         SelectionReadPlan::ReadWithCopyFallback | SelectionReadPlan::ReadPassive => {
             let use_copy_fallback = matches!(plan, SelectionReadPlan::ReadWithCopyFallback);
-            let t = tokio::task::spawn_blocking(move || {
+            let (t, rect) = tokio::task::spawn_blocking(move || {
                 let tctx = sel_platform::capture_target_ctx(None);
                 #[cfg(target_os = "macos")]
                 if origin == 0 || tctx.pid != origin {
-                    return String::new();
+                    return (String::new(), None);
                 }
-                if use_copy_fallback {
-                    sel_platform::read_with_copy_fallback(Some(&tctx)).unwrap_or_default()
-                } else {
-                    sel_platform::read_passive(Some(&tctx)).unwrap_or_default()
-                }
+                sel_platform::read_for_trigger(Some(&tctx), use_copy_fallback)
             })
             .await
             .unwrap_or_default();
@@ -147,7 +143,7 @@ async fn run_translate_selection(
                 },
                 |norm| st.selection.set_last_primary_text(norm),
             );
-            (t, None)
+            (t, rect)
         }
     };
     #[cfg(target_os = "macos")]
@@ -165,6 +161,26 @@ async fn present_selection(ctx: &Arc<AppContext>, text: &str, rect: Option<[i32;
     }
 }
 
+pub fn handle_mouse_gesture(ctx: Arc<AppContext>, action: String) {
+    if action.is_empty() {
+        return;
+    }
+    crate::runtime::spawn(async move {
+        let blacklist = ctx.state.config_snapshot().app_blacklist.clone();
+        if !blacklist.is_empty() {
+            let blocked = tokio::task::spawn_blocking(move || {
+                crate::platform::is_app_blacklisted(&blacklist)
+            })
+            .await
+            .unwrap_or(cfg!(target_os = "macos"));
+            if blocked {
+                return;
+            }
+        }
+        handle_action(&ctx, &action, None);
+    });
+}
+
 pub fn handle_action(ctx: &Arc<AppContext>, action: &str, payload: Option<String>) {
     let norm = action.replace('-', "_");
     match norm.as_str() {
@@ -175,6 +191,7 @@ pub fn handle_action(ctx: &Arc<AppContext>, action: &str, payload: Option<String
         }
         "ocr_translate" => run_ocr_flow(Arc::clone(ctx), false),
         "ocr_silent" => run_ocr_flow(Arc::clone(ctx), true),
+        "toggle_hover_free" => handle_toggle_hover_free(ctx),
         "query" => {
             if let Some(t) = payload {
                 ctx.query_in_mini(&t);
@@ -237,6 +254,11 @@ pub fn handle_outside_click(ctx: Arc<AppContext>) {
             (WindowId::Hover, hover_recent),
             (WindowId::Overlay, overlay_recent),
         ] {
+            // A fast selection can show a new bubble before the mouse-down
+            // cleanup wakes up. Do not dismiss a later gesture's bubble.
+            if id == WindowId::Pop && st.selection.current_gesture_id() != click_gesture_id {
+                continue;
+            }
             if id == WindowId::Overlay && st.overlay.pinned.load(Ordering::SeqCst) {
                 continue;
             }

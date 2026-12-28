@@ -44,18 +44,20 @@ fn main() {
         assert!(Command::new("clang")
             .args(["-target", target, "-fobjc-arc", "-Wall", "-Werror", "-c", "src/platform/macos.m", "-o"])
             .arg(&obj).status().expect("clang").success());
+        println!("cargo:rerun-if-changed=src/platform/hotkeys/events.c");
+        let events = out_dir.join("events.o");
+        assert!(Command::new("clang")
+            .args(["-target", target, "-Wall", "-Werror", "-c", "src/platform/hotkeys/events.c", "-o"])
+            .arg(&events).status().expect("clang").success());
         assert!(Command::new("ar").arg("rcs").arg(out_dir.join("libhdapple.a"))
-            .arg(obj).status().expect("ar").success());
+            .arg(obj).arg(events).status().expect("ar").success());
         println!("cargo:rustc-link-search=native={}", out_dir.display());
         println!("cargo:rustc-link-lib=static=hdapple");
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=ApplicationServices");
         println!("cargo:rustc-link-lib=objc");
         let mut cmd = Command::new("swiftc");
-        cmd.arg("-O");
-        if let Some(t) = swift_target {
-            cmd.args(["-target", t]);
-        }
+        cmd.arg("-O").args(["-target", target]);
         cmd.arg("src/platform/ocr/macos_helper.swift")
             .arg("-o")
             .arg(&out_bin);

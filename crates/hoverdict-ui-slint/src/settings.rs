@@ -68,18 +68,17 @@ pub struct SettingsController {
 impl SettingsController {
     fn take_pending_save_cfg(&self) -> Option<AppConfig> {
         let cur_gen = self.save_gen.load(Ordering::SeqCst);
-        let cfg_to_save = self.inner.lock().ok().and_then(|g| {
+        self.inner.lock().ok().and_then(|mut g| {
             if cur_gen > g.saved_gen {
+                // Cancel the pending debounced timer so it does not double-save,
+                // and mark saved_gen so repeated flushes remain idempotent.
+                let next_gen = self.save_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                g.saved_gen = g.saved_gen.max(next_gen);
                 Some(g.cfg.clone())
             } else {
                 None
             }
-        });
-        if cfg_to_save.is_some() {
-            // Cancel the pending debounced timer so it does not double-save.
-            self.save_gen.fetch_add(1, Ordering::SeqCst);
-        }
-        cfg_to_save
+        })
     }
 
     /// Immediately flush any pending debounced settings edit when closing SettingsWindow.
@@ -140,6 +139,52 @@ impl SettingsController {
         let save_gen = Arc::new(AtomicU64::new(0));
 
         win.set_app_version(controller::get_app_version().into());
+        #[cfg(target_os = "macos")]
+        {
+            use hoverdict_core::platform::{screencast, selection};
+            let refresh = |w: &SettingsWindow| {
+                let label = |ok| if ok { "已允许" } else { "未允许" };
+                let input = if hoverdict_core::platform::hotkeys::using_key_events() {
+                    "快捷键正在使用只读事件。"
+                } else {
+                    "快捷键正在轮询。若有漏按，可允许输入监控并重启。"
+                };
+                w.set_mac_permissions(format!(
+                    "辅助功能 {}　屏幕录制 {}。{input} 授权后请重新检测，若仍未生效请退出并重新打开。",
+                    label(selection::ax_granted()), label(screencast::capture_granted())
+                ).into());
+            };
+            refresh(win);
+            if let Ok(exe) = std::env::current_exe() {
+                win.set_mac_location(exe.display().to_string().into());
+            }
+            let weak = win.as_weak();
+            win.on_mac_privacy(move |action| {
+                let pane = match action {
+                    1 => {
+                        selection::ensure_ax_trusted();
+                        Some("Accessibility")
+                    }
+                    2 => {
+                        screencast::ensure_screen_capture_permission();
+                        Some("ScreenCapture")
+                    }
+                    3 => Some("ListenEvent"),
+                    _ => None,
+                };
+                if let Some(pane) = pane {
+                    let url = format!("x-apple.systempreferences:com.apple.preference.security?Privacy_{pane}");
+                    hoverdict_core::runtime::spawn(async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            std::process::Command::new("/usr/bin/open").arg(url).status()
+                        }).await;
+                    });
+                }
+                if let Some(w) = weak.upgrade() {
+                    refresh(&w);
+                }
+            });
+        }
         win.set_can_reauth_screencast(controller::can_reauth_screencast());
         win.set_secret_plaintext_warn(secret_status.backend == "plaintext_0600");
         if controller::is_config_write_blocked() {
@@ -584,6 +629,9 @@ impl SettingsController {
             win.on_service_fetch_icon_clicked(move || {
                 let pair = inner_c.lock().ok().and_then(|mut g| {
                     let sid = g.selected_svc.clone();
+                    if g.svc_tests.get(&sid).is_some_and(|st| st.testing) {
+                        return None;
+                    }
                     let scfg = g.cfg.services.get(&sid)?.clone();
                     g.svc_test_seq = g.svc_test_seq.wrapping_add(1);
                     let req_id = g.svc_test_seq;
@@ -888,7 +936,7 @@ impl SettingsController {
             });
         }
 
-        // Tab 3: Hotkeys
+        // Tab 4: Hotkeys
         {
             let weak = win.as_weak();
             let rec_gen = Arc::new(AtomicU64::new(0));
@@ -948,10 +996,7 @@ impl SettingsController {
             let weak = win.as_weak();
             win.on_hotkey_reset_presets(move || {
                 if let Ok(mut g) = inner_c.lock() {
-                    g.cfg.hotkeys.insert("toggle_mini".into(), "Ctrl+Alt+N".into());
-                    g.cfg.hotkeys.insert("translate_selection".into(), "Ctrl".into());
-                    g.cfg.hotkeys.insert("ocr_translate".into(), "Ctrl+Shift+Z".into());
-                    g.cfg.hotkeys.insert("ocr_silent".into(), "Ctrl+Alt+Z".into());
+                    g.cfg.hotkeys = hoverdict_core::core::config::default_hotkeys();
                 }
                 if let Some(w) = weak.upgrade() {
                     sync_hotkeys_ui(&w, &inner_c);
@@ -965,6 +1010,9 @@ impl SettingsController {
             let sg = Arc::clone(&save_gen);
             let weak = win.as_weak();
             win.on_hotkey_key_captured(move |idx, text, ctrl, alt, shift, meta| {
+                // Slint reports Command as control on macOS. Native single modifiers
+                // are already physical and do not pass through this callback.
+                let (ctrl, meta) = physical_modifiers(ctrl, meta, cfg!(target_os = "macos"));
                 let Some(formatted) = format_captured_hotkey(idx, text.as_str(), ctrl, alt, shift, meta) else {
                     return;
                 };
@@ -981,7 +1029,67 @@ impl SettingsController {
             });
         }
 
-        // Tab 4: Vocab & History & Flashcards
+        // Tab 7: Mouse Gestures (Experimental)
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
+            win.on_gesture_changed(move || {
+                let Some(w) = weak.upgrade() else { return };
+                if let Ok(mut g) = inner_c.lock() {
+                    g.cfg.mouse_gestures.enabled = w.get_gesture_enabled();
+                    g.cfg.mouse_gestures.button = if w.get_gesture_button_idx() == 1 {
+                        "middle".into()
+                    } else {
+                        "right".into()
+                    };
+                    if let Ok(px) = w.get_gesture_min_dist_str().trim().parse::<u32>() {
+                        g.cfg.mouse_gestures.min_distance_px = px.clamp(40, 200);
+                    }
+                    g.cfg
+                        .mouse_gestures
+                        .actions
+                        .insert("R".into(), idx_to_gesture_action(w.get_gesture_act_r()).into());
+                    g.cfg
+                        .mouse_gestures
+                        .actions
+                        .insert("L".into(), idx_to_gesture_action(w.get_gesture_act_l()).into());
+                    g.cfg
+                        .mouse_gestures
+                        .actions
+                        .insert("U".into(), idx_to_gesture_action(w.get_gesture_act_u()).into());
+                    g.cfg
+                        .mouse_gestures
+                        .actions
+                        .insert("D".into(), idx_to_gesture_action(w.get_gesture_act_d()).into());
+                    g.cfg
+                        .mouse_gestures
+                        .actions
+                        .insert("DR".into(), idx_to_gesture_action(w.get_gesture_act_dr()).into());
+                }
+                schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 250);
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
+            win.on_gesture_reset_defaults(move || {
+                if let Ok(mut g) = inner_c.lock() {
+                    let was_enabled = g.cfg.mouse_gestures.enabled;
+                    g.cfg.mouse_gestures = hoverdict_core::core::config::MouseGestureConfig::default();
+                    g.cfg.mouse_gestures.enabled = was_enabled;
+                }
+                if let Some(w) = weak.upgrade() {
+                    sync_gesture_ui(&w, &inner_c);
+                }
+                schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 100);
+            });
+        }
+
+        // Tab 5: Vocab & History & Flashcards
         {
             let inner_c = Arc::clone(&inner);
             let weak = win.as_weak();
@@ -1223,30 +1331,10 @@ impl SettingsController {
         // Flashcard review callbacks
         {
             let inner_c = Arc::clone(&inner);
-            let ctx_c = Arc::clone(&ctx);
-            let sg = Arc::clone(&save_gen);
             let weak = win.as_weak();
             win.on_review_option_changed(move || {
                 let Some(w) = weak.upgrade() else { return };
-                let changed = inner_c
-                    .lock()
-                    .map(|mut g| {
-                        let next = w.get_review_auto_speak();
-                        let diff = g.cfg.review_auto_speak != next;
-                        g.cfg.review_auto_speak = next;
-                        diff
-                    })
-                    .unwrap_or(false);
                 rebuild_review_queue(&w, &inner_c, false);
-                if changed {
-                    schedule_save(
-                        weak.clone(),
-                        Arc::clone(&ctx_c),
-                        Arc::clone(&inner_c),
-                        Arc::clone(&sg),
-                        200,
-                    );
-                }
             });
         }
         {
@@ -1594,8 +1682,9 @@ impl SettingsController {
                                 w.set_formula_overlay_idx(0);
                                 w.set_formula_snip_idx(0);
                                 w.invoke_ocr_config_changed();
+                            } else {
+                                sync_ocr_storage_ui(&w, &inner_done);
                             }
-                            sync_ocr_storage_ui(&w, &inner_done);
                             match res {
                                 Ok(msg) => {
                                     w.set_ocr_download_status(msg.into());
@@ -1806,6 +1895,7 @@ impl SettingsController {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_c.upgrade() {
                             w.set_log_status(msg.into());
+                            w.set_log_status_kind(if ok { 1 } else { 2 });
                         }
                     });
                 });
@@ -1823,6 +1913,7 @@ impl SettingsController {
                             w.set_log_path(info.path.into());
                             w.set_log_size_label(format!("{:.1} KB", info.size_bytes as f64 / 1024.0).into());
                             w.set_log_status("✓ 已清空诊断日志".into());
+                            w.set_log_status_kind(1);
                         }
                     });
                 });
@@ -1861,6 +1952,21 @@ impl SettingsController {
     pub fn refresh_vocab_and_history(&self, win: &SettingsWindow) {
         refresh_vocab_history_async(win, Arc::clone(&self.inner));
     }
+
+    pub fn sync_external_hover_config(&self, win: &SettingsWindow, ctx: &Arc<AppContext>) {
+        let snap = ctx.state.config_snapshot();
+        if let Ok(mut g) = self.inner.lock() {
+            g.cfg.enable_hover_lookup = snap.enable_hover_lookup;
+            g.cfg.hover_lookup_modifier = snap.hover_lookup_modifier.clone();
+        }
+        win.set_enable_hover_lookup(snap.enable_hover_lookup);
+        win.set_hover_modifier_idx(match snap.hover_lookup_modifier.as_str() {
+            "alt" => 1,
+            "shift" => 2,
+            "none" => 3,
+            _ => 0,
+        });
+    }
 }
 
 fn hotkey_key_for_idx(idx: i32) -> &'static str {
@@ -1868,8 +1974,26 @@ fn hotkey_key_for_idx(idx: i32) -> &'static str {
         0 => "toggle_mini",
         1 => "translate_selection",
         2 => "ocr_translate",
-        _ => "ocr_silent",
+        3 => "ocr_silent",
+        _ => "toggle_hover_free",
     }
+}
+
+fn physical_modifiers(ctrl: bool, meta: bool, mac: bool) -> (bool, bool) {
+    if mac { (meta, ctrl) } else { (ctrl, meta) }
+}
+
+fn hotkey_label(spec: &str, mac: bool) -> String {
+    if !mac {
+        return spec.to_owned();
+    }
+    spec.split('+').map(|part| match part.trim().to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => "⌃",
+        "alt" | "option" | "opt" => "⌥",
+        "shift" => "⇧",
+        "super" | "meta" | "win" | "cmd" | "command" => "⌘",
+        _ => part.trim(),
+    }).collect::<Vec<_>>().join(" ")
 }
 
 fn format_captured_hotkey(
@@ -2109,6 +2233,7 @@ fn sync_all_config_to_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>
     sync_hover_service_list(win, inner);
     sync_blacklist_ui(win, inner);
     sync_hotkeys_ui(win, inner);
+    sync_gesture_ui(win, inner);
 }
 
 fn sync_services_list_only(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
@@ -2277,14 +2402,53 @@ fn sync_blacklist_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
 fn sync_hotkeys_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
     let Ok(g) = inner.lock() else { return };
     let get = |k: &str| g.cfg.hotkeys.get(k).cloned().unwrap_or_default();
-    win.set_hk_toggle_mini(get("toggle_mini").into());
-    let selection_key = get("translate_selection");
+    let mac = cfg!(target_os = "macos");
+    win.set_mac_keys(mac);
+    let label = |k: &str| SharedString::from(hotkey_label(&get(k), mac));
+    win.set_hk_toggle_mini(label("toggle_mini"));
     win.set_single_selection_key(
-        hoverdict_core::platform::hotkeys::pure_modifier_hotkey(&selection_key).is_some(),
+        hoverdict_core::platform::hotkeys::pure_modifier_hotkey(&get("translate_selection")).is_some(),
     );
-    win.set_hk_translate_selection(selection_key.into());
-    win.set_hk_ocr_translate(get("ocr_translate").into());
-    win.set_hk_ocr_silent(get("ocr_silent").into());
+    win.set_hk_translate_selection(label("translate_selection"));
+    win.set_hk_ocr_translate(label("ocr_translate"));
+    win.set_hk_ocr_silent(label("ocr_silent"));
+    win.set_hk_toggle_hover_free(label("toggle_hover_free"));
+}
+
+fn gesture_action_to_idx(act: &str) -> i32 {
+    match act {
+        "translate_selection" => 1,
+        "toggle_hover_free" => 2,
+        "toggle_mini" => 3,
+        "ocr_translate" => 4,
+        "ocr_silent" => 5,
+        _ => 0,
+    }
+}
+
+fn idx_to_gesture_action(idx: i32) -> &'static str {
+    match idx {
+        1 => "translate_selection",
+        2 => "toggle_hover_free",
+        3 => "toggle_mini",
+        4 => "ocr_translate",
+        5 => "ocr_silent",
+        _ => "",
+    }
+}
+
+fn sync_gesture_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
+    let Ok(g) = inner.lock() else { return };
+    let mg = &g.cfg.mouse_gestures;
+    let get = |pat: &str| mg.actions.get(pat).map(String::as_str).unwrap_or("");
+    win.set_gesture_enabled(mg.enabled);
+    win.set_gesture_button_idx(if mg.button == "middle" { 1 } else { 0 });
+    win.set_gesture_min_dist_str(mg.min_distance_px.to_string().into());
+    win.set_gesture_act_r(gesture_action_to_idx(get("R")));
+    win.set_gesture_act_l(gesture_action_to_idx(get("L")));
+    win.set_gesture_act_u(gesture_action_to_idx(get("U")));
+    win.set_gesture_act_d(gesture_action_to_idx(get("D")));
+    win.set_gesture_act_dr(gesture_action_to_idx(get("DR")));
 }
 
 fn refresh_vocab_history_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsInner>>) {
@@ -2614,7 +2778,22 @@ fn sync_ocr_storage_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) 
 
 #[cfg(test)]
 mod tests {
-    use super::format_captured_hotkey;
+    use super::{format_captured_hotkey, physical_modifiers, hotkey_label};
+
+    #[test]
+    fn mac_shortcuts_use_physical_modifiers_without_changing_storage() {
+        for (mac, expected, label) in [
+            (true, "Shift+Super+Z", "⇧ ⌘ Z"),
+            (false, "Ctrl+Shift+Z", "Ctrl+Shift+Z"),
+        ] {
+            let (ctrl, meta) = physical_modifiers(true, false, mac);
+            let spec = format_captured_hotkey(2, "z", ctrl, false, true, meta).unwrap();
+            assert_eq!(spec, expected);
+            assert_eq!(hotkey_label(&spec, mac), label);
+        }
+        assert_eq!(physical_modifiers(false, true, true), (true, false));
+        assert_eq!(hotkey_label("Ctrl+Alt+T", true), "⌃ ⌥ T");
+    }
 
     #[test]
     fn format_captured_hotkey_ignores_slint_modifier_codes_and_supports_single_keys() {

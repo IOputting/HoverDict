@@ -445,8 +445,8 @@ export component MiniWindow inherits Window {
 
     in-out property <string> query-text: "";
     in-out property <string> lang-badge: "中英自动";
-    in-out property <bool> drawer-open: root.width >= 380px && root.height >= 340px;
-    in-out property <[string]> lang-labels: [
+    private property <bool> drawer-open: root.width >= 380px && root.height >= 340px;
+    private property <[string]> lang-labels: [
         "自动检测", "简体中文", "英语", "日语", "韩语", "法语", "德语", "西班牙语", "俄语", "繁体中文"
     ];
     in-out property <int> from-lang-idx: 0;
@@ -461,7 +461,6 @@ export component MiniWindow inherits Window {
     in-out property <string> truncation-notice: "";
     in-out property <string> global-error: "";
     in-out property <bool> reset-scroll;
-    in-out property <string> pending-service;
     in-out property <string> reveal-service;
     in-out property <[ServiceCardItem]> cards: [];
     in-out property <length> input-pane-height: 96px;

@@ -42,7 +42,23 @@ jobs:
       - name: Checkout repository (SHA-256 compatible)
         shell: bash
         run: |
-          git clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
+          git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/${{ github.repository }}.git" .
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            git fetch --depth 1 origin "$GITHUB_SHA"
+            git checkout -q --detach FETCH_HEAD
+          fi
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Check release tag against workspace version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            bash scripts/check-release-tag.sh "$GITHUB_REF_NAME"
+          else
+            version=$(awk -F '"' '/^version = "/ {print $2; exit}' Cargo.toml)
+            bash scripts/check-release-tag.sh "v$version"
+            if bash scripts/check-release-tag.sh "v$version-mismatch"; then exit 1; fi
+          fi
 
       - name: Align macOS executable with native helper
         if: runner.os == 'macOS'
@@ -109,7 +125,10 @@ jobs:
           rustc -vV
           swiftc --version
           arch=x86_64
-          if [[ "${{ matrix.name }}" == macos-arm64 ]]; then arch=arm64; fi
+          if [[ "${{ matrix.name }}" == macos-arm64 ]]; then
+            arch=arm64
+            test "$(uname -m)" = "$arch"
+          fi
           for f in "target/${{ matrix.target }}/release/hoverdict" "$RUNNER_TEMP/macos_ocr_helper"; do
             test -s "$f"
             file "$f"
@@ -129,7 +148,17 @@ jobs:
           if [ "${{ runner.os }}" = "Linux" ]; then
             cp crates/hoverdict-ui-slint/ui/icons/app-icon.png dist/HoverDict/hoverdict.png
           fi
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            arch=x86_64
+            if [[ "${{ matrix.name }}" == macos-arm64 ]]; then arch=arm64; fi
+            bash scripts/package-macos.sh dist/HoverDict/hoverdict "$RUNNER_TEMP/macos_ocr_helper" "$arch" dist/HoverDict
+          fi
           tar -czf "dist/${{ matrix.archive }}" -C dist HoverDict
+
+      - name: Test Unix installer and scoped removal against the packaged archive
+        if: runner.os != 'Windows' && matrix.name != 'macos-x86_64'
+        shell: bash
+        run: bash scripts/test-unix-install.sh "${{ matrix.archive }}"
 
       - name: Verify uninstall preview and scoped application in disposable HOME
         if: runner.os != 'Windows' && matrix.name != 'macos-x86_64'
@@ -137,6 +166,7 @@ jobs:
           export HOME="$(mktemp -d)"
           unset HOVERDICT_INSTALL_DIR XDG_CONFIG_HOME XDG_CACHE_HOME DBUS_SESSION_BUS_ADDRESS
           cp -R dist/HoverDict "$HOME/"
+          if [[ "$RUNNER_OS" == macOS ]]; then export HOVERDICT_INSTALL_DIR="$HOME/HoverDict"; fi
           cd "$HOME/HoverDict"
           touch "$HOME/hd_other"
           if [[ "$RUNNER_OS" == macOS ]]; then cfg="$HOME/Library/Application Support/HoverDict"; else cfg="$HOME/.config/hoverdict"; fi
@@ -145,6 +175,12 @@ jobs:
           ./uninstall.sh --dry-run --apply --purge-data
           test -x hoverdict
           test -f "$cfg/config.json"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            test -x HoverDict.app/Contents/MacOS/hoverdict
+            ./uninstall.sh --apply --purge-credentials
+            test ! -e HoverDict.app
+            test -x hoverdict
+          fi
           ./uninstall.sh --apply --purge-credentials
           test ! -e hoverdict
           test -f "$cfg/config.json"
@@ -167,7 +203,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
-          path: dist/${{ matrix.archive }}
+          path: |
+            dist/${{ matrix.archive }}
+            dist/*.dmg
 
   release:
     name: Publish GitHub Release

@@ -1,4 +1,4 @@
-//! Application controller — GUI-agnostic business operations formerly exposed as Tauri commands.
+//! Application controller — GUI-agnostic business operations shared by UI views and flows.
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -154,6 +154,11 @@ pub async fn save_config(
     }
 
     ctx.state.sync_listener_config(&cfg_to_persist);
+    if prev_cfg.enable_hover_lookup != cfg_to_persist.enable_hover_lookup
+        || prev_cfg.hover_lookup_modifier != cfg_to_persist.hover_lookup_modifier
+    {
+        ctx.state.hover.clear_free_restore();
+    }
     notify_listener_config_changed();
     crate::core::log::set_enabled(cfg_to_persist.enable_debug_log);
 
@@ -440,8 +445,8 @@ pub async fn list_running_apps() -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[cfg(target_os = "linux")]
 pub fn finish_snip(ctx: &AppContext, session_id: u64, index: usize, rect: Option<[f64; 4]>) {
-    #[cfg(target_os = "linux")]
     ctx.ui.destroy_snip_windows();
     if let Some(tx) = ctx.state.snip.take_tx_for(session_id) {
         let _ = tx.send(rect.map(|r| (index, r)));

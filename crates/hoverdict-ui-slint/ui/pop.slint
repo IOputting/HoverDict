@@ -12,7 +12,6 @@ export component PopWindow inherits Window {
     callback pop-clicked();
     callback pointer-entered();
     callback pointer-left();
-    callback internal-click();
 
     Rectangle {
         x: 2px;
@@ -27,22 +26,16 @@ export component PopWindow inherits Window {
         animate background { duration: 120ms; }
 
         Image {
-            width: ta.pressed ? 16px : (ta.has-hover ? 18px : 17px);
-            height: ta.pressed ? 16px : (ta.has-hover ? 18px : 17px);
+            width: ta.pressed ? 30px : (ta.has-hover ? 34px : 32px);
+            height: ta.pressed ? 30px : (ta.has-hover ? 34px : 32px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             source: @image-url("icons/ui/pop-translate.svg");
-            colorize: Theme.on-primary;
             animate width, height { duration: 100ms; }
         }
 
         ta := TouchArea {
             mouse-cursor: pointer;
-            pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.down) {
-                    root.internal-click();
-                }
-            }
             changed has-hover => {
                 if (self.has-hover) {
                     root.pointer-entered();

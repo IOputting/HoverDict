@@ -687,8 +687,9 @@ pub async fn show_selection_overlay(
         text.trim().to_string()
     };
 
-    let dpi_scale = crate::geometry::monitor_scale_at(ctx.ui.as_ref(), rx + rw / 2, ry + rh / 2)
-        .max(0.5);
+    let dpi_scale = crate::geometry::platform_coord_scale(
+        crate::geometry::monitor_scale_at(ctx.ui.as_ref(), rx + rw / 2, ry + rh / 2)
+    ).max(0.5);
     let est_lines = text
         .lines()
         .count()

@@ -47,10 +47,11 @@ impl PendingSelection {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub type SnipReplyTx = tokio::sync::oneshot::Sender<Option<(usize, [f64; 4])>>;
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub struct SnipGeom {
     pub x: i32,
     pub y: i32,
@@ -132,11 +133,19 @@ impl Default for MiniState {
     }
 }
 
+/// Previous hover lookup settings remembered when toggling modifier-free hover mode via hotkey.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoverFreeRestore {
+    pub enable_hover_lookup: bool,
+    pub modifier: String,
+}
+
 /// State owned by the hover OCR lookup card (`hover`).
 pub struct HoverState {
     pub seq: AtomicU64,
     pub card_hovered: AtomicBool,
     pub editing: AtomicBool,
+    free_restore: Mutex<Option<HoverFreeRestore>>,
 }
 
 impl HoverState {
@@ -145,12 +154,28 @@ impl HoverState {
             seq: AtomicU64::new(0),
             card_hovered: AtomicBool::new(false),
             editing: AtomicBool::new(false),
+            free_restore: Mutex::new(None),
         }
     }
 
     pub fn reset(&self) {
         self.card_hovered.store(false, Ordering::SeqCst);
         self.editing.store(false, Ordering::SeqCst);
+    }
+
+    pub fn save_free_restore(&self, enable_hover_lookup: bool, modifier: String) {
+        *self.free_restore.lock_safe() = Some(HoverFreeRestore {
+            enable_hover_lookup,
+            modifier,
+        });
+    }
+
+    pub fn take_free_restore(&self) -> Option<HoverFreeRestore> {
+        self.free_restore.lock_safe().take()
+    }
+
+    pub fn clear_free_restore(&self) {
+        *self.free_restore.lock_safe() = None;
     }
 }
 
@@ -406,8 +431,8 @@ impl Default for SelectionState {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct SnipInner {
-    #[cfg(target_os = "linux")]
     next_session_id: u64,
     active_session_id: u64,
     tx: Option<SnipReplyTx>,
@@ -416,6 +441,7 @@ struct SnipInner {
 pub struct SnipState {
     pub ocr_seq: AtomicU64,
     pub ocr_capturing: AtomicBool,
+    #[cfg(target_os = "linux")]
     inner: Mutex<SnipInner>,
 }
 
@@ -424,8 +450,8 @@ impl SnipState {
         Self {
             ocr_seq: AtomicU64::new(0),
             ocr_capturing: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
             inner: Mutex::new(SnipInner {
-                #[cfg(target_os = "linux")]
                 next_session_id: 0,
                 active_session_id: 0,
                 tx: None,
@@ -443,6 +469,7 @@ impl SnipState {
         id
     }
 
+    #[cfg(target_os = "linux")]
     pub fn take_tx_for(&self, session_id: u64) -> Option<SnipReplyTx> {
         let mut g = self.inner.lock_safe();
         if g.active_session_id == session_id {
@@ -573,6 +600,10 @@ impl AppState {
         lc.selection_hold_ms = cfg.selection_hold_ms;
         lc.hover_hold_ms = cfg.hover_hold_ms;
         lc.hover_delay_ms = cfg.hover_lookup_delay_ms;
+        lc.enable_mouse_gestures = cfg.mouse_gestures.enabled;
+        lc.gesture_button = cfg.mouse_gestures.button.clone();
+        lc.gesture_min_distance_px = cfg.mouse_gestures.min_distance_px;
+        lc.gesture_actions = cfg.mouse_gestures.actions.clone();
     }
 
     pub fn mark_internal_click(&self, label: impl Into<String>) {

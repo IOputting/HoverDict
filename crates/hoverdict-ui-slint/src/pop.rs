@@ -19,12 +19,6 @@ impl PopController {
 
         {
             let ctx_c = Arc::clone(&ctx);
-            win.on_internal_click(move || {
-                controller::mark_internal_click(&ctx_c, "pop");
-            });
-        }
-        {
-            let ctx_c = Arc::clone(&ctx);
             let tg = Arc::clone(&timer_gen);
             win.on_pop_clicked(move || {
                 tg.fetch_add(1, Ordering::SeqCst);

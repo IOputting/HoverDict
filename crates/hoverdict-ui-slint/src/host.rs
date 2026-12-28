@@ -26,15 +26,78 @@ use crate::pop::PopController;
 use crate::settings::SettingsController;
 use crate::win_native::{
     apply_native_win_icon, apply_rounded_region, apply_rounded_region_phys,
-    apply_window_titlebar_theme, configure_popup_window, enumerate_monitors_os,
-    force_activate_overlay, position_popup_window, read_available_monitors, read_window_inner_geom,
-    read_window_outer_rect, set_window_logical_size, set_window_pos_and_size_phys,
-    trim_process_working_set,
+    apply_window_titlebar_theme, configure_popup_window, configure_toast_window,
+    enumerate_monitors_os, force_activate_overlay, position_popup_window,
+    read_available_monitors, read_window_inner_geom, read_window_outer_rect,
+    set_window_logical_size, set_window_pos_and_size_phys, trim_process_working_set,
 };
-use crate::{HoverWindow, MiniWindow, OverlayWindow, PopWindow, SettingsWindow, Theme};
+use crate::{HoverWindow, MiniWindow, OverlayWindow, PopWindow, SettingsWindow, Theme, ToastWindow};
 
 #[cfg(target_os = "linux")]
 use crate::SnipWindow;
+
+// Use the same physical key positions as the macOS global listener. Option
+// can otherwise turn the recorded letter into a symbol or a dead key.
+#[cfg(any(target_os = "macos", test))]
+fn mac_recording_key(key: winit::keyboard::PhysicalKey) -> Option<&'static str> {
+    use winit::keyboard::{KeyCode::*, PhysicalKey};
+    let PhysicalKey::Code(code) = key else { return None };
+    Some(match code {
+        KeyA => "A",
+        KeyB => "B",
+        KeyC => "C",
+        KeyD => "D",
+        KeyE => "E",
+        KeyF => "F",
+        KeyG => "G",
+        KeyH => "H",
+        KeyI => "I",
+        KeyJ => "J",
+        KeyK => "K",
+        KeyL => "L",
+        KeyM => "M",
+        KeyN => "N",
+        KeyO => "O",
+        KeyP => "P",
+        KeyQ => "Q",
+        KeyR => "R",
+        KeyS => "S",
+        KeyT => "T",
+        KeyU => "U",
+        KeyV => "V",
+        KeyW => "W",
+        KeyX => "X",
+        KeyY => "Y",
+        KeyZ => "Z",
+        Digit0 => "0",
+        Digit1 => "1",
+        Digit2 => "2",
+        Digit3 => "3",
+        Digit4 => "4",
+        Digit5 => "5",
+        Digit6 => "6",
+        Digit7 => "7",
+        Digit8 => "8",
+        Digit9 => "9",
+        _ => return None,
+    })
+}
+
+#[test]
+fn mac_records_option_shortcuts_by_position() {
+    use winit::keyboard::{KeyCode, PhysicalKey};
+    assert_eq!(mac_recording_key(PhysicalKey::Code(KeyCode::KeyT)), Some("T"));
+    assert_eq!(mac_recording_key(PhysicalKey::Code(KeyCode::Digit5)), Some("5"));
+    assert_eq!(mac_recording_key(PhysicalKey::Code(KeyCode::AltLeft)), None);
+}
+
+// Legacy macOS "mini" entries contain untagged physical pixels. Keep them for
+// rollback, but start fresh in points without guessing the previous display.
+const MINI_GEOMETRY: &str = if cfg!(target_os = "macos") {
+    "mini_macos_points_v1"
+} else {
+    "mini"
+};
 
 #[derive(Clone, Copy, Debug, Default)]
 struct WindowSnap {
@@ -44,9 +107,11 @@ struct WindowSnap {
     outer_rect: Option<(i32, i32, i32, i32, f64)>,
 }
 
-pub struct WindowCache {
+struct WindowCache {
     snaps: Mutex<HashMap<WindowId, WindowSnap>>,
     monitors: Mutex<Vec<MonitorRect>>,
+    #[cfg(target_os = "macos")]
+    last_display_probe: Mutex<Option<std::time::Instant>>,
 }
 
 impl WindowCache {
@@ -54,6 +119,8 @@ impl WindowCache {
         Self {
             snaps: Mutex::new(HashMap::new()),
             monitors: Mutex::new(Vec::new()),
+            #[cfg(target_os = "macos")]
+            last_display_probe: Mutex::new(None),
         }
     }
 
@@ -115,6 +182,8 @@ struct SlintUiRegistry {
     cache: Arc<WindowCache>,
     mini: Option<(MiniWindow, MiniController)>,
     pop: Option<(PopWindow, PopController)>,
+    toast: Option<ToastWindow>,
+    toast_gen: u64,
     hover: Option<(HoverWindow, HoverController)>,
     overlay: Option<(OverlayWindow, OverlayController)>,
     settings: Option<(SettingsWindow, SettingsController)>,
@@ -151,6 +220,8 @@ impl SlintHost {
                 cache,
                 mini: None,
                 pop: None,
+                toast: None,
+                toast_gen: 0,
                 hover: None,
                 overlay: None,
                 settings: None,
@@ -169,6 +240,39 @@ impl SlintHost {
             *cell.borrow_mut() = Some(reg);
         });
     }
+}
+
+pub(crate) fn hide_hover_on_ui_thread() {
+    UI_REG.with(|cell| {
+        if let Some(reg) = cell.borrow_mut().as_mut() {
+            reg.ctx.maybe_stop_tts();
+            reg.hide_window_now(WindowId::Hover);
+        }
+    });
+}
+
+// AppKit may not deliver CursorLeft if an inactive popup resizes under the
+// pointer. Only sample while this specific presentation is still visible.
+#[cfg(target_os = "macos")]
+fn watch_hover_pointer(show_gen: u64) {
+    slint::Timer::single_shot(Duration::from_millis(120), move || {
+        UI_REG.with(|cell| {
+            let reg = cell.borrow();
+            let Some(reg) = reg.as_ref() else { return };
+            if reg.hover_show_gen != show_gen || !reg.cache.is_visible(WindowId::Hover) {
+                return;
+            }
+            let Some((win, ctrl)) = &reg.hover else { return };
+            if let (Some((x, y)), Some((l, t, w, h, _))) = (
+                hoverdict_core::platform::cursor::query_pointer_fast(),
+                read_window_outer_rect(win.window()),
+            ) {
+                let inside = (l..l + w).contains(&x) && (t..t + h).contains(&y);
+                ctrl.set_hovered(&reg.ctx, inside);
+            }
+            watch_hover_pointer(show_gen);
+        });
+    });
 }
 
 fn apply_dpi_inner_size<W: ComponentHandle>(weak_w: &slint::Weak<W>, tw: u32, th: u32) {
@@ -202,6 +306,10 @@ fn platform_default_font() -> &'static str {
     {
         "Noto Sans CJK SC"
     }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        "sans-serif"
+    }
 }
 
 impl SlintUiRegistry {
@@ -217,6 +325,12 @@ impl SlintUiRegistry {
         }
         if let Some((w, _)) = &self.pop {
             let g = w.global::<Theme>();
+            g.set_font_family(font.into());
+        }
+        if let Some(w) = &self.toast {
+            let g = w.global::<Theme>();
+            g.set_dark(theme.dark);
+            g.set_font_size(theme.font_size as f32);
             g.set_font_family(font.into());
         }
         if let Some((w, _)) = &self.hover {
@@ -254,7 +368,7 @@ impl SlintUiRegistry {
             win.window().on_close_requested(move || {
                 if let Some(w) = weak.upgrade() {
                     if let Some(geom) = read_window_inner_geom(w.window()) {
-                        persist_window_geom(Arc::clone(&ctx_c.state), "mini", geom, true);
+                        persist_window_geom(Arc::clone(&ctx_c.state), MINI_GEOMETRY, geom, true);
                     }
                     ctx_c.maybe_stop_tts();
                     let _ = w.hide();
@@ -360,17 +474,11 @@ impl SlintUiRegistry {
                                     WindowId::Mini,
                                     read_window_outer_rect(w.window()),
                                 );
-                                if cache_c
-                                    .snaps
-                                    .lock()
-                                    .ok()
-                                    .and_then(|m| m.get(&WindowId::Mini).map(|s| s.visible))
-                                    .unwrap_or(false)
-                                {
+                                if cache_c.is_visible(WindowId::Mini) {
                                     if let Some(geom) = read_window_inner_geom(w.window()) {
                                         persist_window_geom(
                                             Arc::clone(&ctx_c.state),
-                                            "mini",
+                                            MINI_GEOMETRY,
                                             geom,
                                             false,
                                         );
@@ -412,7 +520,7 @@ impl SlintUiRegistry {
                                     if let Some(geom) = read_window_inner_geom(w.window()) {
                                         persist_window_geom(
                                             Arc::clone(&ctx_c.state),
-                                            "mini",
+                                            MINI_GEOMETRY,
                                             geom,
                                             true,
                                         );
@@ -426,7 +534,6 @@ impl SlintUiRegistry {
                     }
                     _ => {}
                 }
-                let _ = ww;
                 EventResult::Propagate
             });
         }
@@ -482,39 +589,21 @@ impl SlintUiRegistry {
         g.set_dark(resolve_dark(&cfg));
         g.set_font_size(cfg.font_size as f32);
         g.set_font_family(platform_default_font().into());
+        win.set_opaque_card(cfg!(target_os = "macos"));
         let ctrl = HoverController::attach(&win, Arc::clone(&self.ctx));
         {
             let ctx_c = Arc::clone(&self.ctx);
             let cache_c = Arc::clone(&self.cache);
             let weak = win.as_weak();
-            let hover_inside = std::cell::Cell::new(false);
+            let pointer = ctrl.clone();
             win.window().on_winit_window_event(move |_, ev| {
                 match ev {
                     winit::event::WindowEvent::CursorEntered { .. }
-                    | winit::event::WindowEvent::CursorMoved { .. } => {
-                        if !hover_inside.replace(true) {
-                            let _ = slint::invoke_from_event_loop(|| {
-                                UI_REG.with(|cell| {
-                                    if let Some(reg) = cell.borrow().as_ref() {
-                                        if let Some((_, ctrl)) = &reg.hover {
-                                            ctrl.set_hovered(&reg.ctx, true);
-                                        }
-                                    }
-                                });
-                            });
-                        }
-                    }
-                    winit::event::WindowEvent::CursorLeft { .. } => {
-                        if hover_inside.replace(false) {
-                            let _ = slint::invoke_from_event_loop(|| {
-                                UI_REG.with(|cell| {
-                                    if let Some(reg) = cell.borrow().as_ref() {
-                                        if let Some((_, ctrl)) = &reg.hover {
-                                            ctrl.set_hovered(&reg.ctx, false);
-                                        }
-                                    }
-                                });
-                            });
+                    | winit::event::WindowEvent::CursorMoved { .. }
+                    | winit::event::WindowEvent::CursorLeft { .. } => {
+                        if cache_c.is_visible(WindowId::Hover) {
+                            let inside = !matches!(ev, winit::event::WindowEvent::CursorLeft { .. });
+                            pointer.set_hovered(&ctx_c, inside);
                         }
                     }
                     winit::event::WindowEvent::MouseInput {
@@ -558,6 +647,15 @@ impl SlintUiRegistry {
             win.window().on_close_requested(move || {
                 ctx_c.state.overlay.reset();
                 cache_c.set_visible(WindowId::Overlay, false);
+                let _ = slint::invoke_from_event_loop(|| {
+                    UI_REG.with(|cell| {
+                        if let Some(reg) = cell.borrow_mut().as_mut() {
+                            if !reg.cache.is_visible(WindowId::Overlay) {
+                                reg.destroy_window_now(WindowId::Overlay);
+                            }
+                        }
+                    });
+                });
                 CloseRequestResponse::HideWindow
             });
         }
@@ -641,8 +739,10 @@ impl SlintUiRegistry {
                             if let Some((_, ref ctrl)) = reg.settings {
                                 ctrl.flush_pending_save(&ctx_flush);
                             }
-                            reg.settings = None;
-                            trim_process_working_set();
+                            if !reg.cache.is_visible(WindowId::Settings) {
+                                reg.settings = None;
+                                trim_process_working_set();
+                            }
                         }
                     });
                 });
@@ -652,6 +752,8 @@ impl SlintUiRegistry {
         {
             let ctx_c = Arc::clone(&self.ctx);
             let cache_c = Arc::clone(&self.cache);
+            #[cfg(target_os = "macos")]
+            let mac_mods = std::cell::Cell::new(winit::keyboard::ModifiersState::empty());
             let pending_mod = std::cell::Cell::new(None::<&'static str>);
             let mod_contaminated = std::cell::Cell::new(false);
             let dpi_state = std::cell::Cell::new((780.0f64, 560.0f64, 0.0f64));
@@ -719,6 +821,8 @@ impl SlintUiRegistry {
                     winit::event::WindowEvent::Focused(focused) => {
                         cache_c.set_focused(WindowId::Settings, *focused);
                         if !*focused {
+                            #[cfg(target_os = "macos")]
+                            mac_mods.set(winit::keyboard::ModifiersState::empty());
                             pending_mod.set(None);
                             mod_contaminated.set(false);
                             hoverdict_core::controller::set_hotkey_recording(false);
@@ -730,6 +834,21 @@ impl SlintUiRegistry {
                         }
                     }
                     winit::event::WindowEvent::KeyboardInput { event, .. } => {
+                        #[cfg(target_os = "macos")]
+                        if event.state == winit::event::ElementState::Pressed {
+                            if let (Some(w), Some(key)) = (weak.upgrade(), mac_recording_key(event.physical_key)) {
+                                let idx = w.get_recording_hk_idx();
+                                if idx >= 0 {
+                                    pending_mod.set(None);
+                                    mod_contaminated.set(true);
+                                    let m = mac_mods.get();
+                                    // Match the Slint callback's Command/Control convention.
+                                    w.invoke_hotkey_key_captured(idx, key.into(), m.super_key(),
+                                        m.alt_key(), m.shift_key(), m.control_key());
+                                    return EventResult::PreventDefault;
+                                }
+                            }
+                        }
                         let recording_sel = weak
                             .upgrade()
                             .map(|w| w.get_recording_hk_idx() == 1)
@@ -767,21 +886,21 @@ impl SlintUiRegistry {
                                     }
                                 }
                                 winit::event::ElementState::Released => {
-                                    if pending_mod.get() == Some(name) && !mod_contaminated.get() {
+                                    if pending_mod.get() == Some(name) {
                                         pending_mod.set(None);
-                                        let _ = slint::invoke_from_event_loop(move || {
-                                            UI_REG.with(|cell| {
-                                                if let Some(reg) = cell.borrow().as_ref() {
-                                                    if let Some((w, ctrl)) = &reg.settings {
-                                                        ctrl.on_single_modifier_captured(
-                                                            w, &reg.ctx, name,
-                                                        );
+                                        if !mod_contaminated.get() {
+                                            let _ = slint::invoke_from_event_loop(move || {
+                                                UI_REG.with(|cell| {
+                                                    if let Some(reg) = cell.borrow().as_ref() {
+                                                        if let Some((w, ctrl)) = &reg.settings {
+                                                            ctrl.on_single_modifier_captured(
+                                                                w, &reg.ctx, name,
+                                                            );
+                                                        }
                                                     }
-                                                }
+                                                });
                                             });
-                                        });
-                                    } else if pending_mod.get() == Some(name) {
-                                        pending_mod.set(None);
+                                        }
                                     }
                                 }
                             }
@@ -797,6 +916,8 @@ impl SlintUiRegistry {
                         }
                     }
                     winit::event::WindowEvent::ModifiersChanged(mods) => {
+                        #[cfg(target_os = "macos")]
+                        mac_mods.set(mods.state());
                         let recording_sel = weak
                             .upgrade()
                             .map(|w| w.get_recording_hk_idx() == 1)
@@ -868,7 +989,7 @@ impl SlintUiRegistry {
                         .state
                         .config_snapshot()
                         .window_geometry
-                        .get("mini")
+                        .get(MINI_GEOMETRY)
                         .copied()
                 };
                 if let Some((win, _)) = &self.mini {
@@ -949,7 +1070,7 @@ impl SlintUiRegistry {
     fn hide_mini_now(&mut self) {
         if let Some((win, _)) = &self.mini {
             if let Some(geom) = read_window_inner_geom(win.window()) {
-                persist_window_geom(Arc::clone(&self.ctx.state), "mini", geom, true);
+                persist_window_geom(Arc::clone(&self.ctx.state), MINI_GEOMETRY, geom, true);
             }
             self.ctx.maybe_stop_tts();
             let _ = win.hide();
@@ -969,8 +1090,9 @@ impl SlintUiRegistry {
             WindowId::Hover => {
                 self.hover_show_gen = self.hover_show_gen.saturating_add(1);
                 self.ctx.state.hover.editing.store(false, Ordering::SeqCst);
-                if let Some((win, _)) = &self.hover {
+                if let Some((win, ctrl)) = &self.hover {
                     let _ = win.hide();
+                    ctrl.reset_pointer(&self.ctx);
                 }
                 self.cache.set_visible(WindowId::Hover, false);
             }
@@ -995,8 +1117,9 @@ impl SlintUiRegistry {
                 self.hover_show_gen = self.hover_show_gen.saturating_add(1);
                 self.hover_target_pos = None;
                 self.ctx.state.hover.editing.store(false, Ordering::SeqCst);
-                if let Some((win, _)) = self.hover.take() {
+                if let Some((win, ctrl)) = self.hover.take() {
                     let _ = win.hide();
+                    ctrl.reset_pointer(&self.ctx);
                 }
                 self.cache.set_visible(WindowId::Hover, false);
             }
@@ -1074,6 +1197,7 @@ impl SlintUiRegistry {
                                                 false,
                                             );
                                             apply_rounded_region_phys(w.window(), pw, ph, 9.0, 2.0);
+                                            w.window().request_redraw();
                                             reg.cache.set_outer_rect(
                                                 WindowId::Pop,
                                                 read_window_outer_rect(w.window()),
@@ -1130,6 +1254,8 @@ impl SlintUiRegistry {
                     );
                     self.cache.set_visible(WindowId::Hover, true);
                     self.cache.set_outer_rect(WindowId::Hover, actual);
+                    #[cfg(target_os = "macos")]
+                    watch_hover_pointer(show_gen);
 
                     // Guard against WM placement overrides (e.g. GNOME Mutter placing newly
                     // mapped XWayland windows at top-left ~15-35ms after XMapWindow) and
@@ -1292,9 +1418,89 @@ impl SlintUiRegistry {
         }
     }
 
+    fn ensure_toast(&mut self) {
+        if self.toast.is_some() {
+            return;
+        }
+        let Ok(win) = ToastWindow::new() else { return };
+        let cfg = self.ctx.state.config_snapshot();
+        let g = win.global::<Theme>();
+        g.set_dark(resolve_dark(&cfg));
+        g.set_font_size(cfg.font_size as f32);
+        g.set_font_family(platform_default_font().into());
+        win.set_opaque_card(cfg!(target_os = "macos"));
+        self.toast = Some(win);
+    }
+
+    fn show_toast_now(&mut self, message: String, active: bool) {
+        self.ensure_toast();
+        self.toast_gen = self.toast_gen.wrapping_add(1);
+        let gen = self.toast_gen;
+
+        let units: f64 = message
+            .chars()
+            .map(|c| if c.is_ascii() { 0.62 } else { 1.05 })
+            .sum();
+        let log_w = (units * 13.0 + 48.0).ceil().clamp(160.0, 340.0);
+        let log_h = 36.0;
+
+        let mons = self.ctx.ui.available_monitors();
+        let cursor = probe_exact_cursor();
+        let target_mon = cursor
+            .and_then(|(cx, cy, _, _)| hoverdict_core::geometry::pick_monitor_rect(&mons, cx, cy))
+            .or_else(|| mons.iter().find(|m| m.is_primary).copied())
+            .or_else(|| mons.first().copied());
+
+        let (px, py, pw, ph) = if let Some(m) = target_mon {
+            let cs = hoverdict_core::geometry::platform_coord_scale(m.scale);
+            let pw = (log_w * cs).round() as i32;
+            let ph = (log_h * cs).round() as i32;
+            let px = m.work_x + (m.work_w - pw) / 2;
+            let py = (m.work_y + m.work_h - ph - (56.0 * cs).round() as i32).max(m.work_y + 16);
+            (px, py, pw, ph)
+        } else {
+            let pw = log_w.round() as i32;
+            let ph = log_h.round() as i32;
+            (600, 720, pw, ph)
+        };
+
+        if let Some(win) = &self.toast {
+            win.set_message(message.into());
+            win.set_active(active);
+            #[cfg(target_os = "macos")]
+            win.window()
+                .set_position(slint::LogicalPosition::new(px as f32, py as f32));
+            #[cfg(not(target_os = "macos"))]
+            win.window()
+                .set_position(slint::PhysicalPosition::new(px, py));
+            let _ = win.show();
+            configure_toast_window(win.window());
+            position_popup_window(win.window(), px, py, pw, ph, false, true);
+            apply_rounded_region_phys(win.window(), pw, ph, 16.0, 2.0);
+        }
+
+        slint::Timer::single_shot(Duration::from_millis(1350), move || {
+            UI_REG.with(|cell| {
+                if let Some(reg) = cell.borrow().as_ref() {
+                    if reg.toast_gen == gen {
+                        if let Some(w) = &reg.toast {
+                            let _ = w.hide();
+                        }
+                    }
+                }
+            });
+        });
+    }
+
     fn handle_event(&mut self, event: UiEvent) {
         match event {
             UiEvent::ThemeChanged(info) => self.apply_theme(&info),
+            UiEvent::ConfigChanged => {
+                if let Some((win, ctrl)) = &self.settings {
+                    ctrl.sync_external_hover_config(win, &self.ctx);
+                }
+            }
+            UiEvent::ShowToast { message, active } => self.show_toast_now(message, active),
             UiEvent::TranslateResult(res) => {
                 if let Some((win, ctrl)) = &self.mini {
                     ctrl.on_translate_result(win, &self.ctx, res);
@@ -1438,12 +1644,7 @@ impl UiHost for SlintHost {
     }
 
     fn is_window_visible(&self, id: WindowId) -> bool {
-        self.cache
-            .snaps
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&id).map(|s| s.visible))
-            .unwrap_or(false)
+        self.cache.is_visible(id)
     }
 
     fn is_window_focused(&self, id: WindowId) -> bool {
@@ -1591,6 +1792,18 @@ impl UiHost for SlintHost {
     }
 
     fn available_monitors(&self) -> Vec<MonitorRect> {
+        // Refresh on demand, including after waking or hot-plugging. This runs
+        // on worker threads too, so never wait for the AppKit event loop here.
+        #[cfg(target_os = "macos")]
+        if let Ok(mut last) = self.cache.last_display_probe.lock() {
+            if last.as_ref().is_none_or(|stamp| stamp.elapsed() >= Duration::from_secs(1)) {
+                let monitors = enumerate_monitors_os();
+                if !monitors.is_empty() {
+                    self.cache.set_monitors(monitors);
+                    *last = Some(std::time::Instant::now());
+                }
+            }
+        }
         #[cfg(target_os = "windows")]
         {
             let os_mons = enumerate_monitors_os();

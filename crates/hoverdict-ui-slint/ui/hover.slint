@@ -6,7 +6,9 @@ export component HoverWindow inherits Window {
     preferred-height: 48px;
     no-frame: true;
     always-on-top: true;
-    background: transparent;
+    // The software renderer may composite transparent margins as black on macOS.
+    in property <bool> opaque-card: false;
+    background: root.opaque-card ? Theme.popup : transparent;
     default-font-family: Theme.font-family;
 
     // state: 0=focusing, 1=need_auth, 2=miss, 3=loading, 4=result
@@ -16,7 +18,6 @@ export component HoverWindow inherits Window {
     in-out property <string> corrected-from: "";
     in-out property <string> service-name: "";
     in-out property <string> phonetics-line: "";
-    in-out property <string> translated-text: "";
     in-out property <string> error-text: "";
     in-out property <bool> has-more-hint: false;
     in-out property <bool> starred: false;
@@ -29,7 +30,7 @@ export component HoverWindow inherits Window {
     in-out property <int> selection-start: -1;
     in-out property <int> selection-end: -1;
 
-    out property <length> desired-height: card.preferred-height + 4px;
+    out property <length> desired-height: card.preferred-height + (root.opaque-card ? 0px : 4px);
 
     callback internal-click();
     callback clear-selection();
@@ -72,13 +73,13 @@ export component HoverWindow inherits Window {
         }
 
         card := Rectangle {
-            x: 2px;
-            y: 2px;
-            width: parent.width - 4px;
+            x: root.opaque-card ? 0px : 2px;
+            y: self.x;
+            width: parent.width - 2 * self.x;
             height: self.preferred-height;
             background: Theme.popup;
-            border-radius: 12px;
-            border-width: 1px;
+            border-radius: root.opaque-card ? 0px : 12px;
+            border-width: root.opaque-card ? 0px : 1px;
             border-color: Theme.outline;
             clip: true;
 
@@ -220,7 +221,6 @@ export component HoverWindow inherits Window {
                                 single-line: true;
                                 changed has-focus => {
                                     if (self.has-focus) {
-                                        root.internal-click();
                                         root.activate-for-edit();
                                     } else {
                                         root.edit-word = root.word;

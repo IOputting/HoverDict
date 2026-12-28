@@ -75,7 +75,7 @@ pub(super) fn recognize_tile_lines(
     sx: f32,
     sy: f32,
 ) -> (Vec<OcrBlock>, bool) {
-    let mut best_res = recognize_rgb(rgb, true);
+    let mut best_res = recognize_rgb(rgb);
     let best_text = best_res.as_ref().map(ocr_result_text).unwrap_or_default();
     let mut best_score = score_ocr_text(&best_text);
 
@@ -84,7 +84,7 @@ pub(super) fn recognize_tile_lines(
             extract_white_text_mask(rgb, 1),
             binarize_crop_adaptive(rgb, 1),
         ] {
-            if let Some(res) = recognize_gray(&candidate_gray, true) {
+            if let Some(res) = recognize_gray(&candidate_gray) {
                 let txt = ocr_result_text(&res);
                 let sc = score_ocr_text(&txt);
                 if !txt.is_empty() && sc > best_score {

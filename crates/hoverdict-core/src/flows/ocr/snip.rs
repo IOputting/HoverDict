@@ -111,7 +111,7 @@ pub(super) async fn capture_via_pipewire_snip(ctx: &Arc<AppContext>) -> Option<O
             // (e.g. user authorized only the primary monitor before connecting a 2nd screen).
             send_notification(
                 "HoverDict 截屏提示",
-                "当前屏幕未授权静默截屏：请在托盘菜单点击「重新授权截屏」并同时勾选所有显示器",
+                "当前屏幕未授权静默截屏：请在「设置 → 取词设置」点击「重新授权多屏静默截屏」并同时勾选所有显示器",
             );
             return Some(None);
         }

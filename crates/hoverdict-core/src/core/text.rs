@@ -255,6 +255,33 @@ pub fn decode_html_entities(s: &str) -> String {
     s.replace('\u{00a0}', " ")
 }
 
+pub fn encode_query_component(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+pub fn levenshtein_ascii_ci(a: &str, b: &str) -> usize {
+    let aa: Vec<u8> = a.bytes().map(|c| c.to_ascii_lowercase()).collect();
+    let bb: Vec<u8> = b.bytes().map(|c| c.to_ascii_lowercase()).collect();
+    let (m, n) = (aa.len(), bb.len());
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = if aa[i - 1] == bb[j - 1] { 0 } else { 1 };
+            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -21,7 +21,7 @@ mod windows;
 #[cfg(target_os = "linux")]
 pub use linux::start_input_listener;
 #[cfg(target_os = "macos")]
-pub use macos::start_input_listener;
+pub use macos::{start_input_listener, using_key_events};
 #[cfg(target_os = "windows")]
 pub use windows::start_input_listener;
 
@@ -43,20 +43,22 @@ pub fn is_hotkey_recording() -> bool {
     HOTKEY_RECORDING.load(Ordering::Acquire)
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 static SYNTHETIC_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+#[cfg(any(not(target_os = "linux"), test))]
 static SYNTHETIC_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Temporarily suppress modifier-tap and hover-trigger detection while HoverDict
 /// synthesizes a clipboard-copy keystroke (e.g. Ctrl+Insert on Windows, Cmd+C on macOS)
 /// so the synthetic modifier never false-triggers `SelectionHotkeyTap` or `HoverTrigger`.
-#[allow(dead_code)]
+#[cfg(any(not(target_os = "linux"), test))]
 pub fn suppress_synthetic_input(duration_ms: u64) {
     let base = SYNTHETIC_EPOCH.get_or_init(std::time::Instant::now);
     let until = base.elapsed().as_millis() as u64 + duration_ms;
     SYNTHETIC_UNTIL_MS.fetch_max(until, Ordering::SeqCst);
 }
 
-#[allow(dead_code)]
+#[cfg(any(not(target_os = "linux"), test))]
 pub fn is_synthetic_input_suppressed() -> bool {
     let until = SYNTHETIC_UNTIL_MS.load(Ordering::Acquire);
     if until == 0 {
@@ -80,9 +82,11 @@ pub enum InputAction {
     },
     HoverTrigger,
     HoverRelease,
+    CancelHover,
     OverlayPeek(bool),
     OutsideClick,
     Dismiss,
+    MouseGesture(String),
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +98,10 @@ pub struct ListenerConfig {
     pub selection_hold_ms: u64,
     pub hover_hold_ms: u64,
     pub hover_delay_ms: u64,
+    pub enable_mouse_gestures: bool,
+    pub gesture_button: String,
+    pub gesture_min_distance_px: u32,
+    pub gesture_actions: HashMap<String, String>,
 }
 
 pub fn parse_hotkey(spec: &str) -> (Vec<&'static str>, String) {
@@ -106,7 +114,7 @@ pub fn parse_hotkey(spec: &str) -> (Vec<&'static str>, String) {
                     mods.push("ctrl");
                 }
             }
-            "alt" => {
+            "alt" | "option" | "opt" => {
                 if !mods.contains(&"alt") {
                     mods.push("alt");
                 }
@@ -116,13 +124,15 @@ pub fn parse_hotkey(spec: &str) -> (Vec<&'static str>, String) {
                     mods.push("shift");
                 }
             }
-            "super" | "meta" | "win" => {
+            "super" | "meta" | "win" | "cmd" | "command" => {
                 if !mods.contains(&"super") {
                     mods.push("super");
                 }
             }
             "" => {}
-            other => key = other.to_string(),
+            other if key.is_empty() => key = other.to_string(),
+            // Never turn a misspelled modifier into a bare global shortcut.
+            _ => return (Vec::new(), String::new()),
         }
     }
     mods.sort_unstable();
@@ -348,6 +358,8 @@ mod tests {
             parse_hotkey("Win+Meta+D"),
             (vec!["super"], "d".to_string())
         );
+        assert_eq!(parse_hotkey("Option+Cmd+Z"), (vec!["alt", "super"], "z".into()));
+        assert_eq!(parse_hotkey("Comand+Z"), (vec![], String::new()));
         assert_eq!(pure_modifier_hotkey("Ctrl"), Some("ctrl"));
         assert_eq!(pure_modifier_hotkey("Super"), Some("super"));
         assert_eq!(pure_modifier_hotkey("Ctrl+Alt"), None);

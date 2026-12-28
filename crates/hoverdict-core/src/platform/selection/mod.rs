@@ -12,6 +12,8 @@ use crate::core::text::sanitize_extracted_text;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{ax_granted, ensure_ax_trusted};
 #[cfg(target_os = "windows")]
 mod windows;
 
@@ -145,8 +147,7 @@ pub fn is_likely_text_surface(x: i32, y: i32) -> bool {
     #[cfg(target_os = "macos")]
     {
         let _ = (x, y);
-        // macOS apps without AXSelectedText (e.g. Electron/Chrome/terminals) still rely on
-        // deferred copy fallback when the user clicks the 「译」 button.
+        // Text support is confirmed by a passive AX read, never a synthetic copy.
         true
     }
 }
@@ -234,30 +235,42 @@ pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
 
 /// Passively read the currently selected text along with whether empty selection was confirmed.
 pub fn read_passive_status(ctx: Option<&TargetCtx>) -> PassiveSelection {
-    let raw = {
-        #[cfg(target_os = "windows")]
-        {
-            windows::read_passive_status(ctx)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            macos::read_passive_status(ctx)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            linux::read_passive_status(ctx)
-        }
-    };
+    read_snapshot(ctx).0
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn ax_rect([x, y, w, h]: [f64; 4]) -> Option<[i32; 4]> {
+    if ![x, y, w, h].iter().all(|n| n.is_finite() && n.abs() <= 1_000_000.0)
+        || w <= 0.0 || h <= 0.0
+    {
+        return None;
+    }
+    Some([
+        x.floor() as i32,
+        y.floor() as i32,
+        ((x + w).ceil() - x.floor()) as i32,
+        ((y + h).ceil() - y.floor()) as i32,
+    ])
+}
+
+/// Optional geometry is the selected range itself, not the containing window.
+pub fn read_snapshot(ctx: Option<&TargetCtx>) -> (PassiveSelection, Option<[i32; 4]>) {
+    #[cfg(target_os = "windows")]
+    let (raw, rect) = (windows::read_passive_status(ctx), None);
+    #[cfg(target_os = "linux")]
+    let (raw, rect) = (linux::read_passive_status(ctx), None);
+    #[cfg(target_os = "macos")]
+    let (raw, rect) = macos::read_snapshot(ctx);
     match raw {
         PassiveSelection::Selected(s) => {
             let cleaned = sanitize_extracted_text(&s);
             if cleaned.is_empty() {
-                PassiveSelection::Empty
+                (PassiveSelection::Empty, None)
             } else {
-                PassiveSelection::Selected(cleaned)
+                (PassiveSelection::Selected(cleaned), rect)
             }
         }
-        other => other,
+        other => (other, None),
     }
 }
 
@@ -291,19 +304,30 @@ pub fn probe_copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Read selected text when the user explicitly confirms (clicking 「译」 or pressing hotkey).
-/// Tries passive native API first, then falls back to terminal-safe copy + clipboard restore.
-pub fn read_with_copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
-    match read_passive_status(ctx) {
-        PassiveSelection::Selected(txt) => Some(txt),
-        PassiveSelection::Empty if cfg!(target_os = "macos") => None,
-        _ => probe_copy_fallback(ctx),
+pub fn read_for_trigger(
+    ctx: Option<&TargetCtx>,
+    allow_copy: bool,
+) -> (String, Option<[i32; 4]>) {
+    let (status, rect) = read_snapshot(ctx);
+    match status {
+        PassiveSelection::Selected(txt) => (txt, rect),
+        PassiveSelection::Empty if cfg!(target_os = "macos") => (String::new(), None),
+        _ if allow_copy => (probe_copy_fallback(ctx).unwrap_or_default(), None),
+        _ => (String::new(), None),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ax_bounds_use_global_points_and_round_outward() {
+        assert_eq!(ax_rect([-123.5, -10.5, 100.75, 19.5]), Some([-124, -11, 102, 20]));
+        assert_eq!(ax_rect([0., 0., 0., 1.]), None);
+        assert_eq!(ax_rect([0., 0., 1., f64::NAN]), None);
+        assert_eq!(ax_rect([f64::INFINITY, 0., 1., 1.]), None);
+    }
 
     #[test]
     fn parse_uia_hover_single_word_desktop_icons() {

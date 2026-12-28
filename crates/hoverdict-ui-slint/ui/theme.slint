@@ -32,7 +32,6 @@ export global Theme {
     out property <color> danger: dark ? #f87171 : #dc2626;
     out property <color> success: dark ? #4ade80 : #15803d;
     out property <color> star-color: dark ? #ffcf22 : #bc5900;
-    out property <color> check-green: dark ? #4ade80 : #15803d;
 }
 
 export struct LookupToken {
@@ -57,8 +56,6 @@ export struct PhoneticRow {
 }
 
 export struct PartItem {
-    pos: string,
-    means: string,
     flow-id: int,
     token-rows: [TokenRow],
 }
@@ -287,7 +284,7 @@ export component IconBtn inherits Rectangle {
         y: (parent.height - self.height) / 2;
         source: root.flashed ? @image-url("icons/ui/check.svg") : root.icon;
         colorize: !root.enabled ? Theme.muted.transparentize(0.55)
-            : root.flashed ? Theme.check-green
+            : root.flashed ? Theme.success
             : root.starred ? Theme.star-color
             : root.danger && ta.has-hover ? Theme.danger
             : root.active ? Theme.accent

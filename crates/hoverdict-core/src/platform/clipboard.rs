@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 #[cfg(target_os = "linux")]
 use super::is_wayland;
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
 fn run_read_raw(cmd: &str, args: &[&str]) -> String {
     use std::io::Read;
     let Ok(mut child) = Command::new(cmd)
@@ -62,17 +62,9 @@ pub(crate) fn run_read(cmd: &str, args: &[&str]) -> String {
     run_read_raw(cmd, args).trim().to_string()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
 pub fn read_clipboard() -> String {
-    #[cfg(target_os = "macos")]
-    {
-        run_read_raw("pbpaste", &[])
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        win_read_clipboard()
-    }
+    win_read_clipboard()
 }
 
 /// Returns true when the Windows clipboard currently holds non-text data (such as an image,

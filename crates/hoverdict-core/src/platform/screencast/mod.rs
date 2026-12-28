@@ -11,6 +11,8 @@ mod windows;
 #[cfg(target_os = "linux")]
 pub use linux::SilentCapturer;
 #[cfg(target_os = "macos")]
-pub use macos::{ensure_screen_capture_permission, SilentCapturer};
+pub(crate) use macos::run_capture;
+#[cfg(target_os = "macos")]
+pub use macos::{capture_granted, ensure_screen_capture_permission, SilentCapturer};
 #[cfg(target_os = "windows")]
 pub use windows::SilentCapturer;

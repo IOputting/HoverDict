@@ -143,7 +143,7 @@ export component SettingsWindow inherits Window {
     background: Theme.bg;
     default-font-family: Theme.font-family;
 
-    // Navigation: 0=general, 1=services, 2=capture, 3=ocr, 4=hotkeys, 5=vocab, 6=network
+    // Navigation: 0=general, 1=services, 2=capture, 3=ocr, 4=hotkeys, 5=vocab, 6=network, 7=gestures
     in-out property <int> active-tab: 0;
     in-out property <string> footer-status: "所有更改自动保存并即时生效";
     // 0=muted, 1=success, 2=danger
@@ -253,14 +253,22 @@ export component SettingsWindow inherits Window {
     in-out property <[OcrComponentItem]> ocr-components: [];
 
     // --- Tab 4: Hotkeys ---
+    in property <bool> mac-keys;
+    in property <string> mac-permissions;
+    in property <string> mac-location;
+    callback mac-privacy(int);
+    private property <string> ctrl-label: root.mac-keys ? "⌃ Control" : "Ctrl";
+    private property <string> alt-label: root.mac-keys ? "⌥ Option" : "Alt";
+    private property <string> shift-label: root.mac-keys ? "⇧ Shift" : "Shift";
     in-out property <string> hk-toggle-mini: "Ctrl+Alt+N";
     in-out property <string> hk-translate-selection: "Ctrl";
     in-out property <string> hk-ocr-translate: "Ctrl+Shift+Z";
     in-out property <string> hk-ocr-silent: "Ctrl+Alt+Z";
-    // -1=none, 0=toggle_mini, 1=translate_selection, 2=ocr_translate, 3=ocr_silent
+    in-out property <string> hk-toggle-hover-free: "Ctrl+Alt+H";
+    // -1=none, 0=toggle_mini, 1=translate_selection, 2=ocr_translate, 3=ocr_silent, 4=toggle_hover_free
     in-out property <int> recording-hk-idx: -1;
 
-    // --- Tab 4: Vocab & History ---
+    // --- Tab 5: Vocab & History ---
     in-out property <int> vocab-subtab: 0; // 0=vocab, 1=review, 2=history
     in-out property <int> vocab-total: 0;
     in-out property <int> history-total: 0;
@@ -293,7 +301,7 @@ export component SettingsWindow inherits Window {
     in-out property <string> review-done-sub: "";
     in-out property <int> review-weak-count: 0;
 
-    // --- Tab 5: Network & About ---
+    // --- Tab 6: Network & About ---
     in-out property <int> proxy-mode-idx: 0; // 0=system, 1=custom, 2=none
     in-out property <string> proxy-url: "";
     in-out property <string> app-version: "";
@@ -308,6 +316,25 @@ export component SettingsWindow inherits Window {
     in-out property <string> log-path: "";
     in-out property <string> log-size-label: "0 KB";
     in-out property <string> log-status: "";
+    in-out property <int> log-status-kind: 0; // 0=muted, 1=success, 2=danger
+
+    // --- Tab 7: Mouse Gestures (Experimental) ---
+    in-out property <bool> gesture-enabled: false;
+    in-out property <int> gesture-button-idx: 0; // 0=right, 1=middle
+    in-out property <string> gesture-min-dist-str: "60";
+    in-out property <int> gesture-act-r: 1;
+    in-out property <int> gesture-act-l: 3;
+    in-out property <int> gesture-act-u: 2;
+    in-out property <int> gesture-act-d: 4;
+    in-out property <int> gesture-act-dr: 5;
+    private property <[string]> gesture-action-labels: [
+        "无（关闭）",
+        "翻译选中文字",
+        "开关免按键悬停取词",
+        "显示 / 隐藏翻译窗口",
+        "OCR 截图翻译",
+        "静默 OCR 仅复制",
+    ];
 
     // Callbacks
     callback tab-changed(int);
@@ -339,6 +366,8 @@ export component SettingsWindow inherits Window {
     callback hotkey-clear(int);
     callback hotkey-reset-presets();
     callback hotkey-key-captured(int, string, bool, bool, bool, bool);
+    callback gesture-changed();
+    callback gesture-reset-defaults();
     callback vocab-subtab-changed(int);
     callback vocab-search-changed(string);
     callback history-search-changed(string);
@@ -442,18 +471,19 @@ export component SettingsWindow inherits Window {
                         spacing: 4px;
                         alignment: start;
 
-                        for item[idx] in [
-                            { icon: @image-url("icons/ui/settings.svg"), label: "常规" },
-                            { icon: @image-url("icons/ui/languages.svg"), label: "翻译服务" },
-                            { icon: @image-url("icons/ui/capture.svg"), label: "取词设置" },
-                            { icon: @image-url("icons/ui/ocr.svg"), label: "OCR 设置" },
-                            { icon: @image-url("icons/ui/keyboard.svg"), label: "快捷键" },
-                            { icon: @image-url("icons/ui/book.svg"), label: "生词与历史" },
-                            { icon: @image-url("icons/ui/globe.svg"), label: "网络与关于" },
+                        for item in [
+                            { tab: 0, icon: @image-url("icons/ui/settings.svg"), label: "常规" },
+                            { tab: 1, icon: @image-url("icons/ui/languages.svg"), label: "翻译服务" },
+                            { tab: 2, icon: @image-url("icons/ui/capture.svg"), label: "取词设置" },
+                            { tab: 3, icon: @image-url("icons/ui/ocr.svg"), label: "OCR 设置" },
+                            { tab: 4, icon: @image-url("icons/ui/keyboard.svg"), label: "快捷键" },
+                            { tab: 7, icon: @image-url("icons/ui/reticle.svg"), label: "鼠标手势" },
+                            { tab: 5, icon: @image-url("icons/ui/book.svg"), label: "生词与历史" },
+                            { tab: 6, icon: @image-url("icons/ui/globe.svg"), label: "网络与关于" },
                         ]: Rectangle {
                             min-height: max(36px, Theme.font-size + 22px);
                             border-radius: 8px;
-                            background: root.active-tab == idx ? Theme.badge-bg
+                            background: root.active-tab == item.tab ? Theme.badge-bg
                                 : nav-ta.has-hover ? Theme.surface-alt : transparent;
                             animate background { duration: 110ms; }
                             HorizontalLayout {
@@ -465,21 +495,21 @@ export component SettingsWindow inherits Window {
                                     height: 16px;
                                     y: (parent.height - self.height) / 2;
                                     source: item.icon;
-                                    colorize: root.active-tab == idx ? Theme.accent : Theme.muted;
+                                    colorize: root.active-tab == item.tab ? Theme.accent : Theme.muted;
                                 }
                                 Text {
                                     text: item.label;
                                     font-size: Theme.fs-sm;
-                                    font-weight: root.active-tab == idx ? 600 : 400;
-                                    color: root.active-tab == idx ? Theme.accent : Theme.text;
+                                    font-weight: root.active-tab == item.tab ? 600 : 400;
+                                    color: root.active-tab == item.tab ? Theme.accent : Theme.text;
                                     vertical-alignment: center;
                                 }
                             }
                             nav-ta := TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => {
-                                    root.active-tab = idx;
-                                    root.tab-changed(idx);
+                                    root.active-tab = item.tab;
+                                    root.tab-changed(item.tab);
                                 }
                             }
                         }
@@ -861,7 +891,11 @@ export component SettingsWindow inherits Window {
                                             enabled: !root.svc-testing;
                                             clicked => { root.service-test-clicked(); }
                                         }
-                                        if !root.sel-svc-builtin: PillBtn { label: "获取图标"; clicked => { root.service-fetch-icon-clicked(); } }
+                                        if !root.sel-svc-builtin: PillBtn {
+                                            label: "获取图标";
+                                            enabled: !root.svc-testing;
+                                            clicked => { root.service-fetch-icon-clicked(); }
+                                        }
                                         if !root.sel-svc-builtin: PillBtn {
                                             label: root.svc-delete-confirm ? "再次点击确认删除" : "删除";
                                             danger: true;
@@ -885,6 +919,19 @@ export component SettingsWindow inherits Window {
                         if root.active-tab == 2: VerticalLayout {
                             spacing: 12px;
 
+                            if root.mac-keys: SectionCard {
+                                title: "macOS 权限";
+                                Text { text: root.mac-permissions; color: Theme.text; font-size: Theme.fs-sm; wrap: word-wrap; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    PillBtn { label: "划词 · 辅助功能"; clicked => { root.mac-privacy(1); } }
+                                    PillBtn { label: "OCR · 屏幕录制"; clicked => { root.mac-privacy(2); } }
+                                    PillBtn { label: "输入监控（可选）"; clicked => { root.mac-privacy(3); } }
+                                    PillBtn { label: "重新检测"; clicked => { root.mac-privacy(0); } }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                Text { text: "当前程序 · " + root.mac-location; color: Theme.muted; font-size: Theme.fs-xs; wrap: word-wrap; }
+                            }
                             SectionCard {
                                 title: "划词与双击取词";
                                 badge: root.selection-mode-idx == 0 ? "图标 + 快捷键"
@@ -978,7 +1025,7 @@ export component SettingsWindow inherits Window {
                                 }
 
                                 Text {
-                                    text: "划词或双击选中文字后，点击「译」图标或按下划词翻译快捷键即可翻译；快捷键支持单个修饰键（如 Ctrl / Alt / Shift）或组合键。";
+                                    text: root.mac-keys ? "选中文字后点击「译」或使用快捷键。按住 ⌃ Control 取词，建议为划词翻译设置独立组合键。" : "划词或双击选中文字后，点击「译」图标或按下划词翻译快捷键即可翻译；快捷键支持单个修饰键（如 Ctrl / Alt / Shift）或组合键。";
                                     font-size: Theme.fs-xxs;
                                     color: Theme.muted;
                                     wrap: word-wrap;
@@ -1003,7 +1050,7 @@ export component SettingsWindow inherits Window {
                                         Text { text: "触发修饰键"; font-size: Theme.fs-xs; color: Theme.muted; }
                                         ThemedCombo {
                                             enabled: root.enable-hover-lookup;
-                                            model: ["Ctrl", "Alt", "Shift", "免修饰键（悬停即查）"];
+                                            model: [root.ctrl-label, root.alt-label, root.shift-label, "免修饰键（悬停即查）"];
                                             current-index <=> root.hover-modifier-idx;
                                             selected(_) => { root.capture-changed(); }
                                         }
@@ -1043,6 +1090,15 @@ export component SettingsWindow inherits Window {
                                 CheckRow { label: "持久化悬停查词本地缓存"; enabled: root.enable-hover-lookup; checked <=> root.keep-hover-cache; toggled(_) => { root.capture-changed(); } }
                                 CheckRow { label: "悬停英文拼写纠错（联网查询第三方，实验性）"; enabled: root.enable-hover-lookup; checked <=> root.hover-spell-suggest; toggled(_) => { root.capture-changed(); } }
 
+                                Text {
+                                    text: root.hk-toggle-hover-free != ""
+                                        ? ("快捷开关：按 " + root.hk-toggle-hover-free + " 可随时开启/关闭免修饰键悬停取词（按「鼠标悬停时长」触发）。")
+                                        : "可在「快捷键」页设置全局快捷键，随时开启/关闭免修饰键悬停取词。";
+                                    font-size: Theme.fs-xxs;
+                                    color: Theme.muted;
+                                    wrap: word-wrap;
+                                }
+
                                 if root.can-reauth-screencast: HorizontalLayout {
                                     spacing: 8px;
                                     alignment: start;
@@ -1076,7 +1132,7 @@ export component SettingsWindow inherits Window {
                                     if root.hover-delay-active: VerticalLayout {
                                         horizontal-stretch: 1;
                                         spacing: 5px;
-                                        Text { text: "悬浮 OCR · " + (root.hover-modifier-idx == 0 ? "Ctrl" : root.hover-modifier-idx == 1 ? "Alt" : "Shift"); color: Theme.text; font-size: Theme.fs-sm; }
+                                        Text { text: "悬浮 OCR · " + (root.hover-modifier-idx == 0 ? root.ctrl-label : root.hover-modifier-idx == 1 ? root.alt-label : root.shift-label); color: Theme.text; font-size: Theme.fs-sm; }
                                         TimeField { minimum: 260; maximum: 3000; text <=> root.hover-hold; edited => { root.capture-changed(); } }
                                         Text { text: "持续按住触发（260–3000 ms）"; color: Theme.muted; font-size: Theme.fs-xxs; wrap: word-wrap; }
                                     }
@@ -1609,6 +1665,7 @@ export component SettingsWindow inherits Window {
                                     { label: "划词与双击翻译", val: root.hk-translate-selection },
                                     { label: "OCR 截图翻译", val: root.hk-ocr-translate },
                                     { label: "静默 OCR 仅复制", val: root.hk-ocr-silent },
+                                    { label: "开关免按键悬停取词", val: root.hk-toggle-hover-free },
                                 ]: HorizontalLayout {
                                     spacing: 10px;
                                     Text { text: hk.label; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(145px, Theme.font-size * 10.0); }
@@ -1660,7 +1717,7 @@ export component SettingsWindow inherits Window {
                                 }
 
                                 Text {
-                                    text: "点击输入框按键录入（录入时自动暂停取词）；「划词与双击翻译」支持单修饰键（如 Ctrl）。按 Esc 取消，Backspace 清除。";
+                                    text: root.mac-keys ? "⌃ Control   ⌥ Option   ⇧ Shift   ⌘ Command。点击录入，Esc 取消，退格清除。" : "点击输入框按键录入（录入时自动暂停取词）；「划词与双击翻译」支持单修饰键（如 Ctrl）。按 Esc 取消，Backspace 清除。";
                                     font-size: Theme.fs-xs;
                                     color: Theme.muted;
                                     wrap: word-wrap;
@@ -2121,7 +2178,141 @@ export component SettingsWindow inherits Window {
                                 if root.log-status != "": Text {
                                     text: root.log-status;
                                     font-size: Theme.fs-xs;
-                                    color: Theme.success;
+                                    color: root.log-status-kind == 2 ? Theme.danger : Theme.success;
+                                }
+                            }
+                        }
+
+                        // ===== TAB 7: MOUSE GESTURES (EXPERIMENTAL) =====
+                        if root.active-tab == 7: VerticalLayout {
+                            spacing: 12px;
+
+                            SectionCard {
+                                title: "鼠标手势（实验性）";
+                                show-switch: true;
+                                switched: root.gesture-enabled;
+                                switch-clicked => {
+                                    root.gesture-enabled = !root.gesture-enabled;
+                                    root.gesture-changed();
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    opacity: root.gesture-enabled ? 1.0 : 0.48;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 4px;
+                                        Text { text: "触发按键"; font-size: Theme.fs-xs; color: Theme.muted; }
+                                        ThemedCombo {
+                                            enabled: root.gesture-enabled;
+                                            model: ["鼠标右键拖拽（推荐）", "鼠标中键拖拽"];
+                                            current-index <=> root.gesture-button-idx;
+                                            selected(_) => { root.gesture-changed(); }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 4px;
+                                        Text { text: "最小滑动距离（40–200 px）"; font-size: Theme.fs-xs; color: Theme.muted; }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            LineEdit {
+                                                horizontal-stretch: 1;
+                                                enabled: root.gesture-enabled;
+                                                text <=> root.gesture-min-dist-str;
+                                                edited(_) => { root.gesture-changed(); }
+                                            }
+                                            Text { text: "px"; font-size: Theme.fs-xs; color: Theme.muted; vertical-alignment: center; }
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    text: "默认关闭（关闭时零性能开销）。开启后仅在按住触发键滑动时识别方向；Windows 下右键短按会自动原样透传右键菜单，滑出距离后才触发手势并屏蔽菜单。复用「取词设置」中的应用黑名单。";
+                                    font-size: Theme.fs-xxs;
+                                    color: Theme.muted;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            SectionCard {
+                                title: "手势动作映射";
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text {
+                                        text: "选中文字后可直接按住触发键划手势翻译，或随时开关免按键悬停。";
+                                        font-size: Theme.fs-xs;
+                                        color: Theme.muted;
+                                        vertical-alignment: center;
+                                        wrap: word-wrap;
+                                        horizontal-stretch: 1;
+                                    }
+                                    PillBtn {
+                                        label: "恢复默认";
+                                        clicked => { root.gesture-reset-defaults(); }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 8px;
+                                    opacity: root.gesture-enabled ? 1.0 : 0.48;
+
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { text: "→  向右"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(120px, Theme.font-size * 8.5); }
+                                        ThemedCombo {
+                                            horizontal-stretch: 1;
+                                            enabled: root.gesture-enabled;
+                                            model: root.gesture-action-labels;
+                                            current-index <=> root.gesture-act-r;
+                                            selected(_) => { root.gesture-changed(); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { text: "←  向左"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(120px, Theme.font-size * 8.5); }
+                                        ThemedCombo {
+                                            horizontal-stretch: 1;
+                                            enabled: root.gesture-enabled;
+                                            model: root.gesture-action-labels;
+                                            current-index <=> root.gesture-act-l;
+                                            selected(_) => { root.gesture-changed(); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { text: "↑  向上"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(120px, Theme.font-size * 8.5); }
+                                        ThemedCombo {
+                                            horizontal-stretch: 1;
+                                            enabled: root.gesture-enabled;
+                                            model: root.gesture-action-labels;
+                                            current-index <=> root.gesture-act-u;
+                                            selected(_) => { root.gesture-changed(); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { text: "↓  向下"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(120px, Theme.font-size * 8.5); }
+                                        ThemedCombo {
+                                            horizontal-stretch: 1;
+                                            enabled: root.gesture-enabled;
+                                            model: root.gesture-action-labels;
+                                            current-index <=> root.gesture-act-d;
+                                            selected(_) => { root.gesture-changed(); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { text: "↓→  先下再右"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(120px, Theme.font-size * 8.5); }
+                                        ThemedCombo {
+                                            horizontal-stretch: 1;
+                                            enabled: root.gesture-enabled;
+                                            model: root.gesture-action-labels;
+                                            current-index <=> root.gesture-act-dr;
+                                            selected(_) => { root.gesture-changed(); }
+                                        }
+                                    }
                                 }
                             }
                         }

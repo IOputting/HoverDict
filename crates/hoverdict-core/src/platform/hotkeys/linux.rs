@@ -27,10 +27,14 @@ const KEY_REPEAT: i32 = 2;
 
 const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
+const BTN_MIDDLE: u16 = 0x112;
 const BTN_TOUCH: u16 = 0x14A;
 const REL_X: u16 = 0x00;
 const REL_Y: u16 = 0x01;
+const REL_HWHEEL: u16 = 0x06;
 const REL_WHEEL: u16 = 0x08;
+const REL_WHEEL_HI_RES: u16 = 0x0b;
+const REL_HWHEEL_HI_RES: u16 = 0x0c;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -40,6 +44,40 @@ struct InputEvent {
     ev_type: u16,
     code: u16,
     value: i32,
+}
+
+// poll() returns devices in fd-list order. Merge their samples before dispatch:
+// a Ctrl release can otherwise emit a tap before an earlier wheel sample.
+fn order_samples(samples: &mut [(usize, InputEvent)]) {
+    samples.sort_by_key(|(_, ev)| {
+        let ctrl = ev.ev_type == EV_KEY && matches!(u32::from(ev.code), KEY_LEFTCTRL | KEY_RIGHTCTRL);
+        let priority = match (ctrl, ev.value) {
+            (true, KEY_PRESS) => 0,
+            (true, KEY_RELEASE) => 2,
+            _ => 1,
+        };
+        (ev.tv_sec, ev.tv_usec, priority)
+    });
+}
+
+#[test]
+fn wheel_precedes_ctrl_release_regardless_of_device_order() {
+    for ctrl in [KEY_LEFTCTRL, KEY_RIGHTCTRL] {
+        let up = InputEvent {
+            tv_sec: 1, tv_usec: 3, ev_type: EV_KEY, code: ctrl as u16, value: KEY_RELEASE,
+        };
+        let down = InputEvent { tv_usec: 1, value: KEY_PRESS, ..up };
+        for us in [1, 2, 3, 4] {
+            let wheel = InputEvent {
+                tv_usec: us, ev_type: EV_REL, code: REL_WHEEL_HI_RES, value: 30, ..up
+            };
+            for mut batch in [[(0, down), (0, up), (1, wheel)], [(1, wheel), (0, down), (0, up)]] {
+                order_samples(&mut batch);
+                assert_eq!(batch[0].1.value, KEY_PRESS);
+                assert_eq!(batch[1].1.ev_type == EV_REL, us <= 3);
+            }
+        }
+    }
 }
 
 /// Query real-time physically held modifier keys directly from the Linux kernel via `EVIOCGKEY`
@@ -246,6 +284,7 @@ where
 
             let ev_size = std::mem::size_of::<InputEvent>();
             let mut raw_buf = vec![0u8; ev_size * 32];
+            let mut samples = Vec::with_capacity(64);
             let mut pollfds = build_pollfds(&devices);
 
             let emit_all = |acts: Vec<InputAction>| {
@@ -293,7 +332,8 @@ where
                     sm.sync_pressed_codes(&HashSet::new());
                 }
 
-                emit_all(sm.on_timer::<EvdevKeyMap>(now, recording));
+                // Process wheel input before the hover deadline in the same poll.
+                samples.clear();
 
                 let mut dead_indices: Vec<usize> = Vec::new();
                 for (idx, pfd) in pollfds.iter().enumerate() {
@@ -318,158 +358,198 @@ where
                             std::ptr::read_unaligned(raw_buf.as_ptr().add(off) as *const InputEvent)
                         };
                         off += ev_size;
-
-                        if ev.ev_type == EV_ABS {
-                            if ev.code == ABS_X || ev.code == ABS_MT_POSITION_X {
-                                if let Some(prev) = last_abs_x {
-                                    let raw_d = ev.value - prev;
-                                    let d = raw_d.abs();
-                                    if d > 2 && d < 4000 {
-                                        let scaled = (d / 4).max(1);
-                                        crate::platform::cursor::record_evdev_motion(
-                                            (raw_d / 4) as i64,
-                                            0,
-                                        );
-                                        sm.on_relative_motion(scaled, true, now);
-                                    }
-                                }
-                                last_abs_x = Some(ev.value);
-                            } else if ev.code == ABS_Y || ev.code == ABS_MT_POSITION_Y {
-                                if let Some(prev) = last_abs_y {
-                                    let raw_d = ev.value - prev;
-                                    let d = raw_d.abs();
-                                    if d > 2 && d < 4000 {
-                                        let scaled = (d / 4).max(1);
-                                        crate::platform::cursor::record_evdev_motion(
-                                            0,
-                                            (raw_d / 4) as i64,
-                                        );
-                                        sm.on_relative_motion(scaled, true, now);
-                                    }
-                                }
-                                last_abs_y = Some(ev.value);
-                            }
-                            continue;
-                        }
-                        if ev.ev_type == EV_REL {
-                            if ev.code == REL_X || ev.code == REL_Y {
-                                if ev.code == REL_X {
-                                    crate::platform::cursor::record_evdev_motion(
-                                        ev.value as i64,
-                                        0,
-                                    );
-                                } else {
-                                    crate::platform::cursor::record_evdev_motion(
-                                        0,
-                                        ev.value as i64,
-                                    );
-                                }
-                                sm.on_relative_motion(ev.value, ev.value.abs() > 1, now);
-                            } else if ev.code == REL_WHEEL && ev.value != 0 {
-                                emit_all(sm.on_scroll_wheel(recording));
-                            }
-                            continue;
-                        }
-                        if ev.ev_type != EV_KEY {
-                            continue;
-                        }
-
-                        if ev.code == BTN_LEFT {
-                            if ev.value == KEY_PRESS {
-                                last_abs_x = None;
-                                last_abs_y = None;
-                                drag_start_evdev =
-                                    Some(crate::platform::cursor::evdev_motion_snapshot());
-                                drag_start_x11 = crate::platform::cursor::query_pointer_fast();
-                                emit_all(sm.on_evdev_lbutton_down(now, recording));
-                            } else if ev.value == KEY_RELEASE {
-                                let x11_span = match (
-                                    drag_start_x11.take(),
-                                    crate::platform::cursor::query_pointer_fast(),
-                                ) {
-                                    (Some((x0, y0)), Some((x1, y1)))
-                                        if (x1 - x0).abs() + (y1 - y0).abs() >= 6 =>
-                                    {
-                                        Some([x0, y0, x1, y1])
-                                    }
-                                    _ => None,
-                                };
-                                let evdev_delta = drag_start_evdev.take().and_then(|(sx, sy)| {
-                                    let (ex, ey) =
-                                        crate::platform::cursor::evdev_motion_snapshot();
-                                    let dx = (ex - sx).clamp(-8000, 8000) as i32;
-                                    let dy = (ey - sy).clamp(-8000, 8000) as i32;
-                                    (dx.abs() + dy.abs() >= 6).then_some((dx, dy))
-                                });
-                                let mut acts = sm.on_evdev_lbutton_up(now, recording);
-                                for act in &mut acts {
-                                    if let InputAction::SelectionGesture {
-                                        is_multi_click,
-                                        drag_span,
-                                        evdev_delta: act_delta,
-                                        ..
-                                    } = act
-                                    {
-                                        if !*is_multi_click && drag_span.is_none() {
-                                            if let Some(span) = x11_span {
-                                                *drag_span = Some(span);
-                                            } else {
-                                                *act_delta = evdev_delta;
-                                            }
-                                        }
-                                    }
-                                }
-                                emit_all(acts);
-                            }
-                            continue;
-                        }
-                        if ev.code == BTN_TOUCH && ev.value == KEY_PRESS {
-                            if !recording {
-                                on_event(InputAction::OutsideClick);
-                            }
-                            continue;
-                        }
-                        if ev.code == BTN_RIGHT && ev.value == KEY_PRESS {
-                            if !recording {
-                                on_event(InputAction::Dismiss);
-                            }
-                            continue;
-                        }
-
-                        if ev.value == KEY_REPEAT {
-                            if let Some(ts) = devices[idx].pressed.get_mut(&ev.code) {
-                                *ts = now;
-                            }
-                            continue;
-                        }
-
-                        if ev.value == KEY_PRESS || ev.value == KEY_RELEASE {
-                            let is_down = ev.value == KEY_PRESS;
-                            if is_down {
-                                devices[idx].pressed.insert(ev.code, now);
-                            } else {
-                                devices[idx].pressed.remove(&ev.code);
-                            }
-                            let pressed = rebuild_pressed(&devices);
-                            let mods_override = if EvdevKeyMap::is_modifier(ev.code as u32) {
-                                None
-                            } else {
-                                query_kernel_mods(&devices)
-                            };
-                            let acts = sm.on_key::<EvdevKeyMap>(
-                                ev.code as u32,
-                                is_down,
-                                now,
-                                recording,
-                                |k| pressed.contains(&k),
-                                mods_override,
-                                true,
-                            );
-                            emit_all(acts);
-                        }
+                        samples.push((idx, ev));
                     }
                 }
 
+                order_samples(&mut samples);
+                for &(idx, ev) in &samples {
+                    if ev.ev_type == EV_ABS {
+                        if ev.code == ABS_X || ev.code == ABS_MT_POSITION_X {
+                            if let Some(prev) = last_abs_x {
+                                let raw_d = ev.value - prev;
+                                let d = raw_d.abs();
+                                if d > 2 && d < 4000 {
+                                    let scaled = (d / 4).max(1);
+                                    crate::platform::cursor::record_evdev_motion(
+                                        (raw_d / 4) as i64,
+                                        0,
+                                    );
+                                    sm.on_relative_motion(scaled, true, now);
+                                    if sm.is_gesture_active() {
+                                        sm.on_evdev_gesture_motion(raw_d / 4, 0);
+                                    }
+                                }
+                            }
+                            last_abs_x = Some(ev.value);
+                        } else if ev.code == ABS_Y || ev.code == ABS_MT_POSITION_Y {
+                            if let Some(prev) = last_abs_y {
+                                let raw_d = ev.value - prev;
+                                let d = raw_d.abs();
+                                if d > 2 && d < 4000 {
+                                    let scaled = (d / 4).max(1);
+                                    crate::platform::cursor::record_evdev_motion(
+                                        0,
+                                        (raw_d / 4) as i64,
+                                    );
+                                    sm.on_relative_motion(scaled, true, now);
+                                    if sm.is_gesture_active() {
+                                        sm.on_evdev_gesture_motion(0, raw_d / 4);
+                                    }
+                                }
+                            }
+                            last_abs_y = Some(ev.value);
+                        }
+                        continue;
+                    }
+                    if ev.ev_type == EV_REL {
+                        if ev.code == REL_X || ev.code == REL_Y {
+                            if ev.code == REL_X {
+                                crate::platform::cursor::record_evdev_motion(
+                                    ev.value as i64,
+                                    0,
+                                );
+                                if sm.is_gesture_active() {
+                                    sm.on_evdev_gesture_motion(ev.value, 0);
+                                }
+                            } else {
+                                crate::platform::cursor::record_evdev_motion(
+                                    0,
+                                    ev.value as i64,
+                                );
+                                if sm.is_gesture_active() {
+                                    sm.on_evdev_gesture_motion(0, ev.value);
+                                }
+                            }
+                            sm.on_relative_motion(ev.value, ev.value.abs() > 1, now);
+                        } else if ev.value != 0 && matches!(ev.code,
+                            REL_WHEEL | REL_HWHEEL | REL_WHEEL_HI_RES | REL_HWHEEL_HI_RES)
+                        {
+                            if sm.ctrl_held::<EvdevKeyMap>() {
+                                emit_all(sm.on_ctrl_scroll());
+                            }
+                            if ev.code == REL_WHEEL {
+                                emit_all(sm.on_scroll_wheel(recording));
+                            }
+                        }
+                        continue;
+                    }
+                    if ev.ev_type != EV_KEY {
+                        continue;
+                    }
+
+                    if ev.code == BTN_LEFT {
+                        if ev.value == KEY_PRESS {
+                            last_abs_x = None;
+                            last_abs_y = None;
+                            drag_start_evdev =
+                                Some(crate::platform::cursor::evdev_motion_snapshot());
+                            drag_start_x11 = crate::platform::cursor::query_pointer_fast();
+                            emit_all(sm.on_evdev_lbutton_down(now, recording));
+                        } else if ev.value == KEY_RELEASE {
+                            let x11_span = match (
+                                drag_start_x11.take(),
+                                crate::platform::cursor::query_pointer_fast(),
+                            ) {
+                                (Some((x0, y0)), Some((x1, y1)))
+                                    if (x1 - x0).abs() + (y1 - y0).abs() >= 6 =>
+                                {
+                                    Some([x0, y0, x1, y1])
+                                }
+                                _ => None,
+                            };
+                            let evdev_delta = drag_start_evdev.take().and_then(|(sx, sy)| {
+                                let (ex, ey) =
+                                    crate::platform::cursor::evdev_motion_snapshot();
+                                let dx = (ex - sx).clamp(-8000, 8000) as i32;
+                                let dy = (ey - sy).clamp(-8000, 8000) as i32;
+                                (dx.abs() + dy.abs() >= 6).then_some((dx, dy))
+                            });
+                            let mut acts = sm.on_evdev_lbutton_up(now, recording);
+                            for act in &mut acts {
+                                if let InputAction::SelectionGesture {
+                                    is_multi_click,
+                                    drag_span,
+                                    evdev_delta: act_delta,
+                                    ..
+                                } = act
+                                {
+                                    if !*is_multi_click && drag_span.is_none() {
+                                        if let Some(span) = x11_span {
+                                            *drag_span = Some(span);
+                                        } else {
+                                            *act_delta = evdev_delta;
+                                        }
+                                    }
+                                }
+                            }
+                            emit_all(acts);
+                        }
+                        continue;
+                    }
+                    if ev.code == BTN_TOUCH && ev.value == KEY_PRESS {
+                        if !recording {
+                            on_event(InputAction::OutsideClick);
+                        }
+                        continue;
+                    }
+                    if ev.code == BTN_RIGHT && (ev.value == KEY_PRESS || ev.value == KEY_RELEASE) {
+                        if sm.gesture_button_is("right") || sm.is_gesture_active() {
+                            emit_all(sm.on_evdev_gesture_button(
+                                "right",
+                                ev.value == KEY_PRESS,
+                                recording,
+                            ));
+                        } else if ev.value == KEY_PRESS && !recording {
+                            on_event(InputAction::Dismiss);
+                        }
+                        continue;
+                    }
+                    if ev.code == BTN_MIDDLE && (ev.value == KEY_PRESS || ev.value == KEY_RELEASE) {
+                        if sm.gesture_button_is("middle") || sm.is_gesture_active() {
+                            emit_all(sm.on_evdev_gesture_button(
+                                "middle",
+                                ev.value == KEY_PRESS,
+                                recording,
+                            ));
+                        }
+                        continue;
+                    }
+
+                    if ev.value == KEY_REPEAT {
+                        if let Some(ts) = devices[idx].pressed.get_mut(&ev.code) {
+                            *ts = now;
+                        }
+                        continue;
+                    }
+
+                    if ev.value == KEY_PRESS || ev.value == KEY_RELEASE {
+                        let is_down = ev.value == KEY_PRESS;
+                        if is_down {
+                            devices[idx].pressed.insert(ev.code, now);
+                        } else {
+                            devices[idx].pressed.remove(&ev.code);
+                        }
+                        let pressed = rebuild_pressed(&devices);
+                        let mods_override = if EvdevKeyMap::is_modifier(ev.code as u32) {
+                            None
+                        } else {
+                            query_kernel_mods(&devices)
+                        };
+                        let acts = sm.on_key::<EvdevKeyMap>(
+                            ev.code as u32,
+                            is_down,
+                            now,
+                            recording,
+                            |k| pressed.contains(&k),
+                            mods_override,
+                            true,
+                        );
+                        emit_all(acts);
+                    }
+                }
+
+                emit_all(sm.on_timer::<EvdevKeyMap>(now, recording));
                 if refresh_evdev_devices(&mut devices, dead_indices, &mut last_dev_scan, now) {
                     sm.sync_pressed_codes(&rebuild_pressed(&devices));
                     pollfds = build_pollfds(&devices);
