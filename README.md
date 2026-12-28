@@ -210,6 +210,7 @@ installer="$(curl -fsSL https://raw.githubusercontent.com/IOputting/HoverDict/ma
 | :--- | :--- | :--- |
 | 全局 | `Ctrl + Alt + N` | 显示 / 隐藏主翻译窗口 |
 | 全局 | Windows / Linux：`Ctrl`（选中文字后轻按）<br/>macOS 新装：`⌃⌥T` | 划词与双击翻译 |
+| 全局 | `Ctrl + Alt + D` | 划词查词（选中单词直接弹出词典卡片） |
 | 全局 | `Ctrl + Shift + Z` | 框选截图 OCR 翻译（可在设置开启原地覆盖） |
 | 全局 | `Ctrl + Alt + Z` | 静默 OCR 截图并复制文字 |
 | 全局 | **`Ctrl + Alt + H`** | **开启 / 关闭免修饰键悬停取词（按鼠标悬停时长触发）** |
