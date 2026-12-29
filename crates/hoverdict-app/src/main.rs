@@ -120,6 +120,13 @@ fn spawn_input_listener(ctx: Arc<AppContext>, listener_cfg: Arc<Mutex<ListenerCo
                 drag_span,
                 evdev_delta,
             ),
+            InputAction::SelectionSpan(span) => {
+                ctx_c.state.selection.record_drag_span(span);
+            }
+            #[cfg(target_os = "windows")]
+            InputAction::ExternalGestureAnchor(pos) => {
+                ctx_c.state.selection.record_gesture_anchor(pos);
+            }
             InputAction::HoverTrigger => handle_hover_trigger(ctx_c),
             InputAction::CancelHover => {
                 use std::sync::atomic::Ordering;
@@ -132,7 +139,9 @@ fn spawn_input_listener(ctx: Arc<AppContext>, listener_cfg: Arc<Mutex<ListenerCo
             InputAction::OverlayPeek(peeking) => handle_overlay_peek(ctx_c, peeking),
             InputAction::OutsideClick => handle_outside_click(ctx_c),
             InputAction::Dismiss => handle_dismiss(ctx_c),
-            InputAction::MouseGesture(action) => handle_mouse_gesture(ctx_c, action),
+            InputAction::MouseGesture { action, start_pos } => {
+                handle_mouse_gesture(ctx_c, action, start_pos)
+            }
         }
     });
 }
@@ -352,7 +361,9 @@ fn main() {
 
     let listener_cfg = Arc::new(Mutex::new(ListenerConfig {
         hotkeys: cfg.effective_hotkeys(),
-        enable_mouse_selection: cfg.selection_popup_enabled() || (!cfg!(target_os = "macos") && cfg.selection_hotkey_enabled()),
+        enable_mouse_selection: cfg.selection_popup_enabled()
+            || (!cfg!(target_os = "macos")
+                && (cfg.selection_hotkey_enabled() || cfg.gesture_uses_selection())),
         enable_hover_lookup: cfg.enable_hover_lookup,
         hover_modifier: cfg.hover_lookup_modifier.clone(),
         selection_hold_ms: cfg.selection_hold_ms,

@@ -384,7 +384,7 @@ impl InputStateMachine {
         }
     }
 
-    fn finish_gesture_action(&mut self) -> Option<InputAction> {
+    fn finish_gesture_action(&mut self, start_pos: Option<(i32, i32)>) -> Option<InputAction> {
         let len = self.gesture_len as usize;
         if len == 0 {
             return None;
@@ -394,7 +394,10 @@ impl InputStateMachine {
         if act.is_empty() {
             None
         } else {
-            Some(InputAction::MouseGesture(act.clone()))
+            Some(InputAction::MouseGesture {
+                action: act.clone(),
+                start_pos,
+            })
         }
     }
 
@@ -453,7 +456,8 @@ impl InputStateMachine {
         let moved = self.gesture_moved;
         let mut out = Vec::new();
         if !recording && moved {
-            if let Some(act) = self.finish_gesture_action() {
+            let start = self.gesture_start;
+            if let Some(act) = self.finish_gesture_action(Some(start)) {
                 out.push(act);
             }
         }
@@ -488,7 +492,7 @@ impl InputStateMachine {
         self.gesture_active = false;
         let mut out = Vec::new();
         if !recording && self.gesture_moved {
-            if let Some(act) = self.finish_gesture_action() {
+            if let Some(act) = self.finish_gesture_action(None) {
                 out.push(act);
             }
         }
@@ -783,7 +787,14 @@ impl InputStateMachine {
 
         if suppressed {
             self.reset_mod_trackers(true, &mut out);
-            self.active_hotkeys = self.snap.hotkeys.keys().cloned().collect();
+            self.active_hotkeys = self
+                .parsed_hotkeys
+                .iter()
+                .filter(|hk| {
+                    M::key_to_code(&hk.key).is_some_and(|target| self.down_codes.contains(&target))
+                })
+                .map(|hk| hk.action.clone())
+                .collect();
             return out;
         }
 
@@ -976,7 +987,7 @@ impl InputStateMachine {
             return out;
         }
         self.cur_pos = pos;
-        if was_down && self.snap.enable_mouse_selection {
+        if was_down {
             let dist = (pos.0 - self.down_pos.0).abs() + (pos.1 - self.down_pos.1).abs();
             let click_gap =
                 (pos.0 - self.last_click_pos.0).abs() + (pos.1 - self.last_click_pos.1).abs();
@@ -985,15 +996,20 @@ impl InputStateMachine {
             self.last_click_up = now;
             self.last_click_pos = pos;
 
-            let on_text = self.down_on_text || on_text_now;
             if !window_moved && !ctrl_or_alt_held && (dist >= 10 || is_dbl) {
-                self.last_selection_gesture = now;
-                out.push(InputAction::SelectionGesture {
-                    is_multi_click: is_dbl && dist < 10,
-                    started_on_text: on_text,
-                    drag_span: Some([self.down_pos.0, self.down_pos.1, pos.0, pos.1]),
-                    evdev_delta: None,
-                });
+                let span = [self.down_pos.0, self.down_pos.1, pos.0, pos.1];
+                if self.snap.enable_mouse_selection {
+                    let on_text = self.down_on_text || on_text_now;
+                    self.last_selection_gesture = now;
+                    out.push(InputAction::SelectionGesture {
+                        is_multi_click: is_dbl && dist < 10,
+                        started_on_text: on_text,
+                        drag_span: Some(span),
+                        evdev_delta: None,
+                    });
+                } else {
+                    out.push(InputAction::SelectionSpan(span));
+                }
             }
         }
         out
@@ -1996,7 +2012,13 @@ mod tests {
         sm.on_gesture_move((170, 105));
         let (moved, acts) = sm.on_gesture_button_up((175, 105), false);
         assert!(moved);
-        assert_eq!(acts, vec![InputAction::MouseGesture("translate_selection".into())]);
+        assert_eq!(
+            acts,
+            vec![InputAction::MouseGesture {
+                action: "translate_selection".into(),
+                start_pos: Some((100, 100)),
+            }]
+        );
 
         // Down then Right -> ocr_silent
         assert!(sm.on_gesture_button_down((100, 100), "right", false));
@@ -2004,14 +2026,23 @@ mod tests {
         sm.on_gesture_move((175, 172));
         let (moved, acts) = sm.on_gesture_button_up((180, 172), false);
         assert!(moved);
-        assert_eq!(acts, vec![InputAction::MouseGesture("ocr_silent".into())]);
+        assert_eq!(
+            acts,
+            vec![InputAction::MouseGesture {
+                action: "ocr_silent".into(),
+                start_pos: Some((100, 100)),
+            }]
+        );
 
         // Evdev relative gesture path (Linux) -> toggle_hover_free on Up
         assert!(sm.on_evdev_gesture_button("right", true, false).is_empty());
         sm.on_evdev_gesture_motion(0, -100);
         assert_eq!(
             sm.on_evdev_gesture_button("right", false, false),
-            vec![InputAction::MouseGesture("toggle_hover_free".into())]
+            vec![InputAction::MouseGesture {
+                action: "toggle_hover_free".into(),
+                start_pos: None,
+            }]
         );
     }
 }

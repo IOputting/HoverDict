@@ -666,7 +666,14 @@ impl SlintUiRegistry {
             win.window().on_winit_window_event(move |_, ev| {
                 match ev {
                     winit::event::WindowEvent::MouseWheel { .. } => {
-                        if !ctx_c.state.overlay.pinned.load(Ordering::SeqCst) {
+                        let has_popover = UI_REG.with(|cell| {
+                            cell.borrow()
+                                .as_ref()
+                                .and_then(|reg| reg.overlay.as_ref())
+                                .map(|(_, ctrl)| ctrl.has_revealed_popover())
+                                .unwrap_or(false)
+                        });
+                        if !ctx_c.state.overlay.pinned.load(Ordering::SeqCst) && !has_popover {
                             ctx_c.destroy_window(WindowId::Overlay);
                             return EventResult::PreventDefault;
                         }
@@ -874,6 +881,7 @@ impl SlintUiRegistry {
                             pending_mod.set(None);
                             mod_contaminated.set(false);
                         } else if let Some(name) = mod_key_name {
+                            let mut bare_alt_captured = false;
                             match event.state {
                                 winit::event::ElementState::Pressed => {
                                     if !event.repeat {
@@ -889,6 +897,9 @@ impl SlintUiRegistry {
                                     if pending_mod.get() == Some(name) {
                                         pending_mod.set(None);
                                         if !mod_contaminated.get() {
+                                            if name == "Alt" {
+                                                bare_alt_captured = true;
+                                            }
                                             let _ = slint::invoke_from_event_loop(move || {
                                                 UI_REG.with(|cell| {
                                                     if let Some(reg) = cell.borrow().as_ref() {
@@ -904,9 +915,10 @@ impl SlintUiRegistry {
                                     }
                                 }
                             }
-                            // Prevent bare Alt tap from activating Windows' system menu bar
-                            // and stealing focus away from the hotkey recorder.
-                            if name == "Alt" {
+                            // Only swallow a completed bare Alt tap on release so Windows'
+                            // system menu bar cannot steal focus; keep Alt key-down propagating
+                            // so Slint records Alt in multi-key combos like Ctrl+Alt+N.
+                            if bare_alt_captured {
                                 return EventResult::PreventDefault;
                             }
                         } else if event.state == winit::event::ElementState::Pressed {
@@ -1177,12 +1189,16 @@ impl SlintUiRegistry {
                     };
                     position_popup_window(win.window(), px, py, pw, ph, false, true);
                     apply_rounded_region_phys(win.window(), pw, ph, 9.0, 2.0);
+                    if is_first {
+                        crate::win_native::reset_first_show_popup_surface(win.window());
+                    }
                     self.cache.set_visible(WindowId::Pop, true);
                     self.cache
                         .set_outer_rect(WindowId::Pop, read_window_outer_rect(win.window()));
                     if is_first {
-                        // Guard against first-show WM_DPICHANGED / initial layout repositioning.
-                        let _ = slint::invoke_from_event_loop(move || {
+                        // Guard against first-show WM_DPICHANGED / SWP_FRAMECHANGED paint race:
+                        // re-assert geometry, rounded region, and full Slint redraw after 16ms.
+                        slint::Timer::single_shot(Duration::from_millis(16), move || {
                             UI_REG.with(|cell| {
                                 if let Some(reg) = cell.borrow().as_ref() {
                                     if reg.cache.is_visible(WindowId::Pop) {
@@ -1197,7 +1213,6 @@ impl SlintUiRegistry {
                                                 false,
                                             );
                                             apply_rounded_region_phys(w.window(), pw, ph, 9.0, 2.0);
-                                            w.window().request_redraw();
                                             reg.cache.set_outer_rect(
                                                 WindowId::Pop,
                                                 read_window_outer_rect(w.window()),
@@ -1211,6 +1226,7 @@ impl SlintUiRegistry {
                 }
             }
             WindowId::Hover => {
+                let is_first = self.hover.is_none();
                 self.ensure_hover();
                 self.hover_target_pos = Some((px, py));
                 self.hover_show_gen = self.hover_show_gen.saturating_add(1);
@@ -1244,6 +1260,9 @@ impl SlintUiRegistry {
                     };
                     position_popup_window(win.window(), px, py, pw, ph, false, true);
                     apply_rounded_region_phys(win.window(), pw, ph, 12.0, 2.0);
+                    if is_first {
+                        crate::win_native::reset_first_show_popup_surface(win.window());
+                    }
                     let actual = read_window_outer_rect(win.window());
                     hoverdict_core::core::log::info(
                         "ui",
@@ -1318,6 +1337,16 @@ impl SlintUiRegistry {
                                                 reg.cache.set_outer_rect(
                                                     WindowId::Hover,
                                                     read_window_outer_rect(w.window()),
+                                                );
+                                            } else if is_first && delay_ms == 35 {
+                                                // Force a clean full-window Slint repaint after
+                                                // first-show style stripping settles on Windows.
+                                                apply_rounded_region_phys(
+                                                    w.window(),
+                                                    rw,
+                                                    rh,
+                                                    12.0,
+                                                    2.0,
                                                 );
                                             }
                                         }
@@ -1394,22 +1423,32 @@ impl SlintUiRegistry {
                                 return;
                             }
                             if let Some((w, ctrl)) = &reg.overlay {
-                                position_popup_window(
-                                    w.window(),
-                                    win_x,
-                                    win_y,
-                                    win_w,
-                                    win_h,
-                                    true,
-                                    false,
-                                );
+                                let drifted = read_window_outer_rect(w.window())
+                                    .map(|(ax, ay, aw, ah, _)| {
+                                        (ax - win_x).abs() > 2
+                                            || (ay - win_y).abs() > 2
+                                            || (aw - win_w).abs() > 2
+                                            || (ah - win_h).abs() > 2
+                                    })
+                                    .unwrap_or(true);
+                                if drifted {
+                                    position_popup_window(
+                                        w.window(),
+                                        win_x,
+                                        win_y,
+                                        win_w,
+                                        win_h,
+                                        true,
+                                        false,
+                                    );
+                                    ctrl.refit_blocks(w);
+                                    reg.cache.set_outer_rect(
+                                        WindowId::Overlay,
+                                        read_window_outer_rect(w.window()),
+                                    );
+                                }
                                 force_activate_overlay(w.window());
                                 w.invoke_focus_root();
-                                ctrl.refit_blocks(w);
-                                reg.cache.set_outer_rect(
-                                    WindowId::Overlay,
-                                    read_window_outer_rect(w.window()),
-                                );
                             }
                         }
                     });
@@ -1433,6 +1472,7 @@ impl SlintUiRegistry {
     }
 
     fn show_toast_now(&mut self, message: String, active: bool) {
+        let is_first = self.toast.is_none();
         self.ensure_toast();
         self.toast_gen = self.toast_gen.wrapping_add(1);
         let gen = self.toast_gen;
@@ -1477,6 +1517,9 @@ impl SlintUiRegistry {
             configure_toast_window(win.window());
             position_popup_window(win.window(), px, py, pw, ph, false, true);
             apply_rounded_region_phys(win.window(), pw, ph, 16.0, 2.0);
+            if is_first {
+                crate::win_native::reset_first_show_popup_surface(win.window());
+            }
         }
 
         slint::Timer::single_shot(Duration::from_millis(1350), move || {
@@ -1742,16 +1785,30 @@ impl UiHost for SlintHost {
                             let target_w = (320.0 * cs).round() as i32;
                             let target_h = (clamped as f64 * cs).round() as i32;
                             reg.hover_target_pos = Some((wx, target_y));
-                            position_popup_window(
-                                win.window(),
-                                wx,
-                                target_y,
-                                target_w,
-                                target_h,
-                                false,
-                                false,
-                            );
-                            apply_rounded_region_phys(win.window(), target_w, target_h, 12.0, 2.0);
+                            let same_geom = outer.is_some_and(|(ox, oy, ow, oh, _)| {
+                                (ox - wx).abs() <= 1
+                                    && (oy - target_y).abs() <= 1
+                                    && (ow - target_w).abs() <= 1
+                                    && (oh - target_h).abs() <= 1
+                            });
+                            if !same_geom {
+                                position_popup_window(
+                                    win.window(),
+                                    wx,
+                                    target_y,
+                                    target_w,
+                                    target_h,
+                                    false,
+                                    false,
+                                );
+                                apply_rounded_region_phys(
+                                    win.window(),
+                                    target_w,
+                                    target_h,
+                                    12.0,
+                                    2.0,
+                                );
+                            }
                         } else {
                             set_window_logical_size(win.window(), 320.0, clamped as f64);
                             apply_rounded_region(win.window(), 12.0, 2.0);

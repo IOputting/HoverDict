@@ -19,11 +19,12 @@ use crate::ui_host::{
 };
 
 use color::{
-    compute_safe_clear_margins, sample_rgb_border_color, sample_subrect_border_color,
+    build_adaptive_backdrop, compute_safe_clear_margins, sample_block_style,
+    sample_rgb_border_color, BlockStyle, MAX_OVERLAY_BACKDROP_BYTES,
 };
 use layout::{
-    clamp_overlay_rects, compute_padded_block_rects, count_cjk_and_latin,
-    resolve_overlay_block_langs, strip_ui_bullet_ocr_artifacts,
+    clamp_expand_bounds_for_regions, clamp_overlay_rects, compute_padded_block_rects,
+    count_cjk_and_latin, resolve_overlay_block_langs, strip_ui_bullet_ocr_artifacts,
 };
 use translate::{
     format_overlay_line, format_translation_text, has_translatable_chars,
@@ -171,18 +172,19 @@ pub(super) async fn run_ocr_blocks_overlay(
     let mut raw_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
     let mut orig_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
     let mut clear_px_list: Vec<[i32; 4]> = Vec::new();
-    let mut block_meta: Vec<(usize, String, String, bool, usize, f64)> = Vec::new();
+    let mut block_meta: Vec<(usize, BlockStyle, usize, f64, f64)> = Vec::new();
     let mut work_items: Vec<(usize, String, String, String, usize)> = Vec::new();
     let mut text_rects = Vec::new();
     let mut first_dark: Option<bool> = None;
+    let mut formula_skipped = 0usize;
+    let mut non_translatable_skipped = 0usize;
+    let mut truncated_blocks = 0usize;
 
     for mut b in blocks {
         // A native OCR line may straddle an inline formula. Keep that line on screen.
         if regions.iter().any(|r| r.intersects(b.x, b.y, b.w, b.h)) {
+            formula_skipped += 1;
             continue;
-        }
-        if work_items.len() >= 140 {
-            break;
         }
         let mut cleaned = if cfg.auto_remove_line_breaks && b.text.contains('\n') {
             remove_pdf_line_breaks(&b.text)
@@ -198,49 +200,62 @@ pub(super) async fn run_ocr_blocks_overlay(
             cleaned = strip_ui_bullet_ocr_artifacts(&cleaned);
         }
         if !has_translatable_chars(&cleaned) || context::parameter_only(&cleaned) {
+            non_translatable_skipped += 1;
             continue;
         }
         let Some((from_lang, target)) =
             resolve_overlay_block_langs(&cleaned, page_is_mostly_english)
         else {
+            non_translatable_skipped += 1;
             continue;
         };
+        if work_items.len() >= 140 {
+            truncated_blocks += 1;
+            continue;
+        }
         let idx = work_items.len();
-        let (bg, fg, dark) = sample_subrect_border_color(&rgb, b.x, b.y, b.w, b.h);
-        let mut clear_px = compute_safe_clear_margins(&rgb, b.x, b.y, b.w, b.h, 160, 48);
-        if let Some(dots) = leader {
-            clear_px = [0, clear_px[1], (dots.end - b.x - b.w).max(0), clear_px[3]];
-        }
-        if first_dark.is_none() {
-            first_dark = Some(dark);
-        }
-
         let est_lines = b.line_count.max(b.text.lines().count()).max(1);
         let avg_lh_px = if b.avg_line_h > 0 {
             b.avg_line_h as f64
         } else {
             (b.h.max(1) as f64) / (est_lines as f64)
         };
+        let style = sample_block_style(&rgb, b.x, b.y, b.w, b.h, avg_lh_px);
+        let mut clear_px = compute_safe_clear_margins(&rgb, b.x, b.y, b.w, b.h, 160, 48);
+        if let Some(dots) = leader {
+            clear_px = [0, clear_px[1], (dots.end - b.x - b.w).max(0), clear_px[3]];
+        }
+        if first_dark.is_none() {
+            first_dark = Some(style.dark);
+        }
+
         let line_h_norm = avg_lh_px / img_h.max(1) as f64;
         let (orig_r, pad_r) =
-            compute_padded_block_rects(b.x, b.y, b.w, b.h, est_lines, img_w, img_h);
+            compute_padded_block_rects(b.x, b.y, b.w, b.h, est_lines, img_w, img_h, clear_px);
 
         orig_rects.push(orig_r);
-        // Padding is at most 4 px. Near an obstacle use only the ink rectangle.
-        let near_formula = regions.iter().any(|r| r.intersects(b.x-4, b.y-4, b.w+8, b.h+8));
+        // Padding is at most 4 px and already bounded by clear_px; near a formula use only ink rect.
+        let near_formula = regions.iter().any(|r| r.intersects(b.x - 4, b.y - 4, b.w + 8, b.h + 8));
         raw_rects.push(if near_formula { orig_r } else { pad_r });
         clear_px_list.push(clear_px);
-        block_meta.push((idx, bg, fg, dark, est_lines, line_h_norm));
+        block_meta.push((idx, style, est_lines, line_h_norm, avg_lh_px));
         text_rects.push([b.x, b.y, b.w, b.h]);
         work_items.push((idx, cleaned, from_lang.to_string(), target, est_lines));
     }
 
-    // Release the full-screen/region RGB buffer immediately after border color & clearance
-    // sampling so it is never held across async network translation awaits.
-    drop(rgb);
-    drop(leaders);
+    if formula_skipped > 0 || non_translatable_skipped > 0 || truncated_blocks > 0 {
+        crate::core::log::info(
+            "overlay",
+            &format!(
+                "seq={seq} submitted={} truncated={truncated_blocks} formula_skipped={formula_skipped} non_translatable={non_translatable_skipped}",
+                work_items.len()
+            ),
+        );
+    }
 
     if work_items.is_empty() {
+        drop(rgb);
+        drop(leaders);
         if st.overlay.seq.load(Ordering::SeqCst) == seq {
             ctx.destroy_window(WindowId::Overlay);
         }
@@ -253,6 +268,37 @@ pub(super) async fn run_ocr_blocks_overlay(
     }
 
     clamp_overlay_rects(&mut raw_rects, &orig_rects);
+
+    // Precompute lightweight feathered backdrops for non-flat (gradient/banner/illustration)
+    // blocks within a strict 2 MiB budget, then drop the full RGB screenshot immediately
+    // before any async network translation awaits.
+    let mut backdrop_budget = MAX_OVERLAY_BACKDROP_BYTES;
+    let backdrops: Vec<(Option<crate::ui_host::OverlayBackdrop>, Option<String>)> = block_meta
+        .iter()
+        .zip(raw_rects.iter())
+        .map(|((_, style, _, _, avg_lh_px), &rect_norm)| {
+            if let Some((bd, tuned_fg)) = build_adaptive_backdrop(
+                &rgb,
+                rect_norm,
+                style,
+                *avg_lh_px,
+                &mut backdrop_budget,
+            ) {
+                (
+                    Some(bd),
+                    Some(format!(
+                        "#{:02x}{:02x}{:02x}",
+                        tuned_fg[0], tuned_fg[1], tuned_fg[2]
+                    )),
+                )
+            } else {
+                (None, None)
+            }
+        })
+        .collect();
+
+    drop(rgb);
+    drop(leaders);
 
     // Compute normalized safe expansion margins relative to each clamped padded rect,
     // further bounded by midpoints to any neighboring block so translations never collide.
@@ -267,27 +313,24 @@ pub(super) async fn run_ocr_blocks_overlay(
             let (ox_n, oy_n, ow_n, oh_n) = orig_rects[i];
             let [cl, ct, cr, cb] = clear_px_list[i];
             // Safe outer boundaries from original ink box + obstacle-free background scan
-            let mut min_x = (ox_n - cl as f64 / iw).max(0.0);
-            let mut min_y = (oy_n - ct as f64 / ih).max(0.0);
-            let mut max_x = (ox_n + ow_n + cr as f64 / iw).min(1.0);
-            let mut max_y = (oy_n + oh_n + cb as f64 / ih).min(1.0);
-            for r in regions {
-                let left = r.left as f64 / iw;
-                let right = r.right as f64 / iw;
-                let top = r.top as f64 / ih;
-                let bottom = r.bottom as f64 / ih;
-                if right <= rx_n {
-                    min_x = min_x.max(right);
-                } else if left >= rx_n + rw_n {
-                    max_x = max_x.min(left);
-                } else if bottom <= ry_n {
-                    min_y = min_y.max(bottom);
-                } else if top >= ry_n + rh_n {
-                    max_y = max_y.min(top);
-                } else {
-                    return [0.0; 4];
-                }
-            }
+            let raw_min_x = (ox_n - cl as f64 / iw).max(0.0);
+            let raw_min_y = (oy_n - ct as f64 / ih).max(0.0);
+            let raw_max_x = (ox_n + ow_n + cr as f64 / iw).min(1.0);
+            let raw_max_y = (oy_n + oh_n + cb as f64 / ih).min(1.0);
+            let Some((mut min_x, mut min_y, mut max_x, mut max_y)) =
+                clamp_expand_bounds_for_regions(
+                    (rx_n, ry_n, rw_n, rh_n),
+                    raw_min_x,
+                    raw_min_y,
+                    raw_max_x,
+                    raw_max_y,
+                    regions,
+                    iw,
+                    ih,
+                )
+            else {
+                return [0.0; 4];
+            };
             let gap_x = 2.0 / iw;
             let gap_y = 2.0 / ih;
             for (j, &(bx, by, bw, bh)) in raw_rects.iter().enumerate() {
@@ -333,8 +376,12 @@ pub(super) async fn run_ocr_blocks_overlay(
         .into_iter()
         .zip(raw_rects)
         .zip(safe_expands)
+        .zip(backdrops)
         .map(
-            |(((idx, bg, fg, dark, est_lines, line_h_norm), (nx, ny, nw, nh)), safe_expand)| {
+            |(
+                (((idx, style, est_lines, line_h_norm, _), (nx, ny, nw, nh)), safe_expand),
+                (backdrop, tuned_fg),
+            )| {
                 OverlayBlockData {
                     idx,
                     x: nx,
@@ -344,9 +391,11 @@ pub(super) async fn run_ocr_blocks_overlay(
                     safe_expand,
                     lines: est_lines,
                     line_h_norm,
-                    bg,
-                    fg,
-                    dark,
+                    bg: style.bg,
+                    fg: tuned_fg.unwrap_or(style.fg),
+                    dark: style.dark,
+                    bold: style.bold,
+                    backdrop,
                     text: String::new(),
                     loading: true,
                 }
@@ -371,6 +420,7 @@ pub(super) async fn run_ocr_blocks_overlay(
         content_h: layout.content_h,
         tools_pos: layout.tools_pos,
         is_selection: false,
+        truncated_blocks,
         blocks: styled_blocks,
     });
 
@@ -707,6 +757,7 @@ pub async fn show_selection_overlay(
         content_h: layout.content_h,
         tools_pos: layout.tools_pos,
         is_selection: true,
+        truncated_blocks: 0,
         blocks: vec![OverlayBlockData {
             idx: 0,
             x: 0.0,
@@ -719,6 +770,8 @@ pub async fn show_selection_overlay(
             bg,
             fg,
             dark,
+            bold: false,
+            backdrop: None,
             text: String::new(),
             loading: true,
         }],

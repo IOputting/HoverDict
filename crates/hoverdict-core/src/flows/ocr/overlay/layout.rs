@@ -63,6 +63,10 @@ pub(super) type NormRect = (f64, f64, f64, f64);
 /// 1. Narrow right/bottom-edge boxes never panic from invalid `clamp(min, max)` bounds.
 /// 2. Padding scales with line height (`1..=3` px) instead of screenshot percentage,
 ///    preventing 4K full-screen captures from bloating small labels.
+/// 3. Each direction's initial padding is bounded by `clear_px` (`[left, top, right, bottom]`)
+///    from background obstacle scanning so a 1px table rule, underline, or icon next to the
+///    ink box is never covered by initial padding.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compute_padded_block_rects(
     b_x: i32,
     b_y: i32,
@@ -71,6 +75,7 @@ pub(super) fn compute_padded_block_rects(
     est_lines: usize,
     img_w: u32,
     img_h: u32,
+    clear_px: [i32; 4],
 ) -> (NormRect, NormRect) {
     let iw = img_w.max(1) as f64;
     let ih = img_h.max(1) as f64;
@@ -83,21 +88,101 @@ pub(super) fn compute_padded_block_rects(
     let pad_x = (line_h * 0.10).round().clamp(1.0, 3.0);
     // For readable single-line labels/table cells (6..20px tall, including ink-refined
     // 10-12px UI labels whose glyph height is 7-9px), borrow up to 4px vertical padding to
-    // reach ~20px height. `clamp_overlay_rects` trims any collision with neighboring lines.
+    // reach ~20px height. Bounded by `clear_px` so detected lines/icons stay untouched.
     let pad_y = if est_lines <= 1 && (6.0..20.0).contains(&line_h) {
         ((20.0 - line_h) * 0.5).ceil().clamp(pad_x, 4.0)
     } else {
         pad_x
     };
-    let px0 = (ox0 - pad_x).clamp(0.0, (iw - 1.0).max(0.0));
-    let py0 = (oy0 - pad_y).clamp(0.0, (ih - 1.0).max(0.0));
-    let px1 = (ox1 + pad_x).clamp(px0 + 1.0, iw);
-    let py1 = (oy1 + pad_y).clamp(py0 + 1.0, ih);
+    let pad_l = pad_x.min(clear_px[0].max(0) as f64);
+    let pad_t = pad_y.min(clear_px[1].max(0) as f64);
+    let pad_r = pad_x.min(clear_px[2].max(0) as f64);
+    let pad_b = pad_y.min(clear_px[3].max(0) as f64);
+
+    let px0 = (ox0 - pad_l).clamp(0.0, (iw - 1.0).max(0.0));
+    let py0 = (oy0 - pad_t).clamp(0.0, (ih - 1.0).max(0.0));
+    let px1 = (ox1 + pad_r).clamp(px0 + 1.0, iw);
+    let py1 = (oy1 + pad_b).clamp(py0 + 1.0, ih);
 
     (
         (ox0 / iw, oy0 / ih, (ox1 - ox0) / iw, (oy1 - oy0) / ih),
         (px0 / iw, py0 / ih, (px1 - px0) / iw, (py1 - py0) / ih),
     )
+}
+
+/// Clamp normalized candidate expansion bounds `[min_x, min_y, max_x, max_y]` against
+/// protected formula regions using true 2D intersection checks:
+/// - Distant formulas that do not intersect the candidate expansion box are ignored.
+/// - Formulas intersecting the block's own rect disable expansion completely (`[0.0; 4]`).
+/// - Same-row / same-column / diagonal corner formulas clamp only the conflicting axis.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn clamp_expand_bounds_for_regions(
+    block: NormRect,
+    mut min_x: f64,
+    mut min_y: f64,
+    mut max_x: f64,
+    mut max_y: f64,
+    regions: &[crate::platform::ocr::ppocr::formula::Region],
+    iw: f64,
+    ih: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let (rx_n, ry_n, rw_n, rh_n) = block;
+    let rx_end = rx_n + rw_n;
+    let ry_end = ry_n + rh_n;
+    for r in regions {
+        let left = (r.left as f64 / iw).clamp(0.0, 1.0);
+        let right = (r.right as f64 / iw).clamp(0.0, 1.0);
+        let top = (r.top as f64 / ih).clamp(0.0, 1.0);
+        let bottom = (r.bottom as f64 / ih).clamp(0.0, 1.0);
+        if right <= left || bottom <= top {
+            continue;
+        }
+        // 2D intersection test against the full candidate expansion rectangle:
+        // if completely disjoint, this formula cannot affect this block.
+        if right <= min_x || left >= max_x || bottom <= min_y || top >= max_y {
+            continue;
+        }
+        let own_x_ov = left < rx_end && right > rx_n;
+        let own_y_ov = top < ry_end && bottom > ry_n;
+        if own_x_ov && own_y_ov {
+            // Block itself intersects a protected formula region: disallow expansion.
+            return None;
+        }
+        if own_y_ov {
+            // Same horizontal band: clamp left/right only.
+            if right <= rx_n {
+                min_x = min_x.max(right);
+            } else if left >= rx_end {
+                max_x = max_x.min(left);
+            }
+        } else if own_x_ov {
+            // Same vertical column: clamp top/bottom only.
+            if bottom <= ry_n {
+                min_y = min_y.max(bottom);
+            } else if top >= ry_end {
+                max_y = max_y.min(top);
+            }
+        } else {
+            // Diagonal corner obstacle: clamping either horizontal or vertical resolves
+            // the corner overlap. Pick the axis that preserves more expansion area.
+            let cand_min_x = if right <= rx_n { min_x.max(right) } else { min_x };
+            let cand_max_x = if left >= rx_end { max_x.min(left) } else { max_x };
+            let area_h = (cand_max_x - cand_min_x).max(0.0) * (max_y - min_y).max(0.0);
+
+            let cand_min_y = if bottom <= ry_n { min_y.max(bottom) } else { min_y };
+            let cand_max_y = if top >= ry_end { max_y.min(top) } else { max_y };
+            let area_v = (max_x - min_x).max(0.0) * (cand_max_y - cand_min_y).max(0.0);
+
+            if area_h >= area_v {
+                min_x = cand_min_x;
+                max_x = cand_max_x;
+            } else {
+                min_y = cand_min_y;
+                max_y = cand_max_y;
+            }
+        }
+    }
+    Some((min_x, min_y, max_x, max_y))
 }
 
 /// Trim slight padding overlaps between adjacent overlay blocks without ever chopping
@@ -300,6 +385,81 @@ mod tests {
     }
 
     #[test]
+    fn padded_block_rects_respects_zero_clearance_table_line() {
+        // Single-line 12px tall block at y=[20, 32) with a table line right below (clear_b = 0).
+        let (orig, pad) = compute_padded_block_rects(40, 20, 100, 12, 1, 400, 200, [10, 10, 10, 0]);
+        // Bottom edge must NOT expand past y=32 (32/200 = 0.16).
+        assert!(((pad.1 + pad.3) - (orig.1 + orig.3)).abs() < 1e-6);
+        // Top edge is unobstructed (clear_t = 10), so it still borrows 4px upward (16/200 = 0.08).
+        assert!((pad.1 - 16.0 / 200.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn formula_avoidance_handles_distant_same_row_diagonal_and_overlapping_regions() {
+        use crate::platform::ocr::ppocr::formula::Region;
+        let iw = 1000.0;
+        let ih = 1000.0;
+        // Block at x=[100, 200), y=[400, 420), candidate expand x=[100, 280), y=[400, 460)
+        let block = (0.10, 0.40, 0.10, 0.02);
+
+        // 1. Distant formula at x=[210, 250), y=[20, 40): must NOT clamp right expansion!
+        let distant = [Region {
+            inline: false,
+            left: 210,
+            top: 20,
+            right: 250,
+            bottom: 40,
+        }];
+        let (min_x, min_y, max_x, max_y) =
+            clamp_expand_bounds_for_regions(block, 0.10, 0.40, 0.28, 0.46, &distant, iw, ih)
+                .unwrap();
+        assert!((max_x - 0.28).abs() < 1e-6);
+        assert!((max_y - 0.46).abs() < 1e-6);
+        assert!((min_x - 0.10).abs() < 1e-6);
+        assert!((min_y - 0.40).abs() < 1e-6);
+
+        // 2. Same-row formula at x=[210, 250), y=[400, 420): clamps max_x to 0.21.
+        let same_row = [Region {
+            inline: true,
+            left: 210,
+            top: 400,
+            right: 250,
+            bottom: 420,
+        }];
+        let (_, _, max_x2, max_y2) =
+            clamp_expand_bounds_for_regions(block, 0.10, 0.40, 0.28, 0.46, &same_row, iw, ih)
+                .unwrap();
+        assert!((max_x2 - 0.21).abs() < 1e-6);
+        assert!((max_y2 - 0.46).abs() < 1e-6);
+
+        // 3. Diagonal corner formula at x=[230, 270), y=[435, 455): expanded rect stays strictly disjoint.
+        let diag = [Region {
+            inline: false,
+            left: 230,
+            top: 435,
+            right: 270,
+            bottom: 455,
+        }];
+        let (dx0, dy0, dx1, dy1) =
+            clamp_expand_bounds_for_regions(block, 0.10, 0.40, 0.28, 0.46, &diag, iw, ih).unwrap();
+        let disjoint = dx1 <= 0.23 + 1e-6 || dx0 >= 0.27 - 1e-6 || dy1 <= 0.435 + 1e-6 || dy0 >= 0.455 - 1e-6;
+        assert!(disjoint, "expanded rect ({dx0},{dy0},{dx1},{dy1}) overlapped diagonal formula");
+
+        // 4. Overlapping formula: returns None (expansion disabled).
+        let overlap = [Region {
+            inline: true,
+            left: 150,
+            top: 405,
+            right: 210,
+            bottom: 415,
+        }];
+        assert!(
+            clamp_expand_bounds_for_regions(block, 0.10, 0.40, 0.28, 0.46, &overlap, iw, ih)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn compute_padded_block_rects_never_panics_on_right_bottom_edge() {
         for (bx, by, bw, bh) in [
             (995, 500, 5, 16),
@@ -308,7 +468,8 @@ mod tests {
             (1050, 1050, 10, 10),
             (-10, -5, 12, 12),
         ] {
-            let (orig, padded) = compute_padded_block_rects(bx, by, bw, bh, 1, 1000, 1000);
+            let (orig, padded) =
+                compute_padded_block_rects(bx, by, bw, bh, 1, 1000, 1000, [16, 16, 16, 16]);
             for r in [orig, padded] {
                 assert!(r.0 >= 0.0 && r.0 <= 1.0);
                 assert!(r.1 >= 0.0 && r.1 <= 1.0);
@@ -322,7 +483,8 @@ mod tests {
     fn compute_padded_block_rects_no_4k_percentage_bloat() {
         // 60x18 label on a 3840x2160 4K screenshot: padding should be 2px (10% of 18px),
         // NOT bloated to 1.5%-2% of 3840px (~77px).
-        let (orig, padded) = compute_padded_block_rects(400, 300, 60, 18, 1, 3840, 2160);
+        let (orig, padded) =
+            compute_padded_block_rects(400, 300, 60, 18, 1, 3840, 2160, [16, 16, 16, 16]);
         let orig_w_px = orig.2 * 3840.0;
         let pad_w_px = padded.2 * 3840.0;
         assert!((orig_w_px - 60.0).abs() < 1e-6);
@@ -333,8 +495,10 @@ mod tests {
     fn compute_padded_block_rects_borrows_safe_vertical_space_for_small_labels() {
         // 12px tall Evaluation Board rows at 22px pitch: should borrow to 20px tall
         // (13.33 logical px at 150% DPI) while staying strictly non-overlapping.
-        let (orig1, pad1) = compute_padded_block_rects(572, 1029, 88, 12, 1, 1081, 1348);
-        let (orig2, pad2) = compute_padded_block_rects(572, 1051, 88, 12, 1, 1081, 1348);
+        let (orig1, pad1) =
+            compute_padded_block_rects(572, 1029, 88, 12, 1, 1081, 1348, [16, 16, 16, 16]);
+        let (orig2, pad2) =
+            compute_padded_block_rects(572, 1051, 88, 12, 1, 1081, 1348, [16, 16, 16, 16]);
         let h1_px = pad1.3 * 1348.0;
         assert!((h1_px - 20.0).abs() < 1e-6);
         let mut raw = vec![pad1, pad2];

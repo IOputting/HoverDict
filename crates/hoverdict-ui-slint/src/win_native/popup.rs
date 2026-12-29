@@ -10,6 +10,20 @@ use windows_sys::Win32::{
 };
 
 const SUBCLASS_ID: usize = 1;
+// Undocumented uxtheme / user32 messages sent on SetWindowRgn / non-DWM windows that
+// directly invoke DefWindowProc's classic caption/frame painter (#FFFFFF -> #D7E4F2
+// gradient) without going through WM_NCPAINT.
+const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
+const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
+
+#[link(name = "uxtheme")]
+extern "system" {
+    fn SetWindowTheme(
+        hwnd: HWND,
+        psz_sub_app_name: *const u16,
+        psz_sub_id_list: *const u16,
+    ) -> i32;
+}
 
 fn popup_style(style: u32) -> u32 {
     (style & !(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX))
@@ -43,14 +57,16 @@ unsafe extern "system" fn popup_proc(
     let click_through = (flags & 2) != 0;
     match msg {
         // Slint owns every pixel, including the top row of buttons. On Windows 10/11
-        // windows with SetWindowRgn, forwarding WM_NCACTIVATE to DefWindowProc (even
-        // with lParam == -1) can trigger uxtheme to paint a classic inactive caption bar
-        // (#D7E4F2) over the top row. Returning 1 allows activation state changes without
-        // painting any non-client frame, and WM_NCCALCSIZE => 0 keeps the NC area empty.
+        // windows with SetWindowRgn, forwarding WM_NCACTIVATE / WM_SETTEXT / WM_SETICON
+        // to DefWindowProc can trigger uxtheme to paint a classic inactive caption bar
+        // (#D7E4F2) or white line over the top/bottom row. Intercept all NC paint paths.
         WM_NCCALCSIZE => return 0,
         WM_NCACTIVATE => return 1,
         WM_NCPAINT => return 0,
+        WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => return 0,
         WM_ERASEBKGND => return 1,
+        WM_SETTEXT => return 1,
+        WM_SETICON => return 0,
         WM_STYLECHANGING if lp != 0 => {
             // Windows supplies a writable STYLESTRUCT for this synchronous message.
             let change = &mut *(lp as *mut STYLESTRUCT);
@@ -101,8 +117,14 @@ fn configure_ex(hwnd: HWND, activatable: bool, click_through: bool) {
         // Editing changes only WS_EX_NOACTIVATE. Recalculating the frame on
         // every focus transition or move can overwrite an already painted row.
         if style != next || (ex ^ next_ex) & !WS_EX_NOACTIVATE != 0 {
-            // DWMWA_WINDOW_CORNER_PREFERENCE and DWMWA_BORDER_COLOR.
-            for (attr, value) in [(33, 1u32), (34, 0xffff_fffe)] {
+            // Disable uxtheme non-client visual-style painting on frameless popups so
+            // Windows never draws a classic blue-white caption bar (#D7E4F2) on SetWindowRgn HWNDs.
+            let empty_w: [u16; 1] = [0];
+            let _ = SetWindowTheme(hwnd, empty_w.as_ptr(), empty_w.as_ptr());
+            // DWMWA_NCRENDERING_POLICY=DISABLED (2, 1),
+            // DWMWA_WINDOW_CORNER_PREFERENCE=DONOTROUND (33, 1),
+            // DWMWA_BORDER_COLOR=NONE (34, 0xFFFFFFFE).
+            for (attr, value) in [(2, 1u32), (33, 1u32), (34, 0xffff_fffe)] {
                 super::DwmSetWindowAttribute(
                     hwnd,
                     attr,
@@ -156,6 +178,8 @@ mod tests {
                 SetWindowLongW(hwnd, GWL_EXSTYLE, (WS_EX_APPWINDOW | WS_EX_TOPMOST) as i32);
                 assert_eq!(SendMessageW(hwnd, WM_NCACTIVATE, editing as usize, 0), 1);
                 assert_eq!(SendMessageW(hwnd, WM_NCCALCSIZE, 0, 0), 0);
+                assert_eq!(SendMessageW(hwnd, WM_NCUAHDRAWCAPTION, 0, 0), 0);
+                assert_eq!(SendMessageW(hwnd, WM_NCUAHDRAWFRAME, 0, 0), 0);
                 let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
                 let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
                 assert_eq!(style & (WS_CAPTION | WS_THICKFRAME | WS_SYSMENU), 0);

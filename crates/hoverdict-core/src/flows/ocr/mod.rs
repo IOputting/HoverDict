@@ -220,120 +220,18 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
         };
 
         if let Some([rx, ry, rw, rh]) = rect_opt.filter(|_| overlay_requested) {
-            // Allocate overlay generation BEFORE OCR starts so a newer capture immediately
-            // supersedes any older in-flight OCR/translation pass.
-            let seq = ctx.state.overlay.seq.fetch_add(1, Ordering::SeqCst) + 1;
-            ctx.state.overlay.pinned.store(false, Ordering::SeqCst);
-
-            // Show immediate non-blocking status pill right after mouse release so the user
-            // gets instant feedback (<50ms) while the original screen remains 100% readable.
-            {
-                let dark = crate::ui_host::resolve_dark(&ctx.state.config_snapshot());
-                let layout = ctx.ui.show_overlay_rect(rx, ry, rw, rh);
-                ctx.emit_overlay_state(crate::ui_host::OverlayStatePayload {
-                    seq,
-                    dark,
-                    original: String::new(),
-                    status_text: if formula_mode == "off" {
-                        "正在识别文字…  Esc 取消"
-                    } else {
-                        "正在检测公式和文字…  Esc 取消"
-                    }
-                    .into(),
-                    content_x: layout.content_x,
-                    content_y: layout.content_y,
-                    content_w: layout.content_w,
-                    content_h: layout.content_h,
-                    tools_pos: layout.tools_pos,
-                    is_selection: false,
-                    blocks: Vec::new(),
-                });
-            }
-
-            let parsed = tokio::task::spawn_blocking({
-                let p = path.clone();
-                let mode = formula_mode;
-                let current = Arc::clone(&ctx);
-                move || {
-                    let mut rgb = load_capture(rgb_opt, p)?;
-                    let regions = detect_regions(&rgb, &mode, ocr_cpu_threads)?;
-                    if current.state.overlay.seq.load(Ordering::SeqCst) != seq {
-                        return Err("已取消".into());
-                    }
-                    let mut leaders = crate::platform::ocr::toc::LeaderCache::default();
-                    let outcome = with_masked_capture(&mut rgb, &regions, |masked| {
-                        if !regions.is_empty() && blank_after_mask(masked) {
-                            return Ok(OcrBlocksOutcome::Empty);
-                        }
-                        ocr_rgb_blocks_with_route(
-                            masked, &regions, &overlay_route, ocr_cpu_threads, &mut leaders,
-                        )
-                    })?;
-                    Ok::<_, String>((outcome, rgb, regions, leaders))
-                }
-            })
-            .await
-            .unwrap_or_else(|_| Err("OCR 线程异常".into()));
-
-            drop(_owned_temp);
-
-            if ctx.state.overlay.seq.load(Ordering::SeqCst) != seq {
-                return;
-            }
-
-            match parsed {
-                Ok((
-                    OcrBlocksOutcome::Blocks {
-                        full_text,
-                        blocks,
-                        img_w,
-                        img_h,
-                    },
-                    rgb,
-                    regions,
-                    leaders,
-                )) if !blocks.is_empty() => {
-                    crate::core::log::info(
-                        "ocr",
-                        &format!(
-                            "interactive overlay blocks={} chars={}",
-                            blocks.len(),
-                            full_text.chars().count()
-                        ),
-                    );
-                    overlay::run_ocr_blocks_overlay(
-                        &ctx, seq, full_text, blocks, img_w, img_h, rgb, leaders, &regions,
-                        [rx, ry, rw, rh],
-                    ).await;
-                }
-                Ok((_, _, regions, _)) if !regions.is_empty() => {
-                    ctx.destroy_window(crate::ui_host::WindowId::Overlay);
-                    send_notification("HoverDict OCR", "已保留公式，未检测到其他文字");
-                }
-                Ok((OcrBlocksOutcome::FilteredGraphicOnly, _, _, _)) => {
-                    crate::core::log::info(
-                        "ocr",
-                        "interactive overlay skipped pure-graphic region",
-                    );
-                    if ctx.state.overlay.seq.load(Ordering::SeqCst) == seq {
-                        ctx.destroy_window(crate::ui_host::WindowId::Overlay);
-                    }
-                    send_notification("HoverDict OCR", "仅检测到图形，已保留原图");
-                }
-                Ok(_) => {
-                    if ctx.state.overlay.seq.load(Ordering::SeqCst) == seq {
-                        ctx.destroy_window(crate::ui_host::WindowId::Overlay);
-                    }
-                    send_notification("HoverDict OCR", "未识别到文字");
-                }
-                Err(e) => {
-                    crate::core::log::warn("ocr", &e);
-                    if ctx.state.overlay.seq.load(Ordering::SeqCst) == seq {
-                        ctx.destroy_window(crate::ui_host::WindowId::Overlay);
-                    }
-                    send_notification("HoverDict OCR", &e);
-                }
-            }
+            ctx.state.overlay.set_last_ocr_rect(Some([rx, ry, rw, rh]));
+            run_overlay_ocr_on_capture(
+                ctx,
+                [rx, ry, rw, rh],
+                rgb_opt,
+                path,
+                Some(_owned_temp),
+                overlay_route,
+                formula_mode,
+                ocr_cpu_threads,
+            )
+            .await;
             return;
         }
 
@@ -409,5 +307,209 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                 send_notification("HoverDict OCR", &e);
             }
         }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_overlay_ocr_on_capture(
+    ctx: Arc<AppContext>,
+    [rx, ry, rw, rh]: [i32; 4],
+    rgb_opt: Option<image::RgbImage>,
+    path: Option<std::path::PathBuf>,
+    owned_temp: Option<OwnedTempGuard>,
+    overlay_route: crate::core::config::OcrRouteConfig,
+    formula_mode: String,
+    ocr_cpu_threads: u32,
+) {
+    // Allocate overlay generation BEFORE OCR starts so a newer capture immediately
+    // supersedes any older in-flight OCR/translation pass.
+    let seq = ctx.state.overlay.seq.fetch_add(1, Ordering::SeqCst) + 1;
+    ctx.state.overlay.pinned.store(false, Ordering::SeqCst);
+
+    // Show immediate non-blocking status pill right after capture so the user
+    // gets instant feedback (<50ms) while the original screen remains 100% readable.
+    {
+        let dark = crate::ui_host::resolve_dark(&ctx.state.config_snapshot());
+        let layout = ctx.ui.show_overlay_rect(rx, ry, rw, rh);
+        ctx.emit_overlay_state(crate::ui_host::OverlayStatePayload {
+            seq,
+            dark,
+            original: String::new(),
+            status_text: if formula_mode == "off" {
+                "正在识别文字…  Esc 取消"
+            } else {
+                "正在检测公式和文字…  Esc 取消"
+            }
+            .into(),
+            content_x: layout.content_x,
+            content_y: layout.content_y,
+            content_w: layout.content_w,
+            content_h: layout.content_h,
+            tools_pos: layout.tools_pos,
+            is_selection: false,
+            truncated_blocks: 0,
+            blocks: Vec::new(),
+        });
+    }
+
+    let parsed = tokio::task::spawn_blocking({
+        let p = path;
+        let mode = formula_mode;
+        let current = Arc::clone(&ctx);
+        move || {
+            let mut rgb = load_capture(rgb_opt, p)?;
+            let regions = detect_regions(&rgb, &mode, ocr_cpu_threads)?;
+            if current.state.overlay.seq.load(Ordering::SeqCst) != seq {
+                return Err("已取消".into());
+            }
+            let mut leaders = crate::platform::ocr::toc::LeaderCache::default();
+            let outcome = with_masked_capture(&mut rgb, &regions, |masked| {
+                if !regions.is_empty() && blank_after_mask(masked) {
+                    return Ok(OcrBlocksOutcome::Empty);
+                }
+                ocr_rgb_blocks_with_route(
+                    masked,
+                    &regions,
+                    &overlay_route,
+                    ocr_cpu_threads,
+                    &mut leaders,
+                )
+            })?;
+            Ok::<_, String>((outcome, rgb, regions, leaders))
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err("OCR 线程异常".into()));
+
+    drop(owned_temp);
+
+    if ctx.state.overlay.seq.load(Ordering::SeqCst) != seq {
+        return;
+    }
+
+    match parsed {
+        Ok((
+            OcrBlocksOutcome::Blocks {
+                full_text,
+                blocks,
+                img_w,
+                img_h,
+            },
+            rgb,
+            regions,
+            leaders,
+        )) if !blocks.is_empty() => {
+            crate::core::log::info(
+                "ocr",
+                &format!(
+                    "interactive overlay blocks={} chars={}",
+                    blocks.len(),
+                    full_text.chars().count()
+                ),
+            );
+            overlay::run_ocr_blocks_overlay(
+                &ctx,
+                seq,
+                full_text,
+                blocks,
+                img_w,
+                img_h,
+                rgb,
+                leaders,
+                &regions,
+                [rx, ry, rw, rh],
+            )
+            .await;
+        }
+        Ok((_, _, regions, _)) if !regions.is_empty() => {
+            ctx.destroy_window(crate::ui_host::WindowId::Overlay);
+            send_notification("HoverDict OCR", "已保留公式，未检测到其他文字");
+        }
+        Ok((OcrBlocksOutcome::FilteredGraphicOnly, _, _, _)) => {
+            crate::core::log::info("ocr", "interactive overlay skipped pure-graphic region");
+            if ctx.state.overlay.seq.load(Ordering::SeqCst) == seq {
+                ctx.destroy_window(crate::ui_host::WindowId::Overlay);
+            }
+            send_notification("HoverDict OCR", "仅检测到图形，已保留原图");
+        }
+        Ok(_) => {
+            if ctx.state.overlay.seq.load(Ordering::SeqCst) == seq {
+                ctx.destroy_window(crate::ui_host::WindowId::Overlay);
+            }
+            send_notification("HoverDict OCR", "未识别到文字");
+        }
+        Err(e) => {
+            crate::core::log::warn("ocr", &e);
+            if ctx.state.overlay.seq.load(Ordering::SeqCst) == seq {
+                ctx.destroy_window(crate::ui_host::WindowId::Overlay);
+            }
+            send_notification("HoverDict OCR", &e);
+        }
+    }
+}
+
+/// Manually re-capture and re-translate the last screenshot OCR overlay region
+/// (zero background polling; hides our own overlay first to prevent self-capture).
+pub fn refresh_last_ocr_region(ctx: Arc<AppContext>) {
+    let Some([rx, ry, rw, rh]) = ctx.state.overlay.last_ocr_rect() else {
+        return;
+    };
+    if rw < 16 || rh < 12 {
+        return;
+    }
+    if ctx
+        .state
+        .snip
+        .ocr_capturing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    crate::runtime::spawn(async move {
+        let _capture_guard = OcrCaptureGuard(Arc::clone(&ctx));
+        // Hide overlay & popups first and wait briefly so the OS compositor clears
+        // our own pixels before re-capturing the exact same region.
+        let hid_any = ctx.hide_popup_windows_for_capture();
+        if hid_any {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        let (sw, sh) = ctx
+            .ui
+            .available_monitors()
+            .into_iter()
+            .find(|m| {
+                let cx = rx + rw / 2;
+                let cy = ry + rh / 2;
+                cx >= m.x && cx < m.x + m.w && cy >= m.y && cy < m.y + m.h
+            })
+            .map(|m| (m.w, m.h))
+            .unwrap_or((1920, 1080));
+
+        let cap = ctx
+            .state
+            .capturer
+            .capture_region(rx, ry, rw, rh, sw, sh)
+            .await;
+        drop(_capture_guard);
+
+        let Some((rgb, _, _, _, _)) = cap else {
+            send_notification("HoverDict OCR", "无法直接刷新原选区，请重新框选");
+            return;
+        };
+
+        let cfg_snap = ctx.state.config_snapshot();
+        run_overlay_ocr_on_capture(
+            ctx,
+            [rx, ry, rw, rh],
+            Some(rgb),
+            None,
+            None,
+            cfg_snap.ocr.overlay.clone(),
+            cfg_snap.ocr.formula_overlay.clone(),
+            cfg_snap.ocr.cpu_threads,
+        )
+        .await;
     });
 }

@@ -23,8 +23,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::platform::clipboard::{
-    read_clipboard, win_clear_clipboard, win_clipboard_has_non_text_content,
-    win_snapshot_clipboard, write_clipboard_private, WinClipboardSnap,
+    read_clipboard, win_clear_clipboard, win_restore_clipboard_formats, win_snapshot_clipboard,
+    write_clipboard_private, WinClipboardSnap,
 };
 
 use super::{HoverUiaResult, PassiveSelection, TargetCtx};
@@ -182,15 +182,18 @@ pub fn is_likely_text_surface(x: i32, y: i32) -> bool {
 enum UiaRequest {
     Selection {
         cursor: Option<(i32, i32)>,
+        deadline: Instant,
         reply: mpsc::SyncSender<PassiveSelection>,
     },
     SelectionBounds {
         cursor: Option<(i32, i32)>,
+        deadline: Instant,
         reply: mpsc::SyncSender<Option<[i32; 4]>>,
     },
     HoverElement {
         x: i32,
         y: i32,
+        deadline: Instant,
         reply: mpsc::SyncSender<HoverUiaResult>,
     },
 }
@@ -210,20 +213,42 @@ fn uia_worker() -> &'static mpsc::Sender<UiaRequest> {
                     unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
                 while let Ok(req) = rx.recv() {
                     match req {
-                        UiaRequest::Selection { cursor, reply } => {
+                        UiaRequest::Selection {
+                            cursor,
+                            deadline,
+                            reply,
+                        } => {
+                            if Instant::now() > deadline {
+                                continue;
+                            }
                             let result = uia
                                 .as_ref()
                                 .map(|u| query_uia_selection(u, cursor))
                                 .unwrap_or(PassiveSelection::Unavailable);
                             let _ = reply.try_send(result);
                         }
-                        UiaRequest::SelectionBounds { cursor, reply } => {
+                        UiaRequest::SelectionBounds {
+                            cursor,
+                            deadline,
+                            reply,
+                        } => {
+                            if Instant::now() > deadline {
+                                continue;
+                            }
                             let result = uia
                                 .as_ref()
                                 .and_then(|u| query_uia_selection_bounds(u, cursor));
                             let _ = reply.try_send(result);
                         }
-                        UiaRequest::HoverElement { x, y, reply } => {
+                        UiaRequest::HoverElement {
+                            x,
+                            y,
+                            deadline,
+                            reply,
+                        } => {
+                            if Instant::now() > deadline {
+                                continue;
+                            }
                             let result = uia
                                 .as_ref()
                                 .map(|u| query_uia_hover(u, x, y))
@@ -320,19 +345,19 @@ fn query_uia_hover(uia: &IUIAutomation, x: i32, y: i32) -> HoverUiaResult {
 
 pub fn read_hover_uia(x: i32, y: i32) -> HoverUiaResult {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    let timeout = Duration::from_millis(120);
     if uia_worker()
         .send(UiaRequest::HoverElement {
             x,
             y,
+            deadline: Instant::now() + timeout,
             reply: reply_tx,
         })
         .is_err()
     {
         return HoverUiaResult::default();
     }
-    reply_rx
-        .recv_timeout(Duration::from_millis(120))
-        .unwrap_or_default()
+    reply_rx.recv_timeout(timeout).unwrap_or_default()
 }
 
 fn query_uia_selection_bounds(uia: &IUIAutomation, cursor: Option<(i32, i32)>) -> Option<[i32; 4]> {
@@ -364,19 +389,18 @@ fn query_uia_selection_bounds(uia: &IUIAutomation, cursor: Option<(i32, i32)>) -
 pub fn read_selection_container_rect(ctx: Option<&TargetCtx>) -> Option<[i32; 4]> {
     let cursor = ctx.and_then(|c| c.cursor);
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    let timeout = Duration::from_millis(80);
     if uia_worker()
         .send(UiaRequest::SelectionBounds {
             cursor,
+            deadline: Instant::now() + timeout,
             reply: reply_tx,
         })
         .is_err()
     {
         return None;
     }
-    reply_rx
-        .recv_timeout(Duration::from_millis(80))
-        .ok()
-        .flatten()
+    reply_rx.recv_timeout(timeout).ok().flatten()
 }
 
 fn query_uia_selection(uia: &IUIAutomation, cursor: Option<(i32, i32)>) -> PassiveSelection {
@@ -443,6 +467,7 @@ pub fn read_passive_status(ctx: Option<&TargetCtx>) -> PassiveSelection {
     if uia_worker()
         .send(UiaRequest::Selection {
             cursor,
+            deadline: Instant::now() + UIA_TIMEOUT,
             reply: reply_tx,
         })
         .is_err()
@@ -483,7 +508,7 @@ fn send_ctrl_key(vk_key: u16) {
                 wScan: 0,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: crate::platform::hotkeys::HOVERDICT_SYNTHETIC_EXTRA_INFO,
             },
         },
     };
@@ -598,11 +623,8 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
         return None;
     }
 
-    // Never destroy non-text clipboard contents (images, copied files, etc.) via synthetic copy.
-    if win_clipboard_has_non_text_content() {
-        return None;
-    }
-
+    // Snapshot clipboard (including screenshots / copied files up to 24 MiB) so synthetic
+    // copy works even right after taking a screenshot and restores the original payload intact.
     let prev_snap = win_snapshot_clipboard();
     if matches!(prev_snap, WinClipboardSnap::Unavailable) {
         return None;
@@ -653,9 +675,14 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
                 let _ = win_clear_clipboard();
             }
             WinClipboardSnap::Text(prev_clip) => {
-                if !prev_clip.is_empty() && prev_clip != copied_raw {
+                if prev_clip.is_empty() {
+                    let _ = win_clear_clipboard();
+                } else if prev_clip != copied_raw {
                     let _ = write_clipboard_private(&prev_clip);
                 }
+            }
+            WinClipboardSnap::Formats(prev_formats) => {
+                let _ = win_restore_clipboard_formats(&prev_formats);
             }
             WinClipboardSnap::Unavailable => {}
         }

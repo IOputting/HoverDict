@@ -63,6 +63,15 @@ pub enum HoverStatePayload {
 }
 
 #[derive(Clone, Debug)]
+pub struct OverlayBackdrop {
+    pub width: u32,
+    pub height: u32,
+    /// Packed RGB8 pixels (`width * height * 3`), pre-feathered into the original capture
+    /// so it blends seamlessly on opaque software-rendered popup surfaces.
+    pub rgb: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
 pub struct OverlayBlockData {
     pub idx: usize,
     pub x: f64,
@@ -78,6 +87,8 @@ pub struct OverlayBlockData {
     pub bg: String,
     pub fg: String,
     pub dark: bool,
+    pub bold: bool,
+    pub backdrop: Option<OverlayBackdrop>,
     pub text: String,
     pub loading: bool,
 }
@@ -94,6 +105,7 @@ pub struct OverlayStatePayload {
     pub content_h: f64,
     pub tools_pos: &'static str,
     pub is_selection: bool,
+    pub truncated_blocks: usize,
     pub blocks: Vec<OverlayBlockData>,
 }
 

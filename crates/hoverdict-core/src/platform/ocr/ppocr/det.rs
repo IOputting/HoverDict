@@ -29,20 +29,33 @@ impl DetBox {
     }
 }
 
-pub(super) fn compute_det_resize_dims(w: u32, h: u32, max_side_len: u32) -> (u32, u32) {
-    let max_side = max_side_len.max(64) as f32;
+/// Outer border padding (in detector-input pixels) added on all 4 sides before 32-alignment
+/// so characters touching the top/left/right/bottom edge of a screenshot are never clipped
+/// by DBNet's convolutional receptive field (matches OverTranslate's DetectorPadding = 8).
+const DET_OUTER_PAD: u32 = 8;
+
+/// Compute aspect-ratio-preserving `(scaled_w, scaled_h, pad_w, pad_h, outer_pad)` so:
+/// 1. Narrow strips (e.g. 320x46 tooltips) are never squashed non-uniformly.
+/// 2. An 8px border-replicated outer margin surrounds all 4 sides before aligning to 32-multiples.
+pub(super) fn compute_det_pad_layout(
+    w: u32,
+    h: u32,
+    max_side_len: u32,
+) -> (u32, u32, u32, u32, u32) {
+    let max_side = (max_side_len.max(64) / 32).max(2) * 32;
     let wf = w.max(1) as f32;
     let hf = h.max(1) as f32;
-    let ratio = if wf.max(hf) > max_side {
-        max_side / wf.max(hf)
+    let ratio = if wf.max(hf) > max_side as f32 {
+        max_side as f32 / wf.max(hf)
     } else {
         1.0
     };
-    let mut rw = ((wf * ratio / 32.0).round() as u32).max(1) * 32;
-    let mut rh = ((hf * ratio / 32.0).round() as u32).max(1) * 32;
-    rw = rw.clamp(32, max_side_len.max(32).div_ceil(32) * 32);
-    rh = rh.clamp(32, max_side_len.max(32).div_ceil(32) * 32);
-    (rw, rh)
+    let scaled_w = ((wf * ratio).round() as u32).clamp(1, max_side);
+    let scaled_h = ((hf * ratio).round() as u32).clamp(1, max_side);
+    let pad = DET_OUTER_PAD;
+    let pad_w = (scaled_w + 2 * pad).div_ceil(32).max(1) * 32;
+    let pad_h = (scaled_h + 2 * pad).div_ceil(32).max(1) * 32;
+    (scaled_w, scaled_h, pad_w, pad_h, pad)
 }
 
 pub(super) fn run_det(
@@ -54,16 +67,23 @@ pub(super) fn run_det(
     if ow == 0 || oh == 0 {
         return Ok(Vec::new());
     }
-    let (rw, rh) = compute_det_resize_dims(ow, oh, max_side_len);
+    let (scaled_w, scaled_h, pad_w, pad_h, outer_pad) =
+        compute_det_pad_layout(ow, oh, max_side_len);
     let resized_owned;
-    let img = if rw == ow && rh == oh {
+    let img = if scaled_w == ow && scaled_h == oh {
         rgb
     } else {
-        resized_owned = imageops::resize(rgb, rw, rh, imageops::FilterType::Triangle);
+        resized_owned = imageops::resize(rgb, scaled_w, scaled_h, imageops::FilterType::Triangle);
         &resized_owned
     };
 
-    let hw = (rw as usize) * (rh as usize);
+    let pw = pad_w as usize;
+    let ph = pad_h as usize;
+    let sw = scaled_w as usize;
+    let sh = scaled_h as usize;
+    let op = outer_pad as usize;
+    let hw = pw * ph;
+    // Extra right/bottom 32-alignment margin stays 0.0 in normalized space (= ImageNet mean).
     let mut input = vec![0.0f32; 3 * hw];
     let raw = img.as_raw();
     let mean = det.config.mean;
@@ -79,15 +99,27 @@ pub(super) fn run_det(
     ];
 
     // PP-OCRv6 Det expects BGR channel order in NCHW layout.
+    // Replicate edge pixels across the `op`-pixel outer border so edge-touching text
+    // has natural background continuity instead of a sharp artificial frame step.
     let (ch0, rest) = input.split_at_mut(hw);
     let (ch1, ch2) = rest.split_at_mut(hw);
-    for (idx, px) in raw.as_chunks::<3>().0.iter().enumerate() {
-        ch0[idx] = (px[2] as f32) * inv_std[0] - bias[0];
-        ch1[idx] = (px[1] as f32) * inv_std[1] - bias[1];
-        ch2[idx] = (px[0] as f32) * inv_std[2] - bias[2];
+    let fill_h = (sh + 2 * op).min(ph);
+    let fill_w = (sw + 2 * op).min(pw);
+    for dy in 0..fill_h {
+        let sy = dy.saturating_sub(op).min(sh - 1);
+        let src_row_off = sy * sw * 3;
+        let dst_row_off = dy * pw;
+        for dx in 0..fill_w {
+            let sx = dx.saturating_sub(op).min(sw - 1);
+            let s = src_row_off + sx * 3;
+            let idx = dst_row_off + dx;
+            ch0[idx] = (raw[s + 2] as f32) * inv_std[0] - bias[0];
+            ch1[idx] = (raw[s + 1] as f32) * inv_std[1] - bias[1];
+            ch2[idx] = (raw[s] as f32) * inv_std[2] - bias[2];
+        }
     }
 
-    let tensor = Tensor::<f32>::from_array(([1usize, 3, rh as usize, rw as usize], input.into_boxed_slice()))
+    let tensor = Tensor::<f32>::from_array(([1usize, 3, ph, pw], input.into_boxed_slice()))
         .map_err(|e| format!("构造 Det 输入张量失败: {e}"))?;
     let outputs = det
         .session
@@ -108,20 +140,57 @@ pub(super) fn run_det(
         return Ok(Vec::new());
     }
 
-    Ok(extract_db_boxes_from_prob_map(
+    let pad_off_x = (map_w as f32) * (outer_pad as f32 / pad_w as f32);
+    let pad_off_y = (map_h as f32) * (outer_pad as f32 / pad_h as f32);
+    let valid_map_w = (map_w as f32) * (scaled_w as f32 / pad_w as f32);
+    let valid_map_h = (map_h as f32) * (scaled_h as f32 / pad_h as f32);
+
+    Ok(extract_db_boxes_from_prob_map_padded(
         &prob_map[..map_h * map_w],
         map_w,
         map_h,
+        pad_off_x,
+        pad_off_y,
+        valid_map_w,
+        valid_map_h,
         ow,
         oh,
         &det.config,
     ))
 }
 
+#[cfg(test)]
 pub(super) fn extract_db_boxes_from_prob_map(
     prob: &[f32],
     map_w: usize,
     map_h: usize,
+    orig_w: u32,
+    orig_h: u32,
+    cfg: &DetConfig,
+) -> Vec<DetBox> {
+    extract_db_boxes_from_prob_map_padded(
+        prob,
+        map_w,
+        map_h,
+        0.0,
+        0.0,
+        map_w as f32,
+        map_h as f32,
+        orig_w,
+        orig_h,
+        cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn extract_db_boxes_from_prob_map_padded(
+    prob: &[f32],
+    map_w: usize,
+    map_h: usize,
+    pad_off_x: f32,
+    pad_off_y: f32,
+    valid_map_w: f32,
+    valid_map_h: f32,
     orig_w: u32,
     orig_h: u32,
     cfg: &DetConfig,
@@ -134,8 +203,12 @@ pub(super) fn extract_db_boxes_from_prob_map(
     let mut queue: Vec<usize> = Vec::with_capacity(256);
     let mut boxes: Vec<DetBox> = Vec::new();
 
-    let scale_x = orig_w as f32 / map_w as f32;
-    let scale_y = orig_h as f32 / map_h as f32;
+    let off_x = pad_off_x.clamp(0.0, (map_w as f32 - 1.0).max(0.0));
+    let off_y = pad_off_y.clamp(0.0, (map_h as f32 - 1.0).max(0.0));
+    let eff_w = valid_map_w.clamp(1.0, (map_w as f32 - off_x).max(1.0));
+    let eff_h = valid_map_h.clamp(1.0, (map_h as f32 - off_y).max(1.0));
+    let scale_x = orig_w as f32 / eff_w;
+    let scale_y = orig_h as f32 / eff_h;
 
     for start_y in 0..map_h {
         let row_off = start_y * map_w;
@@ -207,6 +280,14 @@ pub(super) fn extract_db_boxes_from_prob_map(
             if bw < 3.0 || bh < 2.0 {
                 continue;
             }
+            // Ignore any stray response completely inside the padded outer borders.
+            if ((max_x + 1) as f32) <= off_x
+                || ((max_y + 1) as f32) <= off_y
+                || (min_x as f32) >= off_x + eff_w
+                || (min_y as f32) >= off_y + eff_h
+            {
+                continue;
+            }
 
             // Compute DBNet fast box score (mean probability over bounding rectangle).
             let mut score_sum = 0.0f32;
@@ -229,20 +310,20 @@ pub(super) fn extract_db_boxes_from_prob_map(
             let dx = d;
             let dy = d * 0.92;
 
-            let ux0 = ((min_x as f32 - dx).max(0.0) * scale_x).floor() as i32;
-            let uy0 = ((min_y as f32 - dy).max(0.0) * scale_y).floor() as i32;
-            let ux1 = (((max_x + 1) as f32 + dx).min(map_w as f32) * scale_x).ceil() as i32;
-            let uy1 = (((max_y + 1) as f32 + dy).min(map_h as f32) * scale_y).ceil() as i32;
+            let ux0 = (((min_x as f32 - dx) - off_x).max(0.0) * scale_x).floor() as i32;
+            let uy0 = (((min_y as f32 - dy) - off_y).max(0.0) * scale_y).floor() as i32;
+            let ux1 = ((((max_x + 1) as f32 + dx) - off_x).clamp(0.0, eff_w) * scale_x).ceil() as i32;
+            let uy1 = ((((max_y + 1) as f32 + dy) - off_y).clamp(0.0, eff_h) * scale_y).ceil() as i32;
 
             let x0 = ux0.clamp(0, orig_w as i32 - 1);
             let y0 = uy0.clamp(0, orig_h as i32 - 1);
             let x1 = ux1.clamp(x0 + 1, orig_w as i32);
             let y1 = uy1.clamp(y0 + 1, orig_h as i32);
 
-            let cx0 = ((min_x as f32).max(0.0) * scale_x).floor() as i32;
-            let cy0 = ((min_y as f32).max(0.0) * scale_y).floor() as i32;
-            let cx1 = (((max_x + 1) as f32).min(map_w as f32) * scale_x).ceil() as i32;
-            let cy1 = (((max_y + 1) as f32).min(map_h as f32) * scale_y).ceil() as i32;
+            let cx0 = ((min_x as f32 - off_x).max(0.0) * scale_x).floor() as i32;
+            let cy0 = ((min_y as f32 - off_y).max(0.0) * scale_y).floor() as i32;
+            let cx1 = ((((max_x + 1) as f32) - off_x).clamp(0.0, eff_w) * scale_x).ceil() as i32;
+            let cy1 = ((((max_y + 1) as f32) - off_y).clamp(0.0, eff_h) * scale_y).ceil() as i32;
             let core_x0 = cx0.clamp(0, orig_w as i32 - 1);
             let core_y0 = cy0.clamp(0, orig_h as i32 - 1);
             let core_x1 = cx1.clamp(core_x0 + 1, orig_w as i32);
@@ -292,15 +373,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn det_resize_rounds_to_multiples_of_32() {
-        let (rw, rh) = compute_det_resize_dims(1920, 1080, 1280);
-        assert_eq!(rw % 32, 0);
-        assert_eq!(rh % 32, 0);
-        assert!(rw <= 1280 && rh <= 1280);
+    fn det_pad_layout_preserves_aspect_ratio_and_aligns_to_32() {
+        let (sw, sh, pw, ph, pad) = compute_det_pad_layout(1920, 1080, 1600);
+        assert_eq!(pad, DET_OUTER_PAD);
+        assert_eq!((sw, sh), (1600, 900));
+        assert_eq!(pw % 32, 0);
+        assert_eq!(ph % 32, 0);
+        assert!(pw >= sw + 2 * pad && ph >= sh + 2 * pad);
 
-        let (sw, sh) = compute_det_resize_dims(100, 40, 640);
-        assert_eq!(sw, 96);
-        assert_eq!(sh, 32);
+        // Narrow 320x46 tooltip strip must NOT be squashed vertically to 32px
+        let (sw2, sh2, pw2, ph2, pad2) = compute_det_pad_layout(320, 46, 1600);
+        assert_eq!((sw2, sh2, pad2), (320, 46, 8));
+        assert_eq!((pw2, ph2), (352, 64));
+
+        let (sw3, sh3, pw3, ph3, pad3) = compute_det_pad_layout(100, 40, 640);
+        assert_eq!((sw3, sh3, pad3), (100, 40, 8));
+        assert_eq!((pw3, ph3), (128, 64));
+    }
+
+    #[test]
+    fn extract_db_boxes_maps_padded_coords_and_ignores_padding_margin() {
+        let map_w = 128;
+        let map_h = 64;
+        let mut prob = vec![0.0f32; map_w * map_h];
+        // Real blob inside valid region [8..108, 8..48] (original [0..100, 0..40])
+        for y in 18..28 {
+            for x in 28..68 {
+                prob[y * map_w + x] = 0.85;
+            }
+        }
+        // Stray blob strictly inside padded bottom margin (y in 52..60 >= 8 + 40)
+        for y in 52..60 {
+            for x in 10..40 {
+                prob[y * map_w + x] = 0.90;
+            }
+        }
+        let cfg = DetConfig::default();
+        let boxes = extract_db_boxes_from_prob_map_padded(
+            &prob, map_w, map_h, 8.0, 8.0, 100.0, 40.0, 100, 40, &cfg,
+        );
+        assert_eq!(boxes.len(), 1);
+        let b = boxes[0];
+        assert_eq!((b.core_x0, b.core_y0, b.core_x1, b.core_y1), (20, 10, 60, 20));
     }
 
     #[test]

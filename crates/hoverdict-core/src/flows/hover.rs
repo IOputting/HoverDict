@@ -535,6 +535,7 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
             Some((hx, hy)),
             is_none_mode || used_uia_direct,
             true,
+            !used_uia_direct,
         )
         .await;
     });
@@ -547,7 +548,7 @@ pub fn handle_hover_manual_lookup(ctx: Arc<AppContext>, raw_word: String) {
     }
     let gen = ctx.state.hover.seq.fetch_add(1, Ordering::SeqCst) + 1;
     crate::runtime::spawn(async move {
-        lookup_and_emit_hover(&ctx, gen, word, None, None, false, false).await;
+        lookup_and_emit_hover(&ctx, gen, word, None, None, false, false, false).await;
     });
 }
 
@@ -608,6 +609,8 @@ pub fn handle_hover_selection_lookup(
             .await
             .ok()
             .flatten();
+        // Keep the compact dictionary card anchored to the live cursor so "auto-hide when
+        // pointer leaves card" never dismisses it immediately after a mouse gesture.
         let (origin, popup_pos) = if let Some((cx, cy, sw, sh)) = cursor {
             let (hx, hy) = place_avoiding_cursor(ctx.ui.as_ref(), cx, cy, 320, 140, sw, sh);
             (Some((cx, cy)), Some((hx, hy)))
@@ -619,7 +622,7 @@ pub fn handle_hover_selection_lookup(
         } else {
             (None, Some((420, 300)))
         };
-        lookup_and_emit_hover(&ctx, gen, word, origin, popup_pos, true, true).await;
+        lookup_and_emit_hover(&ctx, gen, word, origin, popup_pos, true, true, false).await;
     });
 }
 
@@ -725,6 +728,44 @@ fn hover_result_lacks_meaning(
     !crate::core::cache::hover_result_has_valid_meaning(word, target_lang, res)
 }
 
+/// Generate up to 2 high-precision single-substitution OCR confusable candidates for
+/// monospace/small-font English misreads (e.g. `atchemy` -> `alchemy` where WinRT OCR
+/// confuses serif-`l` with `t`). Only invoked when a primary dictionary lookup returns
+/// no entry, so valid words pay zero extra cost.
+fn ocr_confusable_candidates(word: &str) -> Vec<String> {
+    if word.len() < 4 || word.len() > 28 || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Vec::new();
+    }
+    let bytes = word.as_bytes();
+    let mut out = Vec::new();
+    // 1. `t` -> `l` (most common monospace serif-l misread, e.g. `atchemy` -> `alchemy`)
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b't' {
+            let mut cand = bytes.to_vec();
+            cand[i] = b'l';
+            if let Ok(s) = String::from_utf8(cand) {
+                if !out.contains(&s) {
+                    out.push(s);
+                    if out.len() >= 2 {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    // 2. `rn` -> `m`
+    if let Some(pos) = word.find("rn") {
+        let mut s = String::with_capacity(word.len() - 1);
+        s.push_str(&word[..pos]);
+        s.push('m');
+        s.push_str(&word[pos + 2..]);
+        if !out.contains(&s) && out.len() < 2 {
+            out.push(s);
+        }
+    }
+    out
+}
+
 /// Build an ordered, deduplicated list of enabled hover services (primary + at most 1 fallback).
 /// Delegates to the unified routing helper so auto-translate & word/sentence settings match.
 fn resolve_hover_candidates(
@@ -735,6 +776,7 @@ fn resolve_hover_candidates(
     crate::services::select_hover_services(cfg, is_word)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn lookup_and_emit_hover(
     ctx: &Arc<AppContext>,
     gen: u64,
@@ -743,6 +785,7 @@ async fn lookup_and_emit_hover(
     popup_pos: Option<(i32, i32)>,
     show_now: bool,
     allow_spell_retry: bool,
+    allow_ocr_confusables: bool,
 ) {
     let st = &ctx.state;
     let cfg = st.config_snapshot();
@@ -952,6 +995,55 @@ async fn lookup_and_emit_hover(
     }
 
     let mut corrected_from: Option<String> = None;
+    // Before accepting a machine-translator transliteration (e.g. Google "atchemy" -> "阿切米")
+    // when the primary dictionary found no entry for an OCR-captured English word, try up to 2
+    // local monospace OCR confusable fixes (e.g. `t` -> `l` for `atchemy` -> `alchemy`) on the
+    // primary dictionary service only.
+    let primary_is_dict = matches!(primary_svc.as_str(), "bing_dict" | "youdao" | "freedict");
+    if allow_ocr_confusables
+        && detected == "en"
+        && primary_is_dict
+        && (res.service_id != primary_svc || hover_result_lacks_meaning(&word, &target, &res))
+        && res.parts.is_empty()
+        && tokio::time::Instant::now() < overall_deadline
+    {
+        for cand in ocr_confusable_candidates(&word) {
+            if st.hover.seq.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let rem = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            if let Ok(cand_res) = tokio::time::timeout(
+                rem.min(Duration::from_millis(2500)),
+                st.engine.translate_one(
+                    gen,
+                    &primary_svc,
+                    &cfg,
+                    &cand,
+                    "auto",
+                    &target,
+                    false,
+                    |_| {},
+                ),
+            )
+            .await
+            {
+                if st.hover.seq.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+                if !cand_res.parts.is_empty() && !hover_result_lacks_meaning(&cand, &target, &cand_res)
+                {
+                    corrected_from = Some(word);
+                    word = cand;
+                    res = cand_res;
+                    break;
+                }
+            }
+        }
+    }
+
     if allow_spell_retry
         && cfg.hover_spell_suggest
         && detected == "en"
@@ -1108,5 +1200,12 @@ mod tests {
         assert_eq!(clean_selection_for_lookup("（well-known）"), "well-known");
         assert_eq!(clean_selection_for_lookup("don't!"), "don't");
         assert_eq!(clean_selection_for_lookup("   ...  "), "");
+    }
+
+    #[test]
+    fn ocr_confusable_candidates_fixes_monospace_l_as_t() {
+        assert_eq!(ocr_confusable_candidates("atchemy"), vec!["alchemy".to_string()]);
+        assert_eq!(ocr_confusable_candidates("rnachine"), vec!["machine".to_string()]);
+        assert!(ocr_confusable_candidates("cat").is_empty());
     }
 }

@@ -427,6 +427,10 @@ pub fn set_overlay_pinned(ctx: &AppContext, pinned: bool) {
     ctx.state.overlay.pinned.store(pinned, Ordering::SeqCst);
 }
 
+pub fn refresh_last_ocr_region(ctx: &Arc<AppContext>) {
+    crate::flows::refresh_last_ocr_region(Arc::clone(ctx));
+}
+
 pub fn set_hover_card_hovered(ctx: &AppContext, hovered: bool) {
     ctx.state.hover.card_hovered.store(hovered, Ordering::SeqCst);
 }

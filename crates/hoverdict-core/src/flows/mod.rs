@@ -6,7 +6,7 @@ pub use hover::{
     handle_hover_manual_lookup, handle_hover_selection_lookup, handle_hover_trigger,
     handle_toggle_hover_free,
 };
-pub use ocr::{run_ocr_flow, show_selection_overlay};
+pub use ocr::{refresh_last_ocr_region, run_ocr_flow, show_selection_overlay};
 pub use selection::handle_selection_gesture;
 
 use std::sync::atomic::Ordering;
@@ -22,23 +22,40 @@ use crate::state::{MAX_RAW_SELECTION_CHARS, MAX_SELECTION_CHARS};
 use crate::ui_host::{AppContext, UiEvent, WindowId};
 
 pub fn handle_selection_hotkey_tap(ctx: Arc<AppContext>) {
-    start_selection(ctx, false);
+    start_selection(ctx, false, None);
 }
 
-fn start_selection(ctx: Arc<AppContext>, allow_copy_fallback: bool) {
+fn start_selection(
+    ctx: Arc<AppContext>,
+    allow_copy_fallback: bool,
+    fallback_anchor: Option<(i32, i32)>,
+) {
     #[cfg(target_os = "macos")]
     let origin = crate::platform::apple::pid();
     crate::runtime::spawn(async move {
-        run_translate_selection(ctx, allow_copy_fallback, #[cfg(target_os = "macos")] origin).await;
+        run_translate_selection(
+            ctx,
+            allow_copy_fallback,
+            fallback_anchor,
+            #[cfg(target_os = "macos")]
+            origin,
+        )
+        .await;
     });
 }
 
-fn start_lookup_selection(ctx: Arc<AppContext>) {
+fn start_lookup_selection(ctx: Arc<AppContext>, fallback_anchor: Option<(i32, i32)>) {
     #[cfg(target_os = "macos")]
     let origin = crate::platform::apple::pid();
     crate::runtime::spawn(async move {
-        if let Some((txt, sel_rect)) =
-            read_selected_text(&ctx, true, #[cfg(target_os = "macos")] origin).await
+        if let Some((txt, sel_rect)) = read_selected_text(
+            &ctx,
+            true,
+            fallback_anchor,
+            #[cfg(target_os = "macos")]
+            origin,
+        )
+        .await
         {
             handle_hover_selection_lookup(Arc::clone(&ctx), txt, sel_rect);
         }
@@ -96,9 +113,31 @@ fn apply_linux_hotkey_filter(
     }
 }
 
+fn resolve_fallback_selection_rect(
+    rect: Option<[i32; 4]>,
+    recent_drag_span: Option<[i32; 4]>,
+    recent_consumed_rect: Option<[i32; 4]>,
+    fallback_anchor: Option<(i32, i32)>,
+    text: &str,
+) -> Option<[i32; 4]> {
+    if rect.is_some() {
+        return rect;
+    }
+    if let Some(span) = recent_drag_span {
+        if let Some(r) = selection::compute_selection_rect(Some(span), None, None, text) {
+            return Some(r);
+        }
+    }
+    if let Some(r) = recent_consumed_rect {
+        return Some(r);
+    }
+    fallback_anchor.map(|(gx, gy)| selection::estimate_selection_rect(gx, gy, text))
+}
+
 async fn read_selected_text(
     ctx: &Arc<AppContext>,
     allow_copy_fallback: bool,
+    fallback_anchor: Option<(i32, i32)>,
     #[cfg(target_os = "macos")] origin: u32,
 ) -> Option<(String, Option<[i32; 4]>)> {
     #[cfg(target_os = "macos")]
@@ -168,6 +207,17 @@ async fn read_selected_text(
     if txt.is_empty() {
         None
     } else {
+        let sel_rect = sel_rect.or_else(|| {
+            let effective_anchor = fallback_anchor
+                .or_else(|| st.selection.recent_gesture_anchor(Duration::from_secs(3)));
+            resolve_fallback_selection_rect(
+                None,
+                st.selection.recent_drag_span(Duration::from_secs(20)),
+                st.selection.recent_consumed_rect(Duration::from_secs(20)),
+                effective_anchor,
+                &txt,
+            )
+        });
         Some((txt, sel_rect))
     }
 }
@@ -175,10 +225,17 @@ async fn read_selected_text(
 async fn run_translate_selection(
     ctx: Arc<AppContext>,
     allow_copy_fallback: bool,
+    fallback_anchor: Option<(i32, i32)>,
     #[cfg(target_os = "macos")] origin: u32,
 ) {
-    if let Some((txt, sel_rect)) =
-        read_selected_text(&ctx, allow_copy_fallback, #[cfg(target_os = "macos")] origin).await
+    if let Some((txt, sel_rect)) = read_selected_text(
+        &ctx,
+        allow_copy_fallback,
+        fallback_anchor,
+        #[cfg(target_os = "macos")]
+        origin,
+    )
+    .await
     {
         present_selection(&ctx, &txt, sel_rect).await;
     }
@@ -192,7 +249,11 @@ async fn present_selection(ctx: &Arc<AppContext>, text: &str, rect: Option<[i32;
     }
 }
 
-pub fn handle_mouse_gesture(ctx: Arc<AppContext>, action: String) {
+pub fn handle_mouse_gesture(
+    ctx: Arc<AppContext>,
+    action: String,
+    start_pos: Option<(i32, i32)>,
+) {
     if action.is_empty() {
         return;
     }
@@ -208,7 +269,11 @@ pub fn handle_mouse_gesture(ctx: Arc<AppContext>, action: String) {
                 return;
             }
         }
-        handle_action(&ctx, &action, None);
+        match action.replace('-', "_").as_str() {
+            "translate_selection" => start_selection(Arc::clone(&ctx), true, start_pos),
+            "lookup_selection" => start_lookup_selection(Arc::clone(&ctx), start_pos),
+            _ => handle_action(&ctx, &action, None),
+        }
     });
 }
 
@@ -218,13 +283,14 @@ pub fn handle_action(ctx: &Arc<AppContext>, action: &str, payload: Option<String
         "toggle_mini" => ctx.ui.toggle_mini(),
         "show_mini" => ctx.ui.show_managed_window(WindowId::Mini),
         "translate_selection" => {
-            start_selection(Arc::clone(ctx), true);
+            start_selection(Arc::clone(ctx), true, None);
         }
         "lookup_selection" => {
-            start_lookup_selection(Arc::clone(ctx));
+            start_lookup_selection(Arc::clone(ctx), None);
         }
         "ocr_translate" => run_ocr_flow(Arc::clone(ctx), false),
         "ocr_silent" => run_ocr_flow(Arc::clone(ctx), true),
+        "ocr_refresh_last" => refresh_last_ocr_region(Arc::clone(ctx)),
         "toggle_hover_free" => handle_toggle_hover_free(ctx),
         "query" => {
             if let Some(t) = payload {
@@ -467,5 +533,56 @@ mod tests {
         );
         assert_eq!(forced, "explicit");
         assert_eq!(recorded, vec!["explicit".to_string()]);
+    }
+
+    #[test]
+    fn fallback_selection_rect_prefers_original_text_over_gesture_end() {
+        // 1. Exact rect wins over everything.
+        assert_eq!(
+            resolve_fallback_selection_rect(
+                Some([10, 20, 100, 30]),
+                Some([50, 60, 200, 62]),
+                Some([70, 80, 90, 25]),
+                Some((400, 500)),
+                "hello world",
+            ),
+            Some([10, 20, 100, 30])
+        );
+
+        // 2. When UIA/copy fallback returns None, recent drag span covers the dragged text.
+        let from_drag = resolve_fallback_selection_rect(
+            None,
+            Some([200, 300, 420, 304]),
+            Some([70, 80, 90, 25]),
+            Some((600, 310)),
+            "selected sentence",
+        )
+        .unwrap();
+        assert_eq!(from_drag[0], 196);
+        assert_eq!(from_drag[1], 294);
+
+        // 3. When no drag span exists, consumed rect is reused.
+        assert_eq!(
+            resolve_fallback_selection_rect(
+                None,
+                None,
+                Some([70, 80, 90, 25]),
+                Some((600, 310)),
+                "selected sentence",
+            ),
+            Some([70, 80, 90, 25])
+        );
+
+        // 4. Keyboard selection + mouse gesture falls back to gesture start pos (not end pos).
+        let from_anchor = resolve_fallback_selection_rect(
+            None,
+            None,
+            None,
+            Some((250, 300)),
+            "hello",
+        )
+        .unwrap();
+        assert!((from_anchor[0] + from_anchor[2] / 2 - 250).abs() <= 2);
+        assert!((from_anchor[1] + from_anchor[3] / 2 - 300).abs() <= 2);
     }
 }

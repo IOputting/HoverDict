@@ -189,6 +189,7 @@ impl Default for HoverState {
 pub struct OverlayState {
     pub seq: AtomicU64,
     pub pinned: AtomicBool,
+    last_ocr_rect: Mutex<Option<[i32; 4]>>,
 }
 
 impl OverlayState {
@@ -196,7 +197,16 @@ impl OverlayState {
         Self {
             seq: AtomicU64::new(0),
             pinned: AtomicBool::new(false),
+            last_ocr_rect: Mutex::new(None),
         }
+    }
+
+    pub fn set_last_ocr_rect(&self, rect: Option<[i32; 4]>) {
+        *self.last_ocr_rect.lock_safe() = rect;
+    }
+
+    pub fn last_ocr_rect(&self) -> Option<[i32; 4]> {
+        *self.last_ocr_rect.lock_safe()
     }
 
     pub fn reset(&self) {
@@ -214,7 +224,11 @@ struct SelectionInner {
     pending: PendingSelection,
     last_primary_text: String,
     last_consumed_rect: Option<[i32; 4]>,
+    last_consumed_at: Instant,
     last_consumed_gesture_id: u64,
+    last_drag_span: Option<([i32; 4], Instant)>,
+    #[cfg(target_os = "windows")]
+    last_gesture_anchor: Option<((i32, i32), Instant)>,
     last_gesture_at: Instant,
 }
 
@@ -249,7 +263,11 @@ impl SelectionState {
                 pending: PendingSelection::None,
                 last_primary_text: String::new(),
                 last_consumed_rect: None,
+                last_consumed_at: Instant::now() - Duration::from_secs(60),
                 last_consumed_gesture_id: 0,
+                last_drag_span: None,
+                #[cfg(target_os = "windows")]
+                last_gesture_anchor: None,
                 last_gesture_at: Instant::now() - Duration::from_secs(60),
             }),
         }
@@ -303,6 +321,48 @@ impl SelectionState {
     #[cfg(not(target_os = "linux"))]
     pub fn last_gesture_within(&self, window: Duration) -> bool {
         self.inner.lock_safe().last_gesture_at.elapsed() < window
+    }
+
+    pub fn record_drag_span(&self, span: [i32; 4]) {
+        self.inner.lock_safe().last_drag_span = Some((span, Instant::now()));
+    }
+
+    pub fn recent_drag_span(&self, max_age: Duration) -> Option<[i32; 4]> {
+        self.inner
+            .lock_safe()
+            .last_drag_span
+            .filter(|(_, at)| at.elapsed() < max_age)
+            .map(|(span, _)| span)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn record_gesture_anchor(&self, pos: (i32, i32)) {
+        self.inner.lock_safe().last_gesture_anchor = Some((pos, Instant::now()));
+    }
+
+    pub fn recent_gesture_anchor(&self, max_age: Duration) -> Option<(i32, i32)> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner
+                .lock_safe()
+                .last_gesture_anchor
+                .filter(|(_, at)| at.elapsed() < max_age)
+                .map(|(pos, _)| pos)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = max_age;
+            None
+        }
+    }
+
+    pub fn recent_consumed_rect(&self, max_age: Duration) -> Option<[i32; 4]> {
+        let guard = self.inner.lock_safe();
+        if guard.last_consumed_at.elapsed() < max_age {
+            guard.last_consumed_rect
+        } else {
+            None
+        }
     }
 
     /// Commit a probed selection result bound to `gesture_id`.
@@ -374,6 +434,7 @@ impl SelectionState {
                     guard.last_primary_text = text.clone();
                 }
                 guard.last_consumed_rect = rect;
+                guard.last_consumed_at = Instant::now();
                 guard.last_consumed_gesture_id = gesture_id;
                 Some((text, rect))
             }
@@ -593,8 +654,9 @@ impl AppState {
     pub fn sync_listener_config(&self, cfg: &AppConfig) {
         let mut lc = self.listener_cfg.lock_safe();
         lc.hotkeys = cfg.effective_hotkeys();
-        lc.enable_mouse_selection =
-            cfg.selection_popup_enabled() || (!cfg!(target_os = "macos") && cfg.selection_hotkey_enabled());
+        lc.enable_mouse_selection = cfg.selection_popup_enabled()
+            || (!cfg!(target_os = "macos")
+                && (cfg.selection_hotkey_enabled() || cfg.gesture_uses_selection()));
         lc.enable_hover_lookup = cfg.enable_hover_lookup;
         lc.hover_modifier = cfg.hover_lookup_modifier.clone();
         lc.selection_hold_ms = cfg.selection_hold_ms;

@@ -106,7 +106,7 @@ fn compute_selection_rect_with_drag_delta(
     }
 }
 
-fn compute_selection_rect(
+pub(crate) fn compute_selection_rect(
     drag_span: Option<[i32; 4]>,
     cursor: Option<(i32, i32)>,
     container_rect: Option<[i32; 4]>,
@@ -178,6 +178,9 @@ pub fn handle_selection_gesture(
             return;
         }
         let gesture_id = st.selection.begin_gesture();
+        if let Some(span) = drag_span {
+            st.selection.record_drag_span(span);
+        }
         if ctx.ui.is_window_visible(WindowId::Pop) {
             ctx.ui.hide_window(WindowId::Pop);
         }

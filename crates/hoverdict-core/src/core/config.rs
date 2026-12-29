@@ -846,6 +846,15 @@ impl AppConfig {
         matches!(self.selection_trigger_mode.as_str(), "hotkey" | "both")
     }
 
+    pub fn gesture_uses_selection(&self) -> bool {
+        self.mouse_gestures.enabled
+            && self
+                .mouse_gestures
+                .actions
+                .values()
+                .any(|a| matches!(a.as_str(), "translate_selection" | "lookup_selection"))
+    }
+
     pub fn effective_hotkeys(&self) -> HashMap<String, String> {
         let mut hk = self.hotkeys.clone();
         if !self.selection_hotkey_enabled() {

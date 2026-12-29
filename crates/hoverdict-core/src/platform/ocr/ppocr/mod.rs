@@ -47,7 +47,7 @@ pub(super) fn recognize_protected_lines(
         return Ok(Vec::new());
     }
     let started = std::time::Instant::now();
-    let max_side = if ow.max(oh) > 1920 { 1600 } else { 1280 };
+    let max_side = if ow.max(oh) > 1920 { 1920 } else { 1600 };
     runtime::with_session_pair(det_model, rec_model, cpu_threads, |det_entry, rec_entry| {
         let mut boxes = det::run_det(det_entry, rgb, max_side)?;
         if !regions.is_empty() {

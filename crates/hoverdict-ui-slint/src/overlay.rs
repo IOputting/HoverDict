@@ -13,6 +13,7 @@ use slint::{Color, ComponentHandle, Model, ModelRc, VecModel};
 use crate::{OverlayBlockItem, OverlayWindow};
 
 type NormRect = (f64, f64, f64, f64);
+type QuantizedRegionRect = (i32, i32, i32, i32, i32);
 
 struct OverlayBlockState {
     data: OverlayBlockData,
@@ -34,8 +35,11 @@ struct OverlayInner {
     content_h: f64,
     tools_pos: i32,
     is_selection: bool,
+    truncated_blocks: usize,
     pinned: bool,
     blocks: Vec<OverlayBlockState>,
+    last_region_rects: Option<Vec<QuantizedRegionRect>>,
+    region_sync_scheduled: bool,
 }
 
 impl Default for OverlayInner {
@@ -50,8 +54,11 @@ impl Default for OverlayInner {
             content_h: 120.0,
             tools_pos: 0,
             is_selection: false,
+            truncated_blocks: 0,
             pinned: false,
             blocks: Vec::new(),
+            last_region_rects: None,
+            region_sync_scheduled: false,
         }
     }
 }
@@ -157,6 +164,12 @@ impl OverlayController {
                 if let Some(w) = weak.upgrade() {
                     sync_overlay_region(&w, &inner_c);
                 }
+            });
+        }
+        {
+            let ctx_c = Arc::clone(&ctx);
+            win.on_refresh_region_clicked(move || {
+                controller::refresh_last_ocr_region(&ctx_c);
             });
         }
         {
@@ -298,7 +311,10 @@ impl OverlayController {
             g.content_h = payload.content_h.max(1.0);
             g.tools_pos = tools_pos;
             g.is_selection = payload.is_selection;
+            g.truncated_blocks = payload.truncated_blocks;
             g.pinned = false;
+            g.last_region_rects = None;
+            g.region_sync_scheduled = false;
             g.blocks = payload
                 .blocks
                 .into_iter()
@@ -322,6 +338,7 @@ impl OverlayController {
         win.set_pinned(false);
         win.set_has_preserved_original(false);
         win.set_all_preserved_revealed(false);
+        win.set_is_selection(payload.is_selection);
         win.set_status_text(status_text.into());
         win.set_content_x(payload.content_x as f32);
         win.set_content_y(payload.content_y as f32);
@@ -335,7 +352,7 @@ impl OverlayController {
 
     pub fn apply_block_update(&self, win: &OverlayWindow, upd: OverlayBlockUpdate) {
         let (win_w, win_h) = window_logical_size(win);
-        let updated: Option<(usize, OverlayBlockItem, String, bool, bool)> = {
+        let updated: Option<(usize, OverlayBlockItem, String, bool, bool, bool)> = {
             let Ok(mut g) = self.inner.lock() else { return };
             if g.seq != upd.seq {
                 return;
@@ -406,18 +423,30 @@ impl OverlayController {
                 }
                 let (next_status, has_pres, all_rev) = compute_overlay_status(&g);
                 g.status_text = next_status.clone();
-                (row_idx, item, next_status, has_pres, all_rev)
+                let sync_now = done <= 1 || done == total;
+                (row_idx, item, next_status, has_pres, all_rev, sync_now)
             })
         };
-        if let Some((row_idx, item, next_status, has_pres, all_rev)) = updated {
+        if let Some((row_idx, item, next_status, has_pres, all_rev, sync_now)) = updated {
             if row_idx < self.model.row_count() {
                 self.model.set_row_data(row_idx, item);
             }
             win.set_status_text(next_status.into());
             win.set_has_preserved_original(has_pres);
             win.set_all_preserved_revealed(all_rev);
-            sync_overlay_region(win, &self.inner);
+            if sync_now {
+                sync_overlay_region(win, &self.inner);
+            } else {
+                schedule_overlay_region_sync(win, &self.inner);
+            }
         }
+    }
+
+    pub fn has_revealed_popover(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.blocks.iter().any(|e| e.preserved_original && e.revealed))
+            .unwrap_or(false)
     }
 
     pub fn set_peeking(
@@ -718,24 +747,36 @@ fn compute_overlay_status(g: &OverlayInner) -> (String, bool, bool) {
                 && (e.error.is_some() || e.data.text.trim().is_empty())
         })
         .count();
+    let trunc_suffix = if g.truncated_blocks > 0 {
+        format!(" · 另有 {} 块未处理", g.truncated_blocks)
+    } else {
+        String::new()
+    };
     if preserved_total > 0 {
         if preserved_hidden == 0 {
             let msg = if failed_count > 0 {
-                format!("已展开 {preserved_total} 处 · {failed_count} 处翻译失败 · 点此收起")
+                format!("已展开 {preserved_total} 处 · {failed_count} 处翻译失败{trunc_suffix} · 点此收起")
             } else {
-                format!("已展开 {preserved_total} 处原图译文 · 点此收起")
+                format!("已展开 {preserved_total} 处原图译文{trunc_suffix} · 点此收起")
             };
             return (msg, true, true);
         }
         let msg = if failed_count > 0 {
-            format!("另有 {preserved_hidden} 处保留原图（{failed_count} 处失败）· 点此展开")
+            format!("另有 {preserved_hidden} 处保留原图（{failed_count} 处失败）{trunc_suffix} · 点此展开")
         } else {
-            format!("另有 {preserved_hidden} 处保留原图 · 点此展开")
+            format!("另有 {preserved_hidden} 处保留原图{trunc_suffix} · 点此展开")
         };
         return (msg, true, false);
     }
     if failed_count > 0 {
-        return (format!("{failed_count} 处翻译失败"), false, false);
+        return (format!("{failed_count} 处翻译失败{trunc_suffix}"), false, false);
+    }
+    if g.truncated_blocks > 0 {
+        return (
+            format!("仅处理前 {total} 块 · 另有 {} 块未处理，可缩小选区", g.truncated_blocks),
+            false,
+            false,
+        );
     }
     (String::new(), false, false)
 }
@@ -749,9 +790,9 @@ fn compute_preserved_popup_rect(
     geom: OverlayGeom,
 ) -> ((f64, f64, f64, f64), f32) {
     let pop_fs = if geom.win_h < 120.0 { 11.0 } else { 12.0 };
-    let pad_x = 14.0;
-    let pad_y = 8.0;
-    let max_card_w = (geom.win_w - 8.0).clamp(64.0, 320.0);
+    let pad_x = 28.0; // 7px left + 21px right (for collapse button)
+    let pad_y = 10.0;
+    let max_card_w = (geom.win_w - 8.0).clamp(64.0, 360.0);
     let max_line_units = display_text
         .split('\n')
         .map(|para| para.chars().map(glyph_units).sum::<f64>())
@@ -826,6 +867,21 @@ fn build_block_item(
             Color::from_rgb_u8(255, 255, 255)
         },
     );
+    let (has_backdrop, backdrop) = match &b.backdrop {
+        Some(bd)
+            if bd.width > 0
+                && bd.height > 0
+                && bd.rgb.len() == (bd.width as usize) * (bd.height as usize) * 3 =>
+        {
+            let buf = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(
+                &bd.rgb,
+                bd.width,
+                bd.height,
+            );
+            (true, slint::Image::from_rgb8(buf))
+        }
+        _ => (false, slint::Image::default()),
+    };
     BuiltBlockItem {
         item: OverlayBlockItem {
             idx: b.idx as i32,
@@ -842,10 +898,13 @@ fn build_block_item(
                     Color::from_rgb_u8(33, 31, 28)
                 },
             ),
+            has_backdrop,
+            backdrop,
             text: display_text.into(),
             loading: b.loading,
             has_error,
             font_size: font_px,
+            bold: b.bold,
             center_v,
             visible,
             compact,
@@ -862,63 +921,113 @@ fn build_block_item(
     }
 }
 
+fn schedule_overlay_region_sync(win: &OverlayWindow, inner: &Arc<Mutex<OverlayInner>>) {
+    let should_schedule = {
+        let Ok(mut g) = inner.lock() else { return };
+        if g.region_sync_scheduled {
+            false
+        } else {
+            g.region_sync_scheduled = true;
+            true
+        }
+    };
+    if !should_schedule {
+        return;
+    }
+    let weak = win.as_weak();
+    let inner_c = Arc::clone(inner);
+    slint::Timer::single_shot(Duration::from_millis(16), move || {
+        if let Some(w) = weak.upgrade() {
+            sync_overlay_region(&w, &inner_c);
+        } else if let Ok(mut g) = inner_c.lock() {
+            g.region_sync_scheduled = false;
+        }
+    });
+}
+
 fn sync_overlay_region(win: &OverlayWindow, inner: &Arc<Mutex<OverlayInner>>) {
     if win.get_space_peeking() {
+        if let Ok(mut g) = inner.lock() {
+            g.last_region_rects = None;
+            g.region_sync_scheduled = false;
+        }
         crate::win_native::apply_overlay_region(win.window(), &[]);
         return;
     }
     let eye_only = win.get_eye_peeking();
     let (win_w, win_h) = window_logical_size(win);
 
-    let Ok(g) = inner.lock() else { return };
-    let mut rects: Vec<(f64, f64, f64, f64, f64)> = Vec::with_capacity(g.blocks.len() + 2);
+    let rects: Vec<(f64, f64, f64, f64, f64)> = {
+        let Ok(mut g) = inner.lock() else { return };
+        g.region_sync_scheduled = false;
+        let mut rects: Vec<(f64, f64, f64, f64, f64)> = Vec::with_capacity(g.blocks.len() + 2);
 
-    let tb_w = 146.0;
-    let tb_h = 28.0;
-    let tb_x = (win_w.max(g.content_x + g.content_w) - tb_w - 4.0).max(4.0);
-    let tb_y = match g.tools_pos {
-        1 => (win_h.max(g.content_y + g.content_h + 32.0) - tb_h - 2.0).max(2.0),
-        2 => g.content_y + 4.0,
-        _ => 2.0,
-    };
-    rects.push((tb_x, tb_y, tb_w, tb_h, 7.0));
+        let tb_w = if g.is_selection { 146.0 } else { 172.0 };
+        let tb_h = 28.0;
+        let tb_x = (win_w.max(g.content_x + g.content_w) - tb_w - 4.0).max(4.0);
+        let tb_y = match g.tools_pos {
+            1 => (win_h.max(g.content_y + g.content_h + 32.0) - tb_h - 2.0).max(2.0),
+            2 => g.content_y + 4.0,
+            _ => 2.0,
+        };
+        rects.push((tb_x, tb_y, tb_w, tb_h, 7.0));
 
-    if !g.status_text.is_empty() {
-        let avail_w = (tb_x - 10.0).max(0.0);
-        if avail_w >= 56.0 {
-            let pref_w = g.status_text.chars().count() as f64 * 11.0 + 24.0;
-            let sp_w = pref_w.min(avail_w);
-            let sp_x = (tb_x - sp_w - 6.0).max(4.0);
-            rects.push((sp_x, tb_y + 1.0, sp_w, 26.0, 7.0));
-        }
-    }
-
-    if !eye_only {
-        for entry in &g.blocks {
-            if entry.data.loading {
-                continue;
+        if !g.status_text.is_empty() {
+            let avail_w = (tb_x - 10.0).max(0.0);
+            if avail_w >= 56.0 {
+                let units: f64 = g.status_text.chars().map(glyph_units).sum();
+                let pref_w = units * 11.0 + 22.0;
+                let sp_w = pref_w.min(avail_w);
+                let sp_x = (tb_x - sp_w - 6.0).max(4.0);
+                rects.push((sp_x, tb_y + 1.0, sp_w, 26.0, 7.0));
             }
-            if entry.visible_fit {
-                let bx = g.content_x + entry.eff_rect.0 * g.content_w;
-                let by = g.content_y + entry.eff_rect.1 * g.content_h;
-                let bw = entry.eff_rect.2 * g.content_w;
-                let bh = entry.eff_rect.3 * g.content_h;
-                let rad = if bh < 22.0 || bw < 48.0 { 2.0 } else { 4.0 };
-                rects.push((bx, by, bw, bh, rad));
-            } else if entry.preserved_original {
-                if entry.revealed {
-                    let (px, py, pw, ph) = entry.pop_rect;
-                    rects.push((px, py, pw, ph, 6.0));
-                } else {
+        }
+
+        if !eye_only {
+            for entry in &g.blocks {
+                if entry.data.loading {
+                    continue;
+                }
+                if entry.visible_fit {
                     let bx = g.content_x + entry.eff_rect.0 * g.content_w;
                     let by = g.content_y + entry.eff_rect.1 * g.content_h;
-                    let bw = (entry.eff_rect.2 * g.content_w).max(12.0);
-                    let bh = (entry.eff_rect.3 * g.content_h).max(12.0);
-                    rects.push((bx, by, bw, bh, 3.0));
+                    let bw = entry.eff_rect.2 * g.content_w;
+                    let bh = entry.eff_rect.3 * g.content_h;
+                    let rad = if bh < 22.0 || bw < 48.0 { 2.0 } else { 4.0 };
+                    rects.push((bx, by, bw, bh, rad));
+                } else if entry.preserved_original {
+                    if entry.revealed {
+                        let (px, py, pw, ph) = entry.pop_rect;
+                        rects.push((px, py, pw, ph, 6.0));
+                    } else {
+                        let bx = g.content_x + entry.eff_rect.0 * g.content_w;
+                        let by = g.content_y + entry.eff_rect.1 * g.content_h;
+                        let bw = (entry.eff_rect.2 * g.content_w).max(12.0);
+                        let bh = (entry.eff_rect.3 * g.content_h).max(12.0);
+                        rects.push((bx, by, bw, bh, 3.0));
+                    }
                 }
             }
         }
-    }
+
+        let quantized: Vec<QuantizedRegionRect> = rects
+            .iter()
+            .map(|&(x, y, w, h, r)| {
+                (
+                    x.round() as i32,
+                    y.round() as i32,
+                    w.round() as i32,
+                    h.round() as i32,
+                    r.round() as i32,
+                )
+            })
+            .collect();
+        if g.last_region_rects.as_ref() == Some(&quantized) {
+            return;
+        }
+        g.last_region_rects = Some(quantized);
+        rects
+    };
 
     crate::win_native::apply_overlay_region(win.window(), &rects);
 }
@@ -1118,6 +1227,8 @@ mod tests {
             bg: "#ffffff".into(),
             fg: "#211f1c".into(),
             dark: false,
+            bold: false,
+            backdrop: None,
             text: "文件".into(),
             loading: false,
         };
@@ -1163,6 +1274,8 @@ mod tests {
             bg: "#ffffff".into(),
             fg: "#211f1c".into(),
             dark: false,
+            bold: false,
+            backdrop: None,
             text: "这是一段比选框更长的中文译文".into(),
             loading: false,
         };
@@ -1224,6 +1337,8 @@ mod tests {
                     bg: "#ffffff".into(),
                     fg: "#211f1c".into(),
                     dark: false,
+                    bold: false,
+                    backdrop: None,
                     text: text.into(),
                     loading: false,
                 },

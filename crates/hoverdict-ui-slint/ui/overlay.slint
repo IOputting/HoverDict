@@ -16,6 +16,7 @@ export component OverlayWindow inherits Window {
     in-out property <bool> copy-flashed: false;
     in-out property <bool> has-preserved-original: false;
     in-out property <bool> all-preserved-revealed: false;
+    in-out property <bool> is-selection: false;
     in-out property <string> status-text: "";
     in-out property <length> content-x: 0px;
     in-out property <length> content-y: 0px;
@@ -33,6 +34,7 @@ export component OverlayWindow inherits Window {
     callback toggle-pin-clicked();
     callback close-clicked();
     callback peek-changed();
+    callback refresh-region-clicked();
     callback toggle-preserved-block(int);
     callback toggle-all-preserved();
 
@@ -93,10 +95,17 @@ export component OverlayWindow inherits Window {
                 y: blk.y-pct * parent.height;
                 width: blk.w-pct * parent.width;
                 height: blk.h-pct * parent.height;
-                background: blk.bg;
-                border-radius: blk.compact ? 2px : 4px;
+                background: blk.has-backdrop ? transparent : blk.bg;
+                border-radius: blk.has-backdrop ? 0px : (blk.compact ? 2px : 4px);
                 clip: true;
                 visible: blk.visible && !blk.loading;
+
+                if blk.has-backdrop: Image {
+                    width: 100%;
+                    height: 100%;
+                    source: blk.backdrop;
+                    image-fit: fill;
+                }
 
                 TextInput {
                     x: blk.compact ? 2px : 4px;
@@ -108,6 +117,7 @@ export component OverlayWindow inherits Window {
                     selection-background-color: Theme.primary;
                     selection-foreground-color: Theme.on-primary;
                     font-size: blk.font-size;
+                    font-weight: blk.bold ? 700 : 400;
                     read-only: true;
                     single-line: false;
                     wrap: word-wrap;
@@ -167,6 +177,7 @@ export component OverlayWindow inherits Window {
         }
 
         // Topmost layer for click-revealed preserved-original translation cards (above all regular blocks).
+        // Scrollable + selectable so long translations are always completely readable and copyable.
         for blk in root.blocks: Rectangle {
             x: blk.pop-x;
             y: blk.pop-y;
@@ -182,25 +193,57 @@ export component OverlayWindow inherits Window {
             drop-shadow-offset-y: 2px;
             clip: true;
 
-            Text {
+            Flickable {
                 x: 7px;
                 y: 4px;
-                width: max(8px, parent.width - 14px);
+                width: max(8px, parent.width - 28px);
                 height: max(8px, parent.height - 8px);
-                text: blk.text;
-                color: blk.fg;
-                font-size: blk.pop-font-size;
-                wrap: word-wrap;
-                vertical-alignment: center;
+                content-width: self.width;
+                content-height: max(self.height, pop-txt.preferred-height + 2px);
+
+                pop-txt := TextInput {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: max(parent.height, self.preferred-height);
+                    text: blk.text;
+                    color: blk.fg;
+                    selection-background-color: Theme.primary;
+                    selection-foreground-color: Theme.on-primary;
+                    font-size: blk.pop-font-size;
+                    read-only: true;
+                    single-line: false;
+                    wrap: word-wrap;
+                    vertical-alignment: top;
+                }
             }
 
-            TouchArea {
-                width: 100%;
-                height: 100%;
-                mouse-cursor: pointer;
-                pointer-event(ev) => {
-                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
-                        root.toggle-preserved-block(blk.idx);
+            // Compact top-right collapse button so scrolling/selecting text never dismisses the card
+            Rectangle {
+                x: max(2px, parent.width - 20px);
+                y: 3px;
+                width: 17px;
+                height: 17px;
+                border-radius: 4px;
+                background: pop-close-ta.has-hover ? Theme.surface-alt : transparent;
+
+                Image {
+                    width: 10px;
+                    height: 10px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    source: @image-url("icons/ui/x.svg");
+                    colorize: pop-close-ta.has-hover ? Theme.danger : Theme.muted;
+                }
+
+                pop-close-ta := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    mouse-cursor: pointer;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                            root.toggle-preserved-block(blk.idx);
+                        }
                     }
                 }
             }
@@ -254,7 +297,7 @@ export component OverlayWindow inherits Window {
         // Floating toolbar: stays subtly visible when not Space-peeking; during Eye-button peek
         // the toolbar stays opaque so pointer-up is always received.
         toolbar := Rectangle {
-            width: 146px;
+            width: root.is-selection ? 146px : 172px;
             height: 28px;
             x: max(4px, root.width - self.width - 4px);
             y: root.tools-pos == 1 ? max(2px, root.height - self.height - 2px)
@@ -307,6 +350,12 @@ export component OverlayWindow inherits Window {
                             }
                         }
                     }
+                }
+
+                if !root.is-selection: IconBtn {
+                    icon: @image-url("icons/ui/retry.svg");
+                    btn-size: 24px;
+                    clicked => { root.refresh-region-clicked(); }
                 }
 
                 IconBtn {

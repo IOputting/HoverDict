@@ -79,8 +79,8 @@ export component HoverWindow inherits Window {
             height: self.preferred-height;
             background: Theme.popup;
             border-radius: root.opaque-card ? 0px : 12px;
-            border-width: root.opaque-card ? 0px : 1px;
-            border-color: Theme.outline;
+            border-width: root.opaque-card ? 0px : 1.5px;
+            border-color: Theme.dark ? #3d3b38 : #bab4ac;
             clip: true;
 
             TouchArea {

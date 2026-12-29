@@ -20,7 +20,7 @@ use super::state_machine::win_keys::WinKeyMap;
 use super::state_machine::InputStateMachine;
 use super::{
     is_hotkey_recording, is_synthetic_input_suppressed, InputAction, ListenerConfig,
-    LISTENER_CFG_VER,
+    HOVERDICT_SYNTHETIC_EXTRA_INFO, LISTENER_CFG_VER,
 };
 
 const LLKHF_INJECTED_FLAG: u32 = 0x0000_0010;
@@ -196,8 +196,103 @@ fn gesture_short_click_replays_after_hook_borrow_and_drag_emits_gesture() {
     );
     assert!(matches!(
         rx.try_recv(),
-        Ok(InputAction::MouseGesture(ref s)) if s == "toggle_hover_free"
+        Ok(InputAction::MouseGesture { ref action, start_pos: Some((100, 100)) }) if action == "toggle_hover_free"
     ));
+}
+
+#[test]
+fn third_party_injected_hotkeys_work_while_hoverdict_copy_probe_is_ignored() {
+    use super::state_machine::win_keys::{
+        VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_SHIFT,
+    };
+
+    let snap = ListenerConfig {
+        hotkeys: [
+            ("toggle_mini".into(), "Ctrl+Alt+N".into()),
+            ("lookup_selection".into(), "Ctrl+Shift+F9".into()),
+        ]
+        .into(),
+        enable_mouse_selection: false,
+        enable_hover_lookup: false,
+        hover_modifier: "ctrl".into(),
+        selection_hold_ms: 0,
+        hover_hold_ms: 0,
+        hover_delay_ms: 350,
+        enable_mouse_gestures: false,
+        gesture_button: "right".into(),
+        gesture_min_distance_px: 60,
+        gesture_actions: Default::default(),
+    };
+    let (tx, rx) = mpsc::channel();
+    let mut adapter = HookAdapter {
+        cfg: Arc::new(Mutex::new(snap.clone())),
+        local_ver: LISTENER_CFG_VER.load(Ordering::Acquire),
+        tx,
+        timer_id: 0,
+        down_fg_hwnd: 0,
+        down_fg_rect: (0, 0, 0, 0),
+        gesture_btn_active: None,
+        sm: InputStateMachine::new(snap, Instant::now()),
+    };
+    let make_kb = |vk: u32, extra: usize| {
+        // SAFETY: KBDLLHOOKSTRUCT only contains integer fields.
+        let mut kb: KBDLLHOOKSTRUCT = unsafe { std::mem::zeroed() };
+        kb.vkCode = vk;
+        kb.flags = LLKHF_INJECTED_FLAG;
+        kb.dwExtraInfo = extra;
+        kb
+    };
+
+    // 1. Third-party Quicker-style Ctrl+Shift+F9 (generic or L-side VKs) triggers lookup_selection
+    adapter.on_keyboard_inner(WM_KEYDOWN, &make_kb(VK_CONTROL, 0), false, false);
+    adapter.on_keyboard_inner(WM_KEYDOWN, &make_kb(VK_SHIFT, 0), false, false);
+    adapter.on_keyboard_inner(WM_KEYDOWN, &make_kb(0x78, 0), false, false);
+    adapter.on_keyboard_inner(WM_KEYUP, &make_kb(0x78, 0), false, false);
+    adapter.on_keyboard_inner(WM_KEYUP, &make_kb(VK_SHIFT, 0), false, false);
+    adapter.on_keyboard_inner(WM_KEYUP, &make_kb(VK_CONTROL, 0), false, false);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(InputAction::Hotkey(ref s)) if s == "lookup_selection"
+    ));
+
+    // 2. Third-party Quicker-style Ctrl+Alt+N (WM_SYSKEYDOWN when Alt is held) triggers toggle_mini
+    adapter.on_keyboard_inner(WM_KEYDOWN, &make_kb(VK_LCONTROL, 0), false, false);
+    adapter.on_keyboard_inner(WM_SYSKEYDOWN, &make_kb(VK_MENU, 0), false, false);
+    adapter.on_keyboard_inner(WM_SYSKEYDOWN, &make_kb(0x4E, 0), false, false);
+    adapter.on_keyboard_inner(WM_SYSKEYUP, &make_kb(0x4E, 0), false, false);
+    adapter.on_keyboard_inner(WM_KEYUP, &make_kb(VK_MENU, 0), false, false);
+    adapter.on_keyboard_inner(WM_KEYUP, &make_kb(VK_LCONTROL, 0), false, false);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(InputAction::Hotkey(ref s)) if s == "toggle_mini"
+    ));
+
+    // 3. HoverDict's own synthetic probe (dwExtraInfo == HOVERDICT_SYNTHETIC_EXTRA_INFO) is ignored
+    adapter.on_keyboard_inner(
+        WM_KEYDOWN,
+        &make_kb(VK_LCONTROL, HOVERDICT_SYNTHETIC_EXTRA_INFO),
+        false,
+        false,
+    );
+    adapter.on_keyboard_inner(
+        WM_KEYDOWN,
+        &make_kb(VK_LMENU, HOVERDICT_SYNTHETIC_EXTRA_INFO),
+        false,
+        false,
+    );
+    adapter.on_keyboard_inner(
+        WM_KEYDOWN,
+        &make_kb(0x4E, HOVERDICT_SYNTHETIC_EXTRA_INFO),
+        false,
+        false,
+    );
+    assert!(rx.try_recv().is_err());
+
+    // 4. Injected events during HoverDict's own suppression window are also ignored
+    adapter.on_keyboard_inner(WM_KEYDOWN, &make_kb(VK_LCONTROL, 0), false, true);
+    adapter.on_keyboard_inner(WM_KEYDOWN, &make_kb(VK_LSHIFT, 0), false, true);
+    adapter.on_keyboard_inner(WM_KEYDOWN, &make_kb(0x78, 0), false, true);
+    assert!(rx.try_recv().is_err());
 }
 
 impl HookAdapter {
@@ -240,9 +335,28 @@ impl HookAdapter {
     }
 
     fn on_keyboard(&mut self, msg: u32, kb: &KBDLLHOOKSTRUCT) {
-        // Ignore OS-injected synthetic keystrokes (e.g. HoverDict's own Ctrl+Insert copy probe)
-        // at the kernel hook level so they can NEVER false-trigger selection or hover hotkeys.
-        if (kb.flags & LLKHF_INJECTED_FLAG) != 0 {
+        self.on_keyboard_inner(
+            msg,
+            kb,
+            is_hotkey_recording(),
+            is_synthetic_input_suppressed(),
+        );
+    }
+
+    fn on_keyboard_inner(
+        &mut self,
+        msg: u32,
+        kb: &KBDLLHOOKSTRUCT,
+        recording: bool,
+        synthetic_suppressed: bool,
+    ) {
+        let is_injected = (kb.flags & LLKHF_INJECTED_FLAG) != 0;
+        // Ignore HoverDict's own synthetic keystrokes (e.g. Ctrl+Insert / Ctrl+C copy probes)
+        // while allowing third-party shortcut/automation tools (Quicker, AutoHotkey, PowerToys)
+        // to trigger HoverDict global hotkeys normally.
+        if is_injected
+            && (kb.dwExtraInfo == HOVERDICT_SYNTHETIC_EXTRA_INFO || synthetic_suppressed)
+        {
             return;
         }
         self.sync_cfg();
@@ -251,13 +365,19 @@ impl HookAdapter {
         if !is_down && !is_up {
             return;
         }
-        let suppressed = is_hotkey_recording() || is_synthetic_input_suppressed();
+        let suppressed = recording || synthetic_suppressed;
         let acts = self.sm.on_key::<WinKeyMap>(
             kb.vkCode,
             is_down,
             Instant::now(),
             suppressed,
             |vk| {
+                // Fast SendInput batches from third-party tools (Quicker/AHK) deliver
+                // modifier-down and key-down before GetAsyncKeyState updates asynchronously;
+                // trust our own tracked down_codes for injected events.
+                if is_injected {
+                    return true;
+                }
                 // SAFETY: `GetAsyncKeyState` is a stateless Win32 query safe for any virtual key code.
                 unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
             },
@@ -369,6 +489,9 @@ impl HookAdapter {
                     self.sync_timer();
                     return MouseHookOutcome::Suppress;
                 }
+                if !recording {
+                    let _ = self.tx.send(InputAction::ExternalGestureAnchor(pos));
+                }
                 let acts = self.sm.on_rbutton_down(pos, recording);
                 self.emit_all(acts);
                 self.sync_timer();
@@ -392,10 +515,15 @@ impl HookAdapter {
                 self.emit_all(acts);
                 self.sync_timer();
             }
-            WM_MBUTTONDOWN if self.sm.on_gesture_button_down(pos, "middle", recording) => {
-                self.gesture_btn_active = Some("middle");
-                self.sync_timer();
-                return MouseHookOutcome::Suppress;
+            WM_MBUTTONDOWN => {
+                if self.sm.on_gesture_button_down(pos, "middle", recording) {
+                    self.gesture_btn_active = Some("middle");
+                    self.sync_timer();
+                    return MouseHookOutcome::Suppress;
+                }
+                if !recording {
+                    let _ = self.tx.send(InputAction::ExternalGestureAnchor(pos));
+                }
             }
             WM_MBUTTONUP if self.gesture_btn_active == Some("middle") => {
                 self.gesture_btn_active = None;

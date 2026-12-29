@@ -28,6 +28,13 @@ pub use windows::start_input_listener;
 pub(crate) static LISTENER_CFG_VER: AtomicU64 = AtomicU64::new(1);
 static HOTKEY_RECORDING: AtomicBool = AtomicBool::new(false);
 
+/// `dwExtraInfo` tag stamped onto HoverDict's own synthetic copy probes (`Ctrl+Insert` / `Ctrl+C`)
+/// so the Windows low-level keyboard hook ignores HoverDict's internal probes while still allowing
+/// third-party shortcut/automation tools (Quicker, AutoHotkey, PowerToys, mouse macros) to
+/// trigger HoverDict global hotkeys.
+#[cfg(target_os = "windows")]
+pub const HOVERDICT_SYNTHETIC_EXTRA_INFO: usize = 0x4844_4943;
+
 /// Signal the input listener threads that ListenerConfig has been updated.
 pub fn notify_listener_config_changed() {
     LISTENER_CFG_VER.fetch_add(1, Ordering::Release);
@@ -80,13 +87,24 @@ pub enum InputAction {
         drag_span: Option<[i32; 4]>,
         evdev_delta: Option<(i32, i32)>,
     },
+    /// Lightweight left-drag / double-click coordinates recorded even when built-in
+    /// mouse selection probing is disabled (zero UIA/clipboard I/O), so external
+    /// gesture tools (Quicker, WGestures, MouseInc, AHK) still anchor over the text.
+    SelectionSpan([i32; 4]),
+    /// Pointer coordinates at right/middle button press when built-in gestures are off,
+    /// used as a last-resort anchor for keyboard-selected text triggered via external gestures.
+    #[cfg(target_os = "windows")]
+    ExternalGestureAnchor((i32, i32)),
     HoverTrigger,
     HoverRelease,
     CancelHover,
     OverlayPeek(bool),
     OutsideClick,
     Dismiss,
-    MouseGesture(String),
+    MouseGesture {
+        action: String,
+        start_pos: Option<(i32, i32)>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -345,6 +363,7 @@ mod tests {
     fn synthetic_input_suppression_window_works() {
         suppress_synthetic_input(120);
         assert!(is_synthetic_input_suppressed());
+        SYNTHETIC_UNTIL_MS.store(0, Ordering::SeqCst);
     }
 
     #[test]

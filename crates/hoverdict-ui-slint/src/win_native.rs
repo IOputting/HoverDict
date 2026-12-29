@@ -186,6 +186,33 @@ pub fn configure_toast_window(win: &slint::Window) {
     });
 }
 
+/// On Windows, the very first `win.show()` creates and maps the HWND before
+/// `configure_popup_window` can strip `WS_CAPTION` and disable `uxtheme`.
+/// Cycling `SW_HIDE -> SW_SHOWNOACTIVATE` right after subclassing forces a clean
+/// full-window Slint blit onto the frameless `WS_POPUP` surface with zero stale
+/// classic caption pixels (`#D7E4F2`) or first-show white line.
+pub fn reset_first_show_popup_surface(win: &slint::Window) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = win.with_winit_window(|w| {
+            if let Some(raw) = win32_hwnd(w) {
+                use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
+                };
+                unsafe {
+                    let _ = ShowWindow(raw, SW_HIDE);
+                    let _ = ShowWindow(raw, SW_SHOWNOACTIVATE);
+                    let _ = InvalidateRect(raw, std::ptr::null(), 0);
+                }
+            }
+        });
+        win.request_redraw();
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = win;
+}
+
 /// Hint the OS allocator to release freed heap / softbuffer / GDI pages from the process
 /// working set when heavy windows are hidden or destroyed. Zero impact on active rendering.
 pub fn trim_process_working_set() {
@@ -238,7 +265,9 @@ pub fn apply_rounded_region_phys(
                 let right = (pw - inset).max(inset + 4);
                 let bottom = (ph - inset).max(inset + 4);
                 unsafe {
-                    let rgn = CreateRoundRectRgn(inset, inset, right, bottom, diam, diam);
+                    // CreateRoundRectRgn excludes the right/bottom boundary pixel (right-1, bottom-1),
+                    // so pass right + 1, bottom + 1 to preserve symmetrical 4-sided card borders.
+                    let rgn = CreateRoundRectRgn(inset, inset, right + 1, bottom + 1, diam, diam);
                     if !rgn.is_null() {
                         // Ownership of `rgn` transfers to OS only when SetWindowRgn succeeds (non-zero).
                         // Pass bRedraw=0 so Win32 doesn't synchronously paint a GDI frame before Slint redraws.
@@ -327,7 +356,7 @@ pub fn apply_overlay_region(win: &slint::Window, rects_logical: &[(f64, f64, f64
                         }
                     }
                     // Ownership of `acc` transfers to the OS on success.
-                    if SetWindowRgn(raw, acc, 1) == 0 {
+                    if SetWindowRgn(raw, acc, 0) == 0 {
                         let _ = DeleteObject(acc);
                     }
                     let _ = InvalidateRect(raw, std::ptr::null(), 0);
