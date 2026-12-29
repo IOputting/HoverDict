@@ -182,6 +182,7 @@ struct SlintUiRegistry {
     cache: Arc<WindowCache>,
     mini: Option<(MiniWindow, MiniController)>,
     pop: Option<(PopWindow, PopController)>,
+    pop_show_gen: u64,
     toast: Option<ToastWindow>,
     toast_gen: u64,
     hover: Option<(HoverWindow, HoverController)>,
@@ -220,6 +221,7 @@ impl SlintHost {
                 cache,
                 mini: None,
                 pop: None,
+                pop_show_gen: 0,
                 toast: None,
                 toast_gen: 0,
                 hover: None,
@@ -555,7 +557,11 @@ impl SlintUiRegistry {
             let ctx_c = Arc::clone(&self.ctx);
             let cache_c = Arc::clone(&self.cache);
             let weak = win.as_weak();
-            win.window().on_winit_window_event(move |_, ev| {
+            let native_configured = std::cell::Cell::new(false);
+            win.window().on_winit_window_event(move |ww, ev| {
+                if !native_configured.replace(true) {
+                    configure_popup_window(ww, false);
+                }
                 match ev {
                     winit::event::WindowEvent::MouseInput {
                         state: winit::event::ElementState::Pressed,
@@ -596,7 +602,11 @@ impl SlintUiRegistry {
             let cache_c = Arc::clone(&self.cache);
             let weak = win.as_weak();
             let pointer = ctrl.clone();
-            win.window().on_winit_window_event(move |_, ev| {
+            let native_configured = std::cell::Cell::new(false);
+            win.window().on_winit_window_event(move |ww, ev| {
+                if !native_configured.replace(true) {
+                    configure_popup_window(ww, false);
+                }
                 match ev {
                     winit::event::WindowEvent::CursorEntered { .. }
                     | winit::event::WindowEvent::CursorMoved { .. }
@@ -663,7 +673,11 @@ impl SlintUiRegistry {
             let ctx_c = Arc::clone(&self.ctx);
             let cache_c = Arc::clone(&self.cache);
             let weak = win.as_weak();
-            win.window().on_winit_window_event(move |_, ev| {
+            let native_configured = std::cell::Cell::new(false);
+            win.window().on_winit_window_event(move |ww, ev| {
+                if !native_configured.replace(true) {
+                    configure_popup_window(ww, true);
+                }
                 match ev {
                     winit::event::WindowEvent::MouseWheel { .. } => {
                         let has_popover = UI_REG.with(|cell| {
@@ -707,6 +721,7 @@ impl SlintUiRegistry {
                                 UI_REG.with(|cell| {
                                     if let Some(reg) = cell.borrow().as_ref() {
                                         if let Some((w, ctrl)) = &reg.overlay {
+                                            ctrl.invalidate_region_cache();
                                             ctrl.refit_blocks(w);
                                         }
                                     }
@@ -1094,6 +1109,7 @@ impl SlintUiRegistry {
         match id {
             WindowId::Mini => self.hide_mini_now(),
             WindowId::Pop => {
+                self.pop_show_gen = self.pop_show_gen.wrapping_add(1);
                 if let Some((win, _)) = &self.pop {
                     let _ = win.hide();
                 }
@@ -1120,6 +1136,7 @@ impl SlintUiRegistry {
     fn destroy_window_now(&mut self, id: WindowId) {
         match id {
             WindowId::Pop => {
+                self.pop_show_gen = self.pop_show_gen.wrapping_add(1);
                 if let Some((win, _)) = self.pop.take() {
                     let _ = win.hide();
                 }
@@ -1166,20 +1183,10 @@ impl SlintUiRegistry {
     fn show_popup_at_now(&mut self, id: WindowId, px: i32, py: i32) {
         match id {
             WindowId::Pop => {
-                let is_first = self.pop.is_none();
                 self.ensure_pop();
+                self.pop_show_gen = self.pop_show_gen.wrapping_add(1);
+                let pop_gen = self.pop_show_gen;
                 if let Some((win, _)) = &self.pop {
-                    // Seed position BEFORE `win.show()` so Windows creates the first HWND
-                    // directly at `(px, py)` on the target monitor instead of CW_USEDEFAULT.
-                    #[cfg(target_os = "macos")]
-                    win.window()
-                        .set_position(slint::LogicalPosition::new(px as f32, py as f32));
-                    #[cfg(not(target_os = "macos"))]
-                    win.window()
-                        .set_position(slint::PhysicalPosition::new(px, py));
-
-                    let _ = win.show();
-                    configure_popup_window(win.window(), false);
                     #[cfg(target_os = "macos")]
                     let (pw, ph) = (36, 36);
                     #[cfg(not(target_os = "macos"))]
@@ -1187,66 +1194,71 @@ impl SlintUiRegistry {
                         let sf = monitor_scale_at(self.ctx.ui.as_ref(), px, py);
                         ((36.0 * sf).round() as i32, (36.0 * sf).round() as i32)
                     };
-                    position_popup_window(win.window(), px, py, pw, ph, false, true);
-                    apply_rounded_region_phys(win.window(), pw, ph, 9.0, 2.0);
-                    if is_first {
-                        crate::win_native::reset_first_show_popup_surface(win.window());
+
+                    #[cfg(target_os = "macos")]
+                    {
+                        win.window()
+                            .set_position(slint::LogicalPosition::new(px as f32, py as f32));
+                        win.window()
+                            .set_size(slint::LogicalSize::new(pw as f32, ph as f32));
                     }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        win.window()
+                            .set_position(slint::PhysicalPosition::new(px, py));
+                        win.window()
+                            .set_size(slint::PhysicalSize::new(pw.max(16) as u32, ph.max(16) as u32));
+                    }
+
                     self.cache.set_visible(WindowId::Pop, true);
-                    self.cache
-                        .set_outer_rect(WindowId::Pop, read_window_outer_rect(win.window()));
-                    if is_first {
-                        // Guard against first-show WM_DPICHANGED / SWP_FRAMECHANGED paint race:
-                        // re-assert geometry, rounded region, and full Slint redraw after 16ms.
-                        slint::Timer::single_shot(Duration::from_millis(16), move || {
+
+                    // On Windows, Slint creates the winit HWND asynchronously on the next
+                    // event-loop tick. Await the hidden HWND first so popup_proc subclassing,
+                    // WS_POPUP style stripping, and SetWindowRgn all run BEFORE mapping.
+                    #[cfg(target_os = "windows")]
+                    if !crate::win_native::has_winit_window(win.window()) {
+                        let weak = win.as_weak();
+                        let _ = slint::spawn_local(async move {
+                            let Some(w) = weak.upgrade() else { return };
+                            let _ = w.window().winit_window().await;
                             UI_REG.with(|cell| {
-                                if let Some(reg) = cell.borrow().as_ref() {
-                                    if reg.cache.is_visible(WindowId::Pop) {
-                                        if let Some((w, _)) = &reg.pop {
-                                            position_popup_window(
-                                                w.window(),
-                                                px,
-                                                py,
-                                                pw,
-                                                ph,
-                                                false,
-                                                false,
-                                            );
-                                            apply_rounded_region_phys(w.window(), pw, ph, 9.0, 2.0);
-                                            reg.cache.set_outer_rect(
-                                                WindowId::Pop,
-                                                read_window_outer_rect(w.window()),
-                                            );
-                                        }
-                                    }
+                                let guard = cell.borrow();
+                                let Some(reg) = guard.as_ref() else { return };
+                                if reg.pop_show_gen != pop_gen
+                                    || !reg.cache.is_visible(WindowId::Pop)
+                                {
+                                    return;
                                 }
+                                configure_popup_window(w.window(), false);
+                                position_popup_window(w.window(), px, py, pw, ph, false, false);
+                                apply_rounded_region_phys(w.window(), pw, ph, 9.0, 2.0);
+                                let _ = w.show();
+                                reg.cache.set_outer_rect(
+                                    WindowId::Pop,
+                                    read_window_outer_rect(w.window()),
+                                );
                             });
                         });
+                        return;
                     }
+
+                    let _ = pop_gen;
+                    configure_popup_window(win.window(), false);
+                    position_popup_window(win.window(), px, py, pw, ph, false, false);
+                    apply_rounded_region_phys(win.window(), pw, ph, 9.0, 2.0);
+                    let _ = win.show();
+                    position_popup_window(win.window(), px, py, pw, ph, false, true);
+                    apply_rounded_region_phys(win.window(), pw, ph, 9.0, 2.0);
+                    self.cache
+                        .set_outer_rect(WindowId::Pop, read_window_outer_rect(win.window()));
                 }
             }
             WindowId::Hover => {
-                let is_first = self.hover.is_none();
                 self.ensure_hover();
                 self.hover_target_pos = Some((px, py));
                 self.hover_show_gen = self.hover_show_gen.saturating_add(1);
                 let show_gen = self.hover_show_gen;
                 if let Some((win, _)) = &self.hover {
-                    #[cfg(target_os = "macos")]
-                    win.window()
-                        .set_position(slint::LogicalPosition::new(px as f32, py as f32));
-                    #[cfg(not(target_os = "macos"))]
-                    win.window()
-                        .set_position(slint::PhysicalPosition::new(px, py));
-
-                    let _ = win.show();
-                    if self.cache.monitors.lock().map(|g| g.is_empty()).unwrap_or(true) {
-                        let mons = read_available_monitors(win.window());
-                        if !mons.is_empty() {
-                            self.cache.set_monitors(mons);
-                        }
-                    }
-                    configure_popup_window(win.window(), false);
                     let init_h_log = (win.get_desired_height().round() as i32).clamp(44, 380);
                     #[cfg(target_os = "macos")]
                     let (pw, ph) = (320, init_h_log);
@@ -1258,11 +1270,80 @@ impl SlintUiRegistry {
                             (init_h_log as f64 * sf).round() as i32,
                         )
                     };
+
+                    #[cfg(target_os = "macos")]
+                    {
+                        win.window()
+                            .set_position(slint::LogicalPosition::new(px as f32, py as f32));
+                        win.window()
+                            .set_size(slint::LogicalSize::new(pw as f32, ph as f32));
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        win.window()
+                            .set_position(slint::PhysicalPosition::new(px, py));
+                        win.window()
+                            .set_size(slint::PhysicalSize::new(pw.max(16) as u32, ph.max(16) as u32));
+                    }
+
+                    self.cache.set_visible(WindowId::Hover, true);
+
+                    #[cfg(target_os = "windows")]
+                    if !crate::win_native::has_winit_window(win.window()) {
+                        let weak = win.as_weak();
+                        let _ = slint::spawn_local(async move {
+                            let Some(w) = weak.upgrade() else { return };
+                            let _ = w.window().winit_window().await;
+                            UI_REG.with(|cell| {
+                                let guard = cell.borrow();
+                                let Some(reg) = guard.as_ref() else { return };
+                                if reg.hover_show_gen != show_gen
+                                    || !reg.cache.is_visible(WindowId::Hover)
+                                {
+                                    return;
+                                }
+                                if reg.cache.monitors.lock().map(|g| g.is_empty()).unwrap_or(true) {
+                                    let mons = read_available_monitors(w.window());
+                                    if !mons.is_empty() {
+                                        reg.cache.set_monitors(mons);
+                                    }
+                                }
+                                let (tx, ty) = reg.hover_target_pos.unwrap_or((px, py));
+                                let cur_h_log =
+                                    (w.get_desired_height().round() as i32).clamp(44, 380);
+                                let sf = monitor_scale_at(reg.ctx.ui.as_ref(), tx, ty);
+                                let rw = (320.0 * sf).round() as i32;
+                                let rh = (cur_h_log as f64 * sf).round() as i32;
+                                configure_popup_window(w.window(), false);
+                                position_popup_window(w.window(), tx, ty, rw, rh, false, false);
+                                apply_rounded_region_phys(w.window(), rw, rh, 12.0, 2.0);
+                                let _ = w.show();
+                                let actual = read_window_outer_rect(w.window());
+                                hoverdict_core::core::log::info(
+                                    "ui",
+                                    &format!(
+                                        "hover first-show ready backend={} target=({tx},{ty},{rw},{rh}) actual={actual:?}",
+                                        crate::win_native::describe_window_backend(w.window())
+                                    ),
+                                );
+                                reg.cache.set_outer_rect(WindowId::Hover, actual);
+                            });
+                        });
+                        return;
+                    }
+
+                    configure_popup_window(win.window(), false);
+                    position_popup_window(win.window(), px, py, pw, ph, false, false);
+                    apply_rounded_region_phys(win.window(), pw, ph, 12.0, 2.0);
+                    let _ = win.show();
+                    if self.cache.monitors.lock().map(|g| g.is_empty()).unwrap_or(true) {
+                        let mons = read_available_monitors(win.window());
+                        if !mons.is_empty() {
+                            self.cache.set_monitors(mons);
+                        }
+                    }
                     position_popup_window(win.window(), px, py, pw, ph, false, true);
                     apply_rounded_region_phys(win.window(), pw, ph, 12.0, 2.0);
-                    if is_first {
-                        crate::win_native::reset_first_show_popup_surface(win.window());
-                    }
                     let actual = read_window_outer_rect(win.window());
                     hoverdict_core::core::log::info(
                         "ui",
@@ -1271,7 +1352,6 @@ impl SlintUiRegistry {
                             crate::win_native::describe_window_backend(win.window())
                         ),
                     );
-                    self.cache.set_visible(WindowId::Hover, true);
                     self.cache.set_outer_rect(WindowId::Hover, actual);
                     #[cfg(target_os = "macos")]
                     watch_hover_pointer(show_gen);
@@ -1318,6 +1398,7 @@ impl SlintUiRegistry {
                                                 })
                                                 .unwrap_or(true);
                                             if drifted {
+                                                configure_popup_window(w.window(), false);
                                                 position_popup_window(
                                                     w.window(),
                                                     tx,
@@ -1337,16 +1418,6 @@ impl SlintUiRegistry {
                                                 reg.cache.set_outer_rect(
                                                     WindowId::Hover,
                                                     read_window_outer_rect(w.window()),
-                                                );
-                                            } else if is_first && delay_ms == 35 {
-                                                // Force a clean full-window Slint repaint after
-                                                // first-show style stripping settles on Windows.
-                                                apply_rounded_region_phys(
-                                                    w.window(),
-                                                    rw,
-                                                    rh,
-                                                    12.0,
-                                                    2.0,
                                                 );
                                             }
                                         }
@@ -1381,7 +1452,61 @@ impl SlintUiRegistry {
             {
                 win.window()
                     .set_position(slint::PhysicalPosition::new(win_x, win_y));
+                win.window().set_size(slint::PhysicalSize::new(
+                    win_w.max(16) as u32,
+                    win_h.max(16) as u32,
+                ));
             }
+            self.cache.set_visible(WindowId::Overlay, true);
+
+            #[cfg(target_os = "windows")]
+            if !crate::win_native::has_winit_window(win.window()) {
+                let weak = win.as_weak();
+                let _ = slint::spawn_local(async move {
+                    let Some(w) = weak.upgrade() else { return };
+                    let _ = w.window().winit_window().await;
+                    UI_REG.with(|cell| {
+                        let guard = cell.borrow();
+                        let Some(reg) = guard.as_ref() else { return };
+                        if reg.ctx.state.overlay.seq.load(Ordering::SeqCst) != ov_seq
+                            || !reg.cache.is_visible(WindowId::Overlay)
+                        {
+                            return;
+                        }
+                        if reg.cache.monitors.lock().map(|g| g.is_empty()).unwrap_or(true) {
+                            let mons = read_available_monitors(w.window());
+                            if !mons.is_empty() {
+                                reg.cache.set_monitors(mons);
+                            }
+                        }
+                        configure_popup_window(w.window(), true);
+                        position_popup_window(w.window(), win_x, win_y, win_w, win_h, false, false);
+                        if let Some((_, ctrl)) = &reg.overlay {
+                            ctrl.invalidate_region_cache();
+                            ctrl.sync_region(&w);
+                        }
+                        let _ = w.show();
+                        force_activate_overlay(w.window());
+                        w.invoke_focus_root();
+                        let actual = read_window_outer_rect(w.window());
+                        hoverdict_core::core::log::info(
+                            "ui",
+                            &format!(
+                                "overlay first-show ready backend={} target=({win_x},{win_y},{win_w},{win_h}) actual={actual:?}",
+                                crate::win_native::describe_window_backend(w.window())
+                            ),
+                        );
+                        reg.cache.set_focused(WindowId::Overlay, true);
+                        reg.cache.set_outer_rect(WindowId::Overlay, actual);
+                    });
+                });
+                return;
+            }
+
+            configure_popup_window(win.window(), true);
+            position_popup_window(win.window(), win_x, win_y, win_w, win_h, false, false);
+            ctrl.invalidate_region_cache();
+            ctrl.sync_region(win);
             let _ = win.show();
             if self.cache.monitors.lock().map(|g| g.is_empty()).unwrap_or(true) {
                 let mons = read_available_monitors(win.window());
@@ -1389,7 +1514,6 @@ impl SlintUiRegistry {
                     self.cache.set_monitors(mons);
                 }
             }
-            configure_popup_window(win.window(), true);
             position_popup_window(win.window(), win_x, win_y, win_w, win_h, true, true);
             ctrl.sync_region(win);
             force_activate_overlay(win.window());
@@ -1402,12 +1526,11 @@ impl SlintUiRegistry {
                     crate::win_native::describe_window_backend(win.window())
                 ),
             );
-            self.cache.set_visible(WindowId::Overlay, true);
             self.cache.set_focused(WindowId::Overlay, true);
             self.cache.set_outer_rect(WindowId::Overlay, actual);
 
-            // Re-assert exact geometry after 30ms to guard against delayed WM_DPICHANGED
-            // on mixed-DPI multi-monitor setups (Windows) or WM placement overrides (Linux).
+            // Re-assert exact geometry after 30ms ONLY if the WM/DPI shifted the window;
+            // never unconditionally re-activate focus if the user already clicked away.
             let ctx_c = Arc::clone(&self.ctx);
             hoverdict_core::runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1432,23 +1555,23 @@ impl SlintUiRegistry {
                                     })
                                     .unwrap_or(true);
                                 if drifted {
+                                    configure_popup_window(w.window(), true);
                                     position_popup_window(
                                         w.window(),
                                         win_x,
                                         win_y,
                                         win_w,
                                         win_h,
-                                        true,
+                                        false,
                                         false,
                                     );
+                                    ctrl.invalidate_region_cache();
                                     ctrl.refit_blocks(w);
                                     reg.cache.set_outer_rect(
                                         WindowId::Overlay,
                                         read_window_outer_rect(w.window()),
                                     );
                                 }
-                                force_activate_overlay(w.window());
-                                w.invoke_focus_root();
                             }
                         }
                     });
@@ -1468,11 +1591,17 @@ impl SlintUiRegistry {
         g.set_font_size(cfg.font_size as f32);
         g.set_font_family(platform_default_font().into());
         win.set_opaque_card(cfg!(target_os = "macos"));
+        let native_configured = std::cell::Cell::new(false);
+        win.window().on_winit_window_event(move |ww, _| {
+            if !native_configured.replace(true) {
+                configure_toast_window(ww);
+            }
+            EventResult::Propagate
+        });
         self.toast = Some(win);
     }
 
     fn show_toast_now(&mut self, message: String, active: bool) {
-        let is_first = self.toast.is_none();
         self.ensure_toast();
         self.toast_gen = self.toast_gen.wrapping_add(1);
         let gen = self.toast_gen;
@@ -1508,17 +1637,52 @@ impl SlintUiRegistry {
             win.set_message(message.into());
             win.set_active(active);
             #[cfg(target_os = "macos")]
-            win.window()
-                .set_position(slint::LogicalPosition::new(px as f32, py as f32));
+            {
+                win.window()
+                    .set_position(slint::LogicalPosition::new(px as f32, py as f32));
+                win.window()
+                    .set_size(slint::LogicalSize::new(pw as f32, ph as f32));
+            }
             #[cfg(not(target_os = "macos"))]
-            win.window()
-                .set_position(slint::PhysicalPosition::new(px, py));
-            let _ = win.show();
-            configure_toast_window(win.window());
-            position_popup_window(win.window(), px, py, pw, ph, false, true);
-            apply_rounded_region_phys(win.window(), pw, ph, 16.0, 2.0);
-            if is_first {
-                crate::win_native::reset_first_show_popup_surface(win.window());
+            {
+                win.window()
+                    .set_position(slint::PhysicalPosition::new(px, py));
+                win.window()
+                    .set_size(slint::PhysicalSize::new(pw.max(16) as u32, ph.max(16) as u32));
+            }
+
+            #[cfg(target_os = "windows")]
+            let deferred = if !crate::win_native::has_winit_window(win.window()) {
+                let weak = win.as_weak();
+                let _ = slint::spawn_local(async move {
+                    let Some(w) = weak.upgrade() else { return };
+                    let _ = w.window().winit_window().await;
+                    UI_REG.with(|cell| {
+                        let guard = cell.borrow();
+                        let Some(reg) = guard.as_ref() else { return };
+                        if reg.toast_gen != gen {
+                            return;
+                        }
+                        configure_toast_window(w.window());
+                        position_popup_window(w.window(), px, py, pw, ph, false, false);
+                        apply_rounded_region_phys(w.window(), pw, ph, 16.0, 2.0);
+                        let _ = w.show();
+                    });
+                });
+                true
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "windows"))]
+            let deferred = false;
+
+            if !deferred {
+                configure_toast_window(win.window());
+                position_popup_window(win.window(), px, py, pw, ph, false, false);
+                apply_rounded_region_phys(win.window(), pw, ph, 16.0, 2.0);
+                let _ = win.show();
+                position_popup_window(win.window(), px, py, pw, ph, false, true);
+                apply_rounded_region_phys(win.window(), pw, ph, 16.0, 2.0);
             }
         }
 

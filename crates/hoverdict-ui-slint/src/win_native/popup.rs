@@ -122,9 +122,10 @@ fn configure_ex(hwnd: HWND, activatable: bool, click_through: bool) {
             let empty_w: [u16; 1] = [0];
             let _ = SetWindowTheme(hwnd, empty_w.as_ptr(), empty_w.as_ptr());
             // DWMWA_NCRENDERING_POLICY=DISABLED (2, 1),
+            // DWMWA_TRANSITIONS_FORCEDISABLED=TRUE (3, 1),
             // DWMWA_WINDOW_CORNER_PREFERENCE=DONOTROUND (33, 1),
             // DWMWA_BORDER_COLOR=NONE (34, 0xFFFFFFFE).
-            for (attr, value) in [(2, 1u32), (33, 1u32), (34, 0xffff_fffe)] {
+            for (attr, value) in [(2, 1u32), (3, 1u32), (33, 1u32), (34, 0xffff_fffe)] {
                 super::DwmSetWindowAttribute(
                     hwnd,
                     attr,

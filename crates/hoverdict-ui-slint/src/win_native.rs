@@ -186,31 +186,10 @@ pub fn configure_toast_window(win: &slint::Window) {
     });
 }
 
-/// On Windows, the very first `win.show()` creates and maps the HWND before
-/// `configure_popup_window` can strip `WS_CAPTION` and disable `uxtheme`.
-/// Cycling `SW_HIDE -> SW_SHOWNOACTIVATE` right after subclassing forces a clean
-/// full-window Slint blit onto the frameless `WS_POPUP` surface with zero stale
-/// classic caption pixels (`#D7E4F2`) or first-show white line.
-pub fn reset_first_show_popup_surface(win: &slint::Window) {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = win.with_winit_window(|w| {
-            if let Some(raw) = win32_hwnd(w) {
-                use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
-                use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
-                };
-                unsafe {
-                    let _ = ShowWindow(raw, SW_HIDE);
-                    let _ = ShowWindow(raw, SW_SHOWNOACTIVATE);
-                    let _ = InvalidateRect(raw, std::ptr::null(), 0);
-                }
-            }
-        });
-        win.request_redraw();
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = win;
+/// Returns `true` when Slint has already materialized the backing winit window / OS handle.
+#[cfg(target_os = "windows")]
+pub fn has_winit_window(win: &slint::Window) -> bool {
+    win.with_winit_window(|_| ()).is_some()
 }
 
 /// Hint the OS allocator to release freed heap / softbuffer / GDI pages from the process
@@ -321,9 +300,10 @@ pub fn apply_rounded_region(win: &slint::Window, radius_logical: f64, inset_logi
 /// Only the actual translated block rects and floating toolbar pill are painted/opaque;
 /// every pixel outside those rects is 100% native OS transparent & click-through.
 /// Passing an empty slice hides the entire overlay visually (e.g. during `Space` peek) while keeping focus.
-pub fn apply_overlay_region(win: &slint::Window, rects_logical: &[(f64, f64, f64, f64, f64)]) {
+pub fn apply_overlay_region(win: &slint::Window, rects_logical: &[(f64, f64, f64, f64, f64)]) -> bool {
     #[cfg(target_os = "windows")]
     {
+        let mut applied = false;
         let _ = win.with_winit_window(|w| {
             if let Some(raw) = win32_hwnd(w) {
                 use windows_sys::Win32::Graphics::Gdi::{
@@ -336,6 +316,7 @@ pub fn apply_overlay_region(win: &slint::Window, rects_logical: &[(f64, f64, f64
                     if acc.is_null() {
                         return;
                     }
+                    let mut ok = true;
                     for &(lx, ly, lw, lh, lr) in rects_logical {
                         if lw <= 0.5 || lh <= 0.5 {
                             continue;
@@ -350,23 +331,35 @@ pub fn apply_overlay_region(win: &slint::Window, rects_logical: &[(f64, f64, f64
                         } else {
                             CreateRectRgn(x0, y0, x1, y1)
                         };
-                        if !part.is_null() {
-                            let _ = CombineRgn(acc, acc, part, RGN_OR);
-                            let _ = DeleteObject(part);
+                        if part.is_null() {
+                            ok = false;
+                            break;
+                        }
+                        let comb = CombineRgn(acc, acc, part, RGN_OR);
+                        let _ = DeleteObject(part);
+                        if comb == 0 {
+                            ok = false;
+                            break;
                         }
                     }
-                    // Ownership of `acc` transfers to the OS on success.
-                    if SetWindowRgn(raw, acc, 0) == 0 {
+                    if ok && SetWindowRgn(raw, acc, 0) != 0 {
+                        // Ownership of `acc` transfers to the OS on success.
+                        applied = true;
+                        let _ = InvalidateRect(raw, std::ptr::null(), 0);
+                    } else {
                         let _ = DeleteObject(acc);
                     }
-                    let _ = InvalidateRect(raw, std::ptr::null(), 0);
                 }
             }
         });
-        win.request_redraw();
+        if applied {
+            win.request_redraw();
+        }
+        applied
     }
     #[cfg(target_os = "linux")]
     {
+        let mut applied = false;
         let _ = win.with_winit_window(|w| {
             let sf = w.scale_factor().max(0.5);
             let mut xrects: Vec<XRectangle> = Vec::with_capacity(rects_logical.len() * 8);
@@ -382,11 +375,18 @@ pub fn apply_overlay_region(win: &slint::Window, rects_logical: &[(f64, f64, f64
                 xrects.extend(rounded_rect_scanlines(x0, y0, x1, y1, rad));
             }
             apply_x11_shape_rects(w, &xrects);
+            applied = true;
         });
-        win.request_redraw();
+        if applied {
+            win.request_redraw();
+        }
+        applied
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    let _ = (win, rects_logical);
+    {
+        let _ = (win, rects_logical);
+        true
+    }
 }
 
 /// Atomically position & resize a frameless topmost popup/overlay in platform coordinates
