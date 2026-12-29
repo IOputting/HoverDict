@@ -494,15 +494,19 @@ pub fn refresh_last_ocr_region(ctx: Arc<AppContext>) {
             .await;
         drop(_capture_guard);
 
-        let Some((rgb, _, _, _, _)) = cap else {
+        let Some((rgb, ax, ay, _, _)) = cap else {
             send_notification("HoverDict OCR", "无法直接刷新原选区，请重新框选");
             return;
         };
 
         let cfg_snap = ctx.state.config_snapshot();
+        #[cfg(target_os = "macos")]
+        let cap_rect = [ax, ay, rw, rh];
+        #[cfg(not(target_os = "macos"))]
+        let cap_rect = [ax, ay, rgb.width() as i32, rgb.height() as i32];
         run_overlay_ocr_on_capture(
             ctx,
-            [rx, ry, rw, rh],
+            cap_rect,
             Some(rgb),
             None,
             None,
