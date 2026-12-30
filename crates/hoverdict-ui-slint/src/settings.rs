@@ -891,19 +891,18 @@ impl SettingsController {
                         }
                     };
                     let order = g.cfg.service_order.clone();
-                    let overlay_order: Vec<String> = order
-                        .iter()
-                        .filter(|id| !matches!(id.as_str(), "bing_dict" | "freedict"))
-                        .cloned()
-                        .collect();
                     g.cfg.routing.word.primary = pick_primary(w.get_route_word_primary_idx(), &order);
                     g.cfg.routing.word.fallback = pick_fallback(w.get_route_word_fallback_idx(), &order);
                     g.cfg.hover_service = g.cfg.routing.word.primary.clone();
 
-                    g.cfg.routing.overlay.primary =
-                        pick_primary(w.get_route_overlay_primary_idx(), &overlay_order);
-                    g.cfg.routing.overlay.fallback =
-                        pick_fallback(w.get_route_overlay_fallback_idx(), &overlay_order);
+                    let ov_primary = pick_primary(w.get_route_overlay_primary_idx(), &order);
+                    if !matches!(ov_primary.as_str(), "bing_dict" | "freedict") {
+                        g.cfg.routing.overlay.primary = ov_primary;
+                    }
+                    let ov_fallback = pick_fallback(w.get_route_overlay_fallback_idx(), &order);
+                    if !matches!(ov_fallback.as_str(), "bing_dict" | "freedict") {
+                        g.cfg.routing.overlay.fallback = ov_fallback;
+                    }
                     g.cfg.routing.overlay.concurrent = w.get_route_overlay_concurrent();
                 }
                 sync_hover_service_list(&w, &inner_c);
@@ -2413,65 +2412,64 @@ fn sync_hover_service_list(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner
         SharedString::from("自动（下一启用服务）"),
         SharedString::from("不回退"),
     ];
-    let mut overlay_primary_labels = vec![SharedString::from("自动（按排序匹配）")];
-    let mut overlay_fallback_labels = vec![
-        SharedString::from("自动（下一启用服务）"),
-        SharedString::from("不回退"),
-    ];
-    let mut overlay_order: Vec<&String> = Vec::new();
+    let mut overlay_primary_disabled = vec![false];
+    let mut overlay_fallback_disabled = vec![false, false];
     for (sid, lbl) in g.cfg.service_order.iter().zip(labels.iter().skip(1)) {
         primary_labels.push(lbl.clone());
         fallback_labels.push(lbl.clone());
-        if !matches!(sid.as_str(), "bing_dict" | "freedict") {
-            overlay_order.push(sid);
-            overlay_primary_labels.push(lbl.clone());
-            overlay_fallback_labels.push(lbl.clone());
-        }
+        let is_dict_only = matches!(sid.as_str(), "bing_dict" | "freedict");
+        overlay_primary_disabled.push(is_dict_only);
+        overlay_fallback_disabled.push(is_dict_only);
     }
-    let idx_primary_in = |val: &str, list: &[&String]| -> i32 {
+    let idx_primary = |val: &str| -> i32 {
         if val == "auto" {
             0
         } else {
-            list.iter()
-                .position(|id| id.as_str() == val)
+            g.cfg
+                .service_order
+                .iter()
+                .position(|id| id == val)
                 .map(|p| (p + 1) as i32)
                 .unwrap_or(0)
         }
     };
-    let idx_fallback_in = |val: &str, list: &[&String]| -> i32 {
+    let idx_fallback = |val: &str| -> i32 {
         match val {
             "auto" => 0,
             "none" => 1,
-            other => list
+            other => g
+                .cfg
+                .service_order
                 .iter()
-                .position(|id| id.as_str() == other)
+                .position(|id| id == other)
                 .map(|p| (p + 2) as i32)
                 .unwrap_or(0),
         }
     };
-    let full_order: Vec<&String> = g.cfg.service_order.iter().collect();
-    let norm_overlay_val = |v: &str| -> &str {
-        if v == "bing_dict" { "bing" } else { v }
-    };
+    fn norm_overlay_val(v: &str) -> &str {
+        if v == "bing_dict" {
+            "bing"
+        } else if v == "freedict" {
+            "auto"
+        } else {
+            v
+        }
+    }
 
     win.set_route_primary_labels(ModelRc::from(Rc::new(VecModel::from(primary_labels))));
     win.set_route_fallback_labels(ModelRc::from(Rc::new(VecModel::from(fallback_labels))));
-    win.set_route_overlay_primary_labels(ModelRc::from(Rc::new(VecModel::from(
-        overlay_primary_labels,
+    win.set_route_overlay_primary_disabled(ModelRc::from(Rc::new(VecModel::from(
+        overlay_primary_disabled,
     ))));
-    win.set_route_overlay_fallback_labels(ModelRc::from(Rc::new(VecModel::from(
-        overlay_fallback_labels,
+    win.set_route_overlay_fallback_disabled(ModelRc::from(Rc::new(VecModel::from(
+        overlay_fallback_disabled,
     ))));
-    win.set_route_word_primary_idx(idx_primary_in(&g.cfg.routing.word.primary, &full_order));
-    win.set_route_word_fallback_idx(idx_fallback_in(&g.cfg.routing.word.fallback, &full_order));
-    win.set_route_overlay_primary_idx(idx_primary_in(
-        norm_overlay_val(&g.cfg.routing.overlay.primary),
-        &overlay_order,
-    ));
-    win.set_route_overlay_fallback_idx(idx_fallback_in(
-        norm_overlay_val(&g.cfg.routing.overlay.fallback),
-        &overlay_order,
-    ));
+    win.set_route_word_primary_idx(idx_primary(&g.cfg.routing.word.primary));
+    win.set_route_word_fallback_idx(idx_fallback(&g.cfg.routing.word.fallback));
+    win.set_route_overlay_primary_idx(idx_primary(norm_overlay_val(&g.cfg.routing.overlay.primary)));
+    win.set_route_overlay_fallback_idx(idx_fallback(norm_overlay_val(
+        &g.cfg.routing.overlay.fallback,
+    )));
     win.set_route_overlay_concurrent(g.cfg.routing.overlay.concurrent);
 
     // Order concurrent checklist: selected services first in their exact priority order,

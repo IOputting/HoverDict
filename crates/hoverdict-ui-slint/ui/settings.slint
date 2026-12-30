@@ -170,8 +170,8 @@ export component SettingsWindow inherits Window {
     in-out property <int> services-subtab: 0; // 0=providers, 1=scenario routing
     in-out property <[string]> route-primary-labels: ["自动（按排序匹配）"];
     in-out property <[string]> route-fallback-labels: ["自动（下一启用服务）", "不回退"];
-    in-out property <[string]> route-overlay-primary-labels: ["自动（按排序匹配）"];
-    in-out property <[string]> route-overlay-fallback-labels: ["自动（下一启用服务）", "不回退"];
+    in-out property <[bool]> route-overlay-primary-disabled: [];
+    in-out property <[bool]> route-overlay-fallback-disabled: [];
     in-out property <int> route-word-primary-idx: 0;
     in-out property <int> route-word-fallback-idx: 0;
     in-out property <string> route-word-summary: "";
@@ -723,7 +723,8 @@ export component SettingsWindow inherits Window {
                                             spacing: 4px;
                                             Text { text: "首选服务"; font-size: Theme.fs-xs; color: Theme.muted; }
                                             ThemedCombo {
-                                                model: root.route-overlay-primary-labels;
+                                                model: root.route-primary-labels;
+                                                disabled-items: root.route-overlay-primary-disabled;
                                                 current-index <=> root.route-overlay-primary-idx;
                                                 selected => { root.routing-changed(); }
                                             }
@@ -733,7 +734,8 @@ export component SettingsWindow inherits Window {
                                             spacing: 4px;
                                             Text { text: "失败回退"; font-size: Theme.fs-xs; color: Theme.muted; }
                                             ThemedCombo {
-                                                model: root.route-overlay-fallback-labels;
+                                                model: root.route-fallback-labels;
+                                                disabled-items: root.route-overlay-fallback-disabled;
                                                 current-index <=> root.route-overlay-fallback-idx;
                                                 selected => { root.routing-changed(); }
                                             }
