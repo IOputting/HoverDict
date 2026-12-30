@@ -1129,10 +1129,18 @@ pub(super) fn group_around_regions(
                     .chars()
                     .next()
                     .is_some_and(|c| c.is_ascii_lowercase());
-                // Use stricter height matching (1.22x) against a single-line block so H1/H2
-                // headings never merge into the body paragraph below, while allowing 1.55x
-                // inside multi-line paragraphs (e.g. lines with superscripts).
-                let h_pct = if b.line_count == 1 { 122 } else { 155 };
+                // Use stricter height matching (1.22x) against a single-line block when the
+                // next line starts a new sentence/heading (not lowercase or mid-sentence wrap),
+                // so H1/H2 headings stay separate from body paragraphs while paragraphs with
+                // a taller superscript/icon first line still stay together.
+                let h_pct = if b.line_count == 1
+                    && !line_starts_lower
+                    && !ends_mid_sentence_or_connector(&b.last_line_text)
+                {
+                    122
+                } else {
+                    155
+                };
                 let similar_h = line.h * 100 <= avg_h * h_pct && avg_h * 100 <= line.h * h_pct;
                 if !similar_h {
                     if b.is_list_item {
