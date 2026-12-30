@@ -55,9 +55,10 @@ export component HoverWindow inherits Window {
     callback height-changed(length);
     callback activate-for-edit();
     callback editing-ended();
+    private property <int> clear-word-sel-gen: 0;
 
     public function clear-word-selection() {
-        word-input.clear-selection();
+        root.clear-word-sel-gen += 1;
     }
 
     changed desired-height => {
@@ -196,6 +197,10 @@ export component HoverWindow inherits Window {
                             background: word-input.has-focus ? Theme.surface-alt : transparent;
 
                             word-input := TextInput {
+                                property <int> sel-gen: root.clear-word-sel-gen;
+                                changed sel-gen => {
+                                    self.clear-selection();
+                                }
                                 x: 4px;
                                 width: parent.width - 8px;
                                 height: 100%;
