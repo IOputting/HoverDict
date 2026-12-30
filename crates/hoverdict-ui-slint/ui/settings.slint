@@ -170,6 +170,8 @@ export component SettingsWindow inherits Window {
     in-out property <int> services-subtab: 0; // 0=providers, 1=scenario routing
     in-out property <[string]> route-primary-labels: ["自动（按排序匹配）"];
     in-out property <[string]> route-fallback-labels: ["自动（下一启用服务）", "不回退"];
+    in-out property <[string]> route-overlay-primary-labels: ["自动（按排序匹配）"];
+    in-out property <[string]> route-overlay-fallback-labels: ["自动（下一启用服务）", "不回退"];
     in-out property <int> route-word-primary-idx: 0;
     in-out property <int> route-word-fallback-idx: 0;
     in-out property <string> route-word-summary: "";
@@ -721,7 +723,7 @@ export component SettingsWindow inherits Window {
                                             spacing: 4px;
                                             Text { text: "首选服务"; font-size: Theme.fs-xs; color: Theme.muted; }
                                             ThemedCombo {
-                                                model: root.route-primary-labels;
+                                                model: root.route-overlay-primary-labels;
                                                 current-index <=> root.route-overlay-primary-idx;
                                                 selected => { root.routing-changed(); }
                                             }
@@ -731,7 +733,7 @@ export component SettingsWindow inherits Window {
                                             spacing: 4px;
                                             Text { text: "失败回退"; font-size: Theme.fs-xs; color: Theme.muted; }
                                             ThemedCombo {
-                                                model: root.route-fallback-labels;
+                                                model: root.route-overlay-fallback-labels;
                                                 current-index <=> root.route-overlay-fallback-idx;
                                                 selected => { root.routing-changed(); }
                                             }

@@ -74,11 +74,22 @@ fn hsl_to_rgb(h: f64, s: f64, l: f64) -> [u8; 3] {
     ]
 }
 
-/// Compensate for antialiased glyph rim wash-out by restoring saturation on chromatic ink
-/// while keeping hue faithful to the source text.
+/// Compensate for antialiased glyph rim wash-out by restoring saturation on genuinely
+/// chromatic ink while neutralizing ClearType subpixel color fringes on dark/neutral text.
 fn tune_foreground_color(text: [u8; 3]) -> [u8; 3] {
+    let max_c = text[0].max(text[1]).max(text[2]);
+    let min_c = text[0].min(text[1]).min(text[2]);
+    let chroma = max_c - min_c;
+    // ClearType subpixel antialiasing introduces 10..26 channel jitter on neutral black/gray
+    // text (e.g. RGB(26, 30, 44) -> high HSL saturation despite near-zero chroma). Snap low-
+    // chroma samples to clean neutral gray so black text never turns navy blue.
+    if chroma < 28 {
+        let gray = ((text[0] as u32 * 299 + text[1] as u32 * 587 + text[2] as u32 * 114) / 1000)
+            as u8;
+        return [gray, gray, gray];
+    }
     let (h, s, l) = rgb_to_hsl(text);
-    if s < 0.16 {
+    if chroma < 36 || s < 0.20 {
         return text;
     }
     let target_s = (s + 0.08).max(s * 1.12).min(1.0);
@@ -456,10 +467,12 @@ pub(super) fn sample_block_style(
         let mut x = ix0;
         while x < ix1 {
             let p = rgb.get_pixel(x, y).0;
-            let dist = p[0]
-                .abs_diff(bg_rgb[0])
-                .max(p[1].abs_diff(bg_rgb[1]))
-                .max(p[2].abs_diff(bg_rgb[2])) as u16;
+            let dr = p[0].abs_diff(bg_rgb[0]) as u16;
+            let dg = p[1].abs_diff(bg_rgb[1]) as u16;
+            let db = p[2].abs_diff(bg_rgb[2]) as u16;
+            // Use average channel distance so solid dark glyph cores rank above
+            // single-channel ClearType subpixel fringes.
+            let dist = (dr + dg + db) / 3;
             total_samples += 1;
             if dist >= 34 {
                 candidates.push((dist, p));
@@ -780,6 +793,21 @@ pub(super) fn compute_safe_clear_margins(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleartype_fringed_dark_text_stays_neutral_not_navy_blue() {
+        let mut img = image::RgbImage::from_pixel(120, 32, image::Rgb([255, 255, 255]));
+        for y in 8..24 {
+            for x in 10..90 {
+                // Dark gray ink with ClearType blue subpixel bias (chroma = 20)
+                img.put_pixel(x, y, image::Rgb([24, 30, 44]));
+            }
+        }
+        let style = sample_block_style(&img, 4, 4, 112, 24, 16.0);
+        let max_c = style.fg_rgb[0].max(style.fg_rgb[1]).max(style.fg_rgb[2]);
+        let min_c = style.fg_rgb[0].min(style.fg_rgb[1]).min(style.fg_rgb[2]);
+        assert_eq!(max_c - min_c, 0, "expected neutral gray, got {:?}", style.fg_rgb);
+    }
 
     #[test]
     fn selection_border_sampler_ignores_blue_selection_highlight() {
