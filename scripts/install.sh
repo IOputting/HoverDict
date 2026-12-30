@@ -127,10 +127,12 @@ if [[ "$OS" == Darwin ]]; then
   fi
   [[ "$INSTALL_DIR" == /* && ! -L "$app" ]] || { echo "Unsafe Mac installation path" >&2; exit 1; }
   mkdir -p "$INSTALL_DIR"
+  replacing=0
   if [[ -e "$app" ]]; then
     id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")
     [[ "$id" == io.github.hoverdict.macos ]] || { echo "Unexpected application at $app" >&2; exit 1; }
     echo "Replacing $app ($(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"))"
+    replacing=1
   fi
   if pgrep -u "$(id -u)" -x hoverdict >/dev/null; then
     echo "Quit all running copies of HoverDict and retry. No changes made." >&2
@@ -148,6 +150,12 @@ if [[ "$OS" == Darwin ]]; then
     exit 1
   fi
   echo "Installed HoverDict $VERSION at $app"
+  if [[ "$replacing" == 1 && "${HOVERDICT_NO_LAUNCH:-0}" != 1 ]]; then
+    for svc in Accessibility ScreenCapture ListenEvent; do
+      /usr/bin/tccutil reset "$svc" io.github.hoverdict.macos >/dev/null 2>&1 || true
+    done
+    echo "Cleared stale macOS TCC permission entries from previous signature; please re-enable Accessibility and Screen Recording in System Settings."
+  fi
   if [[ -x "$HOME/.local/bin/hoverdict" ]]; then echo "An older standalone copy still exists in ~/.local/bin. Use the app in Finder."; fi
   if [[ "${HOVERDICT_NO_LAUNCH:-0}" != 1 ]]; then
     if ! /usr/bin/open "$app"; then

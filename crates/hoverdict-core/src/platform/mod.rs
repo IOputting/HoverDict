@@ -1,5 +1,7 @@
 #[cfg(target_os = "macos")]
 pub(crate) mod apple;
+#[cfg(target_os = "macos")]
+pub use apple::reset_stale_tcc_permissions;
 pub mod clipboard;
 pub mod cursor;
 pub mod hotkeys;

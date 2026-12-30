@@ -161,6 +161,44 @@ impl SettingsController {
             }
             let weak = win.as_weak();
             win.on_mac_privacy(move |action| {
+                if action == 4 {
+                    let ax_ok = selection::ax_granted();
+                    let cap_ok = screencast::capture_granted();
+                    let listen_ok = hoverdict_core::platform::hotkeys::using_key_events();
+                    let weak_c = weak.clone();
+                    hoverdict_core::runtime::spawn(async move {
+                        let cleared = tokio::task::spawn_blocking(move || {
+                            let res = hoverdict_core::platform::reset_stale_tcc_permissions(
+                                !ax_ok,
+                                !cap_ok,
+                                !listen_ok,
+                            );
+                            if !ax_ok {
+                                selection::ensure_ax_trusted();
+                            }
+                            if !cap_ok {
+                                screencast::ensure_screen_capture_permission();
+                            }
+                            let _ = std::process::Command::new("/usr/bin/open")
+                                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                                .status();
+                            res
+                        })
+                        .await
+                        .unwrap_or_default();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = weak_c.upgrade() {
+                                let hint = if !cleared.is_empty() {
+                                    "已清理失效的旧签名权限记录，请在系统设置中重新勾选「辅助功能」与「屏幕录制」，完成后退出并重启应用。"
+                                } else {
+                                    "若系统设置中仍显示旧条目已勾选但此处未允许，请先选中旧条目点「−」删除，再重新添加并重启应用。"
+                                };
+                                w.set_mac_permissions(hint.into());
+                            }
+                        });
+                    });
+                    return;
+                }
                 let pane = match action {
                     1 => {
                         selection::ensure_ax_trusted();

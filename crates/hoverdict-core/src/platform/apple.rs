@@ -55,3 +55,37 @@ pub(super) fn enable_ax_manual(pid: u32) {
         unsafe { hd_enable_ax_manual(pid as i32) };
     }
 }
+
+pub const MACOS_BUNDLE_ID: &str = "io.github.hoverdict.macos";
+
+/// Reset stale macOS TCC permission entries for `io.github.hoverdict.macos`
+/// when an ad-hoc signed update invalidates the old CDHash while System Settings
+/// still shows the old checkbox as enabled. Only resets permissions that are
+/// currently NOT granted.
+pub fn reset_stale_tcc_permissions(
+    reset_ax: bool,
+    reset_capture: bool,
+    reset_listen: bool,
+) -> Vec<&'static str> {
+    let mut cleared = Vec::new();
+    let targets = [
+        (reset_ax, "Accessibility"),
+        (reset_capture, "ScreenCapture"),
+        (reset_listen, "ListenEvent"),
+    ];
+    for (should_reset, service) in targets {
+        if !should_reset {
+            continue;
+        }
+        let ok = std::process::Command::new("/usr/bin/tccutil")
+            .args(["reset", service, MACOS_BUNDLE_ID])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            cleared.push(service);
+        }
+    }
+    cleared
+}
