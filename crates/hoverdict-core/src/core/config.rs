@@ -10,7 +10,7 @@ pub fn is_config_write_blocked() -> bool {
     CONFIG_WRITE_BLOCKED.load(Ordering::SeqCst)
 }
 
-pub const BUILTIN_SERVICES: [&str; 11] = [
+pub const BUILTIN_SERVICES: [&str; 22] = [
     "bing_dict",
     "youdao",
     "google",
@@ -18,9 +18,20 @@ pub const BUILTIN_SERVICES: [&str; 11] = [
     "freedict",
     "mymemory",
     "deepl",
+    "baidu",
+    "tencent",
+    "caiyun",
     "deepseek",
     "openai",
+    "claude",
     "gemini",
+    "zhipu",
+    "siliconflow",
+    "qwen",
+    "moonshot",
+    "volcengine_ai",
+    "groq",
+    "openrouter",
     "ollama",
 ];
 
@@ -496,6 +507,36 @@ pub fn default_services() -> HashMap<String, ServiceConfig> {
             },
         ),
         (
+            "baidu".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "百度翻译".into(),
+                endpoint: "https://fanyi-api.baidu.com/api/trans/vip/translate".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "tencent".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "腾讯翻译君".into(),
+                endpoint: "https://tmt.tencentcloudapi.com/".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "caiyun".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "彩云小译".into(),
+                endpoint: "https://api.interpreter.caiyunai.com/v1/translator".into(),
+                ..Default::default()
+            },
+        ),
+        (
             "deepseek".into(),
             ServiceConfig {
                 enabled: false,
@@ -518,6 +559,17 @@ pub fn default_services() -> HashMap<String, ServiceConfig> {
             },
         ),
         (
+            "claude".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "Claude (Anthropic)".into(),
+                endpoint: "https://api.anthropic.com/v1/messages".into(),
+                model: "claude-3-5-haiku-latest".into(),
+                ..Default::default()
+            },
+        ),
+        (
             "gemini".into(),
             ServiceConfig {
                 enabled: false,
@@ -525,6 +577,83 @@ pub fn default_services() -> HashMap<String, ServiceConfig> {
                 name: "Gemini".into(),
                 endpoint: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions".into(),
                 model: "gemini-2.0-flash".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "zhipu".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "智谱 GLM".into(),
+                endpoint: "https://open.bigmodel.cn/api/paas/v4/chat/completions".into(),
+                model: "glm-4-flash".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "siliconflow".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "硅基流动".into(),
+                endpoint: "https://api.siliconflow.cn/v1/chat/completions".into(),
+                model: "Qwen/Qwen2.5-7B-Instruct".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "qwen".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "阿里通义千问".into(),
+                endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions".into(),
+                model: "qwen-turbo".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "moonshot".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "月之暗面 Kimi".into(),
+                endpoint: "https://api.moonshot.cn/v1/chat/completions".into(),
+                model: "moonshot-v1-8k".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "volcengine_ai".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "火山方舟豆包".into(),
+                endpoint: "https://ark.cn-beijing.volces.com/api/v3/chat/completions".into(),
+                model: "doubao-1-5-lite-32k-250115".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "groq".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "Groq".into(),
+                endpoint: "https://api.groq.com/openai/v1/chat/completions".into(),
+                model: "llama-3.3-70b-versatile".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "openrouter".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "OpenRouter".into(),
+                endpoint: "https://openrouter.ai/api/v1/chat/completions".into(),
+                model: "google/gemini-2.0-flash-001".into(),
                 ..Default::default()
             },
         ),

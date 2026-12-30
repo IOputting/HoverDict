@@ -1,11 +1,15 @@
+pub mod baidu;
 pub mod bing;
 pub mod bing_dict;
+pub mod caiyun;
+pub mod claude;
 pub mod deepl;
 pub mod freedict;
 pub mod google;
 pub mod mymemory;
 pub mod openai;
 pub mod spell;
+pub mod tencent;
 pub mod youdao;
 
 use serde::{Deserialize, Serialize};
@@ -119,6 +123,24 @@ pub const BUILTIN_CATALOG: &[ServiceMeta] = &[
         description: "支持 DeepL 官方 Auth Key（:fx 免费 Key 自动走 api-free）或自建 DeepLX 接口地址。",
     },
     ServiceMeta {
+        id: "baidu",
+        is_ai: false,
+        icon: "app-icon.png",
+        description: "百度翻译开放平台 API，密钥请按「AppID:密钥」格式填写（用英文冒号分隔）。",
+    },
+    ServiceMeta {
+        id: "tencent",
+        is_ai: false,
+        icon: "app-icon.png",
+        description: "腾讯云机器翻译（腾讯翻译君），密钥请按「SecretId:SecretKey」格式填写。",
+    },
+    ServiceMeta {
+        id: "caiyun",
+        is_ai: false,
+        icon: "app-icon.png",
+        description: "彩云小译开放平台 API，填入彩云 API Token 即可使用（中/英/日互译）。",
+    },
+    ServiceMeta {
         id: "deepseek",
         is_ai: true,
         icon: "icons/DeepSeek.png",
@@ -131,10 +153,58 @@ pub const BUILTIN_CATALOG: &[ServiceMeta] = &[
         description: "OpenAI 官方或兼容中转接口，填入 API Key 即可使用（默认 gpt-4o-mini）。",
     },
     ServiceMeta {
+        id: "claude",
+        is_ai: true,
+        icon: "icons/CustomOpenAI.png",
+        description: "Anthropic Claude 官方 Messages 接口，填入 x-api-key 即可使用（默认 claude-3-5-haiku-latest，支持流式输出）。",
+    },
+    ServiceMeta {
         id: "gemini",
         is_ai: true,
         icon: "icons/Gemini.png",
         description: "Google Gemini OpenAI 兼容接口，填入 Gemini API Key 即可使用（默认 gemini-2.0-flash）。",
+    },
+    ServiceMeta {
+        id: "zhipu",
+        is_ai: true,
+        icon: "icons/CustomOpenAI.png",
+        description: "智谱开放平台 GLM 接口（glm-4-flash 提供免费额度），填入 API Key 即可使用。",
+    },
+    ServiceMeta {
+        id: "siliconflow",
+        is_ai: true,
+        icon: "icons/CustomOpenAI.png",
+        description: "硅基流动 SiliconFlow（含多款免费开源模型如 Qwen2.5-7B-Instruct），填入 API Key 即可使用。",
+    },
+    ServiceMeta {
+        id: "qwen",
+        is_ai: true,
+        icon: "icons/CustomOpenAI.png",
+        description: "阿里云百炼通义千问兼容接口，填入 DashScope API Key 即可使用（默认 qwen-turbo）。",
+    },
+    ServiceMeta {
+        id: "moonshot",
+        is_ai: true,
+        icon: "icons/CustomOpenAI.png",
+        description: "月之暗面 Kimi OpenAI 兼容接口，填入 API Key 即可使用（默认 moonshot-v1-8k）。",
+    },
+    ServiceMeta {
+        id: "volcengine_ai",
+        is_ai: true,
+        icon: "icons/CustomOpenAI.png",
+        description: "字节跳动火山方舟豆包大模型接口，填入方舟 API Key 与模型/推理接入点 ID。",
+    },
+    ServiceMeta {
+        id: "groq",
+        is_ai: true,
+        icon: "icons/CustomOpenAI.png",
+        description: "Groq 超高速推理接口，填入 API Key 即可使用（默认 llama-3.3-70b-versatile）。",
+    },
+    ServiceMeta {
+        id: "openrouter",
+        is_ai: true,
+        icon: "icons/CustomOpenAI.png",
+        description: "OpenRouter 聚合模型接口，填入 API Key 即可调用多家主流大模型。",
     },
     ServiceMeta {
         id: "ollama",
@@ -406,7 +476,22 @@ pub fn should_avoid_speculative_hedge(service_id: &str, cfg: &AppConfig) -> bool
     !scfg.builtin
         || matches!(
             service_id,
-            "openai" | "deepseek" | "gemini" | "ollama" | "deepl"
+            "openai"
+                | "deepseek"
+                | "claude"
+                | "gemini"
+                | "zhipu"
+                | "siliconflow"
+                | "qwen"
+                | "moonshot"
+                | "volcengine_ai"
+                | "groq"
+                | "openrouter"
+                | "ollama"
+                | "deepl"
+                | "baidu"
+                | "tencent"
+                | "caiyun"
         )
         || !scfg.api_key.trim().is_empty()
 }
@@ -1068,6 +1153,24 @@ impl ServiceEngine {
             "freedict" => freedict::translate(&http, text, from_lang, to_lang).await,
             "mymemory" => mymemory::translate(&http, text, from_lang, to_lang).await,
             "deepl" => deepl::translate(&http, &scfg, text, from_lang, to_lang).await,
+            "baidu" => baidu::translate(&http, &scfg, text, from_lang, to_lang).await,
+            "tencent" => tencent::translate(&http, &scfg, text, from_lang, to_lang).await,
+            "caiyun" => caiyun::translate(&http, &scfg, text, from_lang, to_lang).await,
+            "claude" => {
+                claude::translate_stream(
+                    &http,
+                    query_id,
+                    service_id,
+                    &name,
+                    &icon,
+                    &scfg,
+                    text,
+                    from_lang,
+                    to_lang,
+                    &on_stream,
+                )
+                .await
+            }
             _ => {
                 if scfg.endpoint.to_lowercase().contains("deepl") {
                     deepl::translate(&http, &scfg, text, from_lang, to_lang).await

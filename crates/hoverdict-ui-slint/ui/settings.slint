@@ -1,7 +1,7 @@
 import { Palette, ScrollView, Slider, TextEdit } from "std-widgets.slint";
 import {
     Theme, CheckRow, IconBtn, PillBtn, ThemedCombo, ThemedLineEdit,
-    SettingsServiceItem, RouteConcurrentItem, VocabRowItem, HistoryRowItem, BlacklistRow, OcrComponentItem
+    SettingsServiceItem, RouteConcurrentItem, MiniRouteItem, VocabRowItem, HistoryRowItem, BlacklistRow, OcrComponentItem
 } from "theme.slint";
 
 component TimeField inherits Rectangle {
@@ -180,6 +180,7 @@ export component SettingsWindow inherits Window {
     in-out property <bool> route-overlay-concurrent: false;
     in-out property <[RouteConcurrentItem]> route-overlay-concurrent-list: [];
     in-out property <string> route-overlay-summary: "";
+    in-out property <[MiniRouteItem]> route-mini-list: [];
     in-out property <string> route-mini-summary: "";
     in-out property <[SettingsServiceItem]> services-list: [];
     in-out property <string> sel-svc-id: "";
@@ -189,7 +190,9 @@ export component SettingsWindow inherits Window {
     in-out property <string> sel-svc-desc: "";
     in-out property <bool> sel-svc-builtin: true;
     in-out property <bool> sel-svc-is-ai: false;
-    in-out property <bool> sel-svc-is-deepl: false;
+    in-out property <bool> sel-svc-has-key: false;
+    in-out property <string> sel-svc-key-label: "API Key";
+    in-out property <string> sel-svc-key-placeholder: "请输入 API Key";
     in-out property <bool> sel-svc-is-bing: false;
     in-out property <bool> sel-svc-enabled: true;
     in-out property <bool> sel-svc-auto-translate: true;
@@ -371,6 +374,8 @@ export component SettingsWindow inherits Window {
     callback routing-changed();
     callback route-overlay-toggle-concurrent(string);
     callback route-overlay-move-concurrent(string, int);
+    callback route-mini-toggle(string, int);
+    callback route-mini-move(string, int);
     callback capture-changed();
     callback reauth-screencast-clicked();
     callback refresh-running-apps();
@@ -805,10 +810,54 @@ export component SettingsWindow inherits Window {
                                 SectionCard {
                                     title: "场景三 · 主翻译窗口（多卡片对照）";
                                     Text {
-                                        text: "主窗口按「服务厂商配置」左侧列表顺序并发查询所有开启「自动翻译」的服务；关闭自动翻译的服务以折叠卡片显示，点击后再触发。";
+                                        text: "独立控制每家已启用服务在主窗口中的显示顺序，以及是否自动展开、参与查词或查句。";
                                         font-size: Theme.fs-xs;
                                         color: Theme.muted;
                                         wrap: word-wrap;
+                                    }
+                                    for item in root.route-mini-list: Rectangle {
+                                        height: max(34px, Theme.font-size + 18px);
+                                        border-radius: 7px;
+                                        border-width: 1px;
+                                        border-color: item.auto-translate ? Theme.primary : Theme.border;
+                                        background: item.auto-translate ? Theme.badge-bg : Theme.surface-alt;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 8px;
+                                            spacing: 8px;
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: item.name;
+                                                font-size: Theme.fs-xs;
+                                                font-weight: item.auto-translate ? 600 : 400;
+                                                color: Theme.text;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            CheckRow {
+                                                label: "自动展开";
+                                                checked: item.auto-translate;
+                                                toggled => { root.route-mini-toggle(item.id, 0); }
+                                            }
+                                            CheckRow {
+                                                label: "查词";
+                                                checked: item.query-word;
+                                                toggled => { root.route-mini-toggle(item.id, 1); }
+                                            }
+                                            CheckRow {
+                                                label: "查句";
+                                                checked: item.query-sentence;
+                                                toggled => { root.route-mini-toggle(item.id, 2); }
+                                            }
+                                            PillBtn {
+                                                label: "↑";
+                                                clicked => { root.route-mini-move(item.id, -1); }
+                                            }
+                                            PillBtn {
+                                                label: "↓";
+                                                clicked => { root.route-mini-move(item.id, 1); }
+                                            }
+                                        }
                                     }
                                     Rectangle {
                                         border-radius: 6px;
@@ -1041,13 +1090,6 @@ export component SettingsWindow inherits Window {
                                     }
 
                                     CheckRow { label: "启用此服务"; checked <=> root.sel-svc-enabled; toggled(_) => { root.service-detail-changed(); } }
-                                    CheckRow { label: "自动翻译（关闭后折叠显示，点击卡片再触发）"; enabled: root.sel-svc-enabled; checked <=> root.sel-svc-auto-translate; toggled(_) => { root.service-detail-changed(); } }
-                                    HorizontalLayout {
-                                        spacing: 16px;
-                                        alignment: start;
-                                        CheckRow { label: "单词查询"; enabled: root.sel-svc-enabled; checked <=> root.sel-svc-query-word; toggled(_) => { root.service-detail-changed(); } }
-                                        CheckRow { label: "句子 / 段落翻译"; enabled: root.sel-svc-enabled; checked <=> root.sel-svc-query-sentence; toggled(_) => { root.service-detail-changed(); } }
-                                    }
 
                                     if root.sel-svc-desc != "": Text {
                                         text: root.sel-svc-desc;
@@ -1073,19 +1115,19 @@ export component SettingsWindow inherits Window {
                                         ThemedLineEdit { horizontal-stretch: 1; placeholder-text: "自定义服务名称"; text <=> root.sel-svc-name; edited(_) => { root.service-detail-changed(); } }
                                     }
 
-                                    if root.sel-svc-is-ai || root.sel-svc-is-deepl: HorizontalLayout {
+                                    if root.sel-svc-has-key: HorizontalLayout {
                                         spacing: 10px;
                                         Text { text: "接口地址"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(68px, Theme.font-size * 5.2); }
                                         ThemedLineEdit { horizontal-stretch: 1; placeholder-text: "https://api.openai.com/v1/chat/completions"; text <=> root.sel-svc-endpoint; edited(_) => { root.service-detail-changed(); } }
                                     }
 
-                                    if root.sel-svc-is-ai || root.sel-svc-is-deepl: HorizontalLayout {
+                                    if root.sel-svc-has-key: HorizontalLayout {
                                         spacing: 10px;
-                                        Text { text: root.sel-svc-is-deepl ? "Auth Key" : "API Key"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(68px, Theme.font-size * 5.2); }
+                                        Text { text: root.sel-svc-key-label; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(68px, Theme.font-size * 5.2); }
                                         ThemedLineEdit {
                                             horizontal-stretch: 1;
                                             input-type: password;
-                                            placeholder-text: root.sel-svc-id == "ollama" ? "本地服务可留空" : "请输入 API Key";
+                                            placeholder-text: root.sel-svc-key-placeholder;
                                             text <=> root.sel-svc-api-key;
                                             edited(_) => { root.service-detail-changed(); }
                                         }

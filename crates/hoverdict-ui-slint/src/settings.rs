@@ -18,8 +18,8 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::icons::load_service_icon;
 use crate::{
-    BlacklistRow, HistoryRowItem, OcrComponentItem, RouteConcurrentItem, SettingsServiceItem,
-    SettingsWindow, VocabRowItem,
+    BlacklistRow, HistoryRowItem, MiniRouteItem, OcrComponentItem, RouteConcurrentItem,
+    SettingsServiceItem, SettingsWindow, VocabRowItem,
 };
 
 #[derive(Default)]
@@ -522,9 +522,6 @@ impl SettingsController {
                         let prev_model = svc.model.clone();
                         let prev_prompt = svc.prompt.clone();
                         svc.enabled = w.get_sel_svc_enabled();
-                        svc.auto_translate = w.get_sel_svc_auto_translate();
-                        svc.query_word = w.get_sel_svc_query_word();
-                        svc.query_sentence = w.get_sel_svc_query_sentence();
                         if !svc.builtin {
                             svc.name = w.get_sel_svc_name().to_string();
                         }
@@ -534,7 +531,7 @@ impl SettingsController {
                                 2 => "www.bing.com".into(),
                                 _ => String::new(),
                             };
-                        } else if w.get_sel_svc_is_ai() || w.get_sel_svc_is_deepl() {
+                        } else if w.get_sel_svc_has_key() {
                             svc.endpoint = w.get_sel_svc_endpoint().to_string();
                             svc.api_key = w.get_sel_svc_api_key().to_string();
                         }
@@ -969,6 +966,66 @@ impl SettingsController {
             let ctx_c = Arc::clone(&ctx);
             let sg = Arc::clone(&save_gen);
             let weak = win.as_weak();
+            win.on_route_mini_toggle(move |sid, kind| {
+                let Some(w) = weak.upgrade() else { return };
+                let sid_s = sid.to_string();
+                if let Ok(mut g) = inner_c.lock() {
+                    if let Some(svc) = g.cfg.services.get_mut(&sid_s) {
+                        match kind {
+                            0 => svc.auto_translate = !svc.auto_translate,
+                            1 => svc.query_word = !svc.query_word,
+                            2 => svc.query_sentence = !svc.query_sentence,
+                            _ => {}
+                        }
+                    }
+                }
+                sync_services_list_only(&w, &inner_c);
+                sync_hover_service_list(&w, &inner_c);
+                schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 150);
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
+            win.on_route_mini_move(move |sid, delta| {
+                let Some(w) = weak.upgrade() else { return };
+                let sid_s = sid.to_string();
+                if let Ok(mut g) = inner_c.lock() {
+                    let enabled_ids: Vec<String> = g
+                        .cfg
+                        .service_order
+                        .iter()
+                        .filter(|id| g.cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false))
+                        .cloned()
+                        .collect();
+                    if let Some(epos) = enabled_ids.iter().position(|x| x == &sid_s) {
+                        let target_epos = if delta < 0 {
+                            epos.saturating_sub(1)
+                        } else {
+                            (epos + 1).min(enabled_ids.len().saturating_sub(1))
+                        };
+                        if target_epos != epos {
+                            let peer_id = &enabled_ids[target_epos];
+                            let p1 = g.cfg.service_order.iter().position(|x| x == &sid_s);
+                            let p2 = g.cfg.service_order.iter().position(|x| x == peer_id);
+                            if let (Some(i1), Some(i2)) = (p1, p2) {
+                                g.cfg.service_order.swap(i1, i2);
+                            }
+                        }
+                    }
+                }
+                sync_services_list_only(&w, &inner_c);
+                sync_hover_service_list(&w, &inner_c);
+                schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 150);
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
             win.on_route_overlay_toggle_concurrent(move |sid| {
                 let Some(w) = weak.upgrade() else { return };
                 let sid_s = sid.to_string();
@@ -980,6 +1037,66 @@ impl SettingsController {
                         list.push(sid_s);
                     }
                 }
+                sync_hover_service_list(&w, &inner_c);
+                schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 150);
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
+            win.on_route_mini_toggle(move |sid, kind| {
+                let Some(w) = weak.upgrade() else { return };
+                let sid_s = sid.to_string();
+                if let Ok(mut g) = inner_c.lock() {
+                    if let Some(svc) = g.cfg.services.get_mut(&sid_s) {
+                        match kind {
+                            0 => svc.auto_translate = !svc.auto_translate,
+                            1 => svc.query_word = !svc.query_word,
+                            2 => svc.query_sentence = !svc.query_sentence,
+                            _ => {}
+                        }
+                    }
+                }
+                sync_services_list_only(&w, &inner_c);
+                sync_hover_service_list(&w, &inner_c);
+                schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 150);
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
+            win.on_route_mini_move(move |sid, delta| {
+                let Some(w) = weak.upgrade() else { return };
+                let sid_s = sid.to_string();
+                if let Ok(mut g) = inner_c.lock() {
+                    let enabled_ids: Vec<String> = g
+                        .cfg
+                        .service_order
+                        .iter()
+                        .filter(|id| g.cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false))
+                        .cloned()
+                        .collect();
+                    if let Some(epos) = enabled_ids.iter().position(|x| x == &sid_s) {
+                        let target_epos = if delta < 0 {
+                            epos.saturating_sub(1)
+                        } else {
+                            (epos + 1).min(enabled_ids.len().saturating_sub(1))
+                        };
+                        if target_epos != epos {
+                            let peer_id = &enabled_ids[target_epos];
+                            let p1 = g.cfg.service_order.iter().position(|x| x == &sid_s);
+                            let p2 = g.cfg.service_order.iter().position(|x| x == peer_id);
+                            if let (Some(i1), Some(i2)) = (p1, p2) {
+                                g.cfg.service_order.swap(i1, i2);
+                            }
+                        }
+                    }
+                }
+                sync_services_list_only(&w, &inner_c);
                 sync_hover_service_list(&w, &inner_c);
                 schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 150);
             });
@@ -1005,6 +1122,66 @@ impl SettingsController {
                         }
                     }
                 }
+                sync_hover_service_list(&w, &inner_c);
+                schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 150);
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
+            win.on_route_mini_toggle(move |sid, kind| {
+                let Some(w) = weak.upgrade() else { return };
+                let sid_s = sid.to_string();
+                if let Ok(mut g) = inner_c.lock() {
+                    if let Some(svc) = g.cfg.services.get_mut(&sid_s) {
+                        match kind {
+                            0 => svc.auto_translate = !svc.auto_translate,
+                            1 => svc.query_word = !svc.query_word,
+                            2 => svc.query_sentence = !svc.query_sentence,
+                            _ => {}
+                        }
+                    }
+                }
+                sync_services_list_only(&w, &inner_c);
+                sync_hover_service_list(&w, &inner_c);
+                schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 150);
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
+            win.on_route_mini_move(move |sid, delta| {
+                let Some(w) = weak.upgrade() else { return };
+                let sid_s = sid.to_string();
+                if let Ok(mut g) = inner_c.lock() {
+                    let enabled_ids: Vec<String> = g
+                        .cfg
+                        .service_order
+                        .iter()
+                        .filter(|id| g.cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false))
+                        .cloned()
+                        .collect();
+                    if let Some(epos) = enabled_ids.iter().position(|x| x == &sid_s) {
+                        let target_epos = if delta < 0 {
+                            epos.saturating_sub(1)
+                        } else {
+                            (epos + 1).min(enabled_ids.len().saturating_sub(1))
+                        };
+                        if target_epos != epos {
+                            let peer_id = &enabled_ids[target_epos];
+                            let p1 = g.cfg.service_order.iter().position(|x| x == &sid_s);
+                            let p2 = g.cfg.service_order.iter().position(|x| x == peer_id);
+                            if let (Some(i1), Some(i2)) = (p1, p2) {
+                                g.cfg.service_order.swap(i1, i2);
+                            }
+                        }
+                    }
+                }
+                sync_services_list_only(&w, &inner_c);
                 sync_hover_service_list(&w, &inner_c);
                 schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 150);
             });
@@ -2400,7 +2577,15 @@ fn sync_services_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
     };
     let meta = g.catalog.iter().find(|m| m.id == sid);
     let is_ai = !svc.builtin || meta.map(|m| m.is_ai).unwrap_or(false);
-    let is_deepl = sid == "deepl";
+    let has_key = is_ai || matches!(sid.as_str(), "deepl" | "baidu" | "tencent" | "caiyun");
+    let (key_label, key_placeholder) = match sid.as_str() {
+        "deepl" => ("Auth Key", "请输入 DeepL Auth Key（:fx 自动走免费接口）"),
+        "baidu" => ("AppID:密钥", "请按 AppID:密钥 格式填写（英文冒号分隔）"),
+        "tencent" => ("SecretId:Key", "请按 SecretId:SecretKey 格式填写"),
+        "caiyun" => ("API Token", "请输入彩云小译 API Token"),
+        "ollama" => ("API Key", "本地服务可留空"),
+        _ => ("API Key", "请输入 API Key"),
+    };
     let is_bing = sid == "bing" || sid == "bing_dict";
     let icon_ref = g.icons.get(&sid).map(String::as_str).unwrap_or("");
 
@@ -2410,12 +2595,11 @@ fn sync_services_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
     win.set_sel_svc_desc(meta.map(|m| m.description).unwrap_or_default().into());
     win.set_sel_svc_builtin(svc.builtin);
     win.set_sel_svc_is_ai(is_ai);
-    win.set_sel_svc_is_deepl(is_deepl);
+    win.set_sel_svc_has_key(has_key);
+    win.set_sel_svc_key_label(key_label.into());
+    win.set_sel_svc_key_placeholder(key_placeholder.into());
     win.set_sel_svc_is_bing(is_bing);
     win.set_sel_svc_enabled(svc.enabled);
-    win.set_sel_svc_auto_translate(svc.auto_translate);
-    win.set_sel_svc_query_word(svc.query_word);
-    win.set_sel_svc_query_sentence(svc.query_sentence);
     win.set_sel_svc_endpoint(svc.endpoint.clone().into());
     win.set_sel_svc_bing_ep_idx(match svc.endpoint.as_str() {
         "cn.bing.com" => 1,
@@ -2583,6 +2767,30 @@ fn sync_hover_service_list(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner
         }
     }
     win.set_route_overlay_concurrent_list(ModelRc::from(Rc::new(VecModel::from(conc_items))));
+    let mini_items: Vec<MiniRouteItem> = g
+        .cfg
+        .service_order
+        .iter()
+        .filter_map(|sid| {
+            let scfg = g.cfg.services.get(sid)?;
+            if !scfg.enabled {
+                return None;
+            }
+            let name = if scfg.name.is_empty() {
+                sid.as_str()
+            } else {
+                scfg.name.as_str()
+            };
+            Some(MiniRouteItem {
+                id: sid.clone().into(),
+                name: name.into(),
+                auto_translate: scfg.auto_translate,
+                query_word: scfg.query_word,
+                query_sentence: scfg.query_sentence,
+            })
+        })
+        .collect();
+    win.set_route_mini_list(ModelRc::from(Rc::new(VecModel::from(mini_items))));
     win.set_route_word_summary(hoverdict_core::services::describe_word_route(&g.cfg).into());
     win.set_route_overlay_summary(hoverdict_core::services::describe_overlay_route(&g.cfg).into());
     win.set_route_mini_summary(hoverdict_core::services::describe_mini_route(&g.cfg).into());

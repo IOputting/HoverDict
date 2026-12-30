@@ -136,6 +136,14 @@ export struct RouteConcurrentItem {
     priority: int, // 0=not participating, 1..N=priority rank
 }
 
+export struct MiniRouteItem {
+    id: string,
+    name: string,
+    auto-translate: bool,
+    query-word: bool,
+    query-sentence: bool,
+}
+
 export struct VocabRowItem {
     word: string,
     phonetic: string,
@@ -562,7 +570,7 @@ export component ThemedLineEdit inherits Rectangle {
     border-width: ti.has-focus ? 1.5px : 1px;
     border-color: !root.enabled ? Theme.border.transparentize(0.4)
         : ti.has-focus ? Theme.accent
-        : hover-ta.has-hover ? Theme.border-strong
+        : hover-ta.has-hover ? Theme.outline
         : Theme.border;
     background: !root.enabled ? Theme.surface-alt : Theme.surface;
     animate border-color { duration: 110ms; }
@@ -570,7 +578,7 @@ export component ThemedLineEdit inherits Rectangle {
 
     hover-ta := TouchArea {
         enabled: root.enabled;
-        mouse-cursor: root.enabled ? text : default;
+        mouse-cursor: root.enabled ? MouseCursor.text : MouseCursor.default;
         clicked => { ti.focus(); }
     }
 
