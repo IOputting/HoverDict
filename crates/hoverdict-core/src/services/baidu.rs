@@ -136,7 +136,7 @@ pub async fn translate(
     let resp = match http.post(endpoint).form(&form).send().await {
         Ok(r) => r,
         Err(e) => {
-            res.error = Some(sanitize_reqwest_error(&e));
+            res.error = Some(sanitize_reqwest_error(e));
             return res;
         }
     };

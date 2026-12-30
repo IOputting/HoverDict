@@ -172,7 +172,7 @@ pub async fn translate(
     {
         Ok(r) => r,
         Err(e) => {
-            res.error = Some(sanitize_reqwest_error(&e));
+            res.error = Some(sanitize_reqwest_error(e));
             return res;
         }
     };

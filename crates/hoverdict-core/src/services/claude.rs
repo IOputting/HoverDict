@@ -4,7 +4,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use crate::core::config::ServiceConfig;
-use crate::core::lang::lang_name;
+use crate::core::lang::lang_label;
 use crate::core::text::is_single_word_query;
 
 use super::{empty_result, sanitize_reqwest_error, TranslationResult};
@@ -13,11 +13,11 @@ pub const DEFAULT_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 pub const DEFAULT_MODEL: &str = "claude-3-5-haiku-latest";
 
 fn build_system_prompt(cfg: &ServiceConfig, text: &str, from_lang: &str, to_lang: &str) -> String {
-    let target_name = lang_name(to_lang);
+    let target_name = lang_label(to_lang);
     let source_name = if from_lang == "auto" {
         "源语言"
     } else {
-        lang_name(from_lang)
+        lang_label(from_lang)
     };
     if !cfg.prompt.trim().is_empty() {
         return cfg
@@ -110,7 +110,7 @@ where
     {
         Ok(r) => r,
         Err(e) => {
-            res.error = Some(sanitize_reqwest_error(&e));
+            res.error = Some(sanitize_reqwest_error(e));
             return res;
         }
     };
