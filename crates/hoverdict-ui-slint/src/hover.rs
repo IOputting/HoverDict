@@ -276,6 +276,13 @@ impl HoverController {
                     crate::win_native::force_activate_overlay(w.window());
                     #[cfg(target_os = "linux")]
                     crate::win_native::apply_rounded_region(w.window(), 12.0, 2.0);
+                    w.invoke_clear_word_selection();
+                    let weak_c = weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = weak_c.upgrade() {
+                            w.invoke_clear_word_selection();
+                        }
+                    });
                     w.window().request_redraw();
                 }
             });
