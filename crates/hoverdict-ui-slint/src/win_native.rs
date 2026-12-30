@@ -151,11 +151,35 @@ fn appkit_ns_view(w: &winit::window::Window) -> Option<*mut std::ffi::c_void> {
 #[cfg(target_os = "macos")]
 extern "C" {
     fn hd_macos_configure_popup(ns_view: *mut std::ffi::c_void, is_overlay: bool);
+    fn hd_macos_set_window_alpha(ns_view: *mut std::ffi::c_void, alpha: f64);
+    fn hd_macos_hide_window_immediately(ns_view: *mut std::ffi::c_void);
     fn hd_macos_apply_overlay_region(
         ns_view: *mut std::ffi::c_void,
         rects: *const f64,
         count: i32,
     ) -> bool;
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_macos_window_alpha(win: &slint::Window, alpha: f64) {
+    let _ = win.with_winit_window(|w| {
+        if let Some(view) = appkit_ns_view(w) {
+            unsafe {
+                hd_macos_set_window_alpha(view, alpha);
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+pub fn hide_macos_window_immediately(win: &slint::Window) {
+    let _ = win.with_winit_window(|w| {
+        if let Some(view) = appkit_ns_view(w) {
+            unsafe {
+                hd_macos_hide_window_immediately(view);
+            }
+        }
+    });
 }
 
 #[cfg(target_os = "windows")]

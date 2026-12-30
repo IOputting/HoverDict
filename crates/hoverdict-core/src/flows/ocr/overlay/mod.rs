@@ -18,10 +18,7 @@ use crate::ui_host::{
     resolve_dark, AppContext, OverlayBlockData, OverlayBlockUpdate, OverlayStatePayload, WindowId,
 };
 
-use color::{
-    build_adaptive_backdrop, compute_safe_clear_margins, sample_block_style,
-    sample_selection_border_color, BlockStyle, MAX_OVERLAY_BACKDROP_BYTES,
-};
+use color::{compute_safe_clear_margins, sample_block_style, sample_selection_border_color, BlockStyle};
 use layout::{
     clamp_expand_bounds_for_regions, clamp_overlay_rects, compute_padded_block_rects,
     count_cjk_and_latin, resolve_overlay_block_langs, strip_ui_bullet_ocr_artifacts,
@@ -268,35 +265,6 @@ pub(super) async fn run_ocr_blocks_overlay(
 
             clamp_overlay_rects(&mut raw_rects, &orig_rects);
 
-            // Precompute lightweight feathered backdrops for non-flat (gradient/banner/illustration)
-            // blocks within a strict 2 MiB budget, then drop the full RGB screenshot immediately
-            // before any async network translation awaits.
-            let mut backdrop_budget = MAX_OVERLAY_BACKDROP_BYTES;
-            let backdrops: Vec<(Option<crate::ui_host::OverlayBackdrop>, Option<String>)> =
-                block_meta
-                    .iter()
-                    .zip(raw_rects.iter())
-                    .map(|((_, style, _, _, avg_lh_px), &rect_norm)| {
-                        if let Some((bd, tuned_fg)) = build_adaptive_backdrop(
-                            &rgb,
-                            rect_norm,
-                            style,
-                            *avg_lh_px,
-                            &mut backdrop_budget,
-                        ) {
-                            (
-                                Some(bd),
-                                Some(format!(
-                                    "#{:02x}{:02x}{:02x}",
-                                    tuned_fg[0], tuned_fg[1], tuned_fg[2]
-                                )),
-                            )
-                        } else {
-                            (None, None)
-                        }
-                    })
-                    .collect();
-
             drop(rgb);
             drop(leaders);
 
@@ -378,11 +346,10 @@ pub(super) async fn run_ocr_blocks_overlay(
                 .into_iter()
                 .zip(raw_rects)
                 .zip(safe_expands)
-                .zip(backdrops)
                 .map(
                     |(
-                        (((idx, style, est_lines, line_h_norm, _), (nx, ny, nw, nh)), safe_expand),
-                        (backdrop, tuned_fg),
+                        ((idx, style, est_lines, line_h_norm, _), (nx, ny, nw, nh)),
+                        safe_expand,
                     )| OverlayBlockData {
                         idx,
                         x: nx,
@@ -393,10 +360,10 @@ pub(super) async fn run_ocr_blocks_overlay(
                         lines: est_lines,
                         line_h_norm,
                         bg: style.bg,
-                        fg: tuned_fg.unwrap_or(style.fg),
+                        fg: style.fg,
                         dark: style.dark,
                         bold: style.bold,
-                        backdrop,
+                        backdrop: None,
                         text: String::new(),
                         loading: true,
                     },

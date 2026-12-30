@@ -161,6 +161,44 @@ impl SettingsController {
             }
             let weak = win.as_weak();
             win.on_mac_privacy(move |action| {
+                if action == 4 {
+                    let ax_ok = selection::ax_granted();
+                    let cap_ok = screencast::capture_granted();
+                    let listen_ok = hoverdict_core::platform::hotkeys::using_key_events();
+                    let weak_c = weak.clone();
+                    hoverdict_core::runtime::spawn(async move {
+                        let cleared = tokio::task::spawn_blocking(move || {
+                            let res = hoverdict_core::platform::reset_stale_tcc_permissions(
+                                !ax_ok,
+                                !cap_ok,
+                                !listen_ok,
+                            );
+                            if !ax_ok {
+                                selection::ensure_ax_trusted();
+                            }
+                            if !cap_ok {
+                                screencast::ensure_screen_capture_permission();
+                            }
+                            let _ = std::process::Command::new("/usr/bin/open")
+                                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                                .status();
+                            res
+                        })
+                        .await
+                        .unwrap_or_default();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = weak_c.upgrade() {
+                                let hint = if !cleared.is_empty() {
+                                    "已清理失效的旧签名权限记录，请在系统设置中重新勾选「辅助功能」与「屏幕录制」，完成后退出并重启应用。"
+                                } else {
+                                    "若系统设置中仍显示旧条目已勾选但此处未允许，请先选中旧条目点「−」删除，再重新添加并重启应用。"
+                                };
+                                w.set_mac_permissions(hint.into());
+                            }
+                        });
+                    });
+                    return;
+                }
                 let pane = match action {
                     1 => {
                         selection::ensure_ax_trusted();
@@ -895,10 +933,14 @@ impl SettingsController {
                     g.cfg.routing.word.fallback = pick_fallback(w.get_route_word_fallback_idx(), &order);
                     g.cfg.hover_service = g.cfg.routing.word.primary.clone();
 
-                    g.cfg.routing.overlay.primary =
-                        pick_primary(w.get_route_overlay_primary_idx(), &order);
-                    g.cfg.routing.overlay.fallback =
-                        pick_fallback(w.get_route_overlay_fallback_idx(), &order);
+                    let ov_primary = pick_primary(w.get_route_overlay_primary_idx(), &order);
+                    if !matches!(ov_primary.as_str(), "bing_dict" | "freedict") {
+                        g.cfg.routing.overlay.primary = ov_primary;
+                    }
+                    let ov_fallback = pick_fallback(w.get_route_overlay_fallback_idx(), &order);
+                    if !matches!(ov_fallback.as_str(), "bing_dict" | "freedict") {
+                        g.cfg.routing.overlay.fallback = ov_fallback;
+                    }
                     g.cfg.routing.overlay.concurrent = w.get_route_overlay_concurrent();
                 }
                 sync_hover_service_list(&w, &inner_c);
@@ -2384,10 +2426,15 @@ fn sync_hover_service_list(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner
             .map(|s| s.name.as_str())
             .filter(|n| !n.is_empty())
             .unwrap_or(sid.as_str());
-        let label = if scfg.map(|s| s.enabled).unwrap_or(false) {
-            name.to_string()
+        let dict_tag = if matches!(sid.as_str(), "bing_dict" | "freedict") {
+            "（仅单词）"
         } else {
-            format!("{name}（已禁用）")
+            ""
+        };
+        let label = if scfg.map(|s| s.enabled).unwrap_or(false) {
+            format!("{name}{dict_tag}")
+        } else {
+            format!("{name}{dict_tag}（已禁用）")
         };
         labels.push(SharedString::from(label));
         if g.cfg.hover_service == *sid {
@@ -2403,9 +2450,14 @@ fn sync_hover_service_list(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner
         SharedString::from("自动（下一启用服务）"),
         SharedString::from("不回退"),
     ];
-    for lbl in labels.iter().skip(1) {
+    let mut overlay_primary_disabled = vec![false];
+    let mut overlay_fallback_disabled = vec![false, false];
+    for (sid, lbl) in g.cfg.service_order.iter().zip(labels.iter().skip(1)) {
         primary_labels.push(lbl.clone());
         fallback_labels.push(lbl.clone());
+        let is_dict_only = matches!(sid.as_str(), "bing_dict" | "freedict");
+        overlay_primary_disabled.push(is_dict_only);
+        overlay_fallback_disabled.push(is_dict_only);
     }
     let idx_primary = |val: &str| -> i32 {
         if val == "auto" {
@@ -2432,13 +2484,30 @@ fn sync_hover_service_list(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner
                 .unwrap_or(0),
         }
     };
+    fn norm_overlay_val(v: &str) -> &str {
+        if v == "bing_dict" {
+            "bing"
+        } else if v == "freedict" {
+            "auto"
+        } else {
+            v
+        }
+    }
 
     win.set_route_primary_labels(ModelRc::from(Rc::new(VecModel::from(primary_labels))));
     win.set_route_fallback_labels(ModelRc::from(Rc::new(VecModel::from(fallback_labels))));
+    win.set_route_overlay_primary_disabled(ModelRc::from(Rc::new(VecModel::from(
+        overlay_primary_disabled,
+    ))));
+    win.set_route_overlay_fallback_disabled(ModelRc::from(Rc::new(VecModel::from(
+        overlay_fallback_disabled,
+    ))));
     win.set_route_word_primary_idx(idx_primary(&g.cfg.routing.word.primary));
     win.set_route_word_fallback_idx(idx_fallback(&g.cfg.routing.word.fallback));
-    win.set_route_overlay_primary_idx(idx_primary(&g.cfg.routing.overlay.primary));
-    win.set_route_overlay_fallback_idx(idx_fallback(&g.cfg.routing.overlay.fallback));
+    win.set_route_overlay_primary_idx(idx_primary(norm_overlay_val(&g.cfg.routing.overlay.primary)));
+    win.set_route_overlay_fallback_idx(idx_fallback(norm_overlay_val(
+        &g.cfg.routing.overlay.fallback,
+    )));
     win.set_route_overlay_concurrent(g.cfg.routing.overlay.concurrent);
 
     // Order concurrent checklist: selected services first in their exact priority order,
@@ -2464,6 +2533,9 @@ fn sync_hover_service_list(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner
         }
     }
     for sid in &g.cfg.service_order {
+        if matches!(sid.as_str(), "bing_dict" | "freedict") {
+            continue;
+        }
         if g.cfg
             .routing
             .overlay

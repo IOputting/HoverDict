@@ -1102,6 +1102,8 @@ impl SlintUiRegistry {
             WindowId::Pop => {
                 self.pop_show_gen = self.pop_show_gen.wrapping_add(1);
                 if let Some((win, _)) = &self.pop {
+                    #[cfg(target_os = "macos")]
+                    crate::win_native::hide_macos_window_immediately(win.window());
                     let _ = win.hide();
                 }
                 self.cache.set_visible(WindowId::Pop, false);
@@ -1110,6 +1112,8 @@ impl SlintUiRegistry {
                 self.hover_show_gen = self.hover_show_gen.saturating_add(1);
                 self.ctx.state.hover.editing.store(false, Ordering::SeqCst);
                 if let Some((win, ctrl)) = &self.hover {
+                    #[cfg(target_os = "macos")]
+                    crate::win_native::hide_macos_window_immediately(win.window());
                     let _ = win.hide();
                     ctrl.reset_pointer(&self.ctx);
                 }
@@ -1147,6 +1151,8 @@ impl SlintUiRegistry {
                 self.overlay_target_rect = None;
                 self.ctx.state.overlay.seq.fetch_add(1, Ordering::SeqCst);
                 if let Some((win, _)) = self.overlay.take() {
+                    #[cfg(target_os = "macos")]
+                    crate::win_native::hide_macos_window_immediately(win.window());
                     let _ = win.hide();
                 }
                 self.cache.set_visible(WindowId::Overlay, false);
@@ -1244,9 +1250,13 @@ impl SlintUiRegistry {
                     configure_popup_window(win.window(), false);
                     position_popup_window(win.window(), px, py, pw, ph, false, false);
                     apply_rounded_region_phys(win.window(), pw, ph, 9.0, 2.0);
+                    #[cfg(target_os = "macos")]
+                    crate::win_native::set_macos_window_alpha(win.window(), 1.0);
                     let _ = win.show();
                     position_popup_window(win.window(), px, py, pw, ph, false, true);
                     apply_rounded_region_phys(win.window(), pw, ph, 9.0, 2.0);
+                    #[cfg(target_os = "macos")]
+                    crate::win_native::set_macos_window_alpha(win.window(), 1.0);
                     self.cache
                         .set_outer_rect(WindowId::Pop, read_window_outer_rect(win.window()));
                 }
@@ -1333,6 +1343,8 @@ impl SlintUiRegistry {
                     configure_popup_window(win.window(), false);
                     position_popup_window(win.window(), px, py, pw, ph, false, false);
                     apply_rounded_region_phys(win.window(), pw, ph, 12.0, 2.0);
+                    #[cfg(target_os = "macos")]
+                    crate::win_native::set_macos_window_alpha(win.window(), 1.0);
                     let _ = win.show();
                     if self.cache.monitors.lock().map(|g| g.is_empty()).unwrap_or(true) {
                         let mons = read_available_monitors(win.window());
@@ -1342,6 +1354,8 @@ impl SlintUiRegistry {
                     }
                     position_popup_window(win.window(), px, py, pw, ph, false, true);
                     apply_rounded_region_phys(win.window(), pw, ph, 12.0, 2.0);
+                    #[cfg(target_os = "macos")]
+                    crate::win_native::set_macos_window_alpha(win.window(), 1.0);
                     let actual = read_window_outer_rect(win.window());
                     hoverdict_core::core::log::info(
                         "ui",

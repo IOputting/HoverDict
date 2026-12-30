@@ -161,6 +161,7 @@ void hd_macos_configure_popup(void *ns_view, bool is_overlay) {
         win.opaque = NO;
         win.backgroundColor = NSColor.clearColor;
         win.hasShadow = NO;
+        win.animationBehavior = NSWindowAnimationBehaviorNone;
         win.level = is_overlay ? NSStatusWindowLevel : NSFloatingWindowLevel;
         win.collectionBehavior |=
             (NSWindowCollectionBehaviorCanJoinAllSpaces |
@@ -171,6 +172,28 @@ void hd_macos_configure_popup(void *ns_view, bool is_overlay) {
             view.layer.backgroundColor = CGColorGetConstantColor(kCGColorClear);
         }
         [win invalidateShadow];
+    }
+}
+
+void hd_macos_set_window_alpha(void *ns_view, double alpha) {
+    @autoreleasepool {
+        if (!ns_view) return;
+        NSView *view = (__bridge NSView *)ns_view;
+        NSWindow *win = view.window;
+        if (!win) return;
+        win.alphaValue = (CGFloat)alpha;
+    }
+}
+
+void hd_macos_hide_window_immediately(void *ns_view) {
+    @autoreleasepool {
+        if (!ns_view) return;
+        NSView *view = (__bridge NSView *)ns_view;
+        NSWindow *win = view.window;
+        if (!win) return;
+        win.animationBehavior = NSWindowAnimationBehaviorNone;
+        win.alphaValue = 0.0;
+        [win orderOut:nil];
     }
 }
 
@@ -216,7 +239,10 @@ bool hd_macos_apply_overlay_region(void *ns_view, const double *rects, int count
         mask.frame = bounds;
         mask.path = path;
         CGPathRelease(path);
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         layer.mask = mask;
+        [CATransaction commit];
         return true;
     }
 }

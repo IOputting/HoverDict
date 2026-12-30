@@ -409,6 +409,7 @@ export component CheckRow inherits Rectangle {
 
 export component ThemedCombo inherits Rectangle {
     in property <[string]> model: [];
+    in property <[bool]> disabled-items: [];
     in-out property <int> current-index: 0;
     in property <bool> enabled: true;
     callback selected(string);
@@ -495,10 +496,12 @@ export component ThemedCombo inherits Rectangle {
                     spacing: 2px;
 
                     for item[idx] in root.model: row-box := Rectangle {
-                        property <bool> is-current: idx == root.current-index;
+                        property <bool> is-disabled: idx < root.disabled-items.length && root.disabled-items[idx];
+                        property <bool> is-current: !self.is-disabled && idx == root.current-index;
                         height: root.item-h;
                         border-radius: 6px;
-                        background: self.is-current ? Theme.badge-bg
+                        background: self.is-disabled ? transparent
+                            : self.is-current ? Theme.badge-bg
                             : row-ta.has-hover ? Theme.surface-alt
                             : transparent;
                         animate background { duration: 90ms; }
@@ -522,14 +525,17 @@ export component ThemedCombo inherits Rectangle {
                                 text: item;
                                 font-size: Theme.fs-xs;
                                 font-weight: row-box.is-current ? 600 : 400;
-                                color: row-box.is-current ? Theme.accent : Theme.text;
+                                color: row-box.is-disabled ? Theme.muted.transparentize(0.35)
+                                    : row-box.is-current ? Theme.accent
+                                    : Theme.text;
                                 overflow: elide;
                                 vertical-alignment: center;
                             }
                         }
 
                         row-ta := TouchArea {
-                            mouse-cursor: pointer;
+                            enabled: !row-box.is-disabled;
+                            mouse-cursor: row-box.is-disabled ? default : pointer;
                             clicked => {
                                 root.current-index = idx;
                                 root.selected(item);

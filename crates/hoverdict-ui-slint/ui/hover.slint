@@ -55,6 +55,11 @@ export component HoverWindow inherits Window {
     callback height-changed(length);
     callback activate-for-edit();
     callback editing-ended();
+    private property <int> clear-word-sel-gen: 0;
+
+    public function clear-word-selection() {
+        root.clear-word-sel-gen += 1;
+    }
 
     changed desired-height => {
         root.height-changed(root.desired-height);
@@ -173,25 +178,9 @@ export component HoverWindow inherits Window {
                     }
                 }
 
-                // 3: loading
-                if root.card-state == 3: VerticalLayout {
-                    spacing: 4px;
-                    Text {
-                        text: root.word;
-                        font-size: Theme.fs-lg;
-                        font-weight: 700;
-                        color: Theme.text;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: "正在查询释义…";
-                        font-size: Theme.fs-xs;
-                        color: Theme.muted;
-                    }
-                }
-
-                // 4: result
-                if root.card-state == 4: VerticalLayout {
+                // 3: loading & 4: result share the inline editable header so users can
+                // immediately correct misread OCR words without waiting for the lookup.
+                if root.card-state == 3 || root.card-state == 4: VerticalLayout {
                     spacing: 5px;
 
                     // Header row: seamless click-anywhere inline TextInput + action icons
@@ -208,19 +197,24 @@ export component HoverWindow inherits Window {
                             background: word-input.has-focus ? Theme.surface-alt : transparent;
 
                             word-input := TextInput {
-                                x: word-input.has-focus ? 6px : 0px;
-                                width: word-input.has-focus ? parent.width - 12px : parent.width;
+                                property <int> sel-gen: root.clear-word-sel-gen;
+                                changed sel-gen => {
+                                    self.clear-selection();
+                                }
+                                x: 4px;
+                                width: parent.width - 8px;
                                 height: 100%;
                                 text <=> root.edit-word;
                                 selection-background-color: Theme.primary;
                                 selection-foreground-color: Theme.on-primary;
-                                font-size: word-input.has-focus ? Theme.fs-sm : Theme.fs-lg;
+                                font-size: Theme.fs-lg;
                                 font-weight: 700;
                                 color: Theme.text;
                                 vertical-alignment: center;
                                 single-line: true;
                                 changed has-focus => {
                                     if (self.has-focus) {
+                                        self.clear-selection();
                                         root.activate-for-edit();
                                     } else {
                                         root.edit-word = root.word;
@@ -248,18 +242,18 @@ export component HoverWindow inherits Window {
 
                         HorizontalLayout {
                             spacing: 1px;
-                            IconBtn {
+                            if root.card-state == 4: IconBtn {
                                 icon: root.starred ? @image-url("icons/ui/star-filled.svg") : @image-url("icons/ui/star.svg");
                                 starred: root.starred;
                                 btn-size: 24px;
                                 clicked => { root.internal-click(); root.star-clicked(); }
                             }
-                            IconBtn {
+                            if root.card-state == 4: IconBtn {
                                 icon: @image-url("icons/ui/volume.svg");
                                 btn-size: 24px;
                                 clicked => { root.internal-click(); root.speak-clicked(); }
                             }
-                            IconBtn {
+                            if root.card-state == 4: IconBtn {
                                 icon: @image-url("icons/ui/copy.svg");
                                 btn-size: 24px;
                                 flashed: root.copied;
@@ -270,7 +264,7 @@ export component HoverWindow inherits Window {
                                     root.copied = true;
                                 }
                             }
-                            IconBtn {
+                            if root.card-state == 4: IconBtn {
                                 icon: @image-url("icons/ui/expand.svg");
                                 btn-size: 24px;
                                 clicked => { root.internal-click(); root.open-in-mini-clicked(); }
@@ -284,8 +278,14 @@ export component HoverWindow inherits Window {
                         }
                     }
 
+                    if root.card-state == 3: Text {
+                        text: "正在查询释义…";
+                        font-size: Theme.fs-xs;
+                        color: Theme.muted;
+                    }
+
                     // Meta row: spell correction badge + service name
-                    if root.corrected-from != "" || root.service-name != "": HorizontalLayout {
+                    if root.card-state == 4 && (root.corrected-from != "" || root.service-name != ""): HorizontalLayout {
                         spacing: 6px;
                         alignment: start;
                         if root.corrected-from != "": Rectangle {
@@ -315,7 +315,7 @@ export component HoverWindow inherits Window {
                     }
 
                     // Phonetics
-                    if root.phonetics-line != "": Text {
+                    if root.card-state == 4 && root.phonetics-line != "": Text {
                         text: root.phonetics-line;
                         font-size: Theme.fs-xs;
                         color: Theme.muted;
@@ -323,7 +323,7 @@ export component HoverWindow inherits Window {
                     }
 
                     // Body (clean auto-fit without ugly scrollbar)
-                    VerticalLayout {
+                    if root.card-state == 4: VerticalLayout {
                         spacing: 4px;
                         if root.error-text != "": Text {
                             text: root.error-text;

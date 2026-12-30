@@ -502,10 +502,29 @@ pub fn select_overlay_services(cfg: &AppConfig, is_word: bool) -> Vec<String> {
         }
     };
 
+    let resolve_overlay_id = |id: &str| -> Option<String> {
+        if !is_word && id == "bing_dict" {
+            // Users often pick "Bing 词典" for overlay when they want Bing sentence translation.
+            // Automatically route sentence queries to Bing 翻译 when enabled.
+            if is_enabled("bing") {
+                return Some("bing".to_string());
+            }
+            return None;
+        }
+        if !is_word && is_dict_only(id) {
+            return None;
+        }
+        if is_enabled(id) {
+            Some(id.to_string())
+        } else {
+            None
+        }
+    };
+
     // 1. Primary service
     if route.primary != "auto" {
-        if is_enabled(&route.primary) {
-            push_unique(&mut out, &route.primary);
+        if let Some(resolved) = resolve_overlay_id(&route.primary) {
+            push_unique(&mut out, &resolved);
         }
     } else if let Some(first) = pool.first() {
         push_unique(&mut out, first);
@@ -515,8 +534,8 @@ pub fn select_overlay_services(cfg: &AppConfig, is_word: bool) -> Vec<String> {
     if route.concurrent {
         if !route.concurrent_services.is_empty() {
             for id in &route.concurrent_services {
-                if is_enabled(id) {
-                    push_unique(&mut out, id);
+                if let Some(resolved) = resolve_overlay_id(id) {
+                    push_unique(&mut out, &resolved);
                 }
             }
         } else {
@@ -546,8 +565,8 @@ pub fn select_overlay_services(cfg: &AppConfig, is_word: bool) -> Vec<String> {
             }
         }
         explicit => {
-            if is_enabled(explicit) {
-                push_unique(&mut out, explicit);
+            if let Some(resolved) = resolve_overlay_id(explicit) {
+                push_unique(&mut out, &resolved);
             }
         }
     }

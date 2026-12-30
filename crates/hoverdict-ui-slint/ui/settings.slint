@@ -170,6 +170,8 @@ export component SettingsWindow inherits Window {
     in-out property <int> services-subtab: 0; // 0=providers, 1=scenario routing
     in-out property <[string]> route-primary-labels: ["自动（按排序匹配）"];
     in-out property <[string]> route-fallback-labels: ["自动（下一启用服务）", "不回退"];
+    in-out property <[bool]> route-overlay-primary-disabled: [];
+    in-out property <[bool]> route-overlay-fallback-disabled: [];
     in-out property <int> route-word-primary-idx: 0;
     in-out property <int> route-word-fallback-idx: 0;
     in-out property <string> route-word-summary: "";
@@ -722,6 +724,7 @@ export component SettingsWindow inherits Window {
                                             Text { text: "首选服务"; font-size: Theme.fs-xs; color: Theme.muted; }
                                             ThemedCombo {
                                                 model: root.route-primary-labels;
+                                                disabled-items: root.route-overlay-primary-disabled;
                                                 current-index <=> root.route-overlay-primary-idx;
                                                 selected => { root.routing-changed(); }
                                             }
@@ -732,6 +735,7 @@ export component SettingsWindow inherits Window {
                                             Text { text: "失败回退"; font-size: Theme.fs-xs; color: Theme.muted; }
                                             ThemedCombo {
                                                 model: root.route-fallback-labels;
+                                                disabled-items: root.route-overlay-fallback-disabled;
                                                 current-index <=> root.route-overlay-fallback-idx;
                                                 selected => { root.routing-changed(); }
                                             }
@@ -1162,6 +1166,7 @@ export component SettingsWindow inherits Window {
                                     PillBtn { label: "划词 · 辅助功能"; clicked => { root.mac-privacy(1); } }
                                     PillBtn { label: "OCR · 屏幕录制"; clicked => { root.mac-privacy(2); } }
                                     PillBtn { label: "输入监控（可选）"; clicked => { root.mac-privacy(3); } }
+                                    PillBtn { label: "重置失效权限"; clicked => { root.mac-privacy(4); } }
                                     PillBtn { label: "重新检测"; clicked => { root.mac-privacy(0); } }
                                     Rectangle { horizontal-stretch: 1; }
                                 }

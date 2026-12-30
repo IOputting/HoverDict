@@ -74,11 +74,22 @@ fn hsl_to_rgb(h: f64, s: f64, l: f64) -> [u8; 3] {
     ]
 }
 
-/// Compensate for antialiased glyph rim wash-out by restoring saturation on chromatic ink
-/// while keeping hue faithful to the source text.
+/// Compensate for antialiased glyph rim wash-out by restoring saturation on genuinely
+/// chromatic ink while neutralizing ClearType subpixel color fringes on dark/neutral text.
 fn tune_foreground_color(text: [u8; 3]) -> [u8; 3] {
+    let max_c = text[0].max(text[1]).max(text[2]);
+    let min_c = text[0].min(text[1]).min(text[2]);
+    let chroma = max_c - min_c;
+    // ClearType subpixel antialiasing introduces 10..26 channel jitter on neutral black/gray
+    // text (e.g. RGB(26, 30, 44) -> high HSL saturation despite near-zero chroma). Snap low-
+    // chroma samples to clean neutral gray so black text never turns navy blue.
+    if chroma < 28 {
+        let gray = ((text[0] as u32 * 299 + text[1] as u32 * 587 + text[2] as u32 * 114) / 1000)
+            as u8;
+        return [gray, gray, gray];
+    }
     let (h, s, l) = rgb_to_hsl(text);
-    if s < 0.16 {
+    if chroma < 36 || s < 0.20 {
         return text;
     }
     let target_s = (s + 0.08).max(s * 1.12).min(1.0);
@@ -129,287 +140,12 @@ pub(super) struct BlockStyle {
     pub bold: bool,
     #[cfg(test)]
     pub bg_rgb: [u8; 3],
+    #[cfg(test)]
     pub fg_rgb: [u8; 3],
-    pub is_flat: bool,
-}
-
-/// Strict per-overlay memory cap for optional adaptive backdrop patches (non-flat blocks only).
-pub(super) const MAX_OVERLAY_BACKDROP_BYTES: usize = 2 * 1024 * 1024;
-
-/// Build a lightweight, pure-Rust repaired + softly blurred + edge-feathered RGB8 backdrop
-/// for non-flat (gradient/banner/illustration) blocks.
-///
-/// Flat UI blocks return `None` immediately (0 bytes, 0ms). On non-flat blocks:
-/// 1. 4-edge bilinear interpolation estimates the clean underlying background and erases ink pixels.
-/// 2. Two-pass separable box blur softens competing photo/illustration texture.
-/// 3. WCAG contrast check lifts the patch gently if it spans both bright & dark extremes.
-/// 4. Outer feather ramp blends seamlessly back into the original screenshot pixels so there is
-///    no hard rectangular edge even on opaque software-rendered `BitBlt` / `SetWindowRgn` windows.
-pub(super) fn build_adaptive_backdrop(
-    rgb: &image::RgbImage,
-    rect_norm: (f64, f64, f64, f64),
-    style: &BlockStyle,
-    avg_lh_px: f64,
-    remaining_budget: &mut usize,
-) -> Option<(crate::ui_host::OverlayBackdrop, [u8; 3])> {
-    if style.is_flat || *remaining_budget < 4096 {
-        return None;
-    }
-    let (iw, ih) = rgb.dimensions();
-    if iw < 8 || ih < 8 || rect_norm.2 <= 1e-4 || rect_norm.3 <= 1e-4 {
-        return None;
-    }
-    let x0 = ((rect_norm.0 * iw as f64).round() as i32).clamp(0, iw as i32 - 1) as u32;
-    let y0 = ((rect_norm.1 * ih as f64).round() as i32).clamp(0, ih as i32 - 1) as u32;
-    let x1 = (((rect_norm.0 + rect_norm.2) * iw as f64).round() as i32)
-        .clamp(x0 as i32 + 1, iw as i32) as u32;
-    let y1 = (((rect_norm.1 + rect_norm.3) * ih as f64).round() as i32)
-        .clamp(y0 as i32 + 1, ih as i32) as u32;
-    let cw = x1 - x0;
-    let ch = y1 - y0;
-    if cw < 8 || ch < 8 {
-        return None;
-    }
-
-    // Downscale large blocks to at most 224px on the long side (blurred anyway -> tiny RAM).
-    let scale = if cw.max(ch) > 224 {
-        224.0 / cw.max(ch) as f64
-    } else {
-        1.0
-    };
-    let pw = ((cw as f64 * scale).round() as usize).clamp(8, 224);
-    let ph = ((ch as f64 * scale).round() as usize).clamp(8, 224);
-    let byte_cost = pw * ph * 3;
-    if byte_cost > *remaining_budget {
-        return None;
-    }
-
-    // 1. Sample/downscale the original crop into `orig`.
-    let crop = image::imageops::crop_imm(rgb, x0, y0, cw, ch).to_image();
-    let scaled_crop = if pw as u32 == cw && ph as u32 == ch {
-        crop
-    } else {
-        image::imageops::resize(&crop, pw as u32, ph as u32, image::imageops::FilterType::Triangle)
-    };
-    let orig = scaled_crop.into_raw();
-
-    // 2. Compute 4-edge bilinear/Coons background estimate & detect ink pixels to erase.
-    let mut est = vec![0u8; byte_cost];
-    let mut mask = vec![0u8; pw * ph];
-    let px_at = |buf: &[u8], x: usize, y: usize| -> [f32; 3] {
-        let i = (y * pw + x) * 3;
-        [buf[i] as f32, buf[i + 1] as f32, buf[i + 2] as f32]
-    };
-    let max_x = (pw - 1).max(1) as f32;
-    let max_y = (ph - 1).max(1) as f32;
-
-    for y in 0..ph {
-        let ty = y as f32 / max_y;
-        let left_c = px_at(&orig, 0, y);
-        let right_c = px_at(&orig, pw - 1, y);
-        let wy = 1.0 / (y.min(ph - 1 - y) as f32 + 1.0);
-        for x in 0..pw {
-            let tx = x as f32 / max_x;
-            let top_c = px_at(&orig, x, 0);
-            let bot_c = px_at(&orig, x, ph - 1);
-            let wx = 1.0 / (x.min(pw - 1 - x) as f32 + 1.0);
-            let w_sum = wx + wy;
-            let idx = (y * pw + x) * 3;
-            let mut max_diff = 0.0f32;
-            for c in 0..3 {
-                let h_val = left_c[c] * (1.0 - tx) + right_c[c] * tx;
-                let v_val = top_c[c] * (1.0 - ty) + bot_c[c] * ty;
-                let e = ((h_val * wx + v_val * wy) / w_sum).clamp(0.0, 255.0);
-                est[idx + c] = e.round() as u8;
-                max_diff = max_diff.max((orig[idx + c] as f32 - e).abs());
-            }
-            if x > 0 && x + 1 < pw && y > 0 && y + 1 < ph && max_diff > 28.0 {
-                mask[y * pw + x] = 1;
-            }
-        }
-    }
-
-    // Dilate ink mask by 2px so antialiased glyph rims & shadows are completely erased.
-    let mut dilated = mask.clone();
-    for y in 1..ph.saturating_sub(1) {
-        for x in 1..pw.saturating_sub(1) {
-            if mask[y * pw + x] != 0 {
-                let y_lo = y.saturating_sub(2);
-                let y_hi = (y + 2).min(ph - 1);
-                let x_lo = x.saturating_sub(2);
-                let x_hi = (x + 2).min(pw - 1);
-                for yy in y_lo..=y_hi {
-                    for xx in x_lo..=x_hi {
-                        dilated[yy * pw + xx] = 1;
-                    }
-                }
-            }
-        }
-    }
-
-    let mut work = orig.clone();
-    for (i, &flag) in dilated.iter().enumerate() {
-        if flag != 0 {
-            let p = i * 3;
-            work[p] = est[p];
-            work[p + 1] = est[p + 1];
-            work[p + 2] = est[p + 2];
-        }
-    }
-
-    // 3. Fast 2-pass separable box blur to soften remaining texture.
-    let radius = ((avg_lh_px * 0.22 * scale).round() as usize)
-        .clamp(2, 5)
-        .min((pw / 3).max(1))
-        .min((ph / 3).max(1));
-    let mut tmp = vec![0u8; byte_cost];
-    for _ in 0..2 {
-        box_blur_h(&work, &mut tmp, pw, ph, radius);
-        box_blur_v(&tmp, &mut work, pw, ph, radius);
-    }
-
-    // 4. Legibility check against interior luminance extremes; gently lift if needed.
-    let feather = ((avg_lh_px * 0.25 * scale).round() as usize)
-        .clamp(2, 6)
-        .min(pw / 4)
-        .min(ph / 4);
-    let mut samples: Vec<(f64, [u8; 3])> = Vec::with_capacity(64);
-    let mut sum_r = 0u64;
-    let mut sum_g = 0u64;
-    let mut sum_b = 0u64;
-    let sy_step = ((ph.saturating_sub(2 * feather)) / 10).max(1);
-    let sx_step = ((pw.saturating_sub(2 * feather)) / 16).max(1);
-    let mut y = feather;
-    while y < ph.saturating_sub(feather) {
-        let mut x = feather;
-        while x < pw.saturating_sub(feather) {
-            let p = (y * pw + x) * 3;
-            let c = [work[p], work[p + 1], work[p + 2]];
-            samples.push((srgb_relative_luminance(c[0], c[1], c[2]), c));
-            sum_r += c[0] as u64;
-            sum_g += c[1] as u64;
-            sum_b += c[2] as u64;
-            x += sx_step;
-        }
-        y += sy_step;
-    }
-
-    let mut tuned_fg = style.fg_rgb;
-    if !samples.is_empty() {
-        let n = samples.len();
-        let dom = [
-            (sum_r / n as u64) as u8,
-            (sum_g / n as u64) as u8,
-            (sum_b / n as u64) as u8,
-        ];
-        tuned_fg = ensure_wcag_contrast(style.fg_rgb, dom, 4.5);
-        samples.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let dark_c = samples[n / 10].1;
-        let light_c = samples[(n * 9 / 10).min(n - 1)].1;
-        let worst = wcag_contrast_ratio(tuned_fg, dark_c)
-            .min(wcag_contrast_ratio(tuned_fg, light_c));
-        if worst < 4.2 {
-            let wash = ensure_wcag_contrast(dom, tuned_fg, 5.2);
-            let lift = 0.42f32;
-            for px in work.as_chunks_mut::<3>().0 {
-                px[0] = (px[0] as f32 * (1.0 - lift) + wash[0] as f32 * lift).round() as u8;
-                px[1] = (px[1] as f32 * (1.0 - lift) + wash[1] as f32 * lift).round() as u8;
-                px[2] = (px[2] as f32 * (1.0 - lift) + wash[2] as f32 * lift).round() as u8;
-            }
-            tuned_fg = ensure_wcag_contrast(tuned_fg, wash, 4.5);
-        }
-    }
-
-    // 5. Composite feathered edge directly into `orig` so border pixels match the desktop 1:1.
-    if feather > 0 {
-        for y in 0..ph {
-            let dy = y.min(ph - 1 - y);
-            for x in 0..pw {
-                let d = dy.min(x.min(pw - 1 - x));
-                if d < feather {
-                    let a = d as f32 / feather as f32;
-                    let p = (y * pw + x) * 3;
-                    for c in 0..3 {
-                        work[p + c] =
-                            (orig[p + c] as f32 * (1.0 - a) + work[p + c] as f32 * a).round() as u8;
-                    }
-                }
-            }
-        }
-    }
-
-    *remaining_budget = remaining_budget.saturating_sub(byte_cost);
-    Some((
-        crate::ui_host::OverlayBackdrop {
-            width: pw as u32,
-            height: ph as u32,
-            rgb: work,
-        },
-        tuned_fg,
-    ))
-}
-
-fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-    let span = (2 * r + 1) as u32;
-    for y in 0..h {
-        let row = y * w;
-        let mut sr = 0u32;
-        let mut sg = 0u32;
-        let mut sb = 0u32;
-        for dx in -(r as isize)..=(r as isize) {
-            let sx = dx.clamp(0, w as isize - 1) as usize;
-            let p = (row + sx) * 3;
-            sr += src[p] as u32;
-            sg += src[p + 1] as u32;
-            sb += src[p + 2] as u32;
-        }
-        for x in 0..w {
-            let dp = (row + x) * 3;
-            dst[dp] = (sr / span) as u8;
-            dst[dp + 1] = (sg / span) as u8;
-            dst[dp + 2] = (sb / span) as u8;
-            let sub_x = x.saturating_sub(r);
-            let add_x = (x + r + 1).min(w - 1);
-            let sp = (row + sub_x) * 3;
-            let ap = (row + add_x) * 3;
-            sr = sr + src[ap] as u32 - src[sp] as u32;
-            sg = sg + src[ap + 1] as u32 - src[sp + 1] as u32;
-            sb = sb + src[ap + 2] as u32 - src[sp + 2] as u32;
-        }
-    }
-}
-
-fn box_blur_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-    let span = (2 * r + 1) as u32;
-    for x in 0..w {
-        let mut sr = 0u32;
-        let mut sg = 0u32;
-        let mut sb = 0u32;
-        for dy in -(r as isize)..=(r as isize) {
-            let sy = dy.clamp(0, h as isize - 1) as usize;
-            let p = (sy * w + x) * 3;
-            sr += src[p] as u32;
-            sg += src[p + 1] as u32;
-            sb += src[p + 2] as u32;
-        }
-        for y in 0..h {
-            let dp = (y * w + x) * 3;
-            dst[dp] = (sr / span) as u8;
-            dst[dp + 1] = (sg / span) as u8;
-            dst[dp + 2] = (sb / span) as u8;
-            let sub_y = y.saturating_sub(r);
-            let add_y = (y + r + 1).min(h - 1);
-            let sp = (sub_y * w + x) * 3;
-            let ap = (add_y * w + x) * 3;
-            sr = sr + src[ap] as u32 - src[sp] as u32;
-            sg = sg + src[ap + 1] as u32 - src[sp + 1] as u32;
-            sb = sb + src[ap + 2] as u32 - src[sp + 2] as u32;
-        }
-    }
 }
 
 /// Sample a block's background color, original text foreground color (with WCAG contrast
-/// guarantee), bold heading heuristic, and border flatness in a single lightweight pass.
+/// guarantee), and bold heading heuristic in a single lightweight pass.
 pub(super) fn sample_block_style(
     rgb: &image::RgbImage,
     bx: i32,
@@ -427,16 +163,16 @@ pub(super) fn sample_block_style(
             bold: avg_lh_px >= 22.0,
             #[cfg(test)]
             bg_rgb: [255, 255, 255],
+            #[cfg(test)]
             fg_rgb: [0x21, 0x1f, 0x1c],
-            is_flat: true,
         };
     }
     let ox0 = (bx - 3).clamp(0, iw as i32 - 1) as u32;
     let oy0 = (by - 3).clamp(0, ih as i32 - 1) as u32;
     let ox1 = (bx + bw + 3).clamp(ox0 as i32 + 1, iw as i32) as u32;
     let oy1 = (by + bh + 3).clamp(oy0 as i32 + 1, ih as i32) as u32;
-    let (bg_rgb, is_dark, is_flat) =
-        sample_rgb_rect_border_stats(rgb, ox0, oy0, ox1 - ox0, oy1 - oy0, false);
+    let (bg_rgb, is_dark) =
+        sample_rgb_rect_border_stats(rgb, ox0, oy0, ox1 - ox0, oy1 - oy0, true);
 
     // Sample interior ink pixels farthest from `bg_rgb` (top 25% excludes antialiased rims).
     let ix0 = bx.clamp(0, iw as i32 - 1) as u32;
@@ -456,10 +192,12 @@ pub(super) fn sample_block_style(
         let mut x = ix0;
         while x < ix1 {
             let p = rgb.get_pixel(x, y).0;
-            let dist = p[0]
-                .abs_diff(bg_rgb[0])
-                .max(p[1].abs_diff(bg_rgb[1]))
-                .max(p[2].abs_diff(bg_rgb[2])) as u16;
+            let dr = p[0].abs_diff(bg_rgb[0]) as u16;
+            let dg = p[1].abs_diff(bg_rgb[1]) as u16;
+            let db = p[2].abs_diff(bg_rgb[2]) as u16;
+            // Use average channel distance so solid dark glyph cores rank above
+            // single-channel ClearType subpixel fringes.
+            let dist = (dr + dg + db) / 3;
             total_samples += 1;
             if dist >= 34 {
                 candidates.push((dist, p));
@@ -506,8 +244,8 @@ pub(super) fn sample_block_style(
         bold,
         #[cfg(test)]
         bg_rgb,
+        #[cfg(test)]
         fg_rgb,
-        is_flat,
     }
 }
 
@@ -527,8 +265,8 @@ fn sample_rgb_rect_border_stats(
     w: u32,
     h: u32,
     filter_selection_blue: bool,
-) -> ([u8; 3], bool, bool) {
-    let fallback = ([255, 255, 255], false, true);
+) -> ([u8; 3], bool) {
+    let fallback = ([255, 255, 255], false);
     let (iw, ih) = rgb.dimensions();
     if w == 0 || h == 0 || rx >= iw || ry >= ih {
         return fallback;
@@ -541,9 +279,7 @@ fn sample_rgb_rect_border_stats(
         std::collections::HashMap::new();
     let mut clean_buckets: std::collections::HashMap<u16, (u32, u64, u64, u64)> =
         std::collections::HashMap::new();
-    let mut border_pixels: Vec<[u8; 3]> = Vec::with_capacity(128);
     let mut push_px = |p: [u8; 3]| {
-        border_pixels.push(p);
         let key =
             (((p[0] >> 4) as u16) << 8) | (((p[1] >> 4) as u16) << 4) | ((p[2] >> 4) as u16);
         let e = all_buckets.entry(key).or_insert((0, 0, 0, 0));
@@ -599,23 +335,12 @@ fn sample_rgb_rect_border_stats(
     let contrast_light = (light_fg_lum.max(bg_lum) + 0.05) / (light_fg_lum.min(bg_lum) + 0.05);
     let contrast_dark = (dark_fg_lum.max(bg_lum) + 0.05) / (dark_fg_lum.min(bg_lum) + 0.05);
     let is_dark = contrast_light >= contrast_dark;
-
-    let close_cnt = border_pixels
-        .iter()
-        .filter(|p| {
-            p[0].abs_diff(bg_rgb[0])
-                .max(p[1].abs_diff(bg_rgb[1]))
-                .max(p[2].abs_diff(bg_rgb[2]))
-                <= 20
-        })
-        .count();
-    let is_flat = border_pixels.is_empty() || (close_cnt * 100 >= border_pixels.len() * 75);
-    (bg_rgb, is_dark, is_flat)
+    (bg_rgb, is_dark)
 }
 
 pub(super) fn sample_selection_border_color(rgb: &image::RgbImage) -> (String, String, bool) {
     let (w, h) = rgb.dimensions();
-    let (bg_rgb, is_dark, _) = sample_rgb_rect_border_stats(rgb, 0, 0, w, h, true);
+    let (bg_rgb, is_dark) = sample_rgb_rect_border_stats(rgb, 0, 0, w, h, true);
     let bg = format!("#{:02x}{:02x}{:02x}", bg_rgb[0], bg_rgb[1], bg_rgb[2]);
     let fg = if is_dark {
         "#faf6ee".to_string()
@@ -782,6 +507,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cleartype_fringed_dark_text_stays_neutral_not_navy_blue() {
+        let mut img = image::RgbImage::from_pixel(120, 32, image::Rgb([255, 255, 255]));
+        for y in 8..24 {
+            for x in 10..90 {
+                // Dark gray ink with ClearType blue subpixel bias (chroma = 20)
+                img.put_pixel(x, y, image::Rgb([24, 30, 44]));
+            }
+        }
+        let style = sample_block_style(&img, 4, 4, 112, 24, 16.0);
+        let max_c = style.fg_rgb[0].max(style.fg_rgb[1]).max(style.fg_rgb[2]);
+        let min_c = style.fg_rgb[0].min(style.fg_rgb[1]).min(style.fg_rgb[2]);
+        assert_eq!(max_c - min_c, 0, "expected neutral gray, got {:?}", style.fg_rgb);
+    }
+
+    #[test]
     fn selection_border_sampler_ignores_blue_selection_highlight() {
         // White page with mostly selection-blue border pixels and some white outer margin
         let mut img = image::RgbImage::from_pixel(40, 24, image::Rgb([0x33, 0x90, 0xff]));
@@ -806,7 +546,6 @@ mod tests {
         }
         let st = sample_block_style(&img, 10, 10, 100, 20, 20.0);
         assert!(st.dark);
-        assert!(st.is_flat);
         // Must remain purple (blue > red > green) and readable
         assert!(st.fg_rgb[2] > st.fg_rgb[1] + 40);
         assert!(wcag_contrast_ratio(st.fg_rgb, st.bg_rgb) >= 3.5);
@@ -815,52 +554,6 @@ mod tests {
         let adjusted = ensure_wcag_contrast([240, 180, 180], [255, 255, 255], 3.5);
         assert!(wcag_contrast_ratio(adjusted, [255, 255, 255]) >= 3.5);
         assert!(adjusted[0] > adjusted[1] + 15);
-    }
-
-    #[test]
-    fn adaptive_backdrop_erases_text_feathers_edges_and_respects_budget() {
-        // Horizontal blue-to-warm gradient banner with dark text in the middle
-        let mut img = image::RgbImage::new(120, 40);
-        for y in 0..40 {
-            for x in 0..120 {
-                let r = (80 + x) as u8;
-                let g = (140 + y) as u8;
-                let b = (220 - x) as u8;
-                img.put_pixel(x, y, image::Rgb([r, g, b]));
-            }
-        }
-        for y in 14..26 {
-            for x in 25..95 {
-                if (x + y) % 2 == 0 {
-                    img.put_pixel(x, y, image::Rgb([20, 20, 20]));
-                }
-            }
-        }
-        let st = sample_block_style(&img, 10, 8, 100, 24, 20.0);
-        assert!(!st.is_flat, "gradient banner should be detected as non-flat");
-
-        let mut budget = MAX_OVERLAY_BACKDROP_BYTES;
-        let (bd, fg) =
-            build_adaptive_backdrop(&img, (10.0 / 120.0, 8.0 / 40.0, 100.0 / 120.0, 24.0 / 40.0), &st, 20.0, &mut budget)
-                .expect("non-flat block should build an adaptive backdrop");
-        assert_eq!((bd.width, bd.height), (100, 24));
-        assert_eq!(bd.rgb.len(), 100 * 24 * 3);
-        assert!(budget < MAX_OVERLAY_BACKDROP_BYTES);
-        // Outer border pixel (0, 0) must match original image 1:1 (seamless feathering)
-        let orig_corner = img.get_pixel(10, 8).0;
-        assert_eq!([bd.rgb[0], bd.rgb[1], bd.rgb[2]], orig_corner);
-        // Center pixel where dark text [20, 20, 20] was painted must be erased back to light gradient
-        let mid = (12 * 100 + 50) * 3;
-        assert!(bd.rgb[mid] > 100 && bd.rgb[mid + 1] > 120);
-        // Returned fg must have strong contrast against center backdrop
-        assert!(wcag_contrast_ratio(fg, [bd.rgb[mid], bd.rgb[mid + 1], bd.rgb[mid + 2]]) >= 3.5);
-
-        // Exhausted budget returns None cleanly
-        let mut zero_budget = 0;
-        assert!(
-            build_adaptive_backdrop(&img, (0.1, 0.2, 0.8, 0.6), &st, 20.0, &mut zero_budget)
-                .is_none()
-        );
     }
 
     #[test]
