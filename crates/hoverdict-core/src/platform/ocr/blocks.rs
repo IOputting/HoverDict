@@ -703,6 +703,18 @@ fn is_prose_continuation_pair(prev_text: &str, next_text: &str) -> bool {
     hyphen_wrap || unit_cont
 }
 
+fn is_definition_bullet_line(s: &str) -> bool {
+    let t = s.trim_start();
+    let Some(first) = t.chars().next() else {
+        return false;
+    };
+    if !(first.is_ascii_uppercase() || is_cjk(first)) {
+        return false;
+    }
+    let head: String = t.chars().take(48).collect();
+    head.contains(" — ") || head.contains(" – ") || head.contains("—")
+}
+
 fn is_task_list_item_start(text: &str) -> bool {
     let Some(ch) = text.trim_start().chars().next() else {
         return false;
@@ -1110,10 +1122,54 @@ pub(super) fn group_around_regions(
                     continue;
                 }
                 let left_aligned = (line.x - b.x).abs() <= ((ref_h * 3) / 2).max(24);
-                // Allow up to 1.55x height variance against the running average line height so
-                // superscripts ([1], [note 1]) or inline icons don't fracture a body paragraph.
-                let similar_h = line.h * 100 <= avg_h * 155 && avg_h * 100 <= line.h * 155;
+                let right_aligned = (line_right - b.right).abs() <= ref_h.max(16);
+                let line_starts_lower = line
+                    .text
+                    .trim_start()
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_lowercase());
+                // Use stricter height matching (1.22x) against a single-line block so H1/H2
+                // headings never merge into the body paragraph below, while allowing 1.55x
+                // inside multi-line paragraphs (e.g. lines with superscripts).
+                let h_pct = if b.line_count == 1 { 122 } else { 155 };
+                let similar_h = line.h * 100 <= avg_h * h_pct && avg_h * 100 <= line.h * h_pct;
                 if !similar_h {
+                    if b.is_list_item {
+                        break;
+                    }
+                    continue;
+                }
+                // Keep colon-terminated lead-in lines ("Researchers identified several factors:")
+                // and numbered single-line headings ("2. Why working less...") separate from
+                // the paragraph or list below.
+                let prev_trimmed = b.text.trim_end();
+                let prev_is_colon_intro = b.line_count == 1
+                    && prev_trimmed.ends_with([':', '：'])
+                    && gap_y > (ref_h * 20) / 100
+                    && !line_starts_lower;
+                let prev_is_numbered_heading = b.line_count == 1
+                    && b.is_list_item
+                    && !line_starts_lower
+                    && gap_y > (ref_h * 30) / 100;
+                if prev_is_colon_intro || prev_is_numbered_heading {
+                    if b.is_list_item {
+                        break;
+                    }
+                    continue;
+                }
+                // Keep definition-style bullet items ("Better sleep — ...", "Reduced fatigue — ...")
+                // separate even when OCR misses the leading "•" dot glyph.
+                if is_definition_bullet_line(&line.text) {
+                    if b.is_list_item {
+                        break;
+                    }
+                    continue;
+                }
+                // Keep indented list blocks separate from the unindented heading/intro above,
+                // unless right-aligned (e.g. right-aligned multi-line table cells).
+                let indent_jump = line.x > b.x + ref_h && !right_aligned && !line_starts_lower;
+                if indent_jump {
                     if b.is_list_item {
                         break;
                     }
@@ -1136,12 +1192,23 @@ pub(super) fn group_around_regions(
                     }
                     continue;
                 }
-                // Protect multi-column table rows from collapsing vertically while allowing
-                // wide left-aligned prose lines (>= 14 * ref_h) to merge even if sidebars exist.
+                // Protect multi-column table rows from collapsing vertically while allowing:
+                // (a) wide left-aligned prose lines (>= 14 * ref_h) beside sidebars, AND
+                // (b) tight wrapped continuation lines inside the same table cell or paragraph tail
+                //     (gap <= 0.55H and next line starts lowercase or previous ends mid-sentence/digit).
+                let is_tight_continuation = gap_y <= (ref_h * 55) / 100
+                    && (line_starts_lower
+                        || ends_mid_sentence_or_connector(&b.last_line_text)
+                        || b.last_line_text
+                            .trim_end()
+                            .chars()
+                            .last()
+                            .is_some_and(|c| c.is_ascii_digit()));
                 let both_wide_prose = (line.x - b.x).abs() <= ref_h
                     && b.last_line_w >= ref_h * 14
                     && line.w >= ref_h * 14;
                 let is_table_row_boundary = !both_wide_prose
+                    && !is_tight_continuation
                     && ((b.last_line_siblings >= 2 && line_siblings >= 2)
                         || (b.last_line_siblings >= 1
                             && line_siblings >= 1
@@ -1177,10 +1244,10 @@ pub(super) fn group_around_regions(
                     }
                     continue;
                 }
-                // Require left-alignment OR substantial horizontal overlap (>= 55% of the narrower line)
+                // Require left-alignment, right-alignment, OR substantial horizontal overlap (>= 55%)
                 let min_w = line.w.min(b.right - b.x).max(1);
                 let strong_overlap = x_overlap * 100 >= min_w * 55;
-                if left_aligned || strong_overlap {
+                if left_aligned || right_aligned || strong_overlap {
                     let is_cjk_or_punct = |c: char| {
                         is_cjk(c)
                             || matches!(
