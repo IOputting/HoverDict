@@ -221,12 +221,17 @@ impl Default for OverlayState {
 }
 
 struct SelectionInner {
+    source_app: Option<String>,
     pending: PendingSelection,
     last_primary_text: String,
     last_consumed_rect: Option<[i32; 4]>,
     last_consumed_at: Instant,
     last_consumed_gesture_id: u64,
     last_drag_span: Option<([i32; 4], Instant)>,
+    #[cfg(not(target_os = "macos"))]
+    gesture_window: Option<(u64, isize, u32)>,
+    #[cfg(target_os = "linux")]
+    probed_text: String,
     #[cfg(target_os = "windows")]
     last_gesture_anchor: Option<((i32, i32), Instant)>,
     last_gesture_at: Instant,
@@ -260,12 +265,17 @@ impl SelectionState {
             inflight_gen: AtomicU64::new(0),
             probe_notify: tokio::sync::Notify::new(),
             inner: Mutex::new(SelectionInner {
+                source_app: None,
                 pending: PendingSelection::None,
                 last_primary_text: String::new(),
                 last_consumed_rect: None,
                 last_consumed_at: Instant::now() - Duration::from_secs(60),
                 last_consumed_gesture_id: 0,
                 last_drag_span: None,
+                #[cfg(not(target_os = "macos"))]
+                gesture_window: None,
+                #[cfg(target_os = "linux")]
+                probed_text: String::new(),
                 #[cfg(target_os = "windows")]
                 last_gesture_anchor: None,
                 last_gesture_at: Instant::now() - Duration::from_secs(60),
@@ -280,11 +290,52 @@ impl SelectionState {
         let mut guard = self.inner.lock_safe();
         guard.last_gesture_at = Instant::now();
         guard.pending = PendingSelection::None;
+        guard.source_app = None;
         id
+    }
+
+    pub fn set_source_app(&self, id: u64, app: Option<String>) {
+        let mut g = self.inner.lock_safe();
+        if self.current_gesture_id() == id { g.source_app = app; }
     }
 
     pub fn current_gesture_id(&self) -> u64 {
         self.gesture_seq.load(Ordering::SeqCst)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn bind_window(&self, id: u64, source: Option<(isize, u32)>) {
+        let mut g = self.inner.lock_safe();
+        if id != self.current_gesture_id() { return }
+        if source.is_none() || g.gesture_window.map(|(_, win, pid)| (win, pid)) != source {
+            g.last_consumed_rect = None;
+        }
+        g.gesture_window = source.map(|(win, pid)| (id, win, pid));
+        g.last_drag_span = None;
+        #[cfg(target_os = "windows")]
+        { g.last_gesture_anchor = None; }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn prepare_shortcut(&self, id: u64, target: Option<(isize, u32)>) -> bool {
+        let mut g = self.inner.lock_safe();
+        if id != self.current_gesture_id() { return false }
+        if target.is_none() || g.gesture_window != target.map(|(win, pid)| (id, win, pid)) {
+            g.pending = PendingSelection::None;
+            g.last_drag_span = None;
+            g.last_consumed_rect = None;
+            g.last_gesture_at = Instant::now() - Duration::from_secs(60);
+            #[cfg(target_os = "windows")]
+            { g.last_gesture_anchor = None; }
+        }
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn foreign_primary(&self, id: u64, target: Option<(isize, u32)>, text: &str) -> bool {
+        let g = self.inner.lock_safe();
+        (target.is_none() || g.gesture_window != target.map(|(win, pid)| (id, win, pid)))
+            && !text.is_empty() && text == g.probed_text
     }
 
     pub fn begin_probe(&self, gesture_id: u64) {
@@ -389,6 +440,8 @@ impl SelectionState {
                 return false;
             }
         }
+        #[cfg(target_os = "linux")]
+        { guard.probed_text = text.clone(); }
         guard.last_gesture_at = Instant::now();
         guard.pending = PendingSelection::Ready {
             gesture_id,
@@ -418,7 +471,15 @@ impl SelectionState {
     }
 
     pub fn take_pending_for_trigger(&self, max_age: Duration) -> Option<(String, Option<[i32; 4]>)> {
+        self.take_permitted(max_age, &[])
+    }
+
+    pub fn take_permitted(&self, max_age: Duration, blacklist: &[String]) -> Option<(String, Option<[i32; 4]>)> {
         let mut guard = self.inner.lock_safe();
+        if crate::platform::selection_source_blocked(blacklist, guard.source_app.as_deref()) {
+            guard.pending = PendingSelection::None;
+            return None;
+        }
         let prev = std::mem::replace(&mut guard.pending, PendingSelection::None);
         match prev {
             PendingSelection::Ready {
@@ -760,6 +821,20 @@ pub struct SecretStatus {
 mod selection_tests {
     use super::*;
 
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn shortcut_invalidates_other_window_even_in_same_process() {
+        let s = SelectionState::new();
+        let id = s.begin_gesture();
+        s.bind_window(id, Some((10, 3)));
+        s.record_drag_span([0, 1, 2, 3]);
+        assert!(s.finish_probe_ready(id, "old".into(), None, true));
+        assert!(s.prepare_shortcut(id, Some((20, 3))));
+        assert!(s.take_pending_for_trigger(Duration::from_secs(15)).is_none());
+        assert!(s.recent_drag_span(Duration::from_secs(20)).is_none());
+    }
+
+
     #[tokio::test]
     async fn unresolved_gesture_does_not_grant_hover_permission() {
         let sel = SelectionState::new();
@@ -770,6 +845,16 @@ mod selection_tests {
         sel.end_probe(id);
         assert!(sel.wait_for_probe(Duration::ZERO).await);
         assert_eq!(sel.take_pending_for_trigger(Duration::from_secs(15)), Some(("selected".into(), None)));
+    }
+
+    #[test]
+    fn a_new_deny_rule_rejects_the_original_popup_source() {
+        let sel = SelectionState::new();
+        let id = sel.begin_gesture();
+        sel.set_source_app(id, Some("editor".into()));
+        assert!(sel.finish_probe_ready(id, "private".into(), None, true));
+        assert!(sel.take_permitted(Duration::from_secs(10), &["EDIT".into()]).is_none());
+        assert!(sel.take_pending_for_trigger(Duration::from_secs(10)).is_none());
     }
 
     #[test]

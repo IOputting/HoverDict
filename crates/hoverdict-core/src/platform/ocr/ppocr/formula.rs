@@ -307,6 +307,7 @@ mod tests {
         use super::super::manager;
         assert_eq!(std::env::var("HOVERDICT_MFD_SMOKE").as_deref(), Ok("1"));
         assert!(!manager::ocr_root_dir().exists());
+        manager::cleanup_pending_deletes();
         let http = reqwest::Client::builder()
             .user_agent("HoverDict-MFD-test")
             .build()

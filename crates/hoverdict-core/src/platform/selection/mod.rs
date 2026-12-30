@@ -16,6 +16,8 @@ mod macos;
 pub use macos::{ax_granted, ensure_ax_trusted};
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(target_os = "windows")]
+pub use windows::prewarm;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HoverUiaResult {
@@ -179,6 +181,32 @@ impl TargetCtx {
             pid: 0,
             cursor,
         }
+    }
+}
+
+/// A process alone is insufficient: two windows may share it.
+#[cfg(not(target_os = "macos"))]
+pub fn foreground_id() -> Option<(isize, u32)> {
+    #[cfg(target_os = "windows")]
+    {
+        let c = capture_target_ctx(None);
+        (c.hwnd != 0 && c.pid != 0).then_some((c.hwnd, c.pid))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Command;
+        let (id, pid): (isize, u32) = if crate::platform::is_wayland() {
+            let out = Command::new("hyprctl").args(["activewindow", "-j"]).output().ok()?;
+            let obj: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+            (isize::from_str_radix(obj["address"].as_str()?.trim_start_matches("0x"), 16).ok()?,
+             obj["pid"].as_u64()?.try_into().ok()?)
+        } else {
+            let out = Command::new("xdotool").arg("getactivewindow").output().ok()?;
+            let id = std::str::from_utf8(&out.stdout).ok()?.trim();
+            let res = Command::new("xdotool").args(["getwindowpid", id]).output().ok()?;
+            (id.parse().ok()?, std::str::from_utf8(&res.stdout).ok()?.trim().parse().ok()?)
+        };
+        (id != 0 && pid != 0).then_some((id, pid))
     }
 }
 

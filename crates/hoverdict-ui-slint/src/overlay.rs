@@ -14,6 +14,7 @@ use crate::{OverlayBlockItem, OverlayWindow};
 
 type NormRect = (f64, f64, f64, f64);
 type QuantizedRegionRect = (i32, i32, i32, i32, i32);
+type RegionCacheKey = (i32, Vec<QuantizedRegionRect>);
 
 struct OverlayBlockState {
     data: OverlayBlockData,
@@ -38,7 +39,8 @@ struct OverlayInner {
     truncated_blocks: usize,
     pinned: bool,
     blocks: Vec<OverlayBlockState>,
-    last_region_rects: Option<Vec<QuantizedRegionRect>>,
+    last_region_key: Option<RegionCacheKey>,
+    region_retries: u8,
     region_sync_scheduled: bool,
 }
 
@@ -57,7 +59,8 @@ impl Default for OverlayInner {
             truncated_blocks: 0,
             pinned: false,
             blocks: Vec::new(),
-            last_region_rects: None,
+            last_region_key: None,
+            region_retries: 0,
             region_sync_scheduled: false,
         }
     }
@@ -313,7 +316,8 @@ impl OverlayController {
             g.is_selection = payload.is_selection;
             g.truncated_blocks = payload.truncated_blocks;
             g.pinned = false;
-            g.last_region_rects = None;
+            g.last_region_key = None;
+            g.region_retries = 0;
             g.region_sync_scheduled = false;
             g.blocks = payload
                 .blocks
@@ -439,6 +443,13 @@ impl OverlayController {
             } else {
                 schedule_overlay_region_sync(win, &self.inner);
             }
+        }
+    }
+
+    pub fn invalidate_region_cache(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.last_region_key = None;
+            g.region_retries = 0;
         }
     }
 
@@ -948,16 +959,17 @@ fn schedule_overlay_region_sync(win: &OverlayWindow, inner: &Arc<Mutex<OverlayIn
 fn sync_overlay_region(win: &OverlayWindow, inner: &Arc<Mutex<OverlayInner>>) {
     if win.get_space_peeking() {
         if let Ok(mut g) = inner.lock() {
-            g.last_region_rects = None;
+            g.last_region_key = None;
             g.region_sync_scheduled = false;
         }
-        crate::win_native::apply_overlay_region(win.window(), &[]);
+        submit_region(win, inner, &[], None);
         return;
     }
     let eye_only = win.get_eye_peeking();
     let (win_w, win_h) = window_logical_size(win);
+    let scale_pct = (win.window().scale_factor().max(0.5) * 100.0).round() as i32;
 
-    let rects: Vec<(f64, f64, f64, f64, f64)> = {
+    let (rects, cache_key) = {
         let Ok(mut g) = inner.lock() else { return };
         g.region_sync_scheduled = false;
         let mut rects: Vec<(f64, f64, f64, f64, f64)> = Vec::with_capacity(g.blocks.len() + 2);
@@ -1022,14 +1034,44 @@ fn sync_overlay_region(win: &OverlayWindow, inner: &Arc<Mutex<OverlayInner>>) {
                 )
             })
             .collect();
-        if g.last_region_rects.as_ref() == Some(&quantized) {
+        let key = (scale_pct, quantized);
+        if g.last_region_key.as_ref() == Some(&key) {
             return;
         }
-        g.last_region_rects = Some(quantized);
-        rects
+        (rects, key)
     };
 
-    crate::win_native::apply_overlay_region(win.window(), &rects);
+    // Only commit the region cache AFTER the native OS SetWindowRgn / XShape call
+    // actually succeeded; if the HWND was not created yet, leave the cache empty so
+    // the next sync retries immediately once the window is ready.
+    submit_region(win, inner, &rects, Some(cache_key));
+}
+
+fn submit_region(
+    win: &OverlayWindow,
+    inner: &Arc<Mutex<OverlayInner>>,
+    rects: &[(f64, f64, f64, f64, f64)],
+    key: Option<RegionCacheKey>,
+) {
+    use crate::win_native::RegionResult;
+    let result = crate::win_native::apply_overlay_region(win.window(), rects);
+    let Ok(mut g) = inner.lock() else { return };
+    match result {
+        RegionResult::Submitted | RegionResult::Matched => {
+            g.last_region_key = key;
+            g.region_retries = 0;
+        }
+        RegionResult::Retry if g.region_retries < 3 => {
+            g.last_region_key = None;
+            g.region_retries += 1;
+            drop(g);
+            schedule_overlay_region_sync(win, inner);
+        }
+        RegionResult::Unsupported | RegionResult::Retry => {
+            // Leave the compositor's default shape intact. No redraw loop.
+            g.last_region_key = None;
+        }
+    }
 }
 
 // Match word-wrap boundaries and estimate glyph advances in ems. Keep long

@@ -1,6 +1,8 @@
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Mutex;
 
 use super::word_hit::{clean_word_token, OcrBox};
 use super::OcrBlock;
@@ -60,8 +62,124 @@ pub(super) fn get_macos_ocr_helper() -> Result<PathBuf, String> {
     install_helper(&crate::core::config::cache_dir()).map_err(|e| format!("无法安装 Vision 助手: {e}"))
 }
 
+struct HelperDaemon {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Drop for HelperDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl HelperDaemon {
+    fn spawn() -> Result<Self, String> {
+        let helper = get_macos_ocr_helper()?;
+        let mut child = Command::new(helper)
+            .args(["daemon", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("助手守护启动失败: {e}"))?;
+        let stdin = child.stdin.take().ok_or("助手输入不可用")?;
+        let stdout = BufReader::new(child.stdout.take().ok_or("助手输出不可用")?);
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+        })
+    }
+
+    fn request(&mut self, line: &str) -> Result<(i32, String), String> {
+        self.stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| self.stdin.write_all(b"\n"))
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("助手写入失败: {e}"))?;
+        let mut out = String::new();
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            let n = self
+                .stdout
+                .read_line(&mut buf)
+                .map_err(|e| format!("助手读取失败: {e}"))?;
+            if n == 0 {
+                return Err("助手意外退出".into());
+            }
+            let trimmed = buf.trim_end_matches(['\r', '\n']);
+            if let Some(rest) = trimmed.strip_prefix("<<<HD_END:") {
+                if let Some(code_str) = rest.strip_suffix(">>>") {
+                    let code = code_str.parse::<i32>().unwrap_or(1);
+                    return Ok((code, out));
+                }
+            }
+            out.push_str(&buf);
+        }
+    }
+}
+
+static OCR_DAEMON: Mutex<Option<HelperDaemon>> = Mutex::new(None);
+
+pub(super) fn prewarm_daemon() {
+    let mut guard = OCR_DAEMON.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        if let Ok(mut d) = HelperDaemon::spawn() {
+            if d.request("ping").is_ok() {
+                *guard = Some(d);
+            }
+        }
+    }
+}
+
+fn run_daemon(
+    mode: &str,
+    path: &std::path::Path,
+    extra: &[String],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    if cancelled() {
+        return Err("识别已取消".into());
+    }
+    let mut req_line = format!("{mode}\t{}", path.display());
+    for arg in extra {
+        req_line.push('\t');
+        req_line.push_str(arg);
+    }
+    let mut guard = OCR_DAEMON.lock().unwrap_or_else(|e| e.into_inner());
+    if cancelled() {
+        return Err("识别已取消".into());
+    }
+    for attempt in 0..2 {
+        if guard.is_none() {
+            *guard = Some(HelperDaemon::spawn()?);
+        }
+        let res = guard.as_mut().unwrap().request(&req_line);
+        match res {
+            Ok((0, output)) => return Ok(output),
+            Ok((2, _)) => return Err("Vision 无法解码图片".into()),
+            Ok((3, _)) => return Err("Vision 文字识别失败".into()),
+            Ok((code, _)) => return Err(format!("助手异常退出 Some({code})")),
+            Err(e) => {
+                *guard = None;
+                if attempt == 1 {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Err("助手运行失败".into())
+}
+
 fn run(mode: &str, path: &std::path::Path, extra: &[String]) -> Result<String, String> {
-    run_cancellable(mode, path, extra, &|| false)
+    if mode == "select" {
+        return run_oneshot(mode, path, extra, &|| false);
+    }
+    run_daemon(mode, path, extra, &|| false)
 }
 
 fn run_cancellable(
@@ -70,8 +188,19 @@ fn run_cancellable(
     extra: &[String],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<String, String> {
+    if mode == "select" {
+        return run_oneshot(mode, path, extra, cancelled);
+    }
+    run_daemon(mode, path, extra, cancelled)
+}
+
+fn run_oneshot(
+    mode: &str,
+    path: &std::path::Path,
+    extra: &[String],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
     use std::io::Read;
-    use std::process::Stdio;
     let launch = || Command::new(get_macos_ocr_helper()?).arg(mode).arg(path).args(extra)
         .stdout(Stdio::piped()).spawn().map_err(|e| format!("助手启动失败: {e}"));
     let mut child = launch().or_else(|_| launch())?;
@@ -83,7 +212,7 @@ fn run_cancellable(
     let start = std::time::Instant::now();
     let timeout = match mode {
         "select" => 120,
-        "boxes" => 4,
+        "boxes" => 8,
         _ => 20,
     };
     let status = loop {

@@ -45,15 +45,23 @@ fn try_handle_cli() -> Option<i32> {
             Err(e) => { eprintln!("Keyring cleanup failed: {e}"); 1 }
         });
     }
-    if args.len() >= 3 && args[1] == "--ctl" {
+    if args.get(1).is_some_and(|s| s == "--ctl") {
+        if args.len() < 3 {
+            eprintln!("--ctl requires an action");
+            return Some(2);
+        }
         let action = args[2].as_str();
         let text = if args.len() > 3 {
             Some(args[3..].join(" "))
         } else {
             None
         };
-        if action == "quit" {
-            return Some(if ipc::send_command("quit", None) { 0 } else { 1 });
+        if let Err(reason) = ipc::validate_command(action, text.as_deref()) {
+            eprintln!("--ctl: {reason}");
+            return Some(2);
+        }
+        if matches!(action.trim(), "quit" | "ping") {
+            return Some(if ipc::send_command(action.trim(), None) { 0 } else { 1 });
         }
         if !ipc::is_instance_running() {
             if let Ok(exe) = std::env::current_exe() {
@@ -240,6 +248,10 @@ fn spawn_background_prewarm(ctx: Arc<AppContext>) {
         if cfg_warm.enable_hover_lookup {
             let _ = tokio::task::spawn_blocking(hoverdict_core::platform::ocr::prewarm_ocr).await;
         }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = tokio::task::spawn_blocking(hoverdict_core::platform::selection::prewarm).await;
+        }
     });
 }
 
@@ -308,7 +320,6 @@ fn main() {
         }
         return;
     }
-    hoverdict_core::platform::ocr::ppocr::cleanup_pending_deletes();
     install_panic_hook();
 
     if let Some(code) = try_handle_cli() {
@@ -413,6 +424,8 @@ fn main() {
         }
         return;
     }
+    // Only the endpoint owner may recover interrupted model installations.
+    hoverdict_core::platform::ocr::ppocr::cleanup_pending_deletes();
 
     spawn_input_listener(Arc::clone(&ctx), listener_cfg);
     spawn_background_prewarm(Arc::clone(&ctx));
@@ -428,4 +441,5 @@ fn main() {
         hoverdict_core::core::log::error("slint", &format!("event loop error: {e}"));
     }
     ctx.cleanup_on_exit();
+    ipc::cleanup_runtime();
 }

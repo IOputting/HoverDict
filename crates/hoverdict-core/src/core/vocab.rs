@@ -120,11 +120,10 @@ fn load_json_store<T: for<'de> Deserialize<'de>>(path: &Path, label: &str) -> (V
     }
 }
 
+#[derive(Clone)]
 struct VocabStore {
     entries: Vec<VocabEntry>,
     keys: HashSet<String>,
-    version: u64,
-    flushed_version: u64,
     write_blocked: bool,
 }
 
@@ -137,9 +136,7 @@ struct HistoryStore {
 
 static VOCAB_STORE: OnceLock<Mutex<VocabStore>> = OnceLock::new();
 static HISTORY_STORE: OnceLock<Mutex<HistoryStore>> = OnceLock::new();
-static VOCAB_FLUSH_LOCK: Mutex<()> = Mutex::new(());
 static HISTORY_FLUSH_LOCK: Mutex<()> = Mutex::new(());
-static VOCAB_FLUSH_SCHEDULED: AtomicBool = AtomicBool::new(false);
 static HISTORY_FLUSH_SCHEDULED: AtomicBool = AtomicBool::new(false);
 
 fn vocab_store() -> &'static Mutex<VocabStore> {
@@ -149,8 +146,6 @@ fn vocab_store() -> &'static Mutex<VocabStore> {
         Mutex::new(VocabStore {
             entries: loaded,
             keys,
-            version: 0,
-            flushed_version: 0,
             write_blocked,
         })
     })
@@ -168,30 +163,19 @@ fn history_store() -> &'static Mutex<HistoryStore> {
     })
 }
 
-fn flush_vocab_now() {
-    let Some(store) = VOCAB_STORE.get() else {
-        return;
-    };
-    let _flush_guard = VOCAB_FLUSH_LOCK.lock_safe();
-    let snapshot = {
-        let guard = store.lock_safe();
-        if guard.write_blocked || guard.flushed_version >= guard.version {
-            None
-        } else {
-            Some((guard.version, guard.entries.clone()))
-        }
-    };
-    if let Some((ver, entries)) = snapshot {
-        match atomic_write_json(&vocab_path(), &entries) {
-            Ok(()) => {
-                let mut guard = store.lock_safe();
-                guard.flushed_version = guard.flushed_version.max(ver);
-            }
-            Err(e) => {
-                crate::core::log::warn("vocab", &format!("failed to save vocab.json: {e}"));
-            }
-        }
+// Called on the controller's blocking pool. Commit before publishing a change.
+// Writers serialize, so a failed edit never has to roll back a newer edit.
+fn commit_vocab<T>(edit: impl FnOnce(&mut VocabStore) -> T) -> Result<T, String> {
+    let mut current = vocab_store().lock_safe();
+    if current.write_blocked {
+        return Err("生词本只读，请先备份并检查文件权限，再重启重试".into());
     }
+    let mut next = current.clone();
+    let result = edit(&mut next);
+    atomic_write_json(&vocab_path(), &next.entries)
+        .map_err(|e| format!("保存生词本失败，未应用更改：{e}"))?;
+    *current = next;
+    Ok(result)
 }
 
 fn flush_history_now_result() -> Result<(), String> {
@@ -232,42 +216,9 @@ fn flush_history_now() {
 }
 
 pub fn flush_pending_writes() {
-    flush_vocab_now();
+    // Wait for any in-progress vocabulary commit.
+    if let Some(store) = VOCAB_STORE.get() { drop(store.lock_safe()); }
     flush_history_now();
-}
-
-fn schedule_vocab_flush() {
-    if VOCAB_FLUSH_SCHEDULED
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
-    if std::thread::Builder::new()
-        .name("hoverdict-vocab-flush".into())
-        .spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(2));
-            flush_vocab_now();
-            VOCAB_FLUSH_SCHEDULED.store(false, Ordering::SeqCst);
-            let still_dirty = VOCAB_STORE
-                .get()
-                .map(|s| {
-                    let g = s.lock_safe();
-                    !g.write_blocked && g.flushed_version < g.version
-                })
-                .unwrap_or(false);
-            if !still_dirty
-                || VOCAB_FLUSH_SCHEDULED
-                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_err()
-            {
-                break;
-            }
-        })
-        .is_err()
-    {
-        VOCAB_FLUSH_SCHEDULED.store(false, Ordering::SeqCst);
-    }
 }
 
 fn schedule_history_flush() {
@@ -326,20 +277,18 @@ pub fn toggle_vocab(
     meaning: &str,
     lang: &str,
     tags: Vec<String>,
-) -> bool {
+) -> Result<bool, String> {
     let w = word.trim();
     if w.is_empty() {
-        return false;
+        return Err("词条不能为空".into());
     }
     let key = norm_key(w);
-    let saved = {
-        let mut guard = vocab_store().lock_safe();
+    commit_vocab(move |guard| {
         if guard.keys.contains(&key) {
             if let Some(pos) = guard.entries.iter().position(|e| norm_key(&e.word) == key) {
                 guard.entries.remove(pos);
             }
             guard.keys.remove(&key);
-            guard.version = guard.version.wrapping_add(1);
             false
         } else {
             let now = now_unix_secs();
@@ -365,44 +314,29 @@ pub fn toggle_vocab(
                 },
             );
             guard.keys.insert(key);
-            guard.version = guard.version.wrapping_add(1);
             true
         }
-    };
-    schedule_vocab_flush();
-    saved
+    })
 }
 
-pub fn delete_vocab(word: &str) -> Vec<VocabEntry> {
+pub fn delete_vocab(word: &str) -> Result<Vec<VocabEntry>, String> {
     let key = norm_key(word);
-    let out = {
-        let mut guard = vocab_store().lock_safe();
+    commit_vocab(|guard| {
         guard.entries.retain(|e| norm_key(&e.word) != key);
         guard.keys.remove(&key);
-        guard.version = guard.version.wrapping_add(1);
         guard.entries.clone()
-    };
-    schedule_vocab_flush();
-    out
+    })
 }
 
-pub fn bump_review(word: &str) -> Vec<VocabEntry> {
+pub fn bump_review(word: &str) -> Result<Vec<VocabEntry>, String> {
     let key = norm_key(word);
-    let (changed, out) = {
-        let mut guard = vocab_store().lock_safe();
-        let mut changed = false;
+    commit_vocab(|guard| {
         if let Some(entry) = guard.entries.iter_mut().find(|e| norm_key(&e.word) == key) {
             entry.review_count = entry.review_count.saturating_add(1);
             entry.updated_at = now_unix_secs();
-            guard.version = guard.version.wrapping_add(1);
-            changed = true;
         }
-        (changed, guard.entries.clone())
-    };
-    if changed {
-        schedule_vocab_flush();
-    }
-    out
+        guard.entries.clone()
+    })
 }
 
 pub fn format_export(entries: &[VocabEntry], format: &str) -> String {
@@ -485,13 +419,20 @@ pub fn list_history() -> Vec<HistoryEntry> {
     history_store().lock_safe().entries.clone()
 }
 
-pub fn record_history(text: &str, summary: &str, lang: &str) {
+static HISTORY_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn history_epoch() -> u64 {
+    HISTORY_EPOCH.load(Ordering::Acquire)
+}
+
+pub fn record_history(text: &str, summary: &str, lang: &str, epoch: u64) {
     let clean = text.trim();
     if clean.is_empty() {
         return;
     }
     {
         let mut guard = history_store().lock_safe();
+        if guard.write_blocked || epoch != history_epoch() { return }
         if let Some(pos) = guard.entries.iter().position(|e| e.text == clean) {
             let mut existing = guard.entries.remove(pos);
             if !summary.trim().is_empty() {
@@ -525,29 +466,19 @@ pub fn record_history(text: &str, summary: &str, lang: &str) {
     schedule_history_flush();
 }
 
-/// Clear query history and immediately flush to disk before reporting success.
-/// If disk persistence fails (or the store is write-blocked), restores previous entries
-/// and returns `Err` so UI never falsely reports success.
+/// Serialize with the background writer and publish a new epoch only after commit.
 pub fn clear_history() -> Result<(), String> {
-    let prev_entries = {
-        let mut guard = history_store().lock_safe();
-        if guard.write_blocked {
-            return Err("历史记录文件加载异常，当前为只读保护模式，无法清空".into());
-        }
-        let prev = std::mem::take(&mut guard.entries);
-        guard.version = guard.version.wrapping_add(1);
-        prev
-    };
-    if let Err(e) = flush_history_now_result() {
-        let mut guard = history_store().lock_safe();
-        for entry in prev_entries {
-            if !guard.entries.iter().any(|cur| cur.text == entry.text) {
-                guard.entries.push(entry);
-            }
-        }
-        guard.entries.truncate(MAX_HISTORY_ENTRIES);
-        return Err(e);
+    let _flush = HISTORY_FLUSH_LOCK.lock_safe();
+    let mut store = history_store().lock_safe();
+    if store.write_blocked {
+        return Err("历史记录文件只读，无法清空".into());
     }
+    atomic_write_json(&history_path(), &Vec::<HistoryEntry>::new())
+        .map_err(|e| format!("清空历史记录失败：{e}"))?;
+    store.entries.clear();
+    store.version = store.version.wrapping_add(1);
+    store.flushed_version = store.version;
+    HISTORY_EPOCH.fetch_add(1, Ordering::Release);
     Ok(())
 }
 

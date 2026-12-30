@@ -21,6 +21,10 @@ mod tests {
         assert_eq!(detect_language("こんにちは"), "ja");
         assert_eq!(resolve_target_language("en", "auto"), "zh-CN");
         assert_eq!(resolve_target_language("zh-CN", "auto"), "en");
+        assert_eq!(resolve_target_language(detect_language("bonjour"), "en"), "en");
+        assert_eq!(resolve_target_language("zh-CN", "zh-CN"), "zh-CN");
+        assert_eq!(resolve_target_language("ja", "auto"), "zh-CN");
+        assert_eq!(resolve_target_language("en", "en"), "en");
     }
 
     #[test]

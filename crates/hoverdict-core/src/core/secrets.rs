@@ -249,7 +249,11 @@ pub fn clear_undecryptable(service_id: &str) {
 /// Protect a service API key before writing it to `config.json`.
 /// If `plain` is empty and a previously undecryptable token was preserved for `service_id`,
 /// returns that preserved token instead of wiping it from disk.
-pub fn protect_secret_for(service_id: &str, plain: &str) -> String {
+pub fn protect_secret_for(service_id: &str, plain: &str) -> std::io::Result<String> {
+    // A protection failure must leave the preserved token and file unchanged.
+    #[cfg(target_os = "windows")]
+    let encrypted = protect_secret(plain)?;
+    let materialize = || {
     if plain.is_empty() {
         if let Some(preserved) = UNDECRYPTABLE_KEYS
             .lock()
@@ -286,7 +290,9 @@ pub fn protect_secret_for(service_id: &str, plain: &str) -> String {
         }
     }
     #[cfg(not(unix))]
-    protect_secret(plain)
+    encrypted
+    };
+    Ok(materialize())
 }
 
 /// Recover a service API key after loading it from `config.json`.
@@ -362,26 +368,24 @@ pub fn unprotect_secret_for(service_id: &str, stored: &str) -> String {
     stored.to_string()
 }
 
-/// Protect a raw secret string (Windows DPAPI; passthrough on Unix).
-#[cfg(any(not(unix), test))]
-pub fn protect_secret(plain: &str) -> String {
-    if plain.is_empty() {
-        return String::new();
-    }
+/// Values in a live ServiceConfig are plaintext, even if a user happens to
+/// enter a value beginning with the serialized DPAPI marker.
+#[cfg(any(target_os = "windows", test))]
+pub fn protect_secret(plain: &str) -> std::io::Result<String> {
+    if plain.is_empty() { return Ok(String::new()) }
     #[cfg(target_os = "windows")]
-    {
-        if plain.starts_with(DPAPI_PREFIX) {
-            return plain.to_string();
-        }
-        if let Some(cipher) = win_dpapi::encrypt(plain.as_bytes()) {
-            return format!("{DPAPI_PREFIX}{}", B64.encode(&cipher));
-        }
-        crate::core::log::warn(
-            "config",
-            "Windows DPAPI CryptProtectData failed; falling back to plaintext API key storage",
-        );
-    }
-    plain.to_string()
+    { encrypt_checked(plain, win_dpapi::encrypt) }
+    #[cfg(not(target_os = "windows"))]
+    { Ok(plain.to_owned()) }
+}
+
+#[cfg(target_os = "windows")]
+fn encrypt_checked(plain: &str, encrypt: impl FnOnce(&[u8]) -> Option<Vec<u8>>)
+    -> std::io::Result<String>
+{
+    let bytes = encrypt(plain.as_bytes()).filter(|c| !c.is_empty())
+        .ok_or_else(|| std::io::Error::other("Windows DPAPI 保护失败，未保存设置，请重试"))?;
+    Ok(format!("{DPAPI_PREFIX}{}", B64.encode(bytes)))
 }
 
 #[cfg(test)]
@@ -404,7 +408,7 @@ mod tests {
 
     #[test]
     fn unprotect_passes_through_plaintext_and_empty() {
-        assert_eq!(protect_secret(""), "");
+        assert_eq!(protect_secret("").unwrap(), "");
         assert_eq!(unprotect_secret_for("openai", ""), "");
         assert_eq!(
             unprotect_secret_for("openai", "sk-legacy-plain"),
@@ -421,14 +425,14 @@ mod tests {
         assert!(undecryptable_service_ids().iter().any(|x| x == sid));
 
         // Saving while in-memory key is empty preserves the original encrypted token
-        assert_eq!(protect_secret_for(sid, ""), fake_cipher);
+        assert_eq!(protect_secret_for(sid, "").unwrap(), fake_cipher);
 
         // Saving a brand-new key replaces it and clears the preserved entry
-        let updated = protect_secret_for(sid, "sk-new-key");
+        let updated = protect_secret_for(sid, "sk-new-key").unwrap();
         assert!(!updated.is_empty());
         assert_ne!(updated, fake_cipher);
         assert!(!undecryptable_service_ids().iter().any(|x| x == sid));
-        assert_eq!(protect_secret_for(sid, ""), "");
+        assert_eq!(protect_secret_for(sid, "").unwrap(), "");
     }
 
     #[test]
@@ -438,12 +442,12 @@ mod tests {
         insert_undecryptable_for_test(sid, &fake_cipher);
 
         // Unrelated empty save still preserves ciphertext
-        assert_eq!(protect_secret_for(sid, ""), fake_cipher);
+        assert_eq!(protect_secret_for(sid, "").unwrap(), fake_cipher);
 
         // Explicit user clear drops the preserved ciphertext so saving writes ""
         clear_undecryptable(sid);
         assert!(!undecryptable_service_ids().iter().any(|x| x == sid));
-        assert_eq!(protect_secret_for(sid, ""), "");
+        assert_eq!(protect_secret_for(sid, "").unwrap(), "");
     }
 
     #[test]
@@ -460,17 +464,18 @@ mod tests {
     #[test]
     fn windows_dpapi_roundtrip_encrypts_and_decrypts() {
         let raw = "sk-hoverdict-dpapi-test-key-42";
-        let protected = protect_secret(raw);
+        let protected = protect_secret(raw).unwrap();
         assert!(protected.starts_with(DPAPI_PREFIX));
         assert!(!protected.contains(raw));
-        // Re-protecting an already-protected token is idempotent
-        assert_eq!(protect_secret(&protected), protected);
+        let failure = encrypt_checked("sensitive-marker", |_| None).unwrap_err();
+        assert!(!failure.to_string().contains("sensitive-marker"));
+        assert!(encrypt_checked("enc:dpapi:not-ciphertext", |_| None).is_err());
         assert_eq!(unprotect_secret_for("dpapi_test", &protected), raw);
 
         // Corrupt DPAPI token returns empty in memory but preserves ciphertext on save
         let bad = format!("{DPAPI_PREFIX}AAAA");
         assert_eq!(unprotect_secret_for("dpapi_corrupt", &bad), "");
-        assert_eq!(protect_secret_for("dpapi_corrupt", ""), bad);
+        assert_eq!(protect_secret_for("dpapi_corrupt", "").unwrap(), bad);
         // Clean up global state
         let _ = protect_secret_for("dpapi_corrupt", "sk-reset");
     }

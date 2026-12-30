@@ -423,7 +423,7 @@ impl InputStateMachine {
         }
         let total_dist =
             (pos.0 - self.gesture_start.0).abs().max((pos.1 - self.gesture_start.1).abs());
-        if total_dist >= 20 {
+        if total_dist >= 24 {
             self.gesture_moved = true;
         }
         let min_d = self.snap.gesture_min_distance_px.clamp(40, 200) as i32;

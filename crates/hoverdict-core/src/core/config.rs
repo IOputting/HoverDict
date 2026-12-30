@@ -542,6 +542,60 @@ pub fn default_services() -> HashMap<String, ServiceConfig> {
     ])
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ScenarioRoute {
+    /// `"auto"` (first matching enabled service) or explicit `service_id`.
+    pub primary: String,
+    /// `"auto"` (next matching enabled service), `"none"` (no fallback), or explicit `service_id`.
+    pub fallback: String,
+    /// Whether to race backup services concurrently when primary is slow.
+    pub concurrent: bool,
+    /// Ordered list of `service_id`s allowed to participate in concurrent racing.
+    pub concurrent_services: Vec<String>,
+}
+
+impl Default for ScenarioRoute {
+    fn default() -> Self {
+        Self {
+            primary: "auto".into(),
+            fallback: "auto".into(),
+            concurrent: false,
+            concurrent_services: Vec::new(),
+        }
+    }
+}
+
+impl ScenarioRoute {
+    fn normalize(&mut self, services: &HashMap<String, ServiceConfig>) {
+        if self.primary != "auto" && !services.contains_key(&self.primary) {
+            self.primary = "auto".into();
+        }
+        if self.fallback != "auto"
+            && self.fallback != "none"
+            && !services.contains_key(&self.fallback)
+        {
+            self.fallback = "auto".into();
+        }
+        let mut dedup = Vec::new();
+        for id in &self.concurrent_services {
+            if services.contains_key(id) && !dedup.contains(id) {
+                dedup.push(id.clone());
+            }
+        }
+        self.concurrent_services = dedup;
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RoutingConfig {
+    /// 场景 1：悬停 / 划词查词（单词卡片）
+    pub word: ScenarioRoute,
+    /// 场景 2：划词 / 截图原地覆盖翻译（句子 / 段落）
+    pub overlay: ScenarioRoute,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -598,6 +652,8 @@ pub struct AppConfig {
     pub hotkeys: HashMap<String, String>,
     pub service_order: Vec<String>,
     pub services: HashMap<String, ServiceConfig>,
+    #[serde(default)]
+    pub routing: RoutingConfig,
     pub window_geometry: HashMap<String, [i32; 4]>,
     #[serde(default)]
     pub ocr: OcrConfig,
@@ -647,6 +703,7 @@ impl Default for AppConfig {
             hotkeys: default_hotkeys(),
             service_order: BUILTIN_SERVICES.iter().map(|s| s.to_string()).collect(),
             services: default_services(),
+            routing: RoutingConfig::default(),
             window_geometry: HashMap::new(),
             ocr: OcrConfig::default(),
             mouse_gestures: MouseGestureConfig::default(),
@@ -682,7 +739,11 @@ impl AppConfig {
             svc.api_key = crate::core::secrets::unprotect_secret_for(sid, &raw);
         }
         if should_save_initial || should_migrate_secrets {
-            let _ = cfg.save();
+            if let Err(e) = cfg.save() {
+                crate::core::log::warn("config", &format!("首次保存或迁移失败：{e}"));
+                #[cfg(target_os = "windows")]
+                crate::platform::send_notification("HoverDict", "配置迁移失败，原文件已保留，请在设置中重试");
+            }
         }
         (cfg, false)
     }
@@ -808,6 +869,13 @@ impl AppConfig {
         if self.hover_service != "auto" && !self.services.contains_key(&self.hover_service) {
             self.hover_service = "auto".into();
         }
+        // Migrate legacy `hover_service` into `routing.word.primary` when unset.
+        if self.routing.word.primary == "auto" && self.hover_service != "auto" {
+            self.routing.word.primary = self.hover_service.clone();
+        }
+        self.routing.word.normalize(&self.services);
+        self.routing.overlay.normalize(&self.services);
+        self.hover_service = self.routing.word.primary.clone();
         if !matches!(self.tts_mode.as_str(), "auto" | "online" | "local" | "off") {
             self.tts_mode = "auto".into();
         }
@@ -922,7 +990,7 @@ impl AppConfig {
         let path = Self::config_path();
         let mut disk_cfg = self.clone();
         for (sid, svc) in disk_cfg.services.iter_mut() {
-            svc.api_key = crate::core::secrets::protect_secret_for(sid, &svc.api_key);
+            svc.api_key = crate::core::secrets::protect_secret_for(sid, &svc.api_key)?;
         }
         let text = serde_json::to_string_pretty(&disk_cfg)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;

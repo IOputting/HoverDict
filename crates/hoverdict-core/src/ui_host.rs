@@ -138,6 +138,7 @@ pub enum UiEvent {
     OverlayPeek(bool),
     VocabUpdated,
     HistoryUpdated,
+    HistoryCleared,
 }
 
 pub trait UiHost: Send + Sync + 'static {
@@ -241,11 +242,10 @@ impl AppContext {
         crate::core::cache::flush_hover_word_cache();
         crate::core::vocab::flush_pending_writes();
         self.state.capturer.stop();
-        crate::platform::ipc::cleanup_runtime();
     }
 
     pub fn shutdown_and_quit(&self) {
-        self.cleanup_on_exit();
+        // The UI may keep a failed draft open. main cleans up after a committed exit.
         self.ui.quit();
     }
 }

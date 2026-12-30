@@ -23,12 +23,54 @@ fn parse_ok_response(line: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn dispatch_line<F>(line: &str, on_command: &F) -> bool
+const UNKNOWN_RESPONSE: &[u8] = b"{\"ok\":false,\"error\":\"unknown_command\"}\n";
+const INVALID_RESPONSE: &[u8] = b"{\"ok\":false,\"error\":\"invalid_arguments\"}\n";
+
+enum Command {
+    Ping,
+    Query,
+    Action,
+    #[cfg(target_os = "macos")]
+    Probe,
+}
+
+fn parse_command(action: &str, text: Option<&str>) -> Result<Command, &'static str> {
+    if format_request(action, text).len() as u64 > MAX_IPC_LINE_BYTES {
+        return Err("command too large");
+    }
+    match action.trim().replace('-', "_").as_str() {
+        "query" if text.is_none_or(|s| s.trim().is_empty()) => Err("query requires text"),
+        "query" => Ok(Command::Query),
+        "ping" => Ok(Command::Ping),
+        "toggle_mini" | "show_mini" | "translate_selection" | "lookup_selection"
+        | "ocr_translate" | "ocr_silent" | "ocr_refresh_last" | "toggle_hover_free"
+        | "settings" | "quit" => Ok(Command::Action),
+        #[cfg(target_os = "linux")]
+        "grant_input_perm" => Ok(Command::Action),
+        #[cfg(target_os = "macos")]
+        "update_probe" if text.and_then(|s| s.parse::<u32>().ok()).is_some() => Ok(Command::Probe),
+        #[cfg(target_os = "macos")]
+        "update_probe" => Err("update_probe requires a process id"),
+        _ => Err("unknown command"),
+    }
+}
+
+/// Validate before starting a hidden instance. Success acknowledges acceptance only.
+pub fn validate_command(action: &str, text: Option<&str>) -> Result<(), &'static str> {
+    parse_command(action, text).map(|_| ())
+}
+
+#[cfg(test)]
+fn dispatch_line<F: Fn(String, Option<String>)>(line: &str, on_command: &F) -> bool {
+    dispatch_reply(line, on_command) == OK_RESPONSE
+}
+
+fn dispatch_reply<F>(line: &str, on_command: &F) -> &'static [u8]
 where
     F: Fn(String, Option<String>),
 {
     let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
-        return false;
+        return INVALID_RESPONSE;
     };
     let action = val
         .get("action")
@@ -37,21 +79,28 @@ where
         .trim()
         .replace('-', "_");
     if action.is_empty() {
-        return false;
+        return INVALID_RESPONSE;
     }
     let text = val
         .get("text")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    #[cfg(target_os = "macos")]
-    if action == "update_probe" {
-        // A different copy may already own the shared IPC socket.
-        return text.as_deref().and_then(|s| s.parse::<u32>().ok()) == Some(std::process::id());
+    if val.get("text").is_some_and(|v| !v.is_string()) {
+        return INVALID_RESPONSE;
     }
-    if action != "ping" {
-        on_command(action, text);
+    match parse_command(&action, text.as_deref()) {
+        Ok(Command::Ping) => {}
+        #[cfg(target_os = "macos")]
+        Ok(Command::Probe) => {
+            if text.as_deref().and_then(|s| s.parse::<u32>().ok()) != Some(std::process::id()) {
+                return INVALID_RESPONSE;
+            }
+        }
+        Ok(Command::Query | Command::Action) => on_command(action, text),
+        Err("unknown command") => return UNKNOWN_RESPONSE,
+        Err(_) => return INVALID_RESPONSE,
     }
-    true
+    OK_RESPONSE
 }
 
 fn format_request(action: &str, text: Option<&str>) -> String {
@@ -65,9 +114,7 @@ fn format_request(action: &str, text: Option<&str>) -> String {
 /// Remove any filesystem IPC artifact on shutdown (Unix socket file; no-op on Windows).
 pub fn cleanup_runtime() {
     #[cfg(unix)]
-    {
-        let _ = std::fs::remove_file(crate::core::config::runtime_socket_path());
-    }
+    imp::stop_server();
 }
 
 #[cfg(unix)]
@@ -121,11 +168,14 @@ mod imp {
         let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
         let mut line = String::new();
-        let ok = BufReader::new((&stream).take(MAX_IPC_LINE_BYTES))
+        let read_ok = BufReader::new((&stream).take(MAX_IPC_LINE_BYTES))
             .read_line(&mut line)
-            .is_ok()
-            && dispatch_line(&line, on_command.as_ref());
-        let resp = if ok { OK_RESPONSE } else { ERR_RESPONSE };
+            .is_ok();
+        let resp = if read_ok && line.ends_with('\n') {
+            dispatch_reply(&line, on_command.as_ref())
+        } else {
+            ERR_RESPONSE
+        };
         let _ = stream.write_all(resp);
     }
 
@@ -137,13 +187,16 @@ mod imp {
         F: Fn(String, Option<String>) + Send + Sync + 'static,
     {
         let active = Arc::new(AtomicUsize::new(0));
-        for stream in listener.incoming().flatten() {
-            if stop
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Acquire))
-            {
-                break;
-            }
+        while !stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
+            use std::os::fd::AsRawFd;
+            let mut fd = libc::pollfd {
+                fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0,
+            };
+            // Bounded wait lets shutdown join the listener even with no clients.
+            if unsafe { libc::poll(&mut fd, 1, 200) } <= 0 { continue }
+            let Ok((stream, _)) = listener.accept() else { continue };
+            if stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) { break }
+            if stream.set_nonblocking(false).is_err() { continue }
             let prev = active.fetch_add(1, Ordering::AcqRel);
             if prev >= MAX_CONCURRENT_CONNS {
                 active.fetch_sub(1, Ordering::AcqRel);
@@ -163,26 +216,71 @@ mod imp {
         }
     }
 
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+    struct Endpoint {
+        _lock: std::fs::File,
+        path: std::path::PathBuf,
+        dev: u64,
+        ino: u64,
+    }
+    impl Drop for Endpoint {
+        fn drop(&mut self) {
+            if let Ok(m) = std::fs::symlink_metadata(&self.path) {
+                if m.file_type().is_socket() && (m.dev(), m.ino()) == (self.dev, self.ino) {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
+    struct Server {
+        stop: Arc<AtomicBool>,
+        join: std::thread::JoinHandle<()>,
+    }
+    static SERVER: std::sync::Mutex<Option<Server>> = std::sync::Mutex::new(None);
+
+    pub(super) fn stop_server() {
+        let server = SERVER.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(server) = server {
+            server.stop.store(true, Ordering::Release);
+            let _ = server.join.join();
+        }
+    }
+
     pub(super) fn start_server<F>(on_command: F) -> bool
     where
         F: Fn(String, Option<String>) + Send + Sync + 'static,
     {
         let path = runtime_socket_path();
-        if path.exists() {
-            if is_instance_running() {
+        let mut slot = SERVER.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() { return false }
+        let Ok(lock) = std::fs::OpenOptions::new().read(true).write(true)
+            .create(true).truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW)
+            .open(path.with_extension("sock.lock")) else { return false };
+        if lock.try_lock().is_err() { return false }
+        // An older build may have no lock. Only ECONNREFUSED proves a stale socket.
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if !meta.file_type().is_socket() || meta.uid() != unsafe { libc::getuid() } {
                 return false;
             }
-            let _ = std::fs::remove_file(&path);
+            match UnixStream::connect(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                _ => return false,
+            }
+            if std::fs::remove_file(&path).is_err() { return false }
         }
-        let Ok(listener) = UnixListener::bind(&path) else {
-            return false;
-        };
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        let handler = Arc::new(on_command);
-        std::thread::Builder::new()
-            .name("hoverdict-ipc".into())
-            .spawn(move || serve_unix(listener, handler, None))
-            .is_ok()
+        let Ok(listener) = UnixListener::bind(&path) else { return false };
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { return false };
+        let owner = Endpoint { _lock: lock, path: path.clone(), dev: meta.dev(), ino: meta.ino() };
+        if std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).is_err()
+            || listener.set_nonblocking(true).is_err() { return false }
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let Ok(join) = std::thread::Builder::new().name("hoverdict-ipc".into()).spawn(move || {
+            let _owner = owner;
+            serve_unix(listener, Arc::new(on_command), Some(flag));
+        }) else { return false };
+        *slot = Some(Server { stop, join });
+        true
     }
 }
 
@@ -347,16 +445,15 @@ mod imp {
             .and_then(Result::ok)
             .is_some();
 
-        let ok = if read_ok {
+        let resp = if read_ok && line.ends_with('\n') {
             let handler = on_command.clone();
-            tokio::task::spawn_blocking(move || dispatch_line(&line, handler.as_ref()))
+            tokio::task::spawn_blocking(move || dispatch_reply(&line, handler.as_ref()))
                 .await
-                .unwrap_or(false)
+                .unwrap_or(ERR_RESPONSE)
         } else {
-            false
+            ERR_RESPONSE
         };
 
-        let resp = if ok { OK_RESPONSE } else { ERR_RESPONSE };
         let _ = tokio::time::timeout(IO_TIMEOUT, async {
             let _ = write_half.write_all(resp).await;
             let _ = write_half.flush().await;
@@ -504,7 +601,7 @@ pub fn is_instance_running() -> bool {
 }
 
 pub fn send_command(action: &str, text: Option<&str>) -> bool {
-    imp::send_command(action, text)
+    validate_command(action, text).is_ok() && imp::send_command(action, text)
 }
 
 pub fn start_server<F>(on_command: F) -> bool
@@ -546,6 +643,13 @@ mod tests {
         assert!(!dispatch_line(r#"{"action":"   "}"#, &handler));
         // Invalid JSON is rejected
         assert!(!dispatch_line("not-json", &handler));
+        for bad in [r#"{"action":"typo"}"#, r#"{"action":"query"}"#,
+                    r#"{"action":"query","text":"  "}"#, r#"{"action":"query","text":7}"#] {
+            assert!(!dispatch_line(bad, &handler));
+        }
+        assert!(validate_command("query", Some(&"x".repeat(65536))).is_err());
+        assert_eq!(dispatch_reply(r#"{"action":"typo"}"#, &handler), UNKNOWN_RESPONSE);
+        assert_eq!(dispatch_reply(r#"{"action":"query"}"#, &handler), INVALID_RESPONSE);
 
         let items = received.lock().unwrap();
         assert_eq!(items.len(), 1);

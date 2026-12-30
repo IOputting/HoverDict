@@ -32,7 +32,7 @@ use ppocr::formula::Region;
 #[cfg(test)]
 use hover::{crop_hover_fingerprint, hover_crop_cache_get, hover_crop_cache_put};
 #[cfg(target_os = "macos")]
-use macos::{get_macos_ocr_helper, run_macos_ocr, run_macos_ocr_lines};
+use macos::{prewarm_daemon, run_macos_ocr, run_macos_ocr_lines};
 #[cfg(test)]
 use preprocess::{extract_color_contrast_crop, extract_white_text_mask};
 use preprocess::{encode_pgm, estimate_median_line_height, pad_white, preprocess_crop_f32};
@@ -601,7 +601,7 @@ pub fn prewarm_ocr() {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = get_macos_ocr_helper();
+        prewarm_daemon();
     }
 }
 

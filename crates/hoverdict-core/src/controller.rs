@@ -348,6 +348,14 @@ pub fn translate_single_service(
         return Err("empty".into());
     }
     let cfg = ctx.state.config_snapshot();
+    if query_id == 0 || ctx.state.mini.query_seq.load(Ordering::SeqCst) != query_id {
+        return Err("查询已过期，请重新查询".into());
+    }
+    // A manual-only service is valid. A missing configuration must never
+    // reach the engine's default ServiceConfig fallback.
+    if !cfg.services.get(&service_id).is_some_and(|service| service.enabled) {
+        return Err("服务已停用或删除，请重新查询".into());
+    }
     let detected = if from_lang == "auto" || from_lang.is_empty() {
         detect_language(&cleaned).to_string()
     } else {
@@ -369,6 +377,27 @@ pub fn translate_single_service(
     );
     ctx.state.mini.replace_service_task(service_id, handle);
     Ok(attempt_id)
+}
+
+/// Invalidate buffered callbacks before dropping the active card tasks.
+pub fn cancel_mini_query(ctx: &AppContext) -> u64 {
+    let mini = &ctx.state.mini;
+    let id = mini.query_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    mini.abort_query_tasks();
+    id
+}
+
+pub async fn copy_card_if_current(
+    text: String,
+    current: impl FnOnce() -> bool + Send + 'static,
+) -> Option<bool> {
+    tokio::task::spawn_blocking(move || current().then(|| write_clipboard(&text)))
+        .await.unwrap_or(Some(false))
+}
+
+#[tokio::test]
+async fn obsolete_copy_is_skipped() {
+    assert_eq!(copy_card_if_current(String::new(), || false).await, None);
 }
 
 pub fn copy_text(text: String) {
@@ -478,7 +507,7 @@ pub async fn pop_button_clicked(ctx: &Arc<AppContext>) {
     let pending = ctx
         .state
         .selection
-        .take_pending_for_trigger(PENDING_SELECTION_TTL);
+        .take_permitted(PENDING_SELECTION_TTL, &ctx.state.config_snapshot().app_blacklist);
     ctx.ui.hide_window(WindowId::Pop);
 
     if let Some((txt, sel_rect)) = pending {
@@ -595,6 +624,7 @@ pub async fn toggle_vocab(
     lang: String,
     tags: Option<Vec<String>>,
 ) -> bool {
+    let key = word.clone();
     let saved = tokio::task::spawn_blocking(move || {
         crate::core::vocab::toggle_vocab(
             &word,
@@ -605,25 +635,38 @@ pub async fn toggle_vocab(
         )
     })
     .await
-    .unwrap_or(false);
-    ctx.ui.emit(UiEvent::VocabUpdated);
-    saved
+    .map_err(|e| format!("保存生词本失败：{e}")).and_then(|r| r);
+    match saved {
+        Ok(saved) => { ctx.ui.emit(UiEvent::VocabUpdated); saved }
+        Err(message) => {
+            ctx.ui.emit(UiEvent::ShowToast { message, active: false });
+            is_vocab_saved(key).await
+        }
+    }
 }
 
 pub async fn delete_vocab(ctx: &AppContext, word: String) -> Vec<VocabEntry> {
     let list = tokio::task::spawn_blocking(move || crate::core::vocab::delete_vocab(&word))
         .await
-        .unwrap_or_default();
-    ctx.ui.emit(UiEvent::VocabUpdated);
-    list
+        .map_err(|e| format!("删除失败：{e}")).and_then(|r| r);
+    committed_vocab(ctx, list).await
 }
 
 pub async fn bump_vocab_review(ctx: &AppContext, word: String) -> Vec<VocabEntry> {
     let list = tokio::task::spawn_blocking(move || crate::core::vocab::bump_review(&word))
         .await
-        .unwrap_or_default();
-    ctx.ui.emit(UiEvent::VocabUpdated);
-    list
+        .map_err(|e| format!("复习记录保存失败：{e}")).and_then(|r| r);
+    committed_vocab(ctx, list).await
+}
+
+async fn committed_vocab(ctx: &AppContext, result: Result<Vec<VocabEntry>, String>) -> Vec<VocabEntry> {
+    match result {
+        Ok(list) => { ctx.ui.emit(UiEvent::VocabUpdated); list }
+        Err(message) => {
+            ctx.ui.emit(UiEvent::ShowToast { message, active: false });
+            get_vocab().await
+        }
+    }
 }
 
 pub async fn export_vocab(format: String) -> String {
@@ -638,9 +681,11 @@ pub async fn get_query_history() -> Vec<HistoryEntry> {
         .unwrap_or_default()
 }
 
-pub async fn record_query_history(ctx: &AppContext, text: String, summary: String, lang: String) {
+pub use crate::core::vocab::history_epoch;
+
+pub async fn record_query_history(ctx: &AppContext, text: String, summary: String, lang: String, epoch: u64) {
     let _ = tokio::task::spawn_blocking(move || {
-        crate::core::vocab::record_history(&text, &summary, &lang);
+        crate::core::vocab::record_history(&text, &summary, &lang, epoch);
     })
     .await;
     ctx.ui.emit(UiEvent::HistoryUpdated);
@@ -651,7 +696,7 @@ pub async fn clear_query_history(ctx: &AppContext) -> Result<(), String> {
         .await
         .map_err(|e| format!("清空历史线程异常: {e}"))?;
     if res.is_ok() {
-        ctx.ui.emit(UiEvent::HistoryUpdated);
+        ctx.ui.emit(UiEvent::HistoryCleared);
     }
     res
 }

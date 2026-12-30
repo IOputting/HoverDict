@@ -56,7 +56,7 @@ fn stop_current_async() -> u64 {
 
 /// Returns `(toggled_off, new_gen)` where `toggled_off` is true if we stopped an active
 /// playback matching `same_key`. Intended to run on a blocking worker thread, never UI thread.
-fn stop_current(same_key: Option<&str>) -> (bool, u64) {
+fn stop_current(same_key: &str) -> (bool, u64) {
     let new_gen = PLAY_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     #[cfg(target_os = "windows")]
     let mci_matched = win_mci::stop_if_playing(same_key);
@@ -69,7 +69,7 @@ fn stop_current(same_key: Option<&str>) -> (bool, u64) {
     };
     if let Some(mut active) = active_opt {
         let still_running = matches!(active.child.try_wait(), Ok(None));
-        let matched = still_running && same_key.map(|k| active.key == k).unwrap_or(false);
+        let matched = still_running && active.key == same_key;
         std::thread::spawn(move || {
             let _ = active.child.kill();
             let _ = active.child.wait();
@@ -102,7 +102,7 @@ mod win_mci {
             reply: mpsc::SyncSender<bool>,
         },
         Stop {
-            same_key: Option<String>,
+            same_key: String,
             reply: mpsc::SyncSender<bool>,
         },
         StopAsync,
@@ -130,11 +130,7 @@ mod win_mci {
                             MciReq::Stop { same_key, reply } => {
                                 let (code, mode) = send_mci("status hoverdict_tts mode");
                                 let playing = code == 0 && mode == "playing";
-                                let matched = playing
-                                    && same_key
-                                        .as_deref()
-                                        .map(|k| k == current_key)
-                                        .unwrap_or(false);
+                                let matched = playing && same_key == current_key;
                                 let _ = send_mci("stop hoverdict_tts");
                                 let _ = send_mci("close hoverdict_tts");
                                 current_key.clear();
@@ -177,11 +173,11 @@ mod win_mci {
         let _ = worker().send(MciReq::StopAsync);
     }
 
-    pub fn stop_if_playing(same_key: Option<&str>) -> bool {
+    pub fn stop_if_playing(same_key: &str) -> bool {
         let (reply, rx) = mpsc::sync_channel(1);
         if worker()
             .send(MciReq::Stop {
-                same_key: same_key.map(|s| s.to_string()),
+                same_key: same_key.to_string(),
                 reply,
             })
             .is_err()
@@ -403,7 +399,7 @@ fn speak_impl(
         let active_gen = if toggle {
             let k_cmp = key.clone();
             let (toggled_off, new_gen) =
-                tokio::task::spawn_blocking(move || stop_current(Some(&k_cmp)))
+                tokio::task::spawn_blocking(move || stop_current(&k_cmp))
                     .await
                     .unwrap_or((false, PLAY_GEN.load(Ordering::SeqCst)));
             if toggled_off {

@@ -185,6 +185,20 @@ unsafe fn focused_element() -> AXUIElementRef {
     element
 }
 
+fn ensure_ax_manual(pid: u32) {
+    static ENABLED_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let mut guard = ENABLED_PIDS.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.contains(&pid) {
+        return;
+    }
+    if guard.len() >= 64 {
+        guard.remove(0);
+    }
+    guard.push(pid);
+    drop(guard);
+    apple::enable_ax_manual(pid);
+}
+
 pub fn read_snapshot(ctx: Option<&TargetCtx>) -> (PassiveSelection, Option<[i32; 4]>) {
     let target = ctx.map_or(0, |t| t.pid);
     if target == 0 || target == std::process::id() || apple::pid() != target {
@@ -193,27 +207,28 @@ pub fn read_snapshot(ctx: Option<&TargetCtx>) -> (PassiveSelection, Option<[i32;
     if !ensure_ax_trusted() {
         return (PassiveSelection::Unavailable, None);
     }
+    ensure_ax_manual(target);
     unsafe {
         let element = focused_element();
-        if element.is_null() {
-            return (PassiveSelection::Unavailable, None);
-        }
-        let mut pid = 0;
-        if AXUIElementGetPid(element, &mut pid) != K_AX_ERROR_SUCCESS || pid as u32 != target {
-            CFRelease(element);
-            return (PassiveSelection::Empty, None);
-        }
         let mut value = std::ptr::null();
         let mut bounds = [0.0; 4];
-        let mut status = hd_selection(element, &mut value, bounds.as_mut_ptr());
-        if status == -1 {
+        let mut status = -1;
+        if !element.is_null() {
+            let mut pid = 0;
+            if AXUIElementGetPid(element, &mut pid) != K_AX_ERROR_SUCCESS || pid as u32 != target {
+                CFRelease(element);
+                return (PassiveSelection::Empty, None);
+            }
+            status = hd_selection(element, &mut value, bounds.as_mut_ptr());
+        }
+        if status != 1 {
+            if !value.is_null() {
+                CFRelease(value);
+                value = std::ptr::null();
+            }
+            bounds = [0.0; 4];
             if let Some((x, y)) = ctx.and_then(|t| t.cursor) {
-                // Require actual range bounds so a secondary hit cannot reuse
-                // stale text elsewhere in the same process.
-                status = hd_selection_at(pid, x, y, &mut value, bounds.as_mut_ptr());
-                if super::ax_rect(bounds).is_none() {
-                    status = 0;
-                }
+                status = hd_selection_at(target as i32, x, y, &mut value, bounds.as_mut_ptr());
             }
         }
         let text = if value.is_null() {
@@ -223,13 +238,17 @@ pub fn read_snapshot(ctx: Option<&TargetCtx>) -> (PassiveSelection, Option<[i32;
             CFRelease(value);
             result
         };
-        let current = focused_element();
-        let same = !current.is_null() && CFEqual(current, element) != 0;
-        if !current.is_null() {
-            CFRelease(current);
-        }
-        CFRelease(element);
-        if !same || apple::pid() != target {
+        if !element.is_null() {
+            let current = focused_element();
+            let same = !current.is_null() && CFEqual(current, element) != 0;
+            if !current.is_null() {
+                CFRelease(current);
+            }
+            CFRelease(element);
+            if !same || apple::pid() != target {
+                return (PassiveSelection::Empty, None);
+            }
+        } else if apple::pid() != target {
             return (PassiveSelection::Empty, None);
         }
         match (status, text) {

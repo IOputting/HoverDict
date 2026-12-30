@@ -178,6 +178,10 @@ pub fn handle_selection_gesture(
             return;
         }
         let gesture_id = st.selection.begin_gesture();
+        #[cfg(not(target_os = "macos"))]
+        let initial_window = selection::foreground_id();
+        #[cfg(not(target_os = "macos"))]
+        st.selection.bind_window(gesture_id, initial_window);
         if let Some(span) = drag_span {
             st.selection.record_drag_span(span);
         }
@@ -200,14 +204,12 @@ pub fn handle_selection_gesture(
         };
         let blacklist = st.config_snapshot().app_blacklist.clone();
         if !blacklist.is_empty() {
-            let blocked = tokio::task::spawn_blocking(move || {
-                crate::platform::is_app_blacklisted(&blacklist)
-            })
-            .await
-            .unwrap_or(cfg!(target_os = "macos"));
-            if blocked {
+            let app = tokio::task::spawn_blocking(crate::platform::active_app_name)
+                .await.ok().flatten();
+            if crate::platform::selection_source_blocked(&blacklist, app.as_deref()) {
                 return;
             }
+            st.selection.set_source_app(gesture_id, app);
         }
 
         #[cfg(target_os = "linux")]
@@ -221,6 +223,7 @@ pub fn handle_selection_gesture(
 
             let prev_text = st.selection.last_primary_text();
 
+            if crate::platform::is_app_blacklisted(&st.config_snapshot().app_blacklist) { return }
             let (text_res, pos_res) = tokio::join!(
                 tokio::task::spawn_blocking(|| selection::read_passive(None)),
                 tokio::task::spawn_blocking(probe_exact_cursor),
@@ -255,6 +258,7 @@ pub fn handle_selection_gesture(
             } else {
                 compute_selection_rect(None, cur_xy, None, &text)
             };
+            if selection::foreground_id() != initial_window { return }
             if !st
                 .selection
                 .finish_probe_ready(gesture_id, text, sel_rect, false)
@@ -313,10 +317,13 @@ pub fn handle_selection_gesture(
                 return;
             }
 
+            #[cfg(target_os = "windows")]
+            if initial_window != Some((tctx.hwnd, tctx.pid)) { return }
             #[cfg(target_os = "macos")]
             if origin == 0 || tctx.pid != origin {
                 return;
             }
+            if crate::platform::is_app_blacklisted(&st.config_snapshot().app_blacklist) { return }
             let probe = move |target: TargetCtx| {
                 tokio::task::spawn_blocking(move || {
                     let snapshot = selection::read_snapshot(Some(&target));
@@ -356,6 +363,8 @@ pub fn handle_selection_gesture(
             if crate::platform::apple::pid() != origin {
                 return;
             }
+            #[cfg(target_os = "windows")]
+            if selection::foreground_id() != initial_window { return }
             let (passive, exact_rect) = snapshot;
             match passive {
                 selection::PassiveSelection::Selected(raw_text) => {
@@ -414,6 +423,9 @@ pub fn handle_selection_gesture(
                     };
                     if can_probe {
                         if st.selection.current_gesture_id() != gesture_id {
+                            return;
+                        }
+                        if crate::platform::is_app_blacklisted(&st.config_snapshot().app_blacklist) {
                             return;
                         }
                         let ctx_copy = tctx.clone();

@@ -138,6 +138,26 @@ fn win32_hwnd(w: &winit::window::Window) -> Option<windows_sys::Win32::Foundatio
     }
 }
 
+#[cfg(target_os = "macos")]
+fn appkit_ns_view(w: &winit::window::Window) -> Option<*mut std::ffi::c_void> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let wh = w.window_handle().ok()?;
+    match wh.as_raw() {
+        RawWindowHandle::AppKit(h) => Some(h.ns_view.as_ptr()),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn hd_macos_configure_popup(ns_view: *mut std::ffi::c_void, is_overlay: bool);
+    fn hd_macos_apply_overlay_region(
+        ns_view: *mut std::ffi::c_void,
+        rects: *const f64,
+        count: i32,
+    ) -> bool;
+}
+
 #[cfg(target_os = "windows")]
 mod popup;
 
@@ -160,8 +180,10 @@ pub fn configure_popup_window(win: &slint::Window, is_overlay: bool) {
         }
 
         #[cfg(target_os = "macos")]
-        {
-            let _ = is_overlay;
+        if let Some(view) = appkit_ns_view(w) {
+            unsafe {
+                hd_macos_configure_popup(view, is_overlay);
+            }
         }
     });
 }
@@ -183,34 +205,20 @@ pub fn configure_toast_window(win: &slint::Window) {
         {
             configure_popup_x11(w, false);
         }
+
+        #[cfg(target_os = "macos")]
+        if let Some(view) = appkit_ns_view(w) {
+            unsafe {
+                hd_macos_configure_popup(view, false);
+            }
+        }
     });
 }
 
-/// On Windows, the very first `win.show()` creates and maps the HWND before
-/// `configure_popup_window` can strip `WS_CAPTION` and disable `uxtheme`.
-/// Cycling `SW_HIDE -> SW_SHOWNOACTIVATE` right after subclassing forces a clean
-/// full-window Slint blit onto the frameless `WS_POPUP` surface with zero stale
-/// classic caption pixels (`#D7E4F2`) or first-show white line.
-pub fn reset_first_show_popup_surface(win: &slint::Window) {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = win.with_winit_window(|w| {
-            if let Some(raw) = win32_hwnd(w) {
-                use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
-                use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
-                };
-                unsafe {
-                    let _ = ShowWindow(raw, SW_HIDE);
-                    let _ = ShowWindow(raw, SW_SHOWNOACTIVATE);
-                    let _ = InvalidateRect(raw, std::ptr::null(), 0);
-                }
-            }
-        });
-        win.request_redraw();
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = win;
+/// Returns `true` when Slint has already materialized the backing winit window / OS handle.
+#[cfg(target_os = "windows")]
+pub fn has_winit_window(win: &slint::Window) -> bool {
+    win.with_winit_window(|_| ()).is_some()
 }
 
 /// Hint the OS allocator to release freed heap / softbuffer / GDI pages from the process
@@ -293,25 +301,61 @@ pub fn apply_rounded_region_phys(
             apply_x11_shape_rects(w, &rects);
         });
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = win.with_winit_window(|w| {
+            if let Some(view) = appkit_ns_view(w) {
+                // On macOS, callers pass logical point dimensions `(pw, ph)`.
+                let lw = (pw as f64).max(4.0);
+                let lh = (ph as f64).max(4.0);
+                let rw = (lw - inset_logical * 2.0).max(2.0);
+                let rh = (lh - inset_logical * 2.0).max(2.0);
+                let rect = [inset_logical, inset_logical, rw, rh, radius_logical];
+                unsafe {
+                    let _ = hd_macos_apply_overlay_region(view, rect.as_ptr(), 1);
+                }
+            }
+        });
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     let _ = (win, pw, ph, radius_logical, inset_logical);
 }
 
 /// Apply a rounded-rectangle clip region using current outer window size.
 pub fn apply_rounded_region(win: &slint::Window, radius_logical: f64, inset_logical: f64) {
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     {
         let mut sz_pair = None;
         let _ = win.with_winit_window(|w| {
             let sz = w.outer_size();
-            sz_pair = Some((sz.width as i32, sz.height as i32));
+            #[cfg(target_os = "macos")]
+            {
+                let sf = w.scale_factor().max(0.5);
+                sz_pair = Some((
+                    (sz.width as f64 / sf).round() as i32,
+                    (sz.height as f64 / sf).round() as i32,
+                ));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                sz_pair = Some((sz.width as i32, sz.height as i32));
+            }
         });
         if let Some((pw, ph)) = sz_pair {
             apply_rounded_region_phys(win, pw, ph, radius_logical, inset_logical);
         }
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     let _ = (win, radius_logical, inset_logical);
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // Variants depend on the native backend.
+pub enum RegionResult {
+    Submitted,
+    Matched,
+    Retry,
+    Unsupported,
 }
 
 /// Apply a multi-rectangle rounded clip region on `OverlayWindow`.
@@ -321,9 +365,10 @@ pub fn apply_rounded_region(win: &slint::Window, radius_logical: f64, inset_logi
 /// Only the actual translated block rects and floating toolbar pill are painted/opaque;
 /// every pixel outside those rects is 100% native OS transparent & click-through.
 /// Passing an empty slice hides the entire overlay visually (e.g. during `Space` peek) while keeping focus.
-pub fn apply_overlay_region(win: &slint::Window, rects_logical: &[(f64, f64, f64, f64, f64)]) {
+pub fn apply_overlay_region(win: &slint::Window, rects_logical: &[(f64, f64, f64, f64, f64)]) -> RegionResult {
     #[cfg(target_os = "windows")]
     {
+        let mut applied = false;
         let _ = win.with_winit_window(|w| {
             if let Some(raw) = win32_hwnd(w) {
                 use windows_sys::Win32::Graphics::Gdi::{
@@ -336,6 +381,7 @@ pub fn apply_overlay_region(win: &slint::Window, rects_logical: &[(f64, f64, f64
                     if acc.is_null() {
                         return;
                     }
+                    let mut ok = true;
                     for &(lx, ly, lw, lh, lr) in rects_logical {
                         if lw <= 0.5 || lh <= 0.5 {
                             continue;
@@ -350,23 +396,35 @@ pub fn apply_overlay_region(win: &slint::Window, rects_logical: &[(f64, f64, f64
                         } else {
                             CreateRectRgn(x0, y0, x1, y1)
                         };
-                        if !part.is_null() {
-                            let _ = CombineRgn(acc, acc, part, RGN_OR);
-                            let _ = DeleteObject(part);
+                        if part.is_null() {
+                            ok = false;
+                            break;
+                        }
+                        let comb = CombineRgn(acc, acc, part, RGN_OR);
+                        let _ = DeleteObject(part);
+                        if comb == 0 {
+                            ok = false;
+                            break;
                         }
                     }
-                    // Ownership of `acc` transfers to the OS on success.
-                    if SetWindowRgn(raw, acc, 0) == 0 {
+                    if ok && SetWindowRgn(raw, acc, 0) != 0 {
+                        // Ownership of `acc` transfers to the OS on success.
+                        applied = true;
+                        let _ = InvalidateRect(raw, std::ptr::null(), 0);
+                    } else {
                         let _ = DeleteObject(acc);
                     }
-                    let _ = InvalidateRect(raw, std::ptr::null(), 0);
                 }
             }
         });
-        win.request_redraw();
+        if applied {
+            win.request_redraw();
+        }
+        if applied { RegionResult::Submitted } else { RegionResult::Retry }
     }
     #[cfg(target_os = "linux")]
     {
+        let mut result = RegionResult::Retry;
         let _ = win.with_winit_window(|w| {
             let sf = w.scale_factor().max(0.5);
             let mut xrects: Vec<XRectangle> = Vec::with_capacity(rects_logical.len() * 8);
@@ -381,12 +439,46 @@ pub fn apply_overlay_region(win: &slint::Window, rects_logical: &[(f64, f64, f64
                 let rad = (lr * sf).round().max(0.0) as i32;
                 xrects.extend(rounded_rect_scanlines(x0, y0, x1, y1, rad));
             }
-            apply_x11_shape_rects(w, &xrects);
+            result = apply_x11_shape_rects(w, &xrects);
         });
-        win.request_redraw();
+        if result == RegionResult::Submitted {
+            win.request_redraw();
+        }
+        result
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    let _ = (win, rects_logical);
+    #[cfg(target_os = "macos")]
+    {
+        let mut applied = false;
+        let _ = win.with_winit_window(|w| {
+            if let Some(view) = appkit_ns_view(w) {
+                let mut flat: Vec<f64> = Vec::with_capacity(rects_logical.len() * 5);
+                for &(lx, ly, lw, lh, lr) in rects_logical {
+                    if lw <= 0.5 || lh <= 0.5 {
+                        continue;
+                    }
+                    flat.extend_from_slice(&[lx, ly, lw, lh, lr]);
+                }
+                let count = (flat.len() / 5) as i32;
+                let ptr = if count > 0 {
+                    flat.as_ptr()
+                } else {
+                    std::ptr::null()
+                };
+                applied = unsafe { hd_macos_apply_overlay_region(view, ptr, count) };
+            }
+        });
+        if applied {
+            win.request_redraw();
+            RegionResult::Submitted
+        } else {
+            RegionResult::Retry
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (win, rects_logical);
+        RegionResult::Unsupported
+    }
 }
 
 /// Atomically position & resize a frameless topmost popup/overlay in platform coordinates
@@ -1338,10 +1430,11 @@ fn rounded_rect_scanlines(x0: i32, y0: i32, x1: i32, y1: i32, radius: i32) -> Ve
 }
 
 #[cfg(target_os = "linux")]
-fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) {
+fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) -> RegionResult {
     use std::sync::{Mutex, OnceLock};
     let Some(xid) = x11_window_id(w) else {
-        return;
+        use raw_window_handle::HasWindowHandle;
+        return if w.window_handle().is_err() { RegionResult::Retry } else { RegionResult::Unsupported };
     };
     type LastShapeCache = Mutex<Option<(u64, Vec<XRectangle>)>>;
     static LAST_SHAPE: OnceLock<LastShapeCache> = OnceLock::new();
@@ -1349,15 +1442,15 @@ fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) {
     if let Ok(g) = cache.lock() {
         if let Some((prev_id, prev_rects)) = g.as_ref() {
             if *prev_id == xid && prev_rects.as_slice() == rects {
-                return;
+                return RegionResult::Matched;
             }
         }
     }
     let Some(fns) = linux_x11::load() else {
-        return;
+        return RegionResult::Unsupported;
     };
     let Some(combine_rects) = fns.xshape_combine_rectangles else {
-        return;
+        return RegionResult::Unsupported;
     };
     const SHAPE_BOUNDING: std::ffi::c_int = 0;
     const SHAPE_INPUT: std::ffi::c_int = 2;
@@ -1366,7 +1459,7 @@ fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) {
     unsafe {
         let dpy = (fns.open_display)(std::ptr::null());
         if dpy.is_null() {
-            return;
+            return RegionResult::Retry;
         }
         let ptr = if rects.is_empty() {
             std::ptr::null()
@@ -1402,6 +1495,7 @@ fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) {
     if let Ok(mut g) = cache.lock() {
         *g = Some((xid, rects.to_vec()));
     }
+    RegionResult::Submitted
 }
 
 #[cfg(all(test, target_os = "linux"))]

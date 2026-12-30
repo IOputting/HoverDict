@@ -246,7 +246,7 @@ fn extract_root_domain(host: &str) -> String {
     if matches!(
         last2.as_str(),
         "com.cn" | "net.cn" | "org.cn" | "gov.cn" | "co.uk" | "co.jp" | "com.hk" | "com.tw"
-    ) && parts.len() >= 3
+    )
     {
         format!("{}.{last2}", parts[parts.len() - 3])
     } else {
@@ -267,7 +267,7 @@ fn detect_image_mime(bytes: &[u8], header_ct: &str) -> Option<&'static str> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Some("image/jpeg");
     }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+    if &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some("image/webp");
     }
     // Reject remote SVG documents to avoid active-content / parser attack surface
@@ -439,12 +439,23 @@ pub fn select_mini_services(cfg: &AppConfig, is_word: bool) -> Vec<String> {
     }
 }
 
+fn service_display_name(cfg: &AppConfig, id: &str) -> String {
+    cfg.services
+        .get(id)
+        .map(|s| s.name.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id)
+        .to_string()
+}
+
 /// Unified candidate selection for in-place OCR / selection overlay.
-/// Strictly respects `enabled && auto_translate` (never auto-invokes manual-only services)
-/// and prioritizes services matching `is_word` before falling back to other auto services.
+/// Follows `cfg.routing.overlay` (`primary`, optional `concurrent_services` in user priority
+/// order when `concurrent == true`, and `fallback`).
 pub fn select_overlay_services(cfg: &AppConfig, is_word: bool) -> Vec<String> {
+    let route = &cfg.routing.overlay;
     let is_dict_only = |id: &str| matches!(id, "bing_dict" | "freedict");
     let is_dict_like = |id: &str| matches!(id, "bing_dict" | "freedict" | "youdao");
+    let is_enabled = |id: &str| cfg.services.get(id).map(|s| s.enabled).unwrap_or(false);
     let is_auto = |id: &str| {
         cfg.services
             .get(id)
@@ -458,42 +469,104 @@ pub fn select_overlay_services(cfg: &AppConfig, is_word: bool) -> Vec<String> {
             .unwrap_or(false)
     };
 
-    let mut out: Vec<String> = Vec::with_capacity(3);
-    let push_matching = |out: &mut Vec<String>, pred: &dyn Fn(&str) -> bool| {
-        for id in &cfg.service_order {
-            if out.len() >= 3 {
-                break;
+    let auto_pool = || -> Vec<String> {
+        let mut pool = Vec::new();
+        let push_pred = |pool: &mut Vec<String>, pred: &dyn Fn(&str) -> bool| {
+            for id in &cfg.service_order {
+                if !pool.iter().any(|x| x == id) && is_auto(id) && pred(id) {
+                    pool.push(id.clone());
+                }
             }
-            if !out.iter().any(|x| x == id) && is_auto(id) && pred(id) {
-                out.push(id.clone());
-            }
+        };
+        push_pred(&mut pool, &|id| {
+            matches_kind(id) && !(if is_word { is_dict_like(id) } else { is_dict_only(id) })
+        });
+        push_pred(&mut pool, &|id| matches_kind(id) && !is_dict_only(id));
+        if pool.is_empty() {
+            push_pred(&mut pool, &|id| matches_kind(id));
+        }
+        if pool.is_empty() {
+            push_pred(&mut pool, &|id| !is_dict_only(id));
+        }
+        if pool.is_empty() {
+            push_pred(&mut pool, &|_| true);
+        }
+        pool
+    };
+    let pool = auto_pool();
+
+    let mut out: Vec<String> = Vec::with_capacity(4);
+    let push_unique = |out: &mut Vec<String>, id: &str| {
+        if !out.iter().any(|x| x == id) {
+            out.push(id.to_string());
         }
     };
 
-    // Tier 1: matches word/sentence preference and is non-dict-like (clean concise glosses)
-    push_matching(&mut out, &|id| {
-        matches_kind(id) && !(if is_word { is_dict_like(id) } else { is_dict_only(id) })
-    });
-    // Tier 2: matches word/sentence preference and is not dict-only (e.g. Youdao for single words)
-    push_matching(&mut out, &|id| matches_kind(id) && !is_dict_only(id));
-    // Tier 3: any auto-enabled service matching word/sentence (e.g. bing_dict when it's the only word service)
-    if out.is_empty() {
-        push_matching(&mut out, &|id| matches_kind(id));
+    // 1. Primary service
+    if route.primary != "auto" {
+        if is_enabled(&route.primary) {
+            push_unique(&mut out, &route.primary);
+        }
+    } else if let Some(first) = pool.first() {
+        push_unique(&mut out, first);
     }
-    // Tier 4: if no auto service matches the word/sentence filter (e.g. only Google with default
-    // query_word=false enabled), fall back to other auto-enabled non-dict-only services.
-    if out.is_empty() {
-        push_matching(&mut out, &|id| !is_dict_only(id));
+
+    // 2. Concurrent candidates (only when user enabled concurrent racing)
+    if route.concurrent {
+        if !route.concurrent_services.is_empty() {
+            for id in &route.concurrent_services {
+                if is_enabled(id) {
+                    push_unique(&mut out, id);
+                }
+            }
+        } else {
+            for id in &pool {
+                if out.len() >= 3 {
+                    break;
+                }
+                push_unique(&mut out, id);
+            }
+        }
     }
-    if out.is_empty() {
-        push_matching(&mut out, &|_| true);
+
+    // 3. Fallback service
+    match route.fallback.as_str() {
+        "none" => {}
+        "auto" => {
+            if let Some(next) = pool.iter().find(|id| !out.iter().any(|x| x == *id)) {
+                push_unique(&mut out, next);
+            }
+            if out.is_empty() {
+                for id in &pool {
+                    if out.len() >= 2 {
+                        break;
+                    }
+                    push_unique(&mut out, id);
+                }
+            }
+        }
+        explicit => {
+            if is_enabled(explicit) {
+                push_unique(&mut out, explicit);
+            }
+        }
     }
+
     out
 }
 
-/// Unified candidate selection for Hover OCR lookup (primary + at most 1 auto-enabled fallback).
-/// Never falls back to disabled services or `auto_translate == false` services.
+/// Unified candidate selection for Hover / Selection word lookup card.
+/// Follows `cfg.routing.word` (`primary`, `fallback`).
 pub fn select_hover_services(cfg: &AppConfig, is_word: bool) -> Result<Vec<String>, &'static str> {
+    let route = &cfg.routing.word;
+    let primary_id = if route.primary != "auto" {
+        route.primary.as_str()
+    } else if cfg.hover_service != "auto" {
+        cfg.hover_service.as_str()
+    } else {
+        "auto"
+    };
+
     let mut out: Vec<String> = Vec::with_capacity(2);
     let matches_kind = |id: &str| {
         cfg.services
@@ -501,63 +574,136 @@ pub fn select_hover_services(cfg: &AppConfig, is_word: bool) -> Result<Vec<Strin
             .map(|s| if is_word { s.query_word } else { s.query_sentence })
             .unwrap_or(false)
     };
-
-    if cfg.hover_service != "auto" {
-        let enabled = cfg
-            .services
-            .get(&cfg.hover_service)
-            .map(|s| s.enabled)
-            .unwrap_or(false);
-        if !enabled {
-            return Err("指定翻译服务已禁用，请在设置中重新选择");
-        }
-        out.push(cfg.hover_service.clone());
-    }
-
-    // Prefer auto-enabled services matching word/sentence preference first
-    for id in &cfg.service_order {
-        if out.len() >= 2 {
-            break;
-        }
-        if out.iter().any(|existing| existing == id) {
-            continue;
-        }
-        if cfg
-            .services
+    let is_enabled = |id: &str| cfg.services.get(id).map(|s| s.enabled).unwrap_or(false);
+    let is_auto = |id: &str| {
+        cfg.services
             .get(id)
             .map(|s| s.enabled && s.auto_translate)
             .unwrap_or(false)
-            && matches_kind(id)
-        {
-            out.push(id.clone());
+    };
+
+    if primary_id != "auto" {
+        if !is_enabled(primary_id) {
+            return Err("指定查词首选服务已禁用，请在设置中重新选择");
         }
+        out.push(primary_id.to_string());
     }
-    // Fill remaining slot with any other auto-enabled service
-    for id in &cfg.service_order {
-        if out.len() >= 2 {
-            break;
+
+    let push_auto_next = |out: &mut Vec<String>, limit: usize| {
+        for id in &cfg.service_order {
+            if out.len() >= limit {
+                break;
+            }
+            if !out.iter().any(|x| x == id) && is_auto(id) && matches_kind(id) {
+                out.push(id.clone());
+            }
         }
-        if out.iter().any(|existing| existing == id) {
-            continue;
+        for id in &cfg.service_order {
+            if out.len() >= limit {
+                break;
+            }
+            if !out.iter().any(|x| x == id) && is_auto(id) {
+                out.push(id.clone());
+            }
         }
-        if cfg
-            .services
-            .get(id)
-            .map(|s| s.enabled && s.auto_translate)
-            .unwrap_or(false)
-        {
-            out.push(id.clone());
+    };
+
+    if out.is_empty() {
+        push_auto_next(&mut out, 1);
+    }
+
+    match route.fallback.as_str() {
+        "none" => {}
+        "auto" => {
+            if !out.is_empty() {
+                push_auto_next(&mut out, 2);
+            }
+        }
+        explicit => {
+            if is_enabled(explicit) && !out.iter().any(|x| x == explicit) {
+                out.push(explicit.to_string());
+            }
         }
     }
 
     if out.is_empty() {
         let any_enabled = cfg.services.values().any(|s| s.enabled);
         if any_enabled {
-            return Err("当前启用服务均已关闭自动翻译，请在设置中开启或指定悬停首选服务");
+            return Err("当前启用服务均已关闭自动翻译，请在设置中开启或指定查词首选服务");
         }
         return Err("请先在设置中启用翻译服务");
     }
     Ok(out)
+}
+
+/// Human-readable live summary for Scenario 1 (Word lookup card) in Settings UI.
+pub fn describe_word_route(cfg: &AppConfig) -> String {
+    match select_hover_services(cfg, true) {
+        Ok(list) if !list.is_empty() => {
+            let names: Vec<String> = list.iter().map(|id| service_display_name(cfg, id)).collect();
+            if names.len() == 1 {
+                format!("当前生效：首选 {}（不回退）", names[0])
+            } else {
+                format!("当前生效：首选 {} → 失败回退 {}", names[0], names[1..].join(" → "))
+            }
+        }
+        Ok(_) => "当前生效：无可用服务，请先启用至少一家翻译服务".into(),
+        Err(msg) => format!("当前生效：{msg}"),
+    }
+}
+
+/// Human-readable live summary for Scenario 2 (Selection / OCR overlay) in Settings UI.
+pub fn describe_overlay_route(cfg: &AppConfig) -> String {
+    let list = select_overlay_services(cfg, false);
+    if list.is_empty() {
+        return "当前生效：无可用服务，请先在「服务厂商」中启用并开启自动翻译".into();
+    }
+    let names: Vec<String> = list.iter().map(|id| service_display_name(cfg, id)).collect();
+    if cfg.routing.overlay.concurrent && names.len() > 1 {
+        format!(
+            "当前生效：首选 {} · 并发竞速 [{}]",
+            names[0],
+            names[1..].join(" > ")
+        )
+    } else if names.len() == 1 {
+        format!("当前生效：首选 {}（顺序模式，不回退）", names[0])
+    } else {
+        format!(
+            "当前生效：首选 {} → 失败回退 {}（顺序模式）",
+            names[0],
+            names[1..].join(" → ")
+        )
+    }
+}
+
+/// Human-readable live summary for Scenario 3 (MiniWindow multi-card) in Settings UI.
+pub fn describe_mini_route(cfg: &AppConfig) -> String {
+    let mut auto_names = Vec::new();
+    let mut manual_names = Vec::new();
+    for id in &cfg.service_order {
+        if let Some(s) = cfg.services.get(id) {
+            if s.enabled {
+                if s.auto_translate {
+                    auto_names.push(service_display_name(cfg, id));
+                } else {
+                    manual_names.push(service_display_name(cfg, id));
+                }
+            }
+        }
+    }
+    if auto_names.is_empty() && manual_names.is_empty() {
+        "当前生效：未启用任何翻译服务".into()
+    } else if manual_names.is_empty() {
+        format!("自动并发：{}", auto_names.join("、"))
+    } else if auto_names.is_empty() {
+        format!("全部折叠（点击触发）：{}", manual_names.join("、"))
+    } else {
+        format!(
+            "自动并发：{}  |  点击展开：{}",
+            auto_names.join("、"),
+            manual_names.join("、")
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1073,5 +1219,46 @@ mod tests {
         assert!(should_avoid_speculative_hedge("deepseek", &cfg));
         assert!(should_avoid_speculative_hedge("deepl", &cfg));
         assert!(should_avoid_speculative_hedge("ollama", &cfg));
+    }
+
+    #[test]
+    fn per_scenario_routing_respects_primary_fallback_and_concurrent_order() {
+        let mut cfg = AppConfig::default();
+        for id in ["bing_dict", "youdao", "bing", "google"] {
+            if let Some(s) = cfg.services.get_mut(id) {
+                s.enabled = true;
+                s.auto_translate = true;
+            }
+        }
+
+        // Word route: explicit primary + "none" fallback -> single service
+        cfg.routing.word.primary = "bing_dict".into();
+        cfg.routing.word.fallback = "none".into();
+        assert_eq!(select_hover_services(&cfg, true).unwrap(), vec!["bing_dict"]);
+        assert!(describe_word_route(&cfg).contains("不回退"));
+
+        // Word route: explicit primary + explicit fallback
+        cfg.routing.word.fallback = "youdao".into();
+        assert_eq!(
+            select_hover_services(&cfg, true).unwrap(),
+            vec!["bing_dict", "youdao"]
+        );
+
+        // Overlay route: sequential primary -> fallback (concurrent=false by default)
+        cfg.routing.overlay.primary = "bing".into();
+        cfg.routing.overlay.fallback = "google".into();
+        cfg.routing.overlay.concurrent = false;
+        assert_eq!(select_overlay_services(&cfg, false), vec!["bing", "google"]);
+        assert!(describe_overlay_route(&cfg).contains("顺序模式"));
+
+        // Overlay route: concurrent enabled with explicit priority list
+        cfg.routing.overlay.concurrent = true;
+        cfg.routing.overlay.concurrent_services = vec!["youdao".into(), "google".into()];
+        assert_eq!(
+            select_overlay_services(&cfg, false),
+            vec!["bing", "youdao", "google"]
+        );
+        assert!(describe_overlay_route(&cfg).contains("并发竞速"));
+        assert!(!describe_mini_route(&cfg).is_empty());
     }
 }

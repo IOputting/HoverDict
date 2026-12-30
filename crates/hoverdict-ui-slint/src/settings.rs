@@ -18,8 +18,8 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::icons::load_service_icon;
 use crate::{
-    BlacklistRow, HistoryRowItem, OcrComponentItem, SettingsServiceItem, SettingsWindow,
-    VocabRowItem,
+    BlacklistRow, HistoryRowItem, OcrComponentItem, RouteConcurrentItem, SettingsServiceItem,
+    SettingsWindow, VocabRowItem,
 };
 
 #[derive(Default)]
@@ -49,11 +49,17 @@ struct SettingsInner {
     undecryptable: Vec<String>,
     selected_svc: String,
     svc_test_seq: u64,
+    ocr_snapshot: Option<hoverdict_core::platform::ocr::ppocr::OcrStorageStatus>,
+    ocr_scan_running: bool,
+    ocr_scan_again: bool,
+    ocr_jobs: usize,
+    ocr_poll_scheduled: bool,
     svc_tests: HashMap<String, ServiceTestState>,
     delete_confirm_gen: u64,
     ocr_delete_all_gen: u64,
     history_clear_confirm_gen: u64,
     saved_gen: u64,
+    failed_gen: u64,
     vocab: Vec<VocabEntry>,
     vocab_display_limit: usize,
     history: Vec<HistoryEntry>,
@@ -66,44 +72,14 @@ pub struct SettingsController {
 }
 
 impl SettingsController {
-    fn take_pending_save_cfg(&self) -> Option<AppConfig> {
-        let cur_gen = self.save_gen.load(Ordering::SeqCst);
-        self.inner.lock().ok().and_then(|mut g| {
-            if cur_gen > g.saved_gen {
-                // Cancel the pending debounced timer so it does not double-save,
-                // and mark saved_gen so repeated flushes remain idempotent.
-                let next_gen = self.save_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                g.saved_gen = g.saved_gen.max(next_gen);
-                Some(g.cfg.clone())
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Immediately flush any pending debounced settings edit when closing SettingsWindow.
-    pub fn flush_pending_save(&self, ctx: &Arc<AppContext>) {
-        if let Some(cfg) = self.take_pending_save_cfg() {
-            let ctx_c = Arc::clone(ctx);
-            hoverdict_core::runtime::spawn(async move {
-                let _ = controller::save_config(&ctx_c, cfg).await;
-            });
-        }
-    }
-
-    /// Synchronously flush any pending debounced settings edit before app exit.
-    /// Must be called from the Slint UI main thread (not inside a Tokio worker).
-    pub fn flush_pending_save_sync(&self, ctx: &Arc<AppContext>) {
-        if let Some(cfg) = self.take_pending_save_cfg() {
-            let ctx_c = Arc::clone(ctx);
-            hoverdict_core::runtime::block_on(async move {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    controller::save_config(&ctx_c, cfg),
-                )
-                .await;
-            });
-        }
+    /// The close/quit continuation runs only for the current, persisted draft.
+    pub fn finish_save(&self, win: &SettingsWindow, ctx: &Arc<AppContext>,
+                       done: impl FnOnce() + Send + 'static) {
+        win.set_footer_status("正在保存，完成后关闭…".into());
+        win.set_footer_status_kind(0);
+        let gen = self.save_gen.load(Ordering::SeqCst);
+        enqueue_save(win.as_weak(), ctx.clone(), self.inner.clone(),
+                     self.save_gen.clone(), gen, 0, Some(Box::new(done)));
     }
 
     pub fn attach(win: &SettingsWindow, ctx: Arc<AppContext>) -> Self {
@@ -126,17 +102,42 @@ impl SettingsController {
             undecryptable: secret_status.undecryptable_services,
             selected_svc,
             svc_test_seq: 0,
+            ocr_snapshot: None,
+            ocr_scan_running: false,
+            ocr_scan_again: false,
+            ocr_jobs: 0,
+            ocr_poll_scheduled: false,
             svc_tests: HashMap::new(),
             delete_confirm_gen: 0,
             ocr_delete_all_gen: 0,
             history_clear_confirm_gen: 0,
             saved_gen: 0,
+            failed_gen: 0,
             vocab: Vec::new(),
             vocab_display_limit: 200,
             history: Vec::new(),
             review: ReviewState::default(),
         }));
         let save_gen = Arc::new(AtomicU64::new(0));
+        {
+            let weak = win.as_weak();
+            let ctx_discard = Arc::clone(&ctx);
+            let sg = save_gen.clone();
+            let draft = inner.clone();
+            win.on_discard_failed_edit(move || {
+                let Some(w) = weak.upgrade() else { return };
+                if !w.get_can_discard_failed_edit() { return }
+                let actual = controller::get_config(&ctx_discard);
+                if let Ok(mut g) = draft.lock() {
+                    if sg.load(Ordering::SeqCst) != g.failed_gen { return }
+                    g.cfg = actual;
+                    g.last_saved_hotkeys = g.cfg.hotkeys.clone();
+                    g.saved_gen = sg.fetch_add(1, Ordering::SeqCst) + 1;
+                }
+                w.set_can_discard_failed_edit(false);
+                ctx_discard.destroy_window(WindowId::Settings);
+            });
+        }
 
         win.set_app_version(controller::get_app_version().into());
         #[cfg(target_os = "macos")]
@@ -209,6 +210,7 @@ impl SettingsController {
             let inner_c = Arc::clone(&inner);
             let weak = win.as_weak();
             hoverdict_core::runtime::spawn(async move {
+                let epoch = controller::history_epoch();
                 let (log_info, vocab, history) = tokio::join!(
                     controller::get_log_info(),
                     controller::get_vocab(),
@@ -216,7 +218,7 @@ impl SettingsController {
                 );
                 if let Ok(mut g) = inner_c.lock() {
                     g.vocab = vocab;
-                    g.history = history;
+                    if epoch == controller::history_epoch() { g.history = history; }
                 }
                 let inner_ui = Arc::clone(&inner_c);
                 let _ = slint::invoke_from_event_loop(move || {
@@ -838,6 +840,7 @@ impl SettingsController {
                     } else if let Some(sid) = g.cfg.service_order.get((hs_idx - 1) as usize) {
                         g.cfg.hover_service = sid.clone();
                     }
+                    g.cfg.routing.word.primary = g.cfg.hover_service.clone();
                     if let Ok(ms) = w.get_selection_hold().trim().parse::<u64>() {
                         g.cfg.selection_hold_ms = ms.min(500);
                     }
@@ -857,7 +860,94 @@ impl SettingsController {
                     g.cfg.ocr_overlay_replace = w.get_ocr_overlay_replace();
                     g.cfg.selection_overlay_replace = w.get_selection_overlay_replace();
                 }
+                sync_hover_service_list(&w, &inner_c);
                 schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 350);
+            });
+        }
+        // Tab 1 (Sub-tab 1): Per-scenario Routing
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
+            win.on_routing_changed(move || {
+                let Some(w) = weak.upgrade() else { return };
+                if let Ok(mut g) = inner_c.lock() {
+                    let pick_primary = |idx: i32, order: &[String]| -> String {
+                        if idx <= 0 {
+                            "auto".into()
+                        } else {
+                            order.get((idx - 1) as usize).cloned().unwrap_or_else(|| "auto".into())
+                        }
+                    };
+                    let pick_fallback = |idx: i32, order: &[String]| -> String {
+                        match idx {
+                            i if i <= 0 => "auto".into(),
+                            1 => "none".into(),
+                            i => order
+                                .get((i - 2) as usize)
+                                .cloned()
+                                .unwrap_or_else(|| "auto".into()),
+                        }
+                    };
+                    let order = g.cfg.service_order.clone();
+                    g.cfg.routing.word.primary = pick_primary(w.get_route_word_primary_idx(), &order);
+                    g.cfg.routing.word.fallback = pick_fallback(w.get_route_word_fallback_idx(), &order);
+                    g.cfg.hover_service = g.cfg.routing.word.primary.clone();
+
+                    g.cfg.routing.overlay.primary =
+                        pick_primary(w.get_route_overlay_primary_idx(), &order);
+                    g.cfg.routing.overlay.fallback =
+                        pick_fallback(w.get_route_overlay_fallback_idx(), &order);
+                    g.cfg.routing.overlay.concurrent = w.get_route_overlay_concurrent();
+                }
+                sync_hover_service_list(&w, &inner_c);
+                schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 150);
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
+            win.on_route_overlay_toggle_concurrent(move |sid| {
+                let Some(w) = weak.upgrade() else { return };
+                let sid_s = sid.to_string();
+                if let Ok(mut g) = inner_c.lock() {
+                    let list = &mut g.cfg.routing.overlay.concurrent_services;
+                    if let Some(pos) = list.iter().position(|x| x == &sid_s) {
+                        list.remove(pos);
+                    } else {
+                        list.push(sid_s);
+                    }
+                }
+                sync_hover_service_list(&w, &inner_c);
+                schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 150);
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
+            win.on_route_overlay_move_concurrent(move |sid, delta| {
+                let Some(w) = weak.upgrade() else { return };
+                let sid_s = sid.to_string();
+                if let Ok(mut g) = inner_c.lock() {
+                    let list = &mut g.cfg.routing.overlay.concurrent_services;
+                    if let Some(pos) = list.iter().position(|x| x == &sid_s) {
+                        let target = if delta < 0 {
+                            pos.saturating_sub(1)
+                        } else {
+                            (pos + 1).min(list.len().saturating_sub(1))
+                        };
+                        if target != pos {
+                            list.swap(pos, target);
+                        }
+                    }
+                }
+                sync_hover_service_list(&w, &inner_c);
+                schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 150);
             });
         }
         {
@@ -1599,7 +1689,6 @@ impl SettingsController {
             let inner_c = Arc::clone(&inner);
             let ctx_c = Arc::clone(&ctx);
             let weak = win.as_weak();
-            let poll_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
             win.on_ocr_download_clicked(move |comp_id| {
                 let cid = comp_id.to_string();
                 let mirror = inner_c
@@ -1610,32 +1699,12 @@ impl SettingsController {
                     w.set_ocr_delete_all_confirm(false);
                     w.set_ocr_download_busy(true);
                 }
-                // Spawn a single shared UI progress poller while any component is downloading.
-                if poll_running
-                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-                {
-                    let poll_flag = Arc::clone(&poll_running);
-                    let weak_poll = weak.clone();
-                    let inner_poll = Arc::clone(&inner_c);
-                    hoverdict_core::runtime::spawn(async move {
-                        // Give the spawned download task a brief moment to register itself.
-                        tokio::time::sleep(Duration::from_millis(80)).await;
-                        loop {
-                            let weak_ui = weak_poll.clone();
-                            let inner_ui = Arc::clone(&inner_poll);
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(w) = weak_ui.upgrade() {
-                                    sync_ocr_storage_ui(&w, &inner_ui);
-                                }
-                            });
-                            if !hoverdict_core::platform::ocr::ppocr::has_active_downloads() {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(180)).await;
-                        }
-                        poll_flag.store(false, Ordering::SeqCst);
-                    });
+                let first = inner_c.lock().is_ok_and(|mut g| {
+                    g.ocr_jobs += 1;
+                    !std::mem::replace(&mut g.ocr_poll_scheduled, true)
+                });
+                if first {
+                    poll_ocr_progress(weak.clone(), Arc::clone(&inner_c));
                 }
                 let ctx_run = Arc::clone(&ctx_c);
                 let inner_done = Arc::clone(&inner_c);
@@ -1644,6 +1713,9 @@ impl SettingsController {
                     let res = controller::download_ocr_component(&ctx_run, cid, mirror).await;
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_done.upgrade() {
+                            if let Ok(mut g) = inner_done.lock() {
+                                g.ocr_jobs = g.ocr_jobs.saturating_sub(1);
+                            }
                             sync_ocr_storage_ui(&w, &inner_done);
                             match res {
                                 Ok(msg) => {
@@ -2061,110 +2133,84 @@ fn schedule_save(
     delay_ms: u64,
 ) {
     let gen = save_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    enqueue_save(weak, ctx, inner, save_gen, gen, delay_ms, None);
+}
+
+fn enqueue_save(
+    weak: slint::Weak<SettingsWindow>,
+    ctx: Arc<AppContext>,
+    inner: Arc<Mutex<SettingsInner>>,
+    save_gen: Arc<AtomicU64>,
+    gen: u64,
+    delay_ms: u64,
+    close: Option<Box<dyn FnOnce() + Send>>,
+) {
     hoverdict_core::runtime::spawn(async move {
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
-        if save_gen.load(Ordering::SeqCst) != gen {
-            return;
-        }
-        let new_cfg = match inner.lock() {
-            Ok(g) => g.cfg.clone(),
-            Err(_) => return,
-        };
-        let submitted_hotkeys = new_cfg.hotkeys.clone();
-        let res = controller::save_config(&ctx, new_cfg).await;
-        let secret_st = controller::get_secret_status();
-        let sg_ui = Arc::clone(&save_gen);
+        if save_gen.load(Ordering::SeqCst) != gen { return }
+        // Do not cancel save_config on timeout: it may already be writing on
+        // the blocking pool. Keep the draft and its actual result together.
+        let result = save_draft(&ctx, &inner, &save_gen, gen).await;
         let _ = slint::invoke_from_event_loop(move || {
-            if sg_ui.load(Ordering::SeqCst) != gen {
-                return;
-            }
+            if save_gen.load(Ordering::SeqCst) != gen { return }
             let Some(w) = weak.upgrade() else { return };
-            match res {
-                Ok(r) if r.ok => {
-                    if let Ok(mut g) = inner.lock() {
-                        g.last_saved_hotkeys = submitted_hotkeys;
-                        g.undecryptable = secret_st.undecryptable_services;
-                        g.saved_gen = g.saved_gen.max(gen);
-                    }
+            w.set_can_discard_failed_edit(false);
+            match result {
+                Ok(None) => {
+                    let status = controller::get_secret_status();
+                    w.set_secret_plaintext_warn(status.backend == "plaintext_0600");
                     w.set_footer_status("✓ 已自动保存并生效".into());
                     w.set_footer_status_kind(1);
+                    if let Some(done) = close { done(); }
                 }
-                Ok(r) => {
-                    let conflict_msg = r.conflicts.join("；");
-                    let fallback_cfg = inner.lock().ok().map(|mut g| {
-                        g.cfg.hotkeys = g.last_saved_hotkeys.clone();
-                        g.cfg.clone()
-                    });
+                Ok(Some(conflicts)) => {
                     sync_hotkeys_ui(&w, &inner);
-                    if let Some(cfg_restored) = fallback_cfg {
-                        let ctx_fb = Arc::clone(&ctx);
-                        let inner_fb = Arc::clone(&inner);
-                        let sg_fb = Arc::clone(&sg_ui);
-                        let weak_fb = weak.clone();
-                        hoverdict_core::runtime::spawn(async move {
-                            let fb_res = controller::save_config(&ctx_fb, cfg_restored).await;
-                            let secret_fb = controller::get_secret_status();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if sg_fb.load(Ordering::SeqCst) != gen {
-                                    return;
-                                }
-                                let Some(w2) = weak_fb.upgrade() else { return };
-                                match fb_res {
-                                    Ok(r2) if r2.ok => {
-                                        if let Ok(mut g) = inner_fb.lock() {
-                                            g.undecryptable = secret_fb.undecryptable_services;
-                                            g.saved_gen = g.saved_gen.max(gen);
-                                        }
-                                        w2.set_footer_status(
-                                            format!(
-                                                "快捷键冲突（已恢复原快捷键，其余设置已保存）：{conflict_msg}"
-                                            )
-                                            .into(),
-                                        );
-                                        w2.set_footer_status_kind(2);
-                                    }
-                                    Ok(_) => {
-                                        w2.set_footer_status(
-                                            format!("快捷键冲突（已恢复原快捷键）：{conflict_msg}")
-                                                .into(),
-                                        );
-                                        w2.set_footer_status_kind(2);
-                                    }
-                                    Err(e) => {
-                                        w2.set_footer_status(
-                                            format!("快捷键冲突且保存其余设置失败：{e}").into(),
-                                        );
-                                        w2.set_footer_status_kind(2);
-                                    }
-                                }
-                            });
-                        });
-                    } else {
-                        w.set_footer_status(
-                            format!("快捷键冲突（已恢复原快捷键）：{conflict_msg}").into(),
-                        );
-                        w.set_footer_status_kind(2);
-                    }
+                    w.set_footer_status(format!("快捷键冲突，已恢复原快捷键并保存其余设置：{conflicts}").into());
+                    w.set_footer_status_kind(2);
+                    // Keep this warning visible until the next close.
                 }
                 Err(e) => {
-                    #[cfg(target_os = "macos")]
-                    {
-                        let saved = ctx.state.config_snapshot();
-                        if let Ok(mut g) = inner.lock() {
-                            g.cfg.auto_start = saved.auto_start;
-                            g.cfg.start_hidden = saved.start_hidden;
-                        }
-                        w.set_auto_start(saved.auto_start);
-                        w.set_start_hidden(saved.start_hidden);
-                    }
-                    w.set_footer_status(format!("保存失败：{e}").into());
+                    if let Ok(mut g) = inner.lock() { g.failed_gen = gen; }
+                    w.set_can_discard_failed_edit(true);
+                    w.set_footer_status(format!("保存失败，已保留草稿，请修正或再次关闭以重试：{e}").into());
                     w.set_footer_status_kind(2);
                 }
             }
         });
     });
+}
+
+async fn save_draft(ctx: &Arc<AppContext>, inner: &Arc<Mutex<SettingsInner>>,
+                    generation: &AtomicU64, gen: u64) -> Result<Option<String>, String> {
+    static QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _slot = QUEUE.lock().await;
+    let (mut draft, old_keys) = {
+        let g = inner.lock().map_err(|_| "设置状态不可用")?;
+        if gen <= g.saved_gen || generation.load(Ordering::SeqCst) != gen {
+            return Ok(None);
+        }
+        (g.cfg.clone(), g.last_saved_hotkeys.clone())
+    };
+    let submitted = draft.hotkeys.clone();
+    let first = controller::save_config(ctx, draft.clone()).await?;
+    let mut warning = None;
+    if !first.ok {
+        if generation.load(Ordering::SeqCst) != gen { return Ok(None) }
+        draft.hotkeys = old_keys;
+        let fallback = controller::save_config(ctx, draft.clone()).await?;
+        if !fallback.ok { return Err(fallback.conflicts.join("、")) }
+        warning = Some(first.conflicts.join("、"));
+    }
+    let mut g = inner.lock().map_err(|_| "设置状态不可用")?;
+    if warning.is_some() && g.cfg.hotkeys == submitted {
+        g.cfg.hotkeys = draft.hotkeys.clone();
+    }
+    g.last_saved_hotkeys = draft.hotkeys;
+    g.undecryptable = controller::get_secret_status().undecryptable_services;
+    g.saved_gen = gen;
+    Ok(warning)
 }
 
 fn sync_all_config_to_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
@@ -2348,8 +2394,105 @@ fn sync_hover_service_list(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner
             cur_idx = (i + 1) as i32;
         }
     }
-    win.set_hover_service_labels(ModelRc::from(Rc::new(VecModel::from(labels))));
+    win.set_hover_service_labels(ModelRc::from(Rc::new(VecModel::from(labels.clone()))));
     win.set_hover_service_idx(cur_idx);
+
+    // Sync per-scenario routing dropdowns, concurrent priority list, and live summaries
+    let mut primary_labels = vec![SharedString::from("自动（按排序匹配）")];
+    let mut fallback_labels = vec![
+        SharedString::from("自动（下一启用服务）"),
+        SharedString::from("不回退"),
+    ];
+    for lbl in labels.iter().skip(1) {
+        primary_labels.push(lbl.clone());
+        fallback_labels.push(lbl.clone());
+    }
+    let idx_primary = |val: &str| -> i32 {
+        if val == "auto" {
+            0
+        } else {
+            g.cfg
+                .service_order
+                .iter()
+                .position(|id| id == val)
+                .map(|p| (p + 1) as i32)
+                .unwrap_or(0)
+        }
+    };
+    let idx_fallback = |val: &str| -> i32 {
+        match val {
+            "auto" => 0,
+            "none" => 1,
+            other => g
+                .cfg
+                .service_order
+                .iter()
+                .position(|id| id == other)
+                .map(|p| (p + 2) as i32)
+                .unwrap_or(0),
+        }
+    };
+
+    win.set_route_primary_labels(ModelRc::from(Rc::new(VecModel::from(primary_labels))));
+    win.set_route_fallback_labels(ModelRc::from(Rc::new(VecModel::from(fallback_labels))));
+    win.set_route_word_primary_idx(idx_primary(&g.cfg.routing.word.primary));
+    win.set_route_word_fallback_idx(idx_fallback(&g.cfg.routing.word.fallback));
+    win.set_route_overlay_primary_idx(idx_primary(&g.cfg.routing.overlay.primary));
+    win.set_route_overlay_fallback_idx(idx_fallback(&g.cfg.routing.overlay.fallback));
+    win.set_route_overlay_concurrent(g.cfg.routing.overlay.concurrent);
+
+    // Order concurrent checklist: selected services first in their exact priority order,
+    // followed by remaining enabled services in `service_order`.
+    let mut conc_items: Vec<RouteConcurrentItem> = Vec::new();
+    let mut rank = 0i32;
+    for sid in &g.cfg.routing.overlay.concurrent_services {
+        if let Some(scfg) = g.cfg.services.get(sid) {
+            if scfg.enabled {
+                rank += 1;
+                let name = if scfg.name.is_empty() {
+                    sid.as_str()
+                } else {
+                    scfg.name.as_str()
+                };
+                conc_items.push(RouteConcurrentItem {
+                    id: sid.clone().into(),
+                    name: name.into(),
+                    checked: true,
+                    priority: rank,
+                });
+            }
+        }
+    }
+    for sid in &g.cfg.service_order {
+        if g.cfg
+            .routing
+            .overlay
+            .concurrent_services
+            .iter()
+            .any(|x| x == sid)
+        {
+            continue;
+        }
+        if let Some(scfg) = g.cfg.services.get(sid) {
+            if scfg.enabled {
+                let name = if scfg.name.is_empty() {
+                    sid.as_str()
+                } else {
+                    scfg.name.as_str()
+                };
+                conc_items.push(RouteConcurrentItem {
+                    id: sid.clone().into(),
+                    name: name.into(),
+                    checked: false,
+                    priority: 0,
+                });
+            }
+        }
+    }
+    win.set_route_overlay_concurrent_list(ModelRc::from(Rc::new(VecModel::from(conc_items))));
+    win.set_route_word_summary(hoverdict_core::services::describe_word_route(&g.cfg).into());
+    win.set_route_overlay_summary(hoverdict_core::services::describe_overlay_route(&g.cfg).into());
+    win.set_route_mini_summary(hoverdict_core::services::describe_mini_route(&g.cfg).into());
 }
 
 fn refresh_running_apps_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsInner>>) {
@@ -2458,6 +2601,7 @@ fn sync_gesture_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
 fn refresh_vocab_history_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsInner>>) {
     let weak = win.as_weak();
     hoverdict_core::runtime::spawn(async move {
+        let epoch = controller::history_epoch();
         let (vocab, history) = tokio::join!(controller::get_vocab(), controller::get_query_history());
         if let Ok(mut g) = inner.lock() {
             let vocab_map: HashMap<String, VocabEntry> = vocab
@@ -2490,7 +2634,7 @@ fn refresh_vocab_history_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsIn
                 }
             }
             g.vocab = vocab;
-            g.history = history;
+            if epoch == controller::history_epoch() { g.history = history; }
         }
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = weak.upgrade() {
@@ -2724,28 +2868,62 @@ fn sync_ocr_config_to_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>
     win.set_ocr_mirror_idx(if o.download_mirror == "huggingface" { 1 } else { 0 });
 }
 
+fn poll_ocr_progress(weak: slint::Weak<SettingsWindow>, inner: Arc<Mutex<SettingsInner>>) {
+    slint::Timer::single_shot(Duration::from_millis(180), move || {
+        let Some(win) = weak.upgrade() else { return };
+        if inner.lock().is_ok_and(|mut g| {
+            g.ocr_poll_scheduled = g.ocr_jobs > 0;
+            g.ocr_poll_scheduled
+        }) {
+            render_ocr_snapshot(&win, &inner);
+            poll_ocr_progress(weak, inner);
+        }
+    });
+}
+
 fn sync_ocr_storage_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
-    let st = controller::get_ocr_storage_status();
-    let (ov_ready, sn_ready, hv_ready) = inner
-        .lock()
-        .map(|g| {
-            let o = &g.cfg.ocr;
-            (
-                hoverdict_core::platform::ocr::ppocr::is_pair_ready(
-                    &o.overlay.det_model,
-                    &o.overlay.rec_model,
-                ),
-                hoverdict_core::platform::ocr::ppocr::is_pair_ready(
-                    &o.snip_text.det_model,
-                    &o.snip_text.rec_model,
-                ),
-                hoverdict_core::platform::ocr::ppocr::is_pair_ready(
-                    &o.hover.det_model,
-                    &o.hover.rec_model,
-                ),
-            )
-        })
-        .unwrap_or((false, false, false));
+    {
+        let Ok(mut g) = inner.lock() else { return };
+        if g.ocr_scan_running {
+            g.ocr_scan_again = true;
+            return;
+        }
+        g.ocr_scan_running = true;
+    }
+    let weak = win.as_weak();
+    let inner = Arc::clone(inner);
+    hoverdict_core::runtime::spawn(async move {
+        let result = tokio::task::spawn_blocking(controller::get_ocr_storage_status).await;
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let again = {
+                let Ok(mut g) = inner.lock() else { return };
+                g.ocr_scan_running = false;
+                if let Ok(st) = result { g.ocr_snapshot = Some(st); }
+                std::mem::take(&mut g.ocr_scan_again)
+            };
+            if again {
+                sync_ocr_storage_ui(&win, &inner);
+            } else {
+                render_ocr_snapshot(&win, &inner);
+            }
+        });
+    });
+}
+
+fn render_ocr_snapshot(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
+    let Ok(g) = inner.lock() else { return };
+    let Some(mut st) = g.ocr_snapshot.clone() else { return };
+    let o = &g.cfg.ocr;
+    let installed = |id: &str| st.components.iter().any(|c| c.id == id && c.installed);
+    let ready = |det: &str, rec: &str| st.runtime_installed && installed(det) && installed(rec);
+    let ov_ready = ready(&o.overlay.det_model, &o.overlay.rec_model);
+    let sn_ready = ready(&o.snip_text.det_model, &o.snip_text.rec_model);
+    let hv_ready = ready(&o.hover.det_model, &o.hover.rec_model);
+    let jobs = g.ocr_jobs;
+    drop(g);
+    st.refresh_progress();
+    st.any_downloading |= jobs != 0;
 
     win.set_formula_ready(st.runtime_installed && st.components.iter().any(|c| {
         c.id == hoverdict_core::platform::ocr::ppocr::COMP_MFD && c.installed

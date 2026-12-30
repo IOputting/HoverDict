@@ -260,6 +260,7 @@ struct MiniInner {
     manual_order: bool,
     pending_service: Option<String>,
     query_text: String,
+    submitted_input: String,
     from_lang: String,
     to_lang: String,
     detected_lang: String,
@@ -271,6 +272,7 @@ struct MiniInner {
     history: Vec<String>,
     history_idx: Option<usize>,
     recorded_history_qid: u64,
+    history_epoch: u64,
     auto_copied_qid: u64,
     pinned: bool,
 }
@@ -282,6 +284,7 @@ impl Default for MiniInner {
             manual_order: false,
             pending_service: None,
             query_text: String::new(),
+            submitted_input: String::new(),
             from_lang: "auto".into(),
             to_lang: "auto".into(),
             detected_lang: "en".into(),
@@ -293,6 +296,7 @@ impl Default for MiniInner {
             history: Vec::new(),
             history_idx: None,
             recorded_history_qid: 0,
+            history_epoch: controller::history_epoch(),
             auto_copied_qid: 0,
             pinned: false,
         }
@@ -312,6 +316,7 @@ impl MiniController {
         {
             let inner_c = Arc::clone(&inner);
             let weak = win.as_weak();
+            let epoch = controller::history_epoch();
             hoverdict_core::runtime::spawn(async move {
                 let list = controller::get_query_history().await;
                 let mut hist: Vec<String> = list
@@ -321,6 +326,7 @@ impl MiniController {
                     .collect();
                 hist.reverse();
                 let (has_h, can_b, can_f) = if let Ok(mut g) = inner_c.lock() {
+                    if epoch != controller::history_epoch() { return }
                     if g.history.is_empty() && !hist.is_empty() {
                         g.history = hist;
                         g.history_idx = Some(g.history.len());
@@ -330,6 +336,7 @@ impl MiniController {
                     (false, false, false)
                 };
                 let _ = slint::invoke_from_event_loop(move || {
+                    if epoch != controller::history_epoch() { return }
                     if let Some(w) = weak.upgrade() {
                         w.set_has_history(has_h);
                         w.set_can_go_back(can_b);
@@ -410,7 +417,7 @@ impl MiniController {
                             clear_selection_ui(&w);
                             if !w.get_query_text().trim().eq_ignore_ascii_case(&candidate) {
                                 w.set_query_text(candidate.clone().into());
-                                do_translate(&w, &ctx_c, &inner_c, candidate, false, true);
+                                do_translate(&w, &ctx_c, &inner_c, candidate, true);
                             }
                         }
                     }
@@ -441,7 +448,7 @@ impl MiniController {
             win.on_translate_triggered(move || {
                 if let Some(w) = weak.upgrade() {
                     let text = w.get_query_text().to_string();
-                    do_translate(&w, &ctx_c, &inner_c, text, false, true);
+                    do_translate(&w, &ctx_c, &inner_c, text, true);
                 }
             });
         }
@@ -487,7 +494,7 @@ impl MiniController {
                 if let Some(w) = weak.upgrade() {
                     let t = w.get_query_text().to_string();
                     if !t.trim().is_empty() {
-                        do_translate(&w, &ctx_c, &inner_c, t, false, false);
+                        do_translate(&w, &ctx_c, &inner_c, t, false);
                     }
                 }
             });
@@ -503,7 +510,7 @@ impl MiniController {
                 if let Some(w) = weak.upgrade() {
                     let t = w.get_query_text().to_string();
                     if !t.trim().is_empty() {
-                        do_translate(&w, &ctx_c, &inner_c, t, false, false);
+                        do_translate(&w, &ctx_c, &inner_c, t, false);
                     }
                 }
             });
@@ -535,7 +542,7 @@ impl MiniController {
                     w.set_to_lang_idx(ti);
                     let t = w.get_query_text().to_string();
                     if !t.trim().is_empty() {
-                        do_translate(&w, &ctx_c, &inner_c, t, false, false);
+                        do_translate(&w, &ctx_c, &inner_c, t, false);
                     }
                 }
             });
@@ -546,6 +553,7 @@ impl MiniController {
             let weak = win.as_weak();
             win.on_nav_back(move || {
                 let next_text = inner_c.lock().ok().and_then(|mut g| {
+                    if g.history_epoch != controller::history_epoch() { return None }
                     let idx = g.history_idx?;
                     if idx > 0 {
                         g.history_idx = Some(idx - 1);
@@ -556,7 +564,7 @@ impl MiniController {
                 });
                 if let (Some(text), Some(w)) = (next_text, weak.upgrade()) {
                     w.set_query_text(text.clone().into());
-                    do_translate(&w, &ctx_c, &inner_c, text, false, false);
+                    do_translate(&w, &ctx_c, &inner_c, text, false);
                 }
             });
         }
@@ -566,6 +574,7 @@ impl MiniController {
             let weak = win.as_weak();
             win.on_nav_forward(move || {
                 let next_text = inner_c.lock().ok().and_then(|mut g| {
+                    if g.history_epoch != controller::history_epoch() { return None }
                     let idx = g.history_idx?;
                     if idx + 1 < g.history.len() {
                         g.history_idx = Some(idx + 1);
@@ -576,7 +585,7 @@ impl MiniController {
                 });
                 if let (Some(text), Some(w)) = (next_text, weak.upgrade()) {
                     w.set_query_text(text.clone().into());
-                    do_translate(&w, &ctx_c, &inner_c, text, false, false);
+                    do_translate(&w, &ctx_c, &inner_c, text, false);
                 }
             });
         }
@@ -614,12 +623,17 @@ impl MiniController {
                 if word.is_empty() {
                     return;
                 }
-                let (phonetic, meaning, lang) = inner_c
+                let (qid, phonetic, meaning, lang) = inner_c
                     .lock()
                     .map(|g| {
+                        let qid = g.current_qid;
+                        if g.submitted_input != word {
+                            return (qid, String::new(), String::new(), String::new());
+                        }
                         let first_ok = g.cards.iter().find_map(|c| {
                             let r = c.result.as_ref()?;
-                            if r.error.is_none() {
+                            if r.query_id == qid && r.attempt_id == c.attempt_id
+                                && r.is_finished && !r.is_streaming && r.error.is_none() {
                                 Some(r)
                             } else {
                                 None
@@ -642,18 +656,23 @@ impl MiniController {
                             })
                             .unwrap_or_default();
                         let mean = first_ok.map(extract_result_text).unwrap_or_default();
-                        (ph, mean, g.detected_lang.clone())
+                        let lang = first_ok.map(|_| g.detected_lang.clone()).unwrap_or_default();
+                        (qid, ph, mean, lang)
                     })
                     .unwrap_or_default();
                 let ctx_run = Arc::clone(&ctx_c);
                 let weak_c = weak.clone();
+                let inner_result = Arc::clone(&inner_c);
                 hoverdict_core::runtime::spawn(async move {
                     let saved =
-                        controller::toggle_vocab(&ctx_run, word, phonetic, meaning, lang, None)
+                        controller::toggle_vocab(&ctx_run, word.clone(), phonetic, meaning, lang, None)
                             .await;
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_c.upgrade() {
-                            w.set_starred(saved);
+                            if w.get_query_text().trim() == word &&
+                                inner_result.lock().is_ok_and(|g| g.current_qid == qid) {
+                                w.set_starred(saved);
+                            }
                         }
                     });
                 });
@@ -720,11 +739,13 @@ impl MiniController {
         {
             let inner_c = Arc::clone(&inner);
             let weak = win.as_weak();
+            let ctx_c = Arc::clone(&ctx);
             win.on_clear_all(move || {
                 if let Ok(mut g) = inner_c.lock() {
-                    g.current_qid += 1;
+                    g.current_qid = controller::cancel_mini_query(&ctx_c);
                     g.pending_service = None;
                     g.query_text.clear();
+                    g.submitted_input.clear();
                     g.cards.clear();
                     g.flows.clear();
                     g.sel.clear_all();
@@ -869,7 +890,7 @@ impl MiniController {
                     clear_selection_ui(&w);
                     if !w.get_query_text().trim().eq_ignore_ascii_case(&candidate) {
                         w.set_query_text(candidate.clone().into());
-                        do_translate(&w, &ctx_c, &inner_c, candidate, false, true);
+                        do_translate(&w, &ctx_c, &inner_c, candidate, true);
                     }
                 }
             });
@@ -878,10 +899,30 @@ impl MiniController {
         Self { inner }
     }
 
+    /// Retain finished cards for reopening, revoke pending work and copy rights.
+    pub fn cancel_on_hide(&self, win: &MiniWindow, ctx: &Arc<AppContext>) {
+        let id = controller::cancel_mini_query(ctx);
+        if let Ok(mut g) = self.inner.lock() {
+            g.current_qid = id;
+            g.auto_copied_qid = id;
+            g.pending.clear();
+            g.pending_service = None;
+            for card in &mut g.cards {
+                card.copy_flashed = false;
+                if !card.result.as_ref().is_some_and(|r| r.is_finished && !r.is_streaming) {
+                    card.result = None;
+                    card.attempt_id = 0;
+                    card.collapsed = true;
+                }
+            }
+        }
+        sync_cards_to_ui(win, ctx, &self.inner);
+    }
+
     pub fn set_query(&self, win: &MiniWindow, ctx: &Arc<AppContext>, text: String) {
         win.set_query_text(text.clone().into());
         win.invoke_focus_root();
-        do_translate(win, ctx, &self.inner, text, false, true);
+        do_translate(win, ctx, &self.inner, text, true);
     }
 
     pub fn on_translate_result(
@@ -963,16 +1004,28 @@ impl MiniController {
             sync_single_card_to_ui(win, ctx, &self.inner, &target_sid);
         }
 
-        if let Some((text, summary, lang)) = should_record_history {
+        if let Some((text, summary, lang, epoch)) = should_record_history {
             let ctx_c = Arc::clone(ctx);
             hoverdict_core::runtime::spawn(async move {
-                controller::record_query_history(&ctx_c, text, summary, lang).await;
+                controller::record_query_history(&ctx_c, text, summary, lang, epoch).await;
             });
         }
         if let Some(sid) = should_auto_copy {
             let weak = win.as_weak();
             copy_card(&weak, ctx, &self.inner, &sid);
         }
+    }
+
+    pub fn forget_history(&self, win: &MiniWindow) {
+        if let Ok(mut g) = self.inner.lock() {
+            if g.history_epoch == controller::history_epoch() { return }
+            g.history.clear();
+            g.history_idx = None;
+            g.recorded_history_qid = g.current_qid;
+        }
+        win.set_has_history(false);
+        win.set_can_go_back(false);
+        win.set_can_go_forward(false);
     }
 
     pub fn on_resized(&self, win: &MiniWindow, ctx: &Arc<AppContext>) {
@@ -1471,24 +1524,29 @@ fn do_translate(
     ctx: &Arc<AppContext>,
     inner: &Arc<Mutex<MiniInner>>,
     raw_text: String,
-    bypass_cache: bool,
     push_history: bool,
 ) {
     let trimmed = raw_text.trim().to_string();
     if trimmed.is_empty() {
         return;
     }
+    let epoch = controller::history_epoch();
     let (from_lang, to_lang) = inner
         .lock()
         .map(|g| (g.from_lang.clone(), g.to_lang.clone()))
         .unwrap_or_else(|_| ("auto".into(), "auto".into()));
 
-    match controller::start_translate(ctx, trimmed.clone(), from_lang, to_lang, bypass_cache) {
+    match controller::start_translate(ctx, trimmed.clone(), from_lang, to_lang, false) {
         Ok(meta) => {
             win.set_reveal_service("".into());
             win.set_reset_scroll(!win.get_reset_scroll());
             let (has_h, can_b, can_f, buffered) = {
                 let Ok(mut g) = inner.lock() else { return };
+                if g.history_epoch != epoch {
+                    g.history.clear();
+                    g.history_idx = None;
+                    g.history_epoch = epoch;
+                }
                 g.pending_service = None;
                 if push_history {
                     let same_as_cur = g
@@ -1509,6 +1567,7 @@ fn do_translate(
                 }
                 g.current_qid = meta.query_id;
                 g.query_text = meta.query_text.clone();
+                g.submitted_input = trimmed.clone();
                 g.detected_lang = meta.detected_lang.clone();
                 g.target_lang = meta.target_lang.clone();
                 g.flows.clear();
@@ -1552,7 +1611,7 @@ fn do_translate(
             win.set_global_error("".into());
             win.set_no_services(meta.services.is_empty());
 
-            let mut should_record_history: Option<(String, String, String)> = None;
+            let mut should_record_history: Option<(String, String, String, u64)> = None;
             let mut should_auto_copy: Option<String> = None;
             if !buffered.is_empty() {
                 let cfg = ctx.state.config_snapshot();
@@ -1573,10 +1632,10 @@ fn do_translate(
                 }
             }
             sync_cards_to_ui(win, ctx, inner);
-            if let Some((text, summary, lang)) = should_record_history {
+            if let Some((text, summary, lang, epoch)) = should_record_history {
                 let ctx_c = Arc::clone(ctx);
                 hoverdict_core::runtime::spawn(async move {
-                    controller::record_query_history(&ctx_c, text, summary, lang).await;
+                    controller::record_query_history(&ctx_c, text, summary, lang, epoch).await;
                 });
             }
             if let Some(sid) = should_auto_copy {
@@ -1584,7 +1643,8 @@ fn do_translate(
                 copy_card(&weak_c, ctx, inner, &sid);
             }
 
-            let word = meta.query_text;
+            // An identifier can have a normalized query different from the input.
+            let word = trimmed;
             let weak = win.as_weak();
             hoverdict_core::runtime::spawn(async move {
                 let saved = controller::is_vocab_saved(word.clone()).await;
@@ -1616,6 +1676,7 @@ fn trigger_single_card(
         let card = g.cards.iter_mut().find(|c| c.service_id == service_id)?;
         card.collapsed = false;
         card.result = None;
+        card.copy_flashed = false;
         // Manual expansion pins the reading order until the next query.
         g.manual_order = true;
         Some((
@@ -1626,7 +1687,7 @@ fn trigger_single_card(
         ))
     });
     if let Some((qid, text, from_lang, to_lang)) = params {
-        if let Ok(new_attempt_id) = controller::translate_single_service(
+        let submission = controller::translate_single_service(
             ctx,
             qid,
             service_id.to_string(),
@@ -1634,21 +1695,32 @@ fn trigger_single_card(
             from_lang,
             to_lang,
             bypass_cache,
-        ) {
-            if let Ok(mut g) = inner.lock() {
-                if let Some(card) = g.cards.iter_mut().find(|c| c.service_id == service_id) {
-                    card.attempt_id = new_attempt_id;
+        );
+        if let Ok(mut g) = inner.lock() {
+            if g.current_qid != qid { return }
+            if let Some(card) = g.cards.iter_mut().find(|c| c.service_id == service_id) {
+                match &submission {
+                    Ok(id) => card.attempt_id = *id,
+                    Err(_) => {
+                        card.collapsed = true;
+                        card.attempt_id = 0;
+                    }
                 }
             }
-        }
-        if let Ok(mut g) = inner.lock() {
-            g.pending_service = Some(service_id.to_string());
+            g.pending_service = submission.as_ref().ok().map(|_| service_id.to_owned());
         }
         if let Some(w) = weak.upgrade() {
+            w.set_global_error(submission.err().unwrap_or_default().into());
             w.set_reveal_service("".into());
             sync_single_card_to_ui(&w, ctx, inner, service_id);
         }
     }
+}
+
+fn copy_matches(g: &MiniInner, sid: &str, qid: u64, attempt: u64) -> bool {
+    g.current_qid == qid && g.cards.iter().any(|card| {
+        card.service_id == sid && card.attempt_id == attempt && card.result.is_some()
+    })
 }
 
 fn copy_card(
@@ -1663,16 +1735,22 @@ fn copy_card(
         if txt.is_empty() {
             return None;
         }
-        Some(txt)
+        Some((txt, g.current_qid, card.attempt_id))
     });
-    if let Some(txt) = text {
+    if let Some((txt, qid, attempt)) = text {
         let inner_c = Arc::clone(inner);
         let ctx_c = Arc::clone(ctx);
         let weak_c = weak.clone();
         let sid = service_id.to_string();
         hoverdict_core::runtime::spawn(async move {
-            if !controller::copy_text_async(txt).await {
+            let check = Arc::clone(&inner_c);
+            let service = sid.clone();
+            let Some(copied) = controller::copy_card_if_current(txt, move || {
+                check.lock().is_ok_and(|g| copy_matches(&g, &service, qid, attempt))
+            }).await else { return };
+            if !copied {
                 let _ = slint::invoke_from_event_loop(move || {
+                    if !inner_c.lock().is_ok_and(|g| copy_matches(&g, &sid, qid, attempt)) { return; }
                     if let Some(w) = weak_c.upgrade() {
                         w.set_global_error("复制失败：无法写入剪贴板，请重试".into());
                     }
@@ -1685,6 +1763,7 @@ fn copy_card(
             let sid_on = sid.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Ok(mut g) = inner_on.lock() {
+                    if !copy_matches(&g, &sid_on, qid, attempt) { return; }
                     if let Some(c) = g.cards.iter_mut().find(|c| c.service_id == sid_on) {
                         c.copy_flashed = true;
                     }
@@ -1696,6 +1775,7 @@ fn copy_card(
             tokio::time::sleep(Duration::from_millis(1000)).await;
             let _ = slint::invoke_from_event_loop(move || {
                 if let Ok(mut g) = inner_c.lock() {
+                    if !copy_matches(&g, &sid, qid, attempt) { return; }
                     if let Some(c) = g.cards.iter_mut().find(|c| c.service_id == sid) {
                         c.copy_flashed = false;
                     }
@@ -1708,11 +1788,13 @@ fn copy_card(
     }
 }
 
+type HistoryRecordTuple = (String, String, String, u64);
+
 fn apply_result_to_inner(
     g: &mut MiniInner,
     res: TranslationResult,
     auto_copy_translation: bool,
-) -> (bool, Option<(String, String, String)>, Option<String>) {
+) -> (bool, Option<HistoryRecordTuple>, Option<String>) {
     let mut should_record_history = None;
     let mut should_auto_copy = None;
     let finished_ok = res.is_finished && !res.is_streaming && res.error.is_none();
@@ -1737,7 +1819,7 @@ fn apply_result_to_inner(
             g.recorded_history_qid = qid;
             let summary: String = extracted.chars().take(160).collect();
             should_record_history =
-                Some((g.query_text.clone(), summary, g.detected_lang.clone()));
+                Some((g.query_text.clone(), summary, g.detected_lang.clone(), g.history_epoch));
         }
         if auto_copy_translation && g.auto_copied_qid != qid {
             g.auto_copied_qid = qid;

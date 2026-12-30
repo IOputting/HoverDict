@@ -541,17 +541,21 @@ pub fn is_app_blacklisted(blacklist: &[String]) -> bool {
     if blacklist.is_empty() {
         return false;
     }
-    let Some(app) = active_app_name() else {
-        #[cfg(target_os = "macos")]
-        {
-            static WARN: std::sync::Once = std::sync::Once::new();
-            WARN.call_once(|| send_notification("HoverDict", "无法确认前台应用，已暂停自动取词"));
-        }
-        return cfg!(target_os = "macos");
+    let app = active_app_name();
+    selection_source_blocked(blacklist, app.as_deref())
+}
+
+/// With an active deny list, unknown sources cannot safely be sent for translation.
+pub(crate) fn selection_source_blocked(blacklist: &[String], app: Option<&str>) -> bool {
+    if blacklist.iter().all(|e| e.trim().is_empty()) { return false }
+    let Some(app) = app.filter(|s| !s.is_empty()) else {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| send_notification("HoverDict", "无法确认前台应用，已暂停自动取词"));
+        return true;
     };
     blacklist.iter().any(|entry| {
         let e = entry.trim().to_lowercase();
-        !e.is_empty() && (app == e || app.contains(&e))
+        !e.is_empty() && app.contains(&e)
     })
 }
 

@@ -183,41 +183,58 @@ pub fn model_dir(model_id: &str) -> PathBuf {
     models_dir().join(model_id)
 }
 
-/// Remove ONNX Runtime DLL left behind when user deleted it while loaded on Windows,
-/// as well as any stale `.staging.*` or `.bak` directories from interrupted model downloads.
-/// Must be called early during app startup before any OCR runs.
+// A second session can share this cache even with a different IPC endpoint.
+// Hold the lease for the lifetime of the process, including blocking downloads.
+static MODEL_OWNER: std::sync::OnceLock<fs::File> = std::sync::OnceLock::new();
+
 pub fn cleanup_pending_deletes() {
+    let claim = || -> std::io::Result<fs::File> {
+        fs::create_dir_all(ocr_root_dir())?;
+        let file = fs::OpenOptions::new().create(true).truncate(false).write(true)
+            .read(true).open(ocr_root_dir().join(".owner.lock"))?;
+        file.try_lock()?;
+        Ok(file)
+    };
+    let Ok(lease) = claim() else {
+        crate::core::log::warn("ocr", "OCR 缓存不可写或被另一实例占用，跳过清理");
+        return;
+    };
     let marker = pending_delete_marker();
     if marker.exists() {
         let _ = fs::remove_dir_all(runtime_dir());
     }
     recover_model_dirs(&models_dir());
+    let _ = MODEL_OWNER.set(lease);
 }
 
 fn recover_model_dirs(root: &Path) {
-    if let Ok(entries) = fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            // A crash between the two renames leaves only the previous live directory.
-            if let Some(id) = name.strip_suffix(".bak") {
-                let target = root.join(id);
-                if OCR_COMPONENT_SPECS.iter().any(|s| s.id == id && s.hf_repo.is_some())
-                    && !target.exists()
-                {
-                    let _ = fs::rename(entry.path(), target);
-                    continue;
+    let Ok(entries) = fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) { continue }
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        for spec in OCR_COMPONENT_SPECS.iter().filter(|s| s.hf_repo.is_some()) {
+            let Some(suffix) = name.strip_prefix(spec.id) else { continue };
+            if suffix == ".bak" {
+                let target = root.join(spec.id);
+                // If the live path cannot be inspected, preserve the backup.
+                match fs::symlink_metadata(&target) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let _ = fs::rename(entry.path(), target);
+                    }
+                    Ok(m) if m.file_type().is_dir() => { let _ = fs::remove_dir_all(entry.path()); }
+                    _ => {}
                 }
-            }
-            if name.contains(".staging.") || name.ends_with(".bak") {
-                let p = entry.path();
-                if p.is_dir() {
-                    let _ = fs::remove_dir_all(&p);
-                } else {
-                    let _ = fs::remove_file(&p);
+            } else if let Some(id) = suffix.strip_prefix(".staging.") {
+                if id.len() == 32 && uuid::Uuid::parse_str(id).is_ok_and(|u| u.get_version_num() == 4) {
+                    let _ = fs::remove_dir_all(entry.path());
                 }
             }
         }
     }
+}
+
+fn require_model_owner() -> Result<(), String> {
+    MODEL_OWNER.get().map(|_| ()).ok_or_else(|| "OCR 缓存未就绪或被占用，请关掉其他实例并重启".into())
 }
 
 pub fn is_runtime_pending_delete() -> bool {
@@ -307,6 +324,20 @@ pub fn cancel_active_download() {
     let g = ACTIVE_DOWNLOADS.lock_safe();
     for entry in g.values() {
         entry.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+impl OcrStorageStatus {
+    /// Refresh only the in-memory progress counters; never touch the file system.
+    pub fn refresh_progress(&mut self) {
+        let active = ACTIVE_DOWNLOADS.lock_safe();
+        self.any_downloading = !active.is_empty();
+        for item in &mut self.components {
+            let task = active.get(&item.id);
+            item.downloading = task.is_some();
+            item.download_progress = task.map_or(0.0, |d| d.progress);
+            item.download_text = task.map(|d| d.status_text.clone()).unwrap_or_default();
+        }
     }
 }
 
@@ -840,6 +871,7 @@ pub async fn download_component(
     component_id: &str,
     mirror: &str,
 ) -> Result<String, String> {
+    require_model_owner()?;
     let spec = OCR_COMPONENT_SPECS
         .iter()
         .find(|s| s.id == component_id)
@@ -885,6 +917,7 @@ pub async fn download_component(
 
 /// Delete a single component (unloads active ONNX sessions first).
 pub fn delete_component(component_id: &str) -> Result<String, String> {
+    require_model_owner()?;
     if !OCR_COMPONENT_SPECS.iter().any(|s| s.id == component_id) {
         return Err("未知 OCR 组件".into());
     }
@@ -926,6 +959,7 @@ fn delete_runtime_dir() -> Result<String, String> {
 
 /// One-click delete for all downloaded PP-OCRv6 models and the ONNX Runtime library.
 pub fn delete_all_ppocr() -> Result<String, String> {
+    require_model_owner()?;
     if has_active_downloads() {
         return Err("请先等待或取消正在进行的下载任务".into());
     }
@@ -969,7 +1003,11 @@ mod tests {
         let root = std::env::temp_dir().join(format!("mfd_test_{}", uuid::Uuid::new_v4()));
         let live = root.join(COMP_MFD);
         let backup = live.with_extension("bak");
-        let staging = live.with_extension("staging.1");
+        let staging = live.with_extension(format!("staging.{}", uuid::Uuid::new_v4().simple()));
+        let foreign = root.join("other.bak");
+        let malformed = live.with_extension("staging.1");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::create_dir_all(&malformed).unwrap();
         fs::create_dir_all(&backup).unwrap();
         fs::create_dir_all(&staging).unwrap();
         fs::write(backup.join(MFD_FILE), b"previous").unwrap();
@@ -978,6 +1016,7 @@ mod tests {
         recover_model_dirs(&root);
         assert_eq!(fs::read(live.join(MFD_FILE)).unwrap(), b"previous");
         assert!(!staging.exists());
+        assert!(foreign.exists() && malformed.exists());
         fs::remove_dir_all(root).unwrap();
     }
 

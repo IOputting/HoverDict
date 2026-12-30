@@ -55,6 +55,7 @@ fn main() {
         println!("cargo:rustc-link-lib=static=hdapple");
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=ApplicationServices");
+        println!("cargo:rustc-link-lib=framework=QuartzCore");
         println!("cargo:rustc-link-lib=objc");
         let mut cmd = Command::new("swiftc");
         cmd.arg("-O").args(["-target", target]);

@@ -29,7 +29,7 @@ use crate::platform::clipboard::{
 
 use super::{HoverUiaResult, PassiveSelection, TargetCtx};
 
-const UIA_TIMEOUT: Duration = Duration::from_millis(150);
+const UIA_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Returns true if the current OS mouse cursor is the standard I-beam text cursor.
 pub fn is_text_cursor() -> bool {
@@ -170,6 +170,8 @@ pub fn is_likely_text_surface(x: i32, y: i32) -> bool {
         || root_cls.starts_with("Foxit")
         || root_cls.starts_with("CAJViewer")
         || root_cls.starts_with("KSO")
+        || root_cls.starts_with("Afx:")
+        || root_cls.contains("Editor")
         || cls.starts_with("Chrome_RenderWidgetHostHWND")
         || cls.contains("Edit")
         || cls.contains("RichEdit")
@@ -177,6 +179,7 @@ pub fn is_likely_text_surface(x: i32, y: i32) -> bool {
         || cls.contains("WebView")
         || cls.contains("Document")
         || cls.contains("RenderWidget")
+        || cls.contains("Text")
 }
 
 enum UiaRequest {
@@ -199,6 +202,12 @@ enum UiaRequest {
 }
 
 static UIA_WORKER: OnceLock<mpsc::Sender<UiaRequest>> = OnceLock::new();
+
+/// Eagerly spawn the UIA COM worker thread at startup so the first selection
+/// gesture or hotkey after launch never stalls on `CoCreateInstance(&CUIAutomation)`.
+pub fn prewarm() {
+    let _ = uia_worker();
+}
 
 fn uia_worker() -> &'static mpsc::Sender<UiaRequest> {
     UIA_WORKER.get_or_init(|| {
@@ -623,13 +632,14 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
         return None;
     }
 
-    // Snapshot clipboard (including screenshots / copied files up to 24 MiB) so synthetic
-    // copy works even right after taking a screenshot and restores the original payload intact.
+    let seq_before = unsafe { GetClipboardSequenceNumber() };
     let prev_snap = win_snapshot_clipboard();
     if matches!(prev_snap, WinClipboardSnap::Unavailable) {
         return None;
     }
-    let seq_before = unsafe { GetClipboardSequenceNumber() };
+    if seq_before == 0 || !target_matches() || unsafe { GetClipboardSequenceNumber() } != seq_before {
+        return None;
+    }
 
     // 1. Try Ctrl+Insert first: copies in standard Win32 apps and terminals without
     //    ever sending Ctrl+C (SIGINT).
@@ -668,25 +678,28 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
         return None;
     }
 
-    let copied_raw = read_clipboard();
-    if unsafe { GetClipboardSequenceNumber() } == seq_after {
+    let copied_raw = crate::platform::clipboard::during_probe(seq_after, || {
+        let value = read_clipboard();
+        // Both read and restore re-check sequence ownership after OpenClipboard.
+        if unsafe { GetClipboardSequenceNumber() } != seq_after {
+            return None;
+        }
         match prev_snap {
             WinClipboardSnap::Empty => {
                 let _ = win_clear_clipboard();
             }
-            WinClipboardSnap::Text(prev_clip) => {
-                if prev_clip.is_empty() {
-                    let _ = win_clear_clipboard();
-                } else if prev_clip != copied_raw {
-                    let _ = write_clipboard_private(&prev_clip);
+            WinClipboardSnap::Text(text) => {
+                if text != value {
+                    let _ = write_clipboard_private(&text);
                 }
             }
-            WinClipboardSnap::Formats(prev_formats) => {
-                let _ = win_restore_clipboard_formats(&prev_formats);
+            WinClipboardSnap::Formats(formats) => {
+                let _ = win_restore_clipboard_formats(&formats);
             }
             WinClipboardSnap::Unavailable => {}
         }
-    }
+        target_matches().then_some(value)
+    })?;
     let trimmed = copied_raw.trim().to_string();
     if trimmed.is_empty() {
         None

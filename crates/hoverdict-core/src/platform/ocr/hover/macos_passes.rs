@@ -82,67 +82,77 @@ pub(super) fn run_macos_hover_passes(
         return select_best_candidate(candidates, hints).or(Some(early));
     }
 
+    // With the persistent Vision daemon, each sequential pass is fast (~40-80ms)
+    // and avoids thrashing older Intel Mac CPUs with parallel Vision workers.
     if let Some((strip, sry)) = strip_opt {
-        std::thread::scope(|s| {
-            let h_prep = s.spawn(|| {
-                let prep = preprocess_crop_around(strip, mac_scale.max(2), rel_x, *sry);
-                let prep_png = encode_png(&prep);
-                run_macos_ocr_boxes(&prep_png, prep.width(), prep.height(), mac_scale.max(2) as i32, is_cancelled)
-                    .and_then(|b| hit_test_candidate(&b, rel_x, *sry, tuning.strip_hit_tol, 24))
-                    .map(|mut c| {
-                        c.pass_id = 3;
-                        c
-                    })
-            });
-            let h_cc = s.spawn(|| {
-                let cc = extract_color_contrast_crop(strip, mac_scale.max(2), rel_x, *sry);
-                let cc_png = encode_png(&cc);
-                run_macos_ocr_boxes(&cc_png, cc.width(), cc.height(), mac_scale.max(2) as i32, is_cancelled)
-                    .and_then(|b| hit_test_candidate(&b, rel_x, *sry, tuning.strip_hit_tol, 22))
-                    .map(|mut c| {
-                        c.pass_id = 4;
-                        c
-                    })
-            });
-            for h in [h_prep, h_cc] {
-                if let Ok(Some(c)) = h.join() {
-                    candidates.push(c);
-                }
+        let prep_scale = mac_scale.max(2);
+        let prep = preprocess_crop_around(strip, prep_scale, rel_x, *sry);
+        let prep_png = encode_png(&prep);
+        if let Some(mut c) =
+            run_macos_ocr_boxes(&prep_png, prep.width(), prep.height(), prep_scale as i32, is_cancelled)
+                .and_then(|b| hit_test_candidate(&b, rel_x, *sry, tuning.strip_hit_tol, 24))
+        {
+            c.pass_id = 3;
+            let strong = direct_strip_hit(&c);
+            candidates.push(c);
+            if strong || has_consensus_early_return(candidates).is_some() {
+                return select_best_candidate(candidates, hints);
             }
-        });
+        }
         if is_cancelled() {
             return None;
         }
-        if let Some(early) = has_consensus_early_return(candidates) {
-            return select_best_candidate(candidates, hints).or(Some(early));
-        }
-        std::thread::scope(|s| {
-            let h_wm = s.spawn(|| {
-                let white_mask = extract_white_text_mask(strip, mac_scale);
-                let wm_png = encode_png(&white_mask);
-                run_macos_ocr_boxes(&wm_png, white_mask.width(), white_mask.height(), mac_scale_i, is_cancelled)
-                    .and_then(|b| hit_test_candidate(&b, rel_x, *sry, tuning.strip_hit_tol, 20))
-                    .map(|mut c| {
-                        c.pass_id = 5;
-                        c
-                    })
-            });
-            let h_bin = s.spawn(|| {
-                let bin_strip = binarize_crop_adaptive(strip, mac_scale);
-                let bin_png = encode_png(&bin_strip);
-                run_macos_ocr_boxes(&bin_png, bin_strip.width(), bin_strip.height(), mac_scale_i, is_cancelled)
-                    .and_then(|b| hit_test_candidate(&b, rel_x, *sry, tuning.strip_hit_tol, 14))
-                    .map(|mut c| {
-                        c.pass_id = 6;
-                        c
-                    })
-            });
-            for h in [h_wm, h_bin] {
-                if let Ok(Some(c)) = h.join() {
-                    candidates.push(c);
-                }
+        let cc = extract_color_contrast_crop(strip, prep_scale, rel_x, *sry);
+        let cc_png = encode_png(&cc);
+        if let Some(mut c) =
+            run_macos_ocr_boxes(&cc_png, cc.width(), cc.height(), prep_scale as i32, is_cancelled)
+                .and_then(|b| hit_test_candidate(&b, rel_x, *sry, tuning.strip_hit_tol, 22))
+        {
+            c.pass_id = 4;
+            let strong = direct_strip_hit(&c);
+            candidates.push(c);
+            if strong || has_consensus_early_return(candidates).is_some() {
+                return select_best_candidate(candidates, hints);
             }
-        });
+        }
+        if is_cancelled() {
+            return None;
+        }
+        let white_mask = extract_white_text_mask(strip, mac_scale);
+        let wm_png = encode_png(&white_mask);
+        if let Some(mut c) = run_macos_ocr_boxes(
+            &wm_png,
+            white_mask.width(),
+            white_mask.height(),
+            mac_scale_i,
+            is_cancelled,
+        )
+        .and_then(|b| hit_test_candidate(&b, rel_x, *sry, tuning.strip_hit_tol, 20))
+        {
+            c.pass_id = 5;
+            let strong = direct_strip_hit(&c);
+            candidates.push(c);
+            if strong || has_consensus_early_return(candidates).is_some() {
+                return select_best_candidate(candidates, hints);
+            }
+        }
+        if is_cancelled() {
+            return None;
+        }
+        let bin_strip = binarize_crop_adaptive(strip, mac_scale);
+        let bin_png = encode_png(&bin_strip);
+        if let Some(mut c) = run_macos_ocr_boxes(
+            &bin_png,
+            bin_strip.width(),
+            bin_strip.height(),
+            mac_scale_i,
+            is_cancelled,
+        )
+        .and_then(|b| hit_test_candidate(&b, rel_x, *sry, tuning.strip_hit_tol, 14))
+        {
+            c.pass_id = 6;
+            candidates.push(c);
+        }
     }
 
     None

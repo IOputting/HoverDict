@@ -4,16 +4,18 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowRect, KillTimer,
-    SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG,
-    MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER,
 };
 
 use super::state_machine::win_keys::WinKeyMap;
@@ -25,6 +27,9 @@ use super::{
 
 const LLKHF_INJECTED_FLAG: u32 = 0x0000_0010;
 const LLMHF_INJECTED_FLAG: u32 = 0x0000_0001;
+const WM_REPLAY_MOUSE: u32 = WM_APP + 1;
+const REPLAY_BTN_RIGHT: usize = 1;
+const REPLAY_BTN_MIDDLE: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MouseHookOutcome {
@@ -58,7 +63,7 @@ fn send_synthetic_mouse_click(btn: &str) {
                 mouseData: 0,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: HOVERDICT_SYNTHETIC_EXTRA_INFO,
             },
         },
     };
@@ -581,9 +586,15 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         MouseHookOutcome::Pass => CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam),
         MouseHookOutcome::Suppress => 1,
         MouseHookOutcome::SuppressAndReplay(btn) => {
-            // Replaying via SendInput synchronously re-enters WH_MOUSE_LL on this thread,
-            // so it must run strictly after HOOK_ADAPTER's RefCell borrow has been dropped.
-            send_synthetic_mouse_click(btn);
+            // Post replay to the hook thread's message queue instead of calling SendInput
+            // synchronously inside WH_MOUSE_LL: synchronous SendInput contends with Windows'
+            // Raw Input Thread (which is blocked waiting for this hook to return), causing a
+            // ~200-300ms context-menu delay on Desktop/Explorer and other apps.
+            let btn_code = match btn {
+                "middle" => REPLAY_BTN_MIDDLE,
+                _ => REPLAY_BTN_RIGHT,
+            };
+            let _ = PostThreadMessageW(GetCurrentThreadId(), WM_REPLAY_MOUSE, btn_code, 0);
             1
         }
     }
@@ -645,6 +656,14 @@ where
 
                 let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    if msg.message == WM_REPLAY_MOUSE {
+                        let btn = match msg.wParam {
+                            REPLAY_BTN_MIDDLE => "middle",
+                            _ => "right",
+                        };
+                        send_synthetic_mouse_click(btn);
+                        continue;
+                    }
                     if msg.message == WM_TIMER {
                         HOOK_ADAPTER.with(|cell| {
                             if let Ok(mut guard) = cell.try_borrow_mut() {
