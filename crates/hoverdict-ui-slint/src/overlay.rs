@@ -466,59 +466,70 @@ impl OverlayController {
         peeking: bool,
         target_rect: Option<(i32, i32, i32, i32)>,
     ) {
-        win.set_space_peeking(peeking);
-        #[cfg(target_os = "linux")]
+        #[cfg(target_os = "macos")]
         {
-            if win.get_external_space_peek() {
-                use slint::winit_030::WinitWindowAccessor;
-                let _ = win.window().with_winit_window(|w| {
-                    w.set_visible(!peeking);
-                });
-                if !peeking {
-                    if let Some((wx, wy, ww, wh)) = target_rect {
-                        crate::win_native::position_popup_window(
-                            win.window(),
-                            wx,
-                            wy,
-                            ww,
-                            wh,
-                            true,
-                            true,
-                        );
-                        // Guard against GNOME Mutter overriding position ~20-35ms after remap.
-                        let weak = win.as_weak();
-                        let inner_c = Arc::clone(&self.inner);
-                        hoverdict_core::runtime::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(35)).await;
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(w) = weak.upgrade() {
-                                    if !w.get_space_peeking() {
-                                        crate::win_native::position_popup_window(
-                                            w.window(),
-                                            wx,
-                                            wy,
-                                            ww,
-                                            wh,
-                                            true,
-                                            false,
-                                        );
-                                        sync_overlay_region(&w, &inner_c);
-                                        crate::win_native::force_activate_overlay(w.window());
-                                        w.invoke_focus_root();
-                                    }
-                                }
-                            });
-                        });
-                    }
-                    sync_overlay_region(win, &self.inner);
-                    crate::win_native::force_activate_overlay(win.window());
-                    win.invoke_focus_root();
-                }
-                return;
-            }
+            // On macOS, hiding blocks in Slint causes softbuffer to paint 0x00000000
+            // (solid black) inside the CAShapeLayer mask. Toggle NSWindow alphaValue
+            // directly for instant, zero-flash WindowServer peek.
+            let _ = target_rect;
+            crate::win_native::set_macos_window_alpha(win.window(), if peeking { 0.0 } else { 1.0 });
         }
-        let _ = target_rect;
-        sync_overlay_region(win, &self.inner);
+        #[cfg(not(target_os = "macos"))]
+        {
+            win.set_space_peeking(peeking);
+            #[cfg(target_os = "linux")]
+            {
+                if win.get_external_space_peek() {
+                    use slint::winit_030::WinitWindowAccessor;
+                    let _ = win.window().with_winit_window(|w| {
+                        w.set_visible(!peeking);
+                    });
+                    if !peeking {
+                        if let Some((wx, wy, ww, wh)) = target_rect {
+                            crate::win_native::position_popup_window(
+                                win.window(),
+                                wx,
+                                wy,
+                                ww,
+                                wh,
+                                true,
+                                true,
+                            );
+                            // Guard against GNOME Mutter overriding position ~20-35ms after remap.
+                            let weak = win.as_weak();
+                            let inner_c = Arc::clone(&self.inner);
+                            hoverdict_core::runtime::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(35)).await;
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(w) = weak.upgrade() {
+                                        if !w.get_space_peeking() {
+                                            crate::win_native::position_popup_window(
+                                                w.window(),
+                                                wx,
+                                                wy,
+                                                ww,
+                                                wh,
+                                                true,
+                                                false,
+                                            );
+                                            sync_overlay_region(&w, &inner_c);
+                                            crate::win_native::force_activate_overlay(w.window());
+                                            w.invoke_focus_root();
+                                        }
+                                    }
+                                });
+                            });
+                        }
+                        sync_overlay_region(win, &self.inner);
+                        crate::win_native::force_activate_overlay(win.window());
+                        win.invoke_focus_root();
+                    }
+                    return;
+                }
+            }
+            let _ = target_rect;
+            sync_overlay_region(win, &self.inner);
+        }
     }
 
     pub fn refit_blocks(&self, win: &OverlayWindow) {

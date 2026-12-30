@@ -2384,10 +2384,15 @@ fn sync_hover_service_list(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner
             .map(|s| s.name.as_str())
             .filter(|n| !n.is_empty())
             .unwrap_or(sid.as_str());
-        let label = if scfg.map(|s| s.enabled).unwrap_or(false) {
-            name.to_string()
+        let dict_tag = if matches!(sid.as_str(), "bing_dict" | "freedict") {
+            "（仅单词）"
         } else {
-            format!("{name}（已禁用）")
+            ""
+        };
+        let label = if scfg.map(|s| s.enabled).unwrap_or(false) {
+            format!("{name}{dict_tag}")
+        } else {
+            format!("{name}{dict_tag}（已禁用）")
         };
         labels.push(SharedString::from(label));
         if g.cfg.hover_service == *sid {
@@ -2464,6 +2469,9 @@ fn sync_hover_service_list(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner
         }
     }
     for sid in &g.cfg.service_order {
+        if matches!(sid.as_str(), "bing_dict" | "freedict") {
+            continue;
+        }
         if g.cfg
             .routing
             .overlay
