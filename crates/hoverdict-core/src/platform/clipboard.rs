@@ -68,29 +68,20 @@ pub fn read_clipboard() -> String {
 }
 
 // A synthetic copy temporarily replaces the clipboard. Check the expected
-// sequence AND the owner again while locked, both on read and on restoration.
+// sequence number again while locked, both on read and on restoration.
 #[cfg(target_os = "windows")]
 thread_local! {
-    static PROBE: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+    static PROBE_SEQ: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn during_probe<R>(seq: u32, pid: u32, action: impl FnOnce() -> R) -> R {
-    struct Reset(Option<(u32, u32)>);
+pub(crate) fn during_probe<R>(seq: u32, action: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
     impl Drop for Reset {
-        fn drop(&mut self) { PROBE.with(|s| s.set(self.0)); }
+        fn drop(&mut self) { PROBE_SEQ.with(|s| s.set(self.0)); }
     }
-    let _guard = Reset(PROBE.with(|s| s.replace(Some((seq, pid)))));
+    let _guard = Reset(PROBE_SEQ.with(|s| s.replace(Some(seq))));
     action()
-}
-
-#[cfg(target_os = "windows")]
-fn known_rich_text(fmt: u32) -> bool {
-    use windows_sys::Win32::System::DataExchange::GetClipboardFormatNameW;
-    let mut name = [0u16; 128];
-    let n = unsafe { GetClipboardFormatNameW(fmt, name.as_mut_ptr(), name.len() as i32) };
-    n > 0 && matches!(String::from_utf16_lossy(&name[..n as usize]).as_str(),
-        "HTML Format" | "Rich Text Format" | "Rich Text Format Without Objects")
 }
 
 pub fn write_clipboard(text: &str) -> bool {
@@ -174,21 +165,20 @@ fn is_snapshotable_hglobal_format(fmt: u32) -> bool {
     matches!(
         fmt,
         CF_TEXT | CF_OEMTEXT | CF_DIB | CF_UNICODETEXT | CF_HDROP | CF_LOCALE | CF_DIBV5
-    ) || known_rich_text(fmt)
+    ) || (0xC000..=0xFFFF).contains(&fmt)
 }
 
 #[cfg(target_os = "windows")]
 fn open_clipboard_retry() -> bool {
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardOwner, GetClipboardSequenceNumber,
+        CloseClipboard, GetClipboardSequenceNumber,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
     if !open_unchecked_retry() { return false }
-    if let Some((seq, pid)) = PROBE.with(|s| s.get()) {
+    if let Some(seq) = PROBE_SEQ.with(|s| s.get()) {
         unsafe {
-            let mut owner_pid = 0;
-            GetWindowThreadProcessId(GetClipboardOwner(), &mut owner_pid);
-            if seq == 0 || pid == 0 || GetClipboardSequenceNumber() != seq || owner_pid != pid {
+            // Do not reject on GetClipboardOwner() PID mismatch: Electron, Chromium,
+            // VSCode, Typora, Qt, and OLE apps frequently use NULL or a broker/helper PID.
+            if seq == 0 || GetClipboardSequenceNumber() != seq {
                 CloseClipboard();
                 return false;
             }
@@ -372,27 +362,32 @@ pub fn win_snapshot_clipboard() -> WinClipboardSnap {
         if count == 0 { return WinClipboardSnap::Empty }
         let mut saved = Vec::new();
         let mut total = 0usize;
-        let mut fmt = 0;
-        for _ in 0..count {
-            fmt = EnumClipboardFormats(fmt);
-            if fmt == 0 { return WinClipboardSnap::Unavailable }
+        let mut overflowed = false;
+        let mut fmt = EnumClipboardFormats(0);
+        while fmt != 0 {
             // The private writer recreates the exclusion flags.
-            if history_exclusion_formats().contains(&fmt) { continue }
-            if !is_snapshotable_hglobal_format(fmt) { return WinClipboardSnap::Unavailable }
-            let h = GetClipboardData(fmt);
-            if h.is_null() { return WinClipboardSnap::Unavailable }
-            let len = GlobalSize(h);
-            total = total.saturating_add(len);
-            if len == 0 || total > MAX_CLIPBOARD_SNAPSHOT_BYTES {
-                return WinClipboardSnap::Unavailable;
+            if !history_exclusion_formats().contains(&fmt) && is_snapshotable_hglobal_format(fmt) {
+                let h = GetClipboardData(fmt);
+                if !h.is_null() {
+                    let len = GlobalSize(h);
+                    if len > 0 {
+                        if total.saturating_add(len) > MAX_CLIPBOARD_SNAPSHOT_BYTES {
+                            overflowed = true;
+                            break;
+                        }
+                        let ptr = GlobalLock(h).cast::<u8>();
+                        if !ptr.is_null() {
+                            let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
+                            GlobalUnlock(h);
+                            total += len;
+                            saved.push((fmt, bytes));
+                        }
+                    }
+                }
             }
-            let ptr = GlobalLock(h).cast::<u8>();
-            if ptr.is_null() { return WinClipboardSnap::Unavailable }
-            let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
-            GlobalUnlock(h);
-            saved.push((fmt, bytes));
+            fmt = EnumClipboardFormats(fmt);
         }
-        if saved.is_empty() || EnumClipboardFormats(fmt) != 0 {
+        if overflowed || saved.is_empty() {
             return WinClipboardSnap::Unavailable;
         }
         // Only the Unicode-only case is safe to re-encode as a single string.

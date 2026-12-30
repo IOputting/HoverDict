@@ -18,8 +18,8 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::icons::load_service_icon;
 use crate::{
-    BlacklistRow, HistoryRowItem, OcrComponentItem, SettingsServiceItem, SettingsWindow,
-    VocabRowItem,
+    BlacklistRow, HistoryRowItem, OcrComponentItem, RouteConcurrentItem, SettingsServiceItem,
+    SettingsWindow, VocabRowItem,
 };
 
 #[derive(Default)]
@@ -840,6 +840,7 @@ impl SettingsController {
                     } else if let Some(sid) = g.cfg.service_order.get((hs_idx - 1) as usize) {
                         g.cfg.hover_service = sid.clone();
                     }
+                    g.cfg.routing.word.primary = g.cfg.hover_service.clone();
                     if let Ok(ms) = w.get_selection_hold().trim().parse::<u64>() {
                         g.cfg.selection_hold_ms = ms.min(500);
                     }
@@ -859,7 +860,94 @@ impl SettingsController {
                     g.cfg.ocr_overlay_replace = w.get_ocr_overlay_replace();
                     g.cfg.selection_overlay_replace = w.get_selection_overlay_replace();
                 }
+                sync_hover_service_list(&w, &inner_c);
                 schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 350);
+            });
+        }
+        // Tab 1 (Sub-tab 1): Per-scenario Routing
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
+            win.on_routing_changed(move || {
+                let Some(w) = weak.upgrade() else { return };
+                if let Ok(mut g) = inner_c.lock() {
+                    let pick_primary = |idx: i32, order: &[String]| -> String {
+                        if idx <= 0 {
+                            "auto".into()
+                        } else {
+                            order.get((idx - 1) as usize).cloned().unwrap_or_else(|| "auto".into())
+                        }
+                    };
+                    let pick_fallback = |idx: i32, order: &[String]| -> String {
+                        match idx {
+                            i if i <= 0 => "auto".into(),
+                            1 => "none".into(),
+                            i => order
+                                .get((i - 2) as usize)
+                                .cloned()
+                                .unwrap_or_else(|| "auto".into()),
+                        }
+                    };
+                    let order = g.cfg.service_order.clone();
+                    g.cfg.routing.word.primary = pick_primary(w.get_route_word_primary_idx(), &order);
+                    g.cfg.routing.word.fallback = pick_fallback(w.get_route_word_fallback_idx(), &order);
+                    g.cfg.hover_service = g.cfg.routing.word.primary.clone();
+
+                    g.cfg.routing.overlay.primary =
+                        pick_primary(w.get_route_overlay_primary_idx(), &order);
+                    g.cfg.routing.overlay.fallback =
+                        pick_fallback(w.get_route_overlay_fallback_idx(), &order);
+                    g.cfg.routing.overlay.concurrent = w.get_route_overlay_concurrent();
+                }
+                sync_hover_service_list(&w, &inner_c);
+                schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 150);
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
+            win.on_route_overlay_toggle_concurrent(move |sid| {
+                let Some(w) = weak.upgrade() else { return };
+                let sid_s = sid.to_string();
+                if let Ok(mut g) = inner_c.lock() {
+                    let list = &mut g.cfg.routing.overlay.concurrent_services;
+                    if let Some(pos) = list.iter().position(|x| x == &sid_s) {
+                        list.remove(pos);
+                    } else {
+                        list.push(sid_s);
+                    }
+                }
+                sync_hover_service_list(&w, &inner_c);
+                schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 150);
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
+            win.on_route_overlay_move_concurrent(move |sid, delta| {
+                let Some(w) = weak.upgrade() else { return };
+                let sid_s = sid.to_string();
+                if let Ok(mut g) = inner_c.lock() {
+                    let list = &mut g.cfg.routing.overlay.concurrent_services;
+                    if let Some(pos) = list.iter().position(|x| x == &sid_s) {
+                        let target = if delta < 0 {
+                            pos.saturating_sub(1)
+                        } else {
+                            (pos + 1).min(list.len().saturating_sub(1))
+                        };
+                        if target != pos {
+                            list.swap(pos, target);
+                        }
+                    }
+                }
+                sync_hover_service_list(&w, &inner_c);
+                schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 150);
             });
         }
         {
@@ -2306,8 +2394,105 @@ fn sync_hover_service_list(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner
             cur_idx = (i + 1) as i32;
         }
     }
-    win.set_hover_service_labels(ModelRc::from(Rc::new(VecModel::from(labels))));
+    win.set_hover_service_labels(ModelRc::from(Rc::new(VecModel::from(labels.clone()))));
     win.set_hover_service_idx(cur_idx);
+
+    // Sync per-scenario routing dropdowns, concurrent priority list, and live summaries
+    let mut primary_labels = vec![SharedString::from("自动（按排序匹配）")];
+    let mut fallback_labels = vec![
+        SharedString::from("自动（下一启用服务）"),
+        SharedString::from("不回退"),
+    ];
+    for lbl in labels.iter().skip(1) {
+        primary_labels.push(lbl.clone());
+        fallback_labels.push(lbl.clone());
+    }
+    let idx_primary = |val: &str| -> i32 {
+        if val == "auto" {
+            0
+        } else {
+            g.cfg
+                .service_order
+                .iter()
+                .position(|id| id == val)
+                .map(|p| (p + 1) as i32)
+                .unwrap_or(0)
+        }
+    };
+    let idx_fallback = |val: &str| -> i32 {
+        match val {
+            "auto" => 0,
+            "none" => 1,
+            other => g
+                .cfg
+                .service_order
+                .iter()
+                .position(|id| id == other)
+                .map(|p| (p + 2) as i32)
+                .unwrap_or(0),
+        }
+    };
+
+    win.set_route_primary_labels(ModelRc::from(Rc::new(VecModel::from(primary_labels))));
+    win.set_route_fallback_labels(ModelRc::from(Rc::new(VecModel::from(fallback_labels))));
+    win.set_route_word_primary_idx(idx_primary(&g.cfg.routing.word.primary));
+    win.set_route_word_fallback_idx(idx_fallback(&g.cfg.routing.word.fallback));
+    win.set_route_overlay_primary_idx(idx_primary(&g.cfg.routing.overlay.primary));
+    win.set_route_overlay_fallback_idx(idx_fallback(&g.cfg.routing.overlay.fallback));
+    win.set_route_overlay_concurrent(g.cfg.routing.overlay.concurrent);
+
+    // Order concurrent checklist: selected services first in their exact priority order,
+    // followed by remaining enabled services in `service_order`.
+    let mut conc_items: Vec<RouteConcurrentItem> = Vec::new();
+    let mut rank = 0i32;
+    for sid in &g.cfg.routing.overlay.concurrent_services {
+        if let Some(scfg) = g.cfg.services.get(sid) {
+            if scfg.enabled {
+                rank += 1;
+                let name = if scfg.name.is_empty() {
+                    sid.as_str()
+                } else {
+                    scfg.name.as_str()
+                };
+                conc_items.push(RouteConcurrentItem {
+                    id: sid.clone().into(),
+                    name: name.into(),
+                    checked: true,
+                    priority: rank,
+                });
+            }
+        }
+    }
+    for sid in &g.cfg.service_order {
+        if g.cfg
+            .routing
+            .overlay
+            .concurrent_services
+            .iter()
+            .any(|x| x == sid)
+        {
+            continue;
+        }
+        if let Some(scfg) = g.cfg.services.get(sid) {
+            if scfg.enabled {
+                let name = if scfg.name.is_empty() {
+                    sid.as_str()
+                } else {
+                    scfg.name.as_str()
+                };
+                conc_items.push(RouteConcurrentItem {
+                    id: sid.clone().into(),
+                    name: name.into(),
+                    checked: false,
+                    priority: 0,
+                });
+            }
+        }
+    }
+    win.set_route_overlay_concurrent_list(ModelRc::from(Rc::new(VecModel::from(conc_items))));
+    win.set_route_word_summary(hoverdict_core::services::describe_word_route(&g.cfg).into());
+    win.set_route_overlay_summary(hoverdict_core::services::describe_overlay_route(&g.cfg).into());
+    win.set_route_mini_summary(hoverdict_core::services::describe_mini_route(&g.cfg).into());
 }
 
 fn refresh_running_apps_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsInner>>) {

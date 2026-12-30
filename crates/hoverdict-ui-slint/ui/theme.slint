@@ -129,6 +129,13 @@ export struct SettingsServiceItem {
     selected: bool,
 }
 
+export struct RouteConcurrentItem {
+    id: string,
+    name: string,
+    checked: bool,
+    priority: int, // 0=not participating, 1..N=priority rank
+}
+
 export struct VocabRowItem {
     word: string,
     phonetic: string,

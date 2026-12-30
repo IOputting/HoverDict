@@ -623,8 +623,6 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
         return None;
     }
 
-    let pid = ctx?.pid;
-    if pid == 0 { return None }
     let seq_before = unsafe { GetClipboardSequenceNumber() };
     let prev_snap = win_snapshot_clipboard();
     if matches!(prev_snap, WinClipboardSnap::Unavailable) {
@@ -671,17 +669,27 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
         return None;
     }
 
-    let copied_raw = crate::platform::clipboard::during_probe(seq_after, pid, || {
+    let copied_raw = crate::platform::clipboard::during_probe(seq_after, || {
         let value = read_clipboard();
-        // Both read and restore re-check ownership after OpenClipboard.
-        if unsafe { GetClipboardSequenceNumber() } != seq_after { return None }
-        let restored = match prev_snap {
-            WinClipboardSnap::Empty => win_clear_clipboard(),
-            WinClipboardSnap::Text(text) => write_clipboard_private(&text),
-            WinClipboardSnap::Formats(formats) => win_restore_clipboard_formats(&formats),
-            WinClipboardSnap::Unavailable => false,
-        };
-        (restored && target_matches()).then_some(value)
+        // Both read and restore re-check sequence ownership after OpenClipboard.
+        if unsafe { GetClipboardSequenceNumber() } != seq_after {
+            return None;
+        }
+        match prev_snap {
+            WinClipboardSnap::Empty => {
+                let _ = win_clear_clipboard();
+            }
+            WinClipboardSnap::Text(text) => {
+                if text != value {
+                    let _ = write_clipboard_private(&text);
+                }
+            }
+            WinClipboardSnap::Formats(formats) => {
+                let _ = win_restore_clipboard_formats(&formats);
+            }
+            WinClipboardSnap::Unavailable => {}
+        }
+        target_matches().then_some(value)
     })?;
     let trimmed = copied_raw.trim().to_string();
     if trimmed.is_empty() {

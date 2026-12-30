@@ -116,12 +116,22 @@ pub(super) fn select_overlay_candidates(
 struct ServiceLatency {
     ewma_ms: f64,
     consecutive_failures: u32,
+    rate_limited_until: Option<Instant>,
 }
 
 static SERVICE_STATS: OnceLock<Mutex<HashMap<String, ServiceLatency>>> = OnceLock::new();
 
 fn service_stats() -> &'static Mutex<HashMap<String, ServiceLatency>> {
     SERVICE_STATS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_rate_limit_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("429")
+        || lower.contains("too many")
+        || lower.contains("rate limit")
+        || err.contains("限流")
+        || err.contains("频繁")
 }
 
 fn record_service_success(service_id: &str, elapsed_ms: u64) {
@@ -132,43 +142,58 @@ fn record_service_success(service_id: &str, elapsed_ms: u64) {
         .and_modify(|st| {
             st.ewma_ms = st.ewma_ms * 0.7 + sample * 0.3;
             st.consecutive_failures = 0;
+            st.rate_limited_until = None;
         })
         .or_insert(ServiceLatency {
             ewma_ms: sample,
             consecutive_failures: 0,
+            rate_limited_until: None,
         });
 }
 
-fn record_service_failure(service_id: &str) {
+fn record_service_failure(service_id: &str, err: &str) {
     let mut guard = service_stats().lock_safe();
+    let cooldown = if is_rate_limit_error(err) {
+        Some(Instant::now() + Duration::from_secs(60))
+    } else {
+        None
+    };
     guard
         .entry(service_id.to_string())
         .and_modify(|st| {
             st.consecutive_failures = st.consecutive_failures.saturating_add(1).min(6);
+            if cooldown.is_some() {
+                st.rate_limited_until = cooldown;
+            }
         })
         .or_insert(ServiceLatency {
             ewma_ms: 800.0,
             consecutive_failures: 1,
+            rate_limited_until: cooldown,
         });
 }
 
+/// Preserve the user's configured priority order while demoting any provider currently
+/// in a 60s HTTP 429 rate-limit cooldown (or repeated failure streak) behind healthy backups.
 fn rank_overlay_candidates(candidates: &[String]) -> Vec<String> {
     if candidates.len() <= 1 {
         return candidates.to_vec();
     }
+    let now = Instant::now();
     let guard = service_stats().lock_safe();
-    let mut scored: Vec<(f64, usize, String)> = candidates
+    let mut scored: Vec<(u8, usize, String)> = candidates
         .iter()
         .enumerate()
         .map(|(idx, sid)| {
-            let score = match guard.get(sid) {
-                Some(st) => st.ewma_ms + f64::from(st.consecutive_failures) * 1500.0,
-                None => 600.0 + (idx as f64),
+            let penalty = match guard.get(sid) {
+                Some(st) if st.rate_limited_until.is_some_and(|until| now < until) => 2,
+                Some(st) if st.consecutive_failures >= 2 => 1,
+                _ => 0,
             };
-            (score, idx, sid.clone())
+            (penalty, idx, sid.clone())
         })
         .collect();
-    scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     scored.into_iter().map(|(_, _, sid)| sid).collect()
 }
 
@@ -260,14 +285,25 @@ pub(super) async fn translate_fastest_race(
     let mut next_hedge_at = deadline;
     let mut last_err: Option<String> = None;
 
+    let allow_concurrent = cfg.routing.overlay.concurrent;
+    let explicit_concurrent = &cfg.routing.overlay.concurrent_services;
     let permitted = |idx: usize, active: usize| {
         candidates.get(idx).is_some_and(|next| {
-            // A protected request always starts alone. It is therefore still
-            // running exactly when active > 0 and the last launch was protected.
-            let previous_protected = idx.checked_sub(1).is_some_and(|n|
-                crate::services::should_avoid_speculative_hedge(&candidates[n], &cfg));
-            may_launch(active, previous_protected,
-                crate::services::should_avoid_speculative_hedge(next, &cfg))
+            if active == 0 {
+                return true;
+            }
+            if !allow_concurrent {
+                return false;
+            }
+            // If the user explicitly picked a service in `concurrent_services`, honor it;
+            // otherwise keep metered/AI services protected from speculative hedging.
+            let prev_protected = idx.checked_sub(1).is_some_and(|n| {
+                !explicit_concurrent.contains(&candidates[n])
+                    && crate::services::should_avoid_speculative_hedge(&candidates[n], &cfg)
+            });
+            let next_protected = !explicit_concurrent.contains(next)
+                && crate::services::should_avoid_speculative_hedge(next, &cfg);
+            may_launch(active, prev_protected, next_protected)
         })
     };
     let launch_next = |next_idx: &mut usize,
@@ -362,15 +398,27 @@ pub(super) async fn translate_fastest_race(
                     };
                 }
                 crate::core::log::info("overlay", &format!("page={seq} service={sid} retry=invalid_layout"));
-                record_service_failure(&sid);
-                last_err = Some("译文行数或占位符不匹配".into());
+                record_service_failure(&sid, "invalid_layout");
+                let label = cfg
+                    .services
+                    .get(&sid)
+                    .map(|s| s.name.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&sid);
+                last_err = Some(format!("{label}: 译文行数或占位符不匹配"));
                 launch_next(&mut next_idx, &mut in_flight, &mut next_hedge_at, &mut handles);
             }
             Ok(Some((sid, _elapsed_ms, Err(e)))) => {
                 in_flight = in_flight.saturating_sub(1);
-                crate::core::log::info("overlay", &format!("page={seq} service={sid} retry=service_failure"));
-                record_service_failure(&sid);
-                last_err = Some(e);
+                crate::core::log::info("overlay", &format!("page={seq} service={sid} retry=service_failure err={e}"));
+                record_service_failure(&sid, &e);
+                let label = cfg
+                    .services
+                    .get(&sid)
+                    .map(|s| s.name.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&sid);
+                last_err = Some(format!("{label}: {e}"));
                 launch_next(&mut next_idx, &mut in_flight, &mut next_hedge_at, &mut handles);
             }
             Ok(None) => break,
@@ -475,16 +523,16 @@ mod tests {
     }
 
     #[test]
-    fn latency_ranking_promotes_fast_service_and_demotes_failures() {
+    fn ranking_preserves_user_priority_and_demotes_rate_limited_failures() {
         let fast = "__test_fast_svc".to_string();
         let slow = "__test_slow_svc".to_string();
         let fail = "__test_fail_svc".to_string();
         record_service_success(&slow, 900);
         record_service_success(&fast, 140);
-        record_service_failure(&fail);
+        record_service_failure(&fail, "HTTP 429 Too Many Requests");
 
         let ranked = rank_overlay_candidates(&[fail.clone(), slow.clone(), fast.clone()]);
-        assert_eq!(ranked, vec![fast.clone(), slow.clone(), fail]);
+        assert_eq!(ranked, vec![slow.clone(), fast.clone(), fail]);
         assert!(hedge_delay_for(&fast) >= Duration::from_millis(250));
         assert!(hedge_delay_for(&slow) <= Duration::from_millis(650));
     }
