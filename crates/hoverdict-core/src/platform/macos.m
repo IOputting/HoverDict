@@ -136,8 +136,19 @@ void hd_enable_ax_manual(pid_t pid) {
         AXUIElementRef app = AXUIElementCreateApplication(pid);
         if (!app) return;
         AXUIElementSetMessagingTimeout(app, 0.1f);
+        // Electron / VS Code / Obsidian check AXManualAccessibility;
+        // Chrome / Edge / Arc / Safari WebKit check AXEnhancedUserInterface.
         AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+        AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
         CFRelease(app);
+    }
+}
+
+void hd_macos_set_accessory_policy(void) {
+    @autoreleasepool {
+        // Accessory activation policy allows floating popups and overlays to appear
+        // directly over macOS native Fullscreen Spaces without switching Spaces.
+        [NSApplication.sharedApplication setActivationPolicy:NSApplicationActivationPolicyAccessory];
     }
 }
 
@@ -161,17 +172,46 @@ void hd_macos_configure_popup(void *ns_view, bool is_overlay) {
         win.opaque = NO;
         win.backgroundColor = NSColor.clearColor;
         win.hasShadow = NO;
+        win.hidesOnDeactivate = NO;
         win.animationBehavior = NSWindowAnimationBehaviorNone;
-        win.level = is_overlay ? NSStatusWindowLevel : NSFloatingWindowLevel;
-        win.collectionBehavior |=
+        win.level = is_overlay ? NSPopUpMenuWindowLevel : NSStatusWindowLevel;
+        win.collectionBehavior =
             (NSWindowCollectionBehaviorCanJoinAllSpaces |
-             NSWindowCollectionBehaviorFullScreenAuxiliary);
+             NSWindowCollectionBehaviorFullScreenAuxiliary |
+             NSWindowCollectionBehaviorStationary |
+             NSWindowCollectionBehaviorIgnoresCycle);
         view.wantsLayer = YES;
         if (view.layer) {
             view.layer.opaque = NO;
             view.layer.backgroundColor = CGColorGetConstantColor(kCGColorClear);
+            if (is_overlay && !view.layer.mask) {
+                // Keep newly mapped overlay invisible until CAShapeLayer mask is installed.
+                win.alphaValue = 0.0;
+            }
         }
         [win invalidateShadow];
+    }
+}
+
+void hd_macos_configure_mini(void *ns_view) {
+    @autoreleasepool {
+        if (!ns_view) return;
+        NSView *view = (__bridge NSView *)ns_view;
+        NSWindow *win = view.window;
+        if (!win) return;
+        win.collectionBehavior =
+            (NSWindowCollectionBehaviorMoveToActiveSpace |
+             NSWindowCollectionBehaviorFullScreenAuxiliary);
+    }
+}
+
+void hd_macos_order_front_regardless(void *ns_view) {
+    @autoreleasepool {
+        if (!ns_view) return;
+        NSView *view = (__bridge NSView *)ns_view;
+        NSWindow *win = view.window;
+        if (!win) return;
+        [win orderFrontRegardless];
     }
 }
 
@@ -181,7 +221,10 @@ void hd_macos_set_window_alpha(void *ns_view, double alpha) {
         NSView *view = (__bridge NSView *)ns_view;
         NSWindow *win = view.window;
         if (!win) return;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         win.alphaValue = (CGFloat)alpha;
+        [CATransaction commit];
     }
 }
 

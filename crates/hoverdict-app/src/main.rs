@@ -393,6 +393,8 @@ fn main() {
     hoverdict_core::runtime::init(rt.handle().clone());
 
     init_slint_backend().expect("failed to initialize Slint backend");
+    #[cfg(target_os = "macos")]
+    hoverdict_core::platform::set_accessory_activation_policy();
 
     let cfg = AppConfig::load();
     hoverdict_core::core::log::set_enabled(cfg.enable_debug_log);

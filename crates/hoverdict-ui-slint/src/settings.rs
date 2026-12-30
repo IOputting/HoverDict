@@ -143,19 +143,35 @@ impl SettingsController {
         #[cfg(target_os = "macos")]
         {
             use hoverdict_core::platform::{screencast, selection};
-            let refresh = |w: &SettingsWindow| {
+            let check_count = std::cell::Cell::new(0u32);
+            let refresh = move |w: &SettingsWindow, manual: bool| {
                 let label = |ok| if ok { "已允许" } else { "未允许" };
+                let ax = selection::ax_granted();
+                let cap = screencast::capture_granted();
                 let input = if hoverdict_core::platform::hotkeys::using_key_events() {
                     "快捷键正在使用只读事件。"
                 } else {
                     "快捷键正在轮询。若有漏按，可允许输入监控并重启。"
                 };
+                let prefix = if manual {
+                    let n = check_count.get().saturating_add(1);
+                    check_count.set(n);
+                    format!("✓ 已重新检测（第 {n} 次）：")
+                } else {
+                    String::new()
+                };
                 w.set_mac_permissions(format!(
-                    "辅助功能 {}　屏幕录制 {}。{input} 授权后请重新检测，若仍未生效请退出并重新打开。",
-                    label(selection::ax_granted()), label(screencast::capture_granted())
+                    "{prefix}辅助功能 {}　屏幕录制 {}。{input} 授权后请重新检测，若仍未生效请退出并重新打开。",
+                    label(ax), label(cap)
                 ).into());
+                if manual {
+                    w.set_footer_status(format!(
+                        "✓ 权限检测完成：辅助功能 {} · 屏幕录制 {}",
+                        label(ax), label(cap)
+                    ).into());
+                }
             };
-            refresh(win);
+            refresh(win, false);
             if let Ok(exe) = std::env::current_exe() {
                 win.set_mac_location(exe.display().to_string().into());
             }
@@ -194,6 +210,7 @@ impl SettingsController {
                                     "若系统设置中仍显示旧条目已勾选但此处未允许，请先选中旧条目点「−」删除，再重新添加并重启应用。"
                                 };
                                 w.set_mac_permissions(hint.into());
+                                w.set_footer_status("✓ 已执行失效权限重置".into());
                             }
                         });
                     });
@@ -220,7 +237,7 @@ impl SettingsController {
                     });
                 }
                 if let Some(w) = weak.upgrade() {
-                    refresh(&w);
+                    refresh(&w, action == 0);
                 }
             });
         }
@@ -1026,6 +1043,7 @@ impl SettingsController {
             let weak = win.as_weak();
             win.on_refresh_running_apps(move || {
                 if let Some(w) = weak.upgrade() {
+                    w.set_footer_status("正在刷新运行中应用…".into());
                     refresh_running_apps_async(&w, Arc::clone(&inner_c));
                 }
             });
@@ -1117,6 +1135,7 @@ impl SettingsController {
                 }
                 if let Some(w) = weak.upgrade() {
                     sync_hotkeys_ui(&w, &inner_c);
+                    w.set_footer_status("✓ 已恢复默认快捷键".into());
                 }
                 schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 100);
             });
@@ -1132,6 +1151,7 @@ impl SettingsController {
                 }
                 if let Some(w) = weak.upgrade() {
                     sync_hotkeys_ui(&w, &inner_c);
+                    w.set_footer_status("✓ 已恢复默认快捷键".into());
                 }
                 schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 100);
             });
@@ -1216,6 +1236,7 @@ impl SettingsController {
                 }
                 if let Some(w) = weak.upgrade() {
                     sync_gesture_ui(&w, &inner_c);
+                    w.set_footer_status("✓ 已恢复默认鼠标手势".into());
                 }
                 schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 100);
             });
@@ -2581,10 +2602,14 @@ fn refresh_running_apps_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsInn
                 list.push(SharedString::from(a));
             }
         }
+        let count = list.len().saturating_sub(1);
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = weak_c.upgrade() {
                 w.set_running_apps(ModelRc::from(Rc::new(VecModel::from(list))));
                 w.set_running_app_idx(0);
+                if w.get_footer_status().as_str() == "正在刷新运行中应用…" {
+                    w.set_footer_status(format!("✓ 已刷新运行中应用（{count} 个）").into());
+                }
             }
         });
     });

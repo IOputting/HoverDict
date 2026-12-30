@@ -1,6 +1,6 @@
-import { Palette, LineEdit, ScrollView, Slider, TextEdit } from "std-widgets.slint";
+import { Palette, ScrollView, Slider, TextEdit } from "std-widgets.slint";
 import {
-    Theme, CheckRow, IconBtn, PillBtn, ThemedCombo,
+    Theme, CheckRow, IconBtn, PillBtn, ThemedCombo, ThemedLineEdit,
     SettingsServiceItem, RouteConcurrentItem, VocabRowItem, HistoryRowItem, BlacklistRow, OcrComponentItem
 } from "theme.slint";
 
@@ -1070,19 +1070,19 @@ export component SettingsWindow inherits Window {
                                     if !root.sel-svc-builtin: HorizontalLayout {
                                         spacing: 10px;
                                         Text { text: "服务名称"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(68px, Theme.font-size * 5.2); }
-                                        LineEdit { horizontal-stretch: 1; placeholder-text: "自定义服务名称"; text <=> root.sel-svc-name; edited(_) => { root.service-detail-changed(); } }
+                                        ThemedLineEdit { horizontal-stretch: 1; placeholder-text: "自定义服务名称"; text <=> root.sel-svc-name; edited(_) => { root.service-detail-changed(); } }
                                     }
 
                                     if root.sel-svc-is-ai || root.sel-svc-is-deepl: HorizontalLayout {
                                         spacing: 10px;
                                         Text { text: "接口地址"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(68px, Theme.font-size * 5.2); }
-                                        LineEdit { horizontal-stretch: 1; placeholder-text: "https://api.openai.com/v1/chat/completions"; text <=> root.sel-svc-endpoint; edited(_) => { root.service-detail-changed(); } }
+                                        ThemedLineEdit { horizontal-stretch: 1; placeholder-text: "https://api.openai.com/v1/chat/completions"; text <=> root.sel-svc-endpoint; edited(_) => { root.service-detail-changed(); } }
                                     }
 
                                     if root.sel-svc-is-ai || root.sel-svc-is-deepl: HorizontalLayout {
                                         spacing: 10px;
                                         Text { text: root.sel-svc-is-deepl ? "Auth Key" : "API Key"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(68px, Theme.font-size * 5.2); }
-                                        LineEdit {
+                                        ThemedLineEdit {
                                             horizontal-stretch: 1;
                                             input-type: password;
                                             placeholder-text: root.sel-svc-id == "ollama" ? "本地服务可留空" : "请输入 API Key";
@@ -1094,7 +1094,7 @@ export component SettingsWindow inherits Window {
                                     if root.sel-svc-is-ai: HorizontalLayout {
                                         spacing: 10px;
                                         Text { text: "模型名称"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(68px, Theme.font-size * 5.2); }
-                                        LineEdit { horizontal-stretch: 1; placeholder-text: "例如 gpt-4o-mini / deepseek-chat"; text <=> root.sel-svc-model; edited(_) => { root.service-detail-changed(); } }
+                                        ThemedLineEdit { horizontal-stretch: 1; placeholder-text: "例如 gpt-4o-mini / deepseek-chat"; text <=> root.sel-svc-model; edited(_) => { root.service-detail-changed(); } }
                                     }
 
                                     if root.sel-svc-is-ai: VerticalLayout {
@@ -1411,7 +1411,7 @@ export component SettingsWindow inherits Window {
                                 }
                                 HorizontalLayout {
                                     spacing: 6px;
-                                    LineEdit {
+                                    ThemedLineEdit {
                                         horizontal-stretch: 1;
                                         placeholder-text: "输入进程名…";
                                         text <=> root.blacklist-input;
@@ -2011,7 +2011,7 @@ export component SettingsWindow inherits Window {
                                     spacing: 8px;
                                     HorizontalLayout {
                                         spacing: 6px;
-                                        LineEdit {
+                                        ThemedLineEdit {
                                             horizontal-stretch: 1;
                                             placeholder-text: "搜索生词或释义…";
                                             text <=> root.vocab-search;
@@ -2295,7 +2295,7 @@ export component SettingsWindow inherits Window {
                                     spacing: 8px;
                                     HorizontalLayout {
                                         spacing: 6px;
-                                        LineEdit {
+                                        ThemedLineEdit {
                                             horizontal-stretch: 1;
                                             placeholder-text: "搜索历史记录…";
                                             text <=> root.history-search;
@@ -2363,7 +2363,7 @@ export component SettingsWindow inherits Window {
                                 if root.proxy-mode-idx == 1: HorizontalLayout {
                                     spacing: 12px;
                                     Text { text: "代理地址"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(100px, Theme.font-size * 6.5); }
-                                    LineEdit {
+                                    ThemedLineEdit {
                                         horizontal-stretch: 1;
                                         placeholder-text: "http://127.0.0.1:7890";
                                         text <=> root.proxy-url;
@@ -2457,7 +2457,7 @@ export component SettingsWindow inherits Window {
                                         Text { text: "最小滑动距离（40–200 px）"; font-size: Theme.fs-xs; color: Theme.muted; }
                                         HorizontalLayout {
                                             spacing: 6px;
-                                            LineEdit {
+                                            ThemedLineEdit {
                                                 horizontal-stretch: 1;
                                                 enabled: root.gesture-enabled;
                                                 text <=> root.gesture-min-dist-str;

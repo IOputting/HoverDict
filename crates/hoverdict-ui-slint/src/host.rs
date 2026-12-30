@@ -1011,6 +1011,10 @@ impl SlintUiRegistry {
                 };
                 if let Some((win, _)) = &self.mini {
                     let dark = resolve_dark(&self.ctx.state.config_snapshot());
+                    #[cfg(target_os = "macos")]
+                    {
+                        crate::win_native::configure_macos_mini_window(win.window());
+                    }
                     let _ = win.show();
                     apply_native_win_icon(win.window());
                     apply_window_titlebar_theme(win.window(), dark);
@@ -1065,6 +1069,10 @@ impl SlintUiRegistry {
                 self.ensure_settings();
                 if let Some((win, _)) = &self.settings {
                     let dark = resolve_dark(&self.ctx.state.config_snapshot());
+                    #[cfg(target_os = "macos")]
+                    {
+                        crate::win_native::configure_macos_mini_window(win.window());
+                    }
                     let _ = win.show();
                     apply_native_win_icon(win.window());
                     apply_window_titlebar_theme(win.window(), dark);
@@ -1256,7 +1264,10 @@ impl SlintUiRegistry {
                     position_popup_window(win.window(), px, py, pw, ph, false, true);
                     apply_rounded_region_phys(win.window(), pw, ph, 9.0, 2.0);
                     #[cfg(target_os = "macos")]
-                    crate::win_native::set_macos_window_alpha(win.window(), 1.0);
+                    {
+                        crate::win_native::set_macos_window_alpha(win.window(), 1.0);
+                        crate::win_native::order_front_macos_regardless(win.window());
+                    }
                     self.cache
                         .set_outer_rect(WindowId::Pop, read_window_outer_rect(win.window()));
                 }
@@ -1355,7 +1366,10 @@ impl SlintUiRegistry {
                     position_popup_window(win.window(), px, py, pw, ph, false, true);
                     apply_rounded_region_phys(win.window(), pw, ph, 12.0, 2.0);
                     #[cfg(target_os = "macos")]
-                    crate::win_native::set_macos_window_alpha(win.window(), 1.0);
+                    {
+                        crate::win_native::set_macos_window_alpha(win.window(), 1.0);
+                        crate::win_native::order_front_macos_regardless(win.window());
+                    }
                     let actual = read_window_outer_rect(win.window());
                     hoverdict_core::core::log::info(
                         "ui",
@@ -1528,6 +1542,11 @@ impl SlintUiRegistry {
             }
             position_popup_window(win.window(), win_x, win_y, win_w, win_h, true, true);
             ctrl.sync_region(win);
+            #[cfg(target_os = "macos")]
+            {
+                crate::win_native::set_macos_window_alpha(win.window(), 1.0);
+                crate::win_native::order_front_macos_regardless(win.window());
+            }
             force_activate_overlay(win.window());
             win.invoke_focus_root();
             let actual = read_window_outer_rect(win.window());
