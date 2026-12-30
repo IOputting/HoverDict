@@ -1,10 +1,12 @@
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, CStr, CString};
 
 unsafe extern "C" {
     fn hd_front(identity: *mut *mut c_char) -> i32;
     fn hd_apps() -> *mut c_char;
     fn hd_copy(pid: i32) -> *mut c_char;
     fn hd_display(x: i32, y: i32, bounds: *mut i32) -> bool;
+    fn hd_write_clipboard(utf8: *const c_char) -> bool;
+    fn hd_enable_ax_manual(pid: i32);
 }
 
 fn owned(p: *mut c_char) -> Option<String> {
@@ -39,4 +41,17 @@ pub(super) fn copy(target: u32) -> Option<String> {
 pub(super) fn display(x: i32, y: i32) -> Option<[i32; 4]> {
     let mut bounds = [0; 4];
     unsafe { hd_display(x, y, bounds.as_mut_ptr()) }.then_some(bounds)
+}
+
+pub(super) fn write_clipboard(text: &str) -> bool {
+    let Ok(cstr) = CString::new(text) else {
+        return false;
+    };
+    unsafe { hd_write_clipboard(cstr.as_ptr()) }
+}
+
+pub(super) fn enable_ax_manual(pid: u32) {
+    if pid > 0 {
+        unsafe { hd_enable_ax_manual(pid as i32) };
+    }
 }

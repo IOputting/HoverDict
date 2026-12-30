@@ -248,6 +248,10 @@ fn spawn_background_prewarm(ctx: Arc<AppContext>) {
         if cfg_warm.enable_hover_lookup {
             let _ = tokio::task::spawn_blocking(hoverdict_core::platform::ocr::prewarm_ocr).await;
         }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = tokio::task::spawn_blocking(hoverdict_core::platform::selection::prewarm).await;
+        }
     });
 }
 

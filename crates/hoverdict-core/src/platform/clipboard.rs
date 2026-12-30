@@ -119,7 +119,12 @@ pub fn write_clipboard(text: &str) -> bool {
 
     #[cfg(target_os = "macos")]
     {
-        if let Ok(mut child) = Command::new("pbcopy")
+        if crate::platform::apple::write_clipboard(text) {
+            return true;
+        }
+        if let Ok(mut child) = Command::new("/usr/bin/pbcopy")
+            .env("LC_ALL", "en_US.UTF-8")
+            .env("LANG", "en_US.UTF-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -128,8 +133,9 @@ pub fn write_clipboard(text: &str) -> bool {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(text.as_bytes());
             }
-            let _ = child.wait();
-            return true;
+            if let Ok(status) = child.wait() {
+                return status.success();
+            }
         }
         false
     }

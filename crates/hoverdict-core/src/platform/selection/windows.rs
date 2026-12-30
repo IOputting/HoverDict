@@ -29,7 +29,7 @@ use crate::platform::clipboard::{
 
 use super::{HoverUiaResult, PassiveSelection, TargetCtx};
 
-const UIA_TIMEOUT: Duration = Duration::from_millis(150);
+const UIA_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Returns true if the current OS mouse cursor is the standard I-beam text cursor.
 pub fn is_text_cursor() -> bool {
@@ -170,6 +170,8 @@ pub fn is_likely_text_surface(x: i32, y: i32) -> bool {
         || root_cls.starts_with("Foxit")
         || root_cls.starts_with("CAJViewer")
         || root_cls.starts_with("KSO")
+        || root_cls.starts_with("Afx:")
+        || root_cls.contains("Editor")
         || cls.starts_with("Chrome_RenderWidgetHostHWND")
         || cls.contains("Edit")
         || cls.contains("RichEdit")
@@ -177,6 +179,7 @@ pub fn is_likely_text_surface(x: i32, y: i32) -> bool {
         || cls.contains("WebView")
         || cls.contains("Document")
         || cls.contains("RenderWidget")
+        || cls.contains("Text")
 }
 
 enum UiaRequest {
@@ -199,6 +202,12 @@ enum UiaRequest {
 }
 
 static UIA_WORKER: OnceLock<mpsc::Sender<UiaRequest>> = OnceLock::new();
+
+/// Eagerly spawn the UIA COM worker thread at startup so the first selection
+/// gesture or hotkey after launch never stalls on `CoCreateInstance(&CUIAutomation)`.
+pub fn prewarm() {
+    let _ = uia_worker();
+}
 
 fn uia_worker() -> &'static mpsc::Sender<UiaRequest> {
     UIA_WORKER.get_or_init(|| {

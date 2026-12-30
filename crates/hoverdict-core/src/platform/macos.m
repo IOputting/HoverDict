@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <QuartzCore/QuartzCore.h>
 
 // Ownership of returned UTF-8 buffers passes to Rust (libc::free).
 pid_t hd_front(char **identity) {
@@ -96,7 +97,8 @@ int hd_selection(AXUIElementRef element, CFStringRef *text, double *bounds) {
 }
 
 // Web views and PDF readers may expose the selection on the hit-tested
-// text child rather than the focused document. Only probe on a mouse gesture.
+// text child (or a nearby parent container) rather than the focused document.
+// Only probe on a mouse gesture.
 int hd_selection_at(pid_t pid, int x, int y, CFStringRef *text, double *bounds) {
     @autoreleasepool {
         if (pid <= 0 || hd_front(NULL) != pid || !AXIsProcessTrusted()) return 0;
@@ -108,10 +110,114 @@ int hd_selection_at(pid_t pid, int x, int y, CFStringRef *text, double *bounds) 
         if (err != kAXErrorSuccess || !hit) return 0;
         pid_t owner = 0;
         int result = 0;
-        if (AXUIElementGetPid(hit, &owner) == kAXErrorSuccess && owner == pid)
-            result = hd_selection(hit, text, bounds);
+        if (AXUIElementGetPid(hit, &owner) == kAXErrorSuccess && owner == pid) {
+            AXUIElementRef cur = hit;
+            CFRetain(cur);
+            for (int depth = 0; depth < 3; ++depth) {
+                result = hd_selection(cur, text, bounds);
+                if (result == 1) break;
+                CFTypeRef parent = NULL;
+                if (AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &parent) != kAXErrorSuccess || !parent) {
+                    break;
+                }
+                CFRelease(cur);
+                cur = (AXUIElementRef)parent;
+            }
+            CFRelease(cur);
+        }
         CFRelease(hit);
         return result;
+    }
+}
+
+void hd_enable_ax_manual(pid_t pid) {
+    @autoreleasepool {
+        if (pid <= 0 || !AXIsProcessTrusted()) return;
+        AXUIElementRef app = AXUIElementCreateApplication(pid);
+        if (!app) return;
+        AXUIElementSetMessagingTimeout(app, 0.1f);
+        AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+        CFRelease(app);
+    }
+}
+
+bool hd_write_clipboard(const char *utf8) {
+    @autoreleasepool {
+        if (!utf8) return false;
+        NSString *s = [NSString stringWithUTF8String:utf8];
+        if (!s) return false;
+        NSPasteboard *pb = NSPasteboard.generalPasteboard;
+        [pb clearContents];
+        return [pb setString:s forType:NSPasteboardTypeString] ? true : false;
+    }
+}
+
+void hd_macos_configure_popup(void *ns_view, bool is_overlay) {
+    @autoreleasepool {
+        if (!ns_view) return;
+        NSView *view = (__bridge NSView *)ns_view;
+        NSWindow *win = view.window;
+        if (!win) return;
+        win.opaque = NO;
+        win.backgroundColor = NSColor.clearColor;
+        win.hasShadow = NO;
+        win.level = is_overlay ? NSStatusWindowLevel : NSFloatingWindowLevel;
+        win.collectionBehavior |=
+            (NSWindowCollectionBehaviorCanJoinAllSpaces |
+             NSWindowCollectionBehaviorFullScreenAuxiliary);
+        view.wantsLayer = YES;
+        if (view.layer) {
+            view.layer.opaque = NO;
+            view.layer.backgroundColor = CGColorGetConstantColor(kCGColorClear);
+        }
+        [win invalidateShadow];
+    }
+}
+
+bool hd_macos_apply_overlay_region(void *ns_view, const double *rects, int count) {
+    @autoreleasepool {
+        if (!ns_view) return false;
+        NSView *view = (__bridge NSView *)ns_view;
+        NSWindow *win = view.window;
+        if (!win) return false;
+        win.opaque = NO;
+        win.backgroundColor = NSColor.clearColor;
+        win.hasShadow = NO;
+        view.wantsLayer = YES;
+        CALayer *layer = view.layer;
+        if (!layer) return false;
+        layer.opaque = NO;
+        layer.backgroundColor = CGColorGetConstantColor(kCGColorClear);
+
+        CGRect bounds = view.bounds;
+        BOOL flipped = view.isFlipped;
+        CGMutablePathRef path = CGPathCreateMutable();
+        if (rects && count > 0) {
+            for (int i = 0; i < count; ++i) {
+                double lx = rects[i * 5 + 0];
+                double ly = rects[i * 5 + 1];
+                double lw = rects[i * 5 + 2];
+                double lh = rects[i * 5 + 3];
+                double lr = rects[i * 5 + 4];
+                if (lw <= 0.5 || lh <= 0.5) continue;
+                double vy = flipped ? ly : (bounds.size.height - ly - lh);
+                CGRect r = CGRectMake(lx, vy, lw, lh);
+                double rad = lr;
+                if (rad > lw * 0.5) rad = lw * 0.5;
+                if (rad > lh * 0.5) rad = lh * 0.5;
+                if (rad >= 0.5) {
+                    CGPathAddRoundedRect(path, NULL, r, rad, rad);
+                } else {
+                    CGPathAddRect(path, NULL, r);
+                }
+            }
+        }
+        CAShapeLayer *mask = [CAShapeLayer layer];
+        mask.frame = bounds;
+        mask.path = path;
+        CGPathRelease(path);
+        layer.mask = mask;
+        return true;
     }
 }
 

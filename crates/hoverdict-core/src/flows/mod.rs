@@ -151,7 +151,7 @@ async fn read_selected_text(
     #[cfg(not(target_os = "macos"))]
     let origin_window = sel_platform::foreground_id();
     st.selection
-        .wait_for_probe(Duration::from_millis(220))
+        .wait_for_probe(Duration::from_millis(380))
         .await;
     #[cfg(not(target_os = "macos"))]
     let gesture = st.selection.current_gesture_id();

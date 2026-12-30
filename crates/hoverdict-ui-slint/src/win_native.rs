@@ -138,6 +138,26 @@ fn win32_hwnd(w: &winit::window::Window) -> Option<windows_sys::Win32::Foundatio
     }
 }
 
+#[cfg(target_os = "macos")]
+fn appkit_ns_view(w: &winit::window::Window) -> Option<*mut std::ffi::c_void> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let wh = w.window_handle().ok()?;
+    match wh.as_raw() {
+        RawWindowHandle::AppKit(h) => Some(h.ns_view.as_ptr()),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn hd_macos_configure_popup(ns_view: *mut std::ffi::c_void, is_overlay: bool);
+    fn hd_macos_apply_overlay_region(
+        ns_view: *mut std::ffi::c_void,
+        rects: *const f64,
+        count: i32,
+    ) -> bool;
+}
+
 #[cfg(target_os = "windows")]
 mod popup;
 
@@ -160,8 +180,10 @@ pub fn configure_popup_window(win: &slint::Window, is_overlay: bool) {
         }
 
         #[cfg(target_os = "macos")]
-        {
-            let _ = is_overlay;
+        if let Some(view) = appkit_ns_view(w) {
+            unsafe {
+                hd_macos_configure_popup(view, is_overlay);
+            }
         }
     });
 }
@@ -182,6 +204,13 @@ pub fn configure_toast_window(win: &slint::Window) {
         #[cfg(target_os = "linux")]
         {
             configure_popup_x11(w, false);
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Some(view) = appkit_ns_view(w) {
+            unsafe {
+                hd_macos_configure_popup(view, false);
+            }
         }
     });
 }
@@ -272,24 +301,51 @@ pub fn apply_rounded_region_phys(
             apply_x11_shape_rects(w, &rects);
         });
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = win.with_winit_window(|w| {
+            if let Some(view) = appkit_ns_view(w) {
+                // On macOS, callers pass logical point dimensions `(pw, ph)`.
+                let lw = (pw as f64).max(4.0);
+                let lh = (ph as f64).max(4.0);
+                let rw = (lw - inset_logical * 2.0).max(2.0);
+                let rh = (lh - inset_logical * 2.0).max(2.0);
+                let rect = [inset_logical, inset_logical, rw, rh, radius_logical];
+                unsafe {
+                    let _ = hd_macos_apply_overlay_region(view, rect.as_ptr(), 1);
+                }
+            }
+        });
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     let _ = (win, pw, ph, radius_logical, inset_logical);
 }
 
 /// Apply a rounded-rectangle clip region using current outer window size.
 pub fn apply_rounded_region(win: &slint::Window, radius_logical: f64, inset_logical: f64) {
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     {
         let mut sz_pair = None;
         let _ = win.with_winit_window(|w| {
             let sz = w.outer_size();
-            sz_pair = Some((sz.width as i32, sz.height as i32));
+            #[cfg(target_os = "macos")]
+            {
+                let sf = w.scale_factor().max(0.5);
+                sz_pair = Some((
+                    (sz.width as f64 / sf).round() as i32,
+                    (sz.height as f64 / sf).round() as i32,
+                ));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                sz_pair = Some((sz.width as i32, sz.height as i32));
+            }
         });
         if let Some((pw, ph)) = sz_pair {
             apply_rounded_region_phys(win, pw, ph, radius_logical, inset_logical);
         }
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     let _ = (win, radius_logical, inset_logical);
 }
 
@@ -390,7 +446,35 @@ pub fn apply_overlay_region(win: &slint::Window, rects_logical: &[(f64, f64, f64
         }
         result
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let mut applied = false;
+        let _ = win.with_winit_window(|w| {
+            if let Some(view) = appkit_ns_view(w) {
+                let mut flat: Vec<f64> = Vec::with_capacity(rects_logical.len() * 5);
+                for &(lx, ly, lw, lh, lr) in rects_logical {
+                    if lw <= 0.5 || lh <= 0.5 {
+                        continue;
+                    }
+                    flat.extend_from_slice(&[lx, ly, lw, lh, lr]);
+                }
+                let count = (flat.len() / 5) as i32;
+                let ptr = if count > 0 {
+                    flat.as_ptr()
+                } else {
+                    std::ptr::null()
+                };
+                applied = unsafe { hd_macos_apply_overlay_region(view, ptr, count) };
+            }
+        });
+        if applied {
+            win.request_redraw();
+            RegionResult::Submitted
+        } else {
+            RegionResult::Retry
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         let _ = (win, rects_logical);
         RegionResult::Unsupported

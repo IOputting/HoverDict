@@ -16,6 +16,8 @@ mod macos;
 pub use macos::{ax_granted, ensure_ax_trusted};
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(target_os = "windows")]
+pub use windows::prewarm;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HoverUiaResult {
