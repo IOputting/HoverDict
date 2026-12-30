@@ -447,7 +447,7 @@ pub(super) fn sample_block_style(
     let ox1 = (bx + bw + 3).clamp(ox0 as i32 + 1, iw as i32) as u32;
     let oy1 = (by + bh + 3).clamp(oy0 as i32 + 1, ih as i32) as u32;
     let (bg_rgb, is_dark, is_flat) =
-        sample_rgb_rect_border_stats(rgb, ox0, oy0, ox1 - ox0, oy1 - oy0, false);
+        sample_rgb_rect_border_stats(rgb, ox0, oy0, ox1 - ox0, oy1 - oy0, true);
 
     // Sample interior ink pixels farthest from `bg_rgb` (top 25% excludes antialiased rims).
     let ix0 = bx.clamp(0, iw as i32 - 1) as u32;
@@ -590,6 +590,8 @@ fn sample_rgb_rect_border_stats(
             dy += step_y;
         }
     }
+    let bucket_counts: Vec<u32> = all_buckets.values().map(|v| v.0).collect();
+    let total_border = border_pixels.len() as u32;
     let chosen = if filter_selection_blue && !clean_buckets.is_empty() {
         clean_buckets.into_iter().max_by_key(|(_, v)| v.0)
     } else {
@@ -619,10 +621,18 @@ fn sample_rgb_rect_border_stats(
             p[0].abs_diff(bg_rgb[0])
                 .max(p[1].abs_diff(bg_rgb[1]))
                 .max(p[2].abs_diff(bg_rgb[2]))
-                <= 20
+                <= 24
         })
         .count();
-    let is_flat = border_pixels.is_empty() || (close_cnt * 100 >= border_pixels.len() * 75);
+    // Treat UI/document blocks (solid page + selection highlight, divider rule, or adjacent
+    // text bleed) as flat so crisp solid fill is used instead of a blurry backdrop patch.
+    // Only genuine multi-tone photos/gradients (many distinct color buckets) use adaptive blur.
+    let mut top_buckets = bucket_counts;
+    top_buckets.sort_unstable_by(|a, b| b.cmp(a));
+    let top2_sum: u32 = top_buckets.iter().take(2).sum();
+    let is_flat = border_pixels.is_empty()
+        || (close_cnt * 100 >= border_pixels.len() * 55)
+        || (total_border > 0 && top2_sum * 100 >= total_border * 82);
     (bg_rgb, is_dark, is_flat)
 }
 
