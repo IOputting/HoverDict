@@ -186,7 +186,7 @@ mod tests {
         assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
         assert_eq!(
             md5_hex(b"2015063000000001apple143566028812345678"),
-            "f89f9594663704c1635f67cc56322d04"
+            "f89f9594663708c1605f3d736d01d2d4"
         );
     }
 }
