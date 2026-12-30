@@ -348,7 +348,10 @@ impl HoverController {
                     g.state_kind = 3;
                     g.word = word.clone();
                 }
-                win.set_word(word.into());
+                win.set_word(SharedString::from(word.clone()));
+                if !ctx.state.hover.editing.load(Ordering::SeqCst) {
+                    win.set_edit_word(SharedString::from(word));
+                }
                 win.set_card_state(3);
                 request_hover_fit(win, ctx);
                 let gen = self.timer_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -360,9 +363,11 @@ impl HoverController {
                     tokio::time::sleep(Duration::from_secs(12)).await;
                     if tg.load(Ordering::SeqCst) == gen {
                         let _ = slint::invoke_from_event_loop(move || {
-                            // A result, hide or new request may have run while this
-                            // callback was queued. Never replace a newer card.
-                            if tg.load(Ordering::SeqCst) != gen {
+                            // A result, hide, new request, or active inline edit may have
+                            // started while this callback was queued. Never clobber it.
+                            if tg.load(Ordering::SeqCst) != gen
+                                || ctx_c.state.hover.editing.load(Ordering::SeqCst)
+                            {
                                 return;
                             }
                             if let Ok(mut g) = meta_t.lock() {
@@ -468,7 +473,9 @@ impl HoverController {
                 }
 
                 win.set_word(SharedString::from(word.clone()));
-                win.set_edit_word(SharedString::from(word.clone()));
+                if !ctx.state.hover.editing.load(Ordering::SeqCst) {
+                    win.set_edit_word(SharedString::from(word.clone()));
+                }
                 win.set_corrected_from(corrected_from.unwrap_or_default().into());
                 win.set_service_name(result.service_name.into());
                 win.set_phonetics_line(phonetics_line.into());
@@ -480,7 +487,9 @@ impl HoverController {
                 win.set_card_state(4);
                 request_hover_fit(win, ctx);
 
-                if !self.hovered.load(Ordering::SeqCst) {
+                if !self.hovered.load(Ordering::SeqCst)
+                    && !ctx.state.hover.editing.load(Ordering::SeqCst)
+                {
                     let ms = ctx
                         .state
                         .config_snapshot()

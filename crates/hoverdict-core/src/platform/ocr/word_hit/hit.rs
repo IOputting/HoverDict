@@ -172,12 +172,26 @@ pub fn merge_tight_fragments(boxes: &[OcrBox]) -> Vec<OcrBox> {
                     && !b.text.chars().any(is_cjk)
                     && prev.text.chars().all(|c| c.is_alphanumeric())
                     && b.text.chars().all(|c| c.is_alphanumeric());
-                // Avoid gluing a complete word with a following common short word
-                // (e.g. "backport" + "to" at gap=2), while still repairing split tails
-                // like "backpo" + "rt" or "Interne" + "t".
-                let looks_like_separate_short_word = prev.text.chars().count() >= 4
-                    && gap >= 2
-                    && is_common_short_en_word(&b.text);
+                // Avoid gluing a complete word with an adjacent common short English word
+                // (e.g. italic "notarized" + "by" at gap=0/-1, "backport" + "to", or
+                // "by" + "Apple"), while still repairing split tails like "backpo" + "rt"
+                // or "Interne" + "t".
+                let looks_like_separate_short_word = (prev.text.chars().count() >= 4
+                    && gap >= -1
+                    && is_common_short_en_word(&b.text))
+                    || (b.text.chars().count() >= 3
+                        && gap >= -1
+                        && is_common_short_en_word(&prev.text))
+                    || (gap >= 0
+                        && prev
+                            .text
+                            .chars()
+                            .last()
+                            .is_some_and(|c| c.is_ascii_lowercase())
+                        && b.text
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_uppercase()));
                 // Scale max fragment gap subtly with glyph height so real word spaces never glue,
                 // while allowing 2px gaps for lowercase continuation fragments (e.g. "backpo" + "rt").
                 let b_starts_lower = b
