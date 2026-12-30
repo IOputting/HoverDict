@@ -54,16 +54,20 @@ try {
         throw "hoverdict.exe not found in release archive."
     }
 
-    # Stop any running HoverDict process gracefully before replacing
-    if (Test-Path -LiteralPath $BinPath) {
-        try { & $BinPath --ctl quit 2>$null | Out-Null } catch {}
-        Start-Sleep -Milliseconds 400
+    # Do not send a global IPC quit or force-kill a different portable copy.
+    if ($InstallDir -notmatch '^[A-Za-z]:[\\/]') { throw "Use an absolute local installation path." }
+    $InstallDir = [IO.Path]::GetFullPath($InstallDir)
+    if ($InstallDir -eq [IO.Path]::GetPathRoot($InstallDir)) { throw "Refusing drive root." }
+    $BinPath = Join-Path $InstallDir "hoverdict.exe"
+    foreach ($proc in @(Get-Process -Name hoverdict -ErrorAction SilentlyContinue)) {
+        if ($proc.Path -eq $BinPath -and -not $proc.WaitForExit(1500)) {
+            throw "Exit HoverDict from the tray before installing: $BinPath"
+        }
     }
-    Get-Process -Name "hoverdict" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 300
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Copy-Item -LiteralPath $SrcBin -Destination $BinPath -Force
+    Set-Content -LiteralPath (Join-Path $InstallDir '.hoverdict-installed') -Value $BinPath -Encoding UTF8 -ErrorAction Stop
 
     # Create Start Menu shortcut
     $StartMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"

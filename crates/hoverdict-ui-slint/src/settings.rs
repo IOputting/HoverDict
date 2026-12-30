@@ -54,6 +54,7 @@ struct SettingsInner {
     ocr_delete_all_gen: u64,
     history_clear_confirm_gen: u64,
     saved_gen: u64,
+    failed_gen: u64,
     vocab: Vec<VocabEntry>,
     vocab_display_limit: usize,
     history: Vec<HistoryEntry>,
@@ -66,44 +67,14 @@ pub struct SettingsController {
 }
 
 impl SettingsController {
-    fn take_pending_save_cfg(&self) -> Option<AppConfig> {
-        let cur_gen = self.save_gen.load(Ordering::SeqCst);
-        self.inner.lock().ok().and_then(|mut g| {
-            if cur_gen > g.saved_gen {
-                // Cancel the pending debounced timer so it does not double-save,
-                // and mark saved_gen so repeated flushes remain idempotent.
-                let next_gen = self.save_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                g.saved_gen = g.saved_gen.max(next_gen);
-                Some(g.cfg.clone())
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Immediately flush any pending debounced settings edit when closing SettingsWindow.
-    pub fn flush_pending_save(&self, ctx: &Arc<AppContext>) {
-        if let Some(cfg) = self.take_pending_save_cfg() {
-            let ctx_c = Arc::clone(ctx);
-            hoverdict_core::runtime::spawn(async move {
-                let _ = controller::save_config(&ctx_c, cfg).await;
-            });
-        }
-    }
-
-    /// Synchronously flush any pending debounced settings edit before app exit.
-    /// Must be called from the Slint UI main thread (not inside a Tokio worker).
-    pub fn flush_pending_save_sync(&self, ctx: &Arc<AppContext>) {
-        if let Some(cfg) = self.take_pending_save_cfg() {
-            let ctx_c = Arc::clone(ctx);
-            hoverdict_core::runtime::block_on(async move {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    controller::save_config(&ctx_c, cfg),
-                )
-                .await;
-            });
-        }
+    /// The close/quit continuation runs only for the current, persisted draft.
+    pub fn finish_save(&self, win: &SettingsWindow, ctx: &Arc<AppContext>,
+                       done: impl FnOnce() + Send + 'static) {
+        win.set_footer_status("正在保存，完成后关闭…".into());
+        win.set_footer_status_kind(0);
+        let gen = self.save_gen.load(Ordering::SeqCst);
+        enqueue_save(win.as_weak(), ctx.clone(), self.inner.clone(),
+                     self.save_gen.clone(), gen, 0, Some(Box::new(done)));
     }
 
     pub fn attach(win: &SettingsWindow, ctx: Arc<AppContext>) -> Self {
@@ -131,12 +102,32 @@ impl SettingsController {
             ocr_delete_all_gen: 0,
             history_clear_confirm_gen: 0,
             saved_gen: 0,
+            failed_gen: 0,
             vocab: Vec::new(),
             vocab_display_limit: 200,
             history: Vec::new(),
             review: ReviewState::default(),
         }));
         let save_gen = Arc::new(AtomicU64::new(0));
+        {
+            let weak = win.as_weak();
+            let ctx_discard = Arc::clone(&ctx);
+            let sg = save_gen.clone();
+            let draft = inner.clone();
+            win.on_discard_failed_edit(move || {
+                let Some(w) = weak.upgrade() else { return };
+                if !w.get_can_discard_failed_edit() { return }
+                let actual = controller::get_config(&ctx_discard);
+                if let Ok(mut g) = draft.lock() {
+                    if sg.load(Ordering::SeqCst) != g.failed_gen { return }
+                    g.cfg = actual;
+                    g.last_saved_hotkeys = g.cfg.hotkeys.clone();
+                    g.saved_gen = sg.fetch_add(1, Ordering::SeqCst) + 1;
+                }
+                w.set_can_discard_failed_edit(false);
+                ctx_discard.destroy_window(WindowId::Settings);
+            });
+        }
 
         win.set_app_version(controller::get_app_version().into());
         #[cfg(target_os = "macos")]
@@ -209,6 +200,7 @@ impl SettingsController {
             let inner_c = Arc::clone(&inner);
             let weak = win.as_weak();
             hoverdict_core::runtime::spawn(async move {
+                let epoch = controller::history_epoch();
                 let (log_info, vocab, history) = tokio::join!(
                     controller::get_log_info(),
                     controller::get_vocab(),
@@ -216,7 +208,7 @@ impl SettingsController {
                 );
                 if let Ok(mut g) = inner_c.lock() {
                     g.vocab = vocab;
-                    g.history = history;
+                    if epoch == controller::history_epoch() { g.history = history; }
                 }
                 let inner_ui = Arc::clone(&inner_c);
                 let _ = slint::invoke_from_event_loop(move || {
@@ -2061,110 +2053,84 @@ fn schedule_save(
     delay_ms: u64,
 ) {
     let gen = save_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    enqueue_save(weak, ctx, inner, save_gen, gen, delay_ms, None);
+}
+
+fn enqueue_save(
+    weak: slint::Weak<SettingsWindow>,
+    ctx: Arc<AppContext>,
+    inner: Arc<Mutex<SettingsInner>>,
+    save_gen: Arc<AtomicU64>,
+    gen: u64,
+    delay_ms: u64,
+    close: Option<Box<dyn FnOnce() + Send>>,
+) {
     hoverdict_core::runtime::spawn(async move {
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
-        if save_gen.load(Ordering::SeqCst) != gen {
-            return;
-        }
-        let new_cfg = match inner.lock() {
-            Ok(g) => g.cfg.clone(),
-            Err(_) => return,
-        };
-        let submitted_hotkeys = new_cfg.hotkeys.clone();
-        let res = controller::save_config(&ctx, new_cfg).await;
-        let secret_st = controller::get_secret_status();
-        let sg_ui = Arc::clone(&save_gen);
+        if save_gen.load(Ordering::SeqCst) != gen { return }
+        // Do not cancel save_config on timeout: it may already be writing on
+        // the blocking pool. Keep the draft and its actual result together.
+        let result = save_draft(&ctx, &inner, &save_gen, gen).await;
         let _ = slint::invoke_from_event_loop(move || {
-            if sg_ui.load(Ordering::SeqCst) != gen {
-                return;
-            }
+            if save_gen.load(Ordering::SeqCst) != gen { return }
             let Some(w) = weak.upgrade() else { return };
-            match res {
-                Ok(r) if r.ok => {
-                    if let Ok(mut g) = inner.lock() {
-                        g.last_saved_hotkeys = submitted_hotkeys;
-                        g.undecryptable = secret_st.undecryptable_services;
-                        g.saved_gen = g.saved_gen.max(gen);
-                    }
+            w.set_can_discard_failed_edit(false);
+            match result {
+                Ok(None) => {
+                    let status = controller::get_secret_status();
+                    w.set_secret_plaintext_warn(status.backend == "plaintext_0600");
                     w.set_footer_status("✓ 已自动保存并生效".into());
                     w.set_footer_status_kind(1);
+                    if let Some(done) = close { done(); }
                 }
-                Ok(r) => {
-                    let conflict_msg = r.conflicts.join("；");
-                    let fallback_cfg = inner.lock().ok().map(|mut g| {
-                        g.cfg.hotkeys = g.last_saved_hotkeys.clone();
-                        g.cfg.clone()
-                    });
+                Ok(Some(conflicts)) => {
                     sync_hotkeys_ui(&w, &inner);
-                    if let Some(cfg_restored) = fallback_cfg {
-                        let ctx_fb = Arc::clone(&ctx);
-                        let inner_fb = Arc::clone(&inner);
-                        let sg_fb = Arc::clone(&sg_ui);
-                        let weak_fb = weak.clone();
-                        hoverdict_core::runtime::spawn(async move {
-                            let fb_res = controller::save_config(&ctx_fb, cfg_restored).await;
-                            let secret_fb = controller::get_secret_status();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if sg_fb.load(Ordering::SeqCst) != gen {
-                                    return;
-                                }
-                                let Some(w2) = weak_fb.upgrade() else { return };
-                                match fb_res {
-                                    Ok(r2) if r2.ok => {
-                                        if let Ok(mut g) = inner_fb.lock() {
-                                            g.undecryptable = secret_fb.undecryptable_services;
-                                            g.saved_gen = g.saved_gen.max(gen);
-                                        }
-                                        w2.set_footer_status(
-                                            format!(
-                                                "快捷键冲突（已恢复原快捷键，其余设置已保存）：{conflict_msg}"
-                                            )
-                                            .into(),
-                                        );
-                                        w2.set_footer_status_kind(2);
-                                    }
-                                    Ok(_) => {
-                                        w2.set_footer_status(
-                                            format!("快捷键冲突（已恢复原快捷键）：{conflict_msg}")
-                                                .into(),
-                                        );
-                                        w2.set_footer_status_kind(2);
-                                    }
-                                    Err(e) => {
-                                        w2.set_footer_status(
-                                            format!("快捷键冲突且保存其余设置失败：{e}").into(),
-                                        );
-                                        w2.set_footer_status_kind(2);
-                                    }
-                                }
-                            });
-                        });
-                    } else {
-                        w.set_footer_status(
-                            format!("快捷键冲突（已恢复原快捷键）：{conflict_msg}").into(),
-                        );
-                        w.set_footer_status_kind(2);
-                    }
+                    w.set_footer_status(format!("快捷键冲突，已恢复原快捷键并保存其余设置：{conflicts}").into());
+                    w.set_footer_status_kind(2);
+                    // Keep this warning visible until the next close.
                 }
                 Err(e) => {
-                    #[cfg(target_os = "macos")]
-                    {
-                        let saved = ctx.state.config_snapshot();
-                        if let Ok(mut g) = inner.lock() {
-                            g.cfg.auto_start = saved.auto_start;
-                            g.cfg.start_hidden = saved.start_hidden;
-                        }
-                        w.set_auto_start(saved.auto_start);
-                        w.set_start_hidden(saved.start_hidden);
-                    }
-                    w.set_footer_status(format!("保存失败：{e}").into());
+                    if let Ok(mut g) = inner.lock() { g.failed_gen = gen; }
+                    w.set_can_discard_failed_edit(true);
+                    w.set_footer_status(format!("保存失败，已保留草稿，请修正或再次关闭以重试：{e}").into());
                     w.set_footer_status_kind(2);
                 }
             }
         });
     });
+}
+
+async fn save_draft(ctx: &Arc<AppContext>, inner: &Arc<Mutex<SettingsInner>>,
+                    generation: &AtomicU64, gen: u64) -> Result<Option<String>, String> {
+    static QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _slot = QUEUE.lock().await;
+    let (mut draft, old_keys) = {
+        let g = inner.lock().map_err(|_| "设置状态不可用")?;
+        if gen <= g.saved_gen || generation.load(Ordering::SeqCst) != gen {
+            return Ok(None);
+        }
+        (g.cfg.clone(), g.last_saved_hotkeys.clone())
+    };
+    let submitted = draft.hotkeys.clone();
+    let first = controller::save_config(ctx, draft.clone()).await?;
+    let mut warning = None;
+    if !first.ok {
+        if generation.load(Ordering::SeqCst) != gen { return Ok(None) }
+        draft.hotkeys = old_keys;
+        let fallback = controller::save_config(ctx, draft.clone()).await?;
+        if !fallback.ok { return Err(fallback.conflicts.join("、")) }
+        warning = Some(first.conflicts.join("、"));
+    }
+    let mut g = inner.lock().map_err(|_| "设置状态不可用")?;
+    if warning.is_some() && g.cfg.hotkeys == submitted {
+        g.cfg.hotkeys = draft.hotkeys.clone();
+    }
+    g.last_saved_hotkeys = draft.hotkeys;
+    g.undecryptable = controller::get_secret_status().undecryptable_services;
+    g.saved_gen = gen;
+    Ok(warning)
 }
 
 fn sync_all_config_to_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
@@ -2458,6 +2424,7 @@ fn sync_gesture_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
 fn refresh_vocab_history_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsInner>>) {
     let weak = win.as_weak();
     hoverdict_core::runtime::spawn(async move {
+        let epoch = controller::history_epoch();
         let (vocab, history) = tokio::join!(controller::get_vocab(), controller::get_query_history());
         if let Ok(mut g) = inner.lock() {
             let vocab_map: HashMap<String, VocabEntry> = vocab
@@ -2490,7 +2457,7 @@ fn refresh_vocab_history_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsIn
                 }
             }
             g.vocab = vocab;
-            g.history = history;
+            if epoch == controller::history_epoch() { g.history = history; }
         }
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = weak.upgrade() {

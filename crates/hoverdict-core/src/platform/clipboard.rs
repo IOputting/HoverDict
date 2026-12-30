@@ -67,31 +67,30 @@ pub fn read_clipboard() -> String {
     win_read_clipboard()
 }
 
-/// Returns true when the Windows clipboard currently holds non-text data (such as an image,
-/// copied files, or any non-Unicode format) that would be permanently lost if overwritten by
-/// a synthetic copy fallback.
+// A synthetic copy temporarily replaces the clipboard. Check the expected
+// sequence AND the owner again while locked, both on read and on restoration.
 #[cfg(target_os = "windows")]
-fn win_clipboard_has_non_text_content() -> bool {
-    use windows_sys::Win32::System::DataExchange::{
-        CountClipboardFormats, IsClipboardFormatAvailable,
-    };
-    const CF_BITMAP: u32 = 2;
-    const CF_DIB: u32 = 8;
-    const CF_UNICODETEXT: u32 = 13;
-    const CF_ENHMETAFILE: u32 = 14;
-    const CF_HDROP: u32 = 15;
-    const CF_DIBV5: u32 = 17;
-    unsafe {
-        if IsClipboardFormatAvailable(CF_BITMAP) != 0
-            || IsClipboardFormatAvailable(CF_DIB) != 0
-            || IsClipboardFormatAvailable(CF_DIBV5) != 0
-            || IsClipboardFormatAvailable(CF_HDROP) != 0
-            || IsClipboardFormatAvailable(CF_ENHMETAFILE) != 0
-        {
-            return true;
-        }
-        CountClipboardFormats() > 0 && IsClipboardFormatAvailable(CF_UNICODETEXT) == 0
+thread_local! {
+    static PROBE: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn during_probe<R>(seq: u32, pid: u32, action: impl FnOnce() -> R) -> R {
+    struct Reset(Option<(u32, u32)>);
+    impl Drop for Reset {
+        fn drop(&mut self) { PROBE.with(|s| s.set(self.0)); }
     }
+    let _guard = Reset(PROBE.with(|s| s.replace(Some((seq, pid)))));
+    action()
+}
+
+#[cfg(target_os = "windows")]
+fn known_rich_text(fmt: u32) -> bool {
+    use windows_sys::Win32::System::DataExchange::GetClipboardFormatNameW;
+    let mut name = [0u16; 128];
+    let n = unsafe { GetClipboardFormatNameW(fmt, name.as_mut_ptr(), name.len() as i32) };
+    n > 0 && matches!(String::from_utf16_lossy(&name[..n as usize]).as_str(),
+        "HTML Format" | "Rich Text Format" | "Rich Text Format Without Objects")
 }
 
 pub fn write_clipboard(text: &str) -> bool {
@@ -151,9 +150,7 @@ pub fn write_clipboard(text: &str) -> bool {
 }
 
 /// Snapshot of the Windows clipboard state before a synthetic copy fallback.
-/// Preserves empty clipboards, plain text, AND binary/multi-format payloads (such as
-/// screenshots `CF_DIB`/`CF_DIBV5` and copied files `CF_HDROP` up to 24 MiB) so taking a
-/// screenshot or copying a file never disables text selection fallback.
+/// Skip synthetic copy if even one advertised format cannot be saved safely.
 #[cfg(target_os = "windows")]
 pub enum WinClipboardSnap {
     Empty,
@@ -177,15 +174,35 @@ fn is_snapshotable_hglobal_format(fmt: u32) -> bool {
     matches!(
         fmt,
         CF_TEXT | CF_OEMTEXT | CF_DIB | CF_UNICODETEXT | CF_HDROP | CF_LOCALE | CF_DIBV5
-    ) || (0xC000..=0xFFFF).contains(&fmt)
+    ) || known_rich_text(fmt)
 }
 
 #[cfg(target_os = "windows")]
 fn open_clipboard_retry() -> bool {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardOwner, GetClipboardSequenceNumber,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    if !open_unchecked_retry() { return false }
+    if let Some((seq, pid)) = PROBE.with(|s| s.get()) {
+        unsafe {
+            let mut owner_pid = 0;
+            GetWindowThreadProcessId(GetClipboardOwner(), &mut owner_pid);
+            if seq == 0 || pid == 0 || GetClipboardSequenceNumber() != seq || owner_pid != pid {
+                CloseClipboard();
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
+fn open_unchecked_retry() -> bool {
     use windows_sys::Win32::System::DataExchange::OpenClipboard;
     unsafe {
         for _ in 0..5 {
-            if OpenClipboard(std::ptr::null_mut()) != 0 {
+            if OpenClipboard(WRITE_OWNER.with(|slot| slot.get())) != 0 {
                 return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(8));
@@ -213,27 +230,109 @@ fn history_exclusion_formats() -> &'static [u32; 3] {
 }
 
 #[cfg(target_os = "windows")]
-unsafe fn write_history_exclusion_flags() {
-    use windows_sys::Win32::Foundation::GlobalFree;
-    use windows_sys::Win32::System::DataExchange::SetClipboardData;
-    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    for &fmt in history_exclusion_formats() {
-        if fmt != 0 {
-            let hflag = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of::<u32>());
-            if !hflag.is_null() {
-                let p = GlobalLock(hflag) as *mut u32;
-                if !p.is_null() {
-                    *p = 0;
-                    GlobalUnlock(hflag);
-                    if SetClipboardData(fmt, hflag).is_null() {
-                        GlobalFree(hflag);
-                    }
-                } else {
-                    GlobalFree(hflag);
-                }
-            }
+thread_local! {
+    static WRITE_OWNER: std::cell::Cell<windows_sys::Win32::Foundation::HWND> =
+        const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+#[cfg(target_os = "windows")]
+struct ClipboardWriter(windows_sys::Win32::Foundation::HWND);
+
+#[cfg(target_os = "windows")]
+impl ClipboardWriter {
+    fn open() -> Option<Self> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+        use std::ptr::{null, null_mut};
+        // Message-only built-in STATIC, owned by this thread. All data is rendered now.
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let hwnd = unsafe {
+            CreateWindowExW(0, class.as_ptr(), null(), 0, 0, 0, 0, 0,
+                HWND_MESSAGE, null_mut(), null_mut(), null())
+        };
+        if hwnd.is_null() { return None }
+        WRITE_OWNER.with(|slot| slot.set(hwnd));
+        let opened = open_clipboard_retry();
+        WRITE_OWNER.with(|slot| slot.set(null_mut()));
+        if !opened {
+            unsafe { DestroyWindow(hwnd); }
+            return None;
+        }
+        Some(Self(hwnd))
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ClipboardWriter {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::DataExchange::CloseClipboard();
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0);
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+struct Payload(u32, windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+impl Payload {
+    fn new(fmt: u32, bytes: &[u8]) -> Option<Self> {
+        use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+        if fmt == 0 || bytes.is_empty() { return None }
+        unsafe {
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            if h.is_null() { return None }
+            let owned = Self(fmt, h);
+            let ptr = GlobalLock(h).cast::<u8>();
+            if ptr.is_null() { return None }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            GlobalUnlock(h);
+            Some(owned)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for Payload {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Foundation::GlobalFree(self.1); }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn publish(formats: &[(u32, Vec<u8>)], private: bool) -> bool {
+    use windows_sys::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
+    let mut items = Vec::new();
+    for (fmt, bytes) in formats {
+        let Some(item) = Payload::new(*fmt, bytes) else { return false };
+        items.push(item);
+    }
+    if private && !items.is_empty() {
+        for &fmt in history_exclusion_formats() {
+            let Some(item) = Payload::new(fmt, &[0; 4]) else { return false };
+            items.push(item);
+        }
+    }
+    // Allocate and copy *all* payloads before the destructive operation.
+    let Some(_guard) = ClipboardWriter::open() else { return false };
+    if unsafe { EmptyClipboard() } == 0 { return false }
+    let mut ok = true;
+    for item in items {
+        if unsafe { SetClipboardData(item.0, item.1) }.is_null() {
+            ok = false;
+        } else {
+            std::mem::forget(item); // the OS now owns this handle
+        }
+    }
+    ok
+}
+
+#[cfg(target_os = "windows")]
+fn report_restore(ok: bool) -> bool {
+    if !ok {
+        crate::platform::send_notification("HoverDict", "无法完整恢复剪贴板，请检查当前内容");
+    }
+    ok
 }
 
 #[cfg(target_os = "windows")]
@@ -260,67 +359,49 @@ unsafe fn read_locked_unicodetext(
 pub fn win_snapshot_clipboard() -> WinClipboardSnap {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, CountClipboardFormats, EnumClipboardFormats, GetClipboardData,
-        IsClipboardFormatAvailable,
     };
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-    const CF_UNICODETEXT: u32 = 13;
-
+    if !open_clipboard_retry() { return WinClipboardSnap::Unavailable }
+    struct Close;
+    impl Drop for Close {
+        fn drop(&mut self) { unsafe { CloseClipboard(); } }
+    }
+    let _close = Close;
     unsafe {
-        if !open_clipboard_retry() {
+        let count = CountClipboardFormats();
+        if count == 0 { return WinClipboardSnap::Empty }
+        let mut saved = Vec::new();
+        let mut total = 0usize;
+        let mut fmt = 0;
+        for _ in 0..count {
+            fmt = EnumClipboardFormats(fmt);
+            if fmt == 0 { return WinClipboardSnap::Unavailable }
+            // The private writer recreates the exclusion flags.
+            if history_exclusion_formats().contains(&fmt) { continue }
+            if !is_snapshotable_hglobal_format(fmt) { return WinClipboardSnap::Unavailable }
+            let h = GetClipboardData(fmt);
+            if h.is_null() { return WinClipboardSnap::Unavailable }
+            let len = GlobalSize(h);
+            total = total.saturating_add(len);
+            if len == 0 || total > MAX_CLIPBOARD_SNAPSHOT_BYTES {
+                return WinClipboardSnap::Unavailable;
+            }
+            let ptr = GlobalLock(h).cast::<u8>();
+            if ptr.is_null() { return WinClipboardSnap::Unavailable }
+            let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
+            GlobalUnlock(h);
+            saved.push((fmt, bytes));
+        }
+        if saved.is_empty() || EnumClipboardFormats(fmt) != 0 {
             return WinClipboardSnap::Unavailable;
         }
-        if CountClipboardFormats() == 0 {
-            CloseClipboard();
-            return WinClipboardSnap::Empty;
+        // Only the Unicode-only case is safe to re-encode as a single string.
+        if saved.len() == 1 && saved[0].0 == 13 {
+            return read_locked_unicodetext(GetClipboardData(13))
+                .filter(|s| !s.is_empty()).map(WinClipboardSnap::Text)
+                .unwrap_or(WinClipboardSnap::Unavailable);
         }
-
-        // Fast path for plain text clipboards (no images / files / rich formats).
-        if !win_clipboard_has_non_text_content() && IsClipboardFormatAvailable(CF_UNICODETEXT) != 0
-        {
-            let res = read_locked_unicodetext(GetClipboardData(CF_UNICODETEXT));
-            CloseClipboard();
-            return match res {
-                Some(out) => WinClipboardSnap::Text(out),
-                None => WinClipboardSnap::Unavailable,
-            };
-        }
-
-        // Multi-format path: preserve screenshots (CF_DIB/CF_DIBV5), copied files (CF_HDROP),
-        // HTML/RTF, etc. up to 24 MiB total.
-        let skip_fmts = history_exclusion_formats();
-
-        let mut saved: Vec<(u32, Vec<u8>)> = Vec::new();
-        let mut total_bytes = 0usize;
-        let mut overflowed = false;
-        let mut fmt = EnumClipboardFormats(0);
-        while fmt != 0 {
-            if is_snapshotable_hglobal_format(fmt) && !skip_fmts.contains(&fmt) {
-                let handle = GetClipboardData(fmt);
-                if !handle.is_null() {
-                    let sz = GlobalSize(handle);
-                    if sz > 0 {
-                        if total_bytes.saturating_add(sz) > MAX_CLIPBOARD_SNAPSHOT_BYTES {
-                            overflowed = true;
-                            break;
-                        }
-                        let ptr = GlobalLock(handle) as *const u8;
-                        if !ptr.is_null() {
-                            let bytes = std::slice::from_raw_parts(ptr, sz).to_vec();
-                            GlobalUnlock(handle);
-                            total_bytes += sz;
-                            saved.push((fmt, bytes));
-                        }
-                    }
-                }
-            }
-            fmt = EnumClipboardFormats(fmt);
-        }
-        CloseClipboard();
-        if overflowed || saved.is_empty() {
-            WinClipboardSnap::Unavailable
-        } else {
-            WinClipboardSnap::Formats(saved)
-        }
+        WinClipboardSnap::Formats(saved)
     }
 }
 
@@ -328,56 +409,12 @@ pub fn win_snapshot_clipboard() -> WinClipboardSnap {
 /// while excluding the restore from Windows Clipboard History (Win+V).
 #[cfg(target_os = "windows")]
 pub fn win_restore_clipboard_formats(formats: &[(u32, Vec<u8>)]) -> bool {
-    use windows_sys::Win32::Foundation::GlobalFree;
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, SetClipboardData,
-    };
-    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-
-    if formats.is_empty() {
-        return false;
-    }
-    unsafe {
-        if !open_clipboard_retry() {
-            return false;
-        }
-        EmptyClipboard();
-        for (fmt, bytes) in formats {
-            if bytes.is_empty() {
-                continue;
-            }
-            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
-            if hmem.is_null() {
-                continue;
-            }
-            let ptr = GlobalLock(hmem) as *mut u8;
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-                GlobalUnlock(hmem);
-                if SetClipboardData(*fmt, hmem).is_null() {
-                    GlobalFree(hmem);
-                }
-            } else {
-                GlobalFree(hmem);
-            }
-        }
-        write_history_exclusion_flags();
-        CloseClipboard();
-        true
-    }
+    report_restore(!formats.is_empty() && publish(formats, true))
 }
 
 #[cfg(target_os = "windows")]
 pub fn win_clear_clipboard() -> bool {
-    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard};
-    unsafe {
-        if !open_clipboard_retry() {
-            return false;
-        }
-        let ok = EmptyClipboard() != 0;
-        CloseClipboard();
-        ok
-    }
+    report_restore(publish(&[], false))
 }
 
 /// Write clipboard text on Windows while flagging it to be excluded from
@@ -387,7 +424,7 @@ pub fn write_clipboard_private(text: &str) -> bool {
     if text.is_empty() {
         return false;
     }
-    win_write_clipboard(text, true)
+    report_restore(win_write_clipboard(text, true))
 }
 
 #[cfg(target_os = "windows")]
@@ -407,42 +444,8 @@ fn win_read_clipboard() -> String {
 
 #[cfg(target_os = "windows")]
 fn win_write_clipboard(text: &str, exclude_history: bool) -> bool {
-    use windows_sys::Win32::Foundation::GlobalFree;
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, SetClipboardData,
-    };
-    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    const CF_UNICODETEXT: u32 = 13;
-
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes = wide.len() * std::mem::size_of::<u16>();
-
-    unsafe {
-        if !open_clipboard_retry() {
-            return false;
-        }
-        EmptyClipboard();
-        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        if hmem.is_null() {
-            CloseClipboard();
-            return false;
-        }
-        let ptr = GlobalLock(hmem) as *mut u16;
-        if !ptr.is_null() {
-            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-            GlobalUnlock(hmem);
-            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
-                GlobalFree(hmem);
-            }
-        } else {
-            GlobalFree(hmem);
-        }
-
-        if exclude_history {
-            write_history_exclusion_flags();
-        }
-
-        CloseClipboard();
-        true
-    }
+    if text.contains('\0') { return false }
+    let bytes = text.encode_utf16().chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes).collect();
+    publish(&[(13, bytes)], exclude_history)
 }

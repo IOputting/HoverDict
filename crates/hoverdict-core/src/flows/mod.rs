@@ -141,9 +141,10 @@ async fn read_selected_text(
     #[cfg(target_os = "macos")] origin: u32,
 ) -> Option<(String, Option<[i32; 4]>)> {
     #[cfg(target_os = "macos")]
-    if origin == 0 || origin != crate::platform::apple::pid()
-        || crate::platform::is_app_blacklisted(&ctx.state.config_snapshot().app_blacklist)
-    {
+    if origin == 0 || origin != crate::platform::apple::pid() {
+        return None;
+    }
+    if crate::platform::is_app_blacklisted(&ctx.state.config_snapshot().app_blacklist) {
         return None;
     }
     if ctx.ui.is_window_visible(WindowId::Pop) {
@@ -151,13 +152,22 @@ async fn read_selected_text(
     }
 
     let st = &ctx.state;
+    #[cfg(not(target_os = "macos"))]
+    let origin_window = sel_platform::foreground_id();
     st.selection
         .wait_for_probe(Duration::from_millis(220))
         .await;
     #[cfg(not(target_os = "macos"))]
+    let gesture = st.selection.current_gesture_id();
+    #[cfg(not(target_os = "macos"))]
+    if sel_platform::foreground_id() != origin_window ||
+        !st.selection.prepare_shortcut(gesture, origin_window) {
+        return None;
+    }
+    #[cfg(not(target_os = "macos"))]
     let cached_pending = st
         .selection
-        .take_pending_for_trigger(Duration::from_secs(15));
+        .take_permitted(Duration::from_secs(15), &st.config_snapshot().app_blacklist);
     #[cfg(not(target_os = "linux"))]
     let recent_gesture = st.selection.last_gesture_within(Duration::from_secs(15));
     #[cfg(target_os = "linux")]
@@ -176,7 +186,11 @@ async fn read_selected_text(
         SelectionReadPlan::UseCached(t, r) => (t, r),
         SelectionReadPlan::ReadWithCopyFallback | SelectionReadPlan::ReadPassive => {
             let use_copy_fallback = matches!(plan, SelectionReadPlan::ReadWithCopyFallback);
+            let blacklist = st.config_snapshot().app_blacklist.clone();
             let (t, rect) = tokio::task::spawn_blocking(move || {
+                if crate::platform::is_app_blacklisted(&blacklist) {
+                    return (String::new(), None);
+                }
                 let tctx = sel_platform::capture_target_ctx(None);
                 #[cfg(target_os = "macos")]
                 if origin == 0 || tctx.pid != origin {
@@ -186,6 +200,10 @@ async fn read_selected_text(
             })
             .await
             .unwrap_or_default();
+            #[cfg(target_os = "linux")]
+            if st.selection.foreign_primary(gesture, origin_window, &truncate_chars(&t, MAX_RAW_SELECTION_CHARS)) {
+                return None;
+            }
             #[cfg(target_os = "linux")]
             let t = apply_linux_hotkey_filter(
                 t,
@@ -200,11 +218,15 @@ async fn read_selected_text(
             (t, rect)
         }
     };
+    #[cfg(not(target_os = "macos"))]
+    if gesture != st.selection.current_gesture_id() || sel_platform::foreground_id() != origin_window {
+        return None;
+    }
     #[cfg(target_os = "macos")]
     if origin != crate::platform::apple::pid() {
         return None;
     }
-    if txt.is_empty() {
+    if txt.is_empty() || crate::platform::is_app_blacklisted(&st.config_snapshot().app_blacklist) {
         None
     } else {
         let sel_rect = sel_rect.or_else(|| {
@@ -264,7 +286,7 @@ pub fn handle_mouse_gesture(
                 crate::platform::is_app_blacklisted(&blacklist)
             })
             .await
-            .unwrap_or(cfg!(target_os = "macos"));
+            .unwrap_or(true);
             if blocked {
                 return;
             }

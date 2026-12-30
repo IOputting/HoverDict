@@ -65,9 +65,7 @@ fn format_request(action: &str, text: Option<&str>) -> String {
 /// Remove any filesystem IPC artifact on shutdown (Unix socket file; no-op on Windows).
 pub fn cleanup_runtime() {
     #[cfg(unix)]
-    {
-        let _ = std::fs::remove_file(crate::core::config::runtime_socket_path());
-    }
+    imp::stop_server();
 }
 
 #[cfg(unix)]
@@ -137,13 +135,16 @@ mod imp {
         F: Fn(String, Option<String>) + Send + Sync + 'static,
     {
         let active = Arc::new(AtomicUsize::new(0));
-        for stream in listener.incoming().flatten() {
-            if stop
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Acquire))
-            {
-                break;
-            }
+        while !stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
+            use std::os::fd::AsRawFd;
+            let mut fd = libc::pollfd {
+                fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0,
+            };
+            // Bounded wait lets shutdown join the listener even with no clients.
+            if unsafe { libc::poll(&mut fd, 1, 200) } <= 0 { continue }
+            let Ok((stream, _)) = listener.accept() else { continue };
+            if stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) { break }
+            if stream.set_nonblocking(false).is_err() { continue }
             let prev = active.fetch_add(1, Ordering::AcqRel);
             if prev >= MAX_CONCURRENT_CONNS {
                 active.fetch_sub(1, Ordering::AcqRel);
@@ -163,26 +164,71 @@ mod imp {
         }
     }
 
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+    struct Endpoint {
+        _lock: std::fs::File,
+        path: std::path::PathBuf,
+        dev: u64,
+        ino: u64,
+    }
+    impl Drop for Endpoint {
+        fn drop(&mut self) {
+            if let Ok(m) = std::fs::symlink_metadata(&self.path) {
+                if m.file_type().is_socket() && (m.dev(), m.ino()) == (self.dev, self.ino) {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
+    struct Server {
+        stop: Arc<AtomicBool>,
+        join: std::thread::JoinHandle<()>,
+    }
+    static SERVER: std::sync::Mutex<Option<Server>> = std::sync::Mutex::new(None);
+
+    pub(super) fn stop_server() {
+        let server = SERVER.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(server) = server {
+            server.stop.store(true, Ordering::Release);
+            let _ = server.join.join();
+        }
+    }
+
     pub(super) fn start_server<F>(on_command: F) -> bool
     where
         F: Fn(String, Option<String>) + Send + Sync + 'static,
     {
         let path = runtime_socket_path();
-        if path.exists() {
-            if is_instance_running() {
+        let mut slot = SERVER.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() { return false }
+        let Ok(lock) = std::fs::OpenOptions::new().read(true).write(true)
+            .create(true).truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW)
+            .open(path.with_extension("sock.lock")) else { return false };
+        if lock.try_lock().is_err() { return false }
+        // An older build may have no lock. Only ECONNREFUSED proves a stale socket.
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if !meta.file_type().is_socket() || meta.uid() != unsafe { libc::getuid() } {
                 return false;
             }
-            let _ = std::fs::remove_file(&path);
+            match UnixStream::connect(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                _ => return false,
+            }
+            if std::fs::remove_file(&path).is_err() { return false }
         }
-        let Ok(listener) = UnixListener::bind(&path) else {
-            return false;
-        };
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        let handler = Arc::new(on_command);
-        std::thread::Builder::new()
-            .name("hoverdict-ipc".into())
-            .spawn(move || serve_unix(listener, handler, None))
-            .is_ok()
+        let Ok(listener) = UnixListener::bind(&path) else { return false };
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { return false };
+        let owner = Endpoint { _lock: lock, path: path.clone(), dev: meta.dev(), ino: meta.ino() };
+        if std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).is_err()
+            || listener.set_nonblocking(true).is_err() { return false }
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let Ok(join) = std::thread::Builder::new().name("hoverdict-ipc".into()).spawn(move || {
+            let _owner = owner;
+            serve_unix(listener, Arc::new(on_command), Some(flag));
+        }) else { return false };
+        *slot = Some(Server { stop, join });
+        true
     }
 }
 

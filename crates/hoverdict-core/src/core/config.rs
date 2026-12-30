@@ -682,7 +682,11 @@ impl AppConfig {
             svc.api_key = crate::core::secrets::unprotect_secret_for(sid, &raw);
         }
         if should_save_initial || should_migrate_secrets {
-            let _ = cfg.save();
+            if let Err(e) = cfg.save() {
+                crate::core::log::warn("config", &format!("首次保存或迁移失败：{e}"));
+                #[cfg(target_os = "windows")]
+                crate::platform::send_notification("HoverDict", "配置迁移失败，原文件已保留，请在设置中重试");
+            }
         }
         (cfg, false)
     }
@@ -922,7 +926,7 @@ impl AppConfig {
         let path = Self::config_path();
         let mut disk_cfg = self.clone();
         for (sid, svc) in disk_cfg.services.iter_mut() {
-            svc.api_key = crate::core::secrets::protect_secret_for(sid, &svc.api_key);
+            svc.api_key = crate::core::secrets::protect_secret_for(sid, &svc.api_key)?;
         }
         let text = serde_json::to_string_pretty(&disk_cfg)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;

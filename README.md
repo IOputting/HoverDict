@@ -143,10 +143,14 @@ https://github.com/user-attachments/assets/d9b819cb-07e7-4370-8046-a917bd6914df
 irm https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/install | iex
 ```
 
-**卸载：**
+**卸载**
+
+请先从托盘退出 HoverDict。默认只移除本次安装的程序、匹配的快捷方式与自启动项，保留生词本、历史、设置和模型。自定义安装请使用安装时的 HOVERDICT_INSTALL_DIR。
 ```powershell
 irm https://raw.githubusercontent.com/IOputting/HoverDict/main/scripts/uninstall | iex
 ```
+
+本地运行 `./scripts/uninstall.ps1 -WhatIf` 可预览。仅在备份后显式追加 `-RemoveUserFiles` 才移除 config.json、vocab.json 和 history.json。缓存、模型和备份文件需自行检查。自定义路径的旧版安装如没有安装记录或对应快捷方式，请先核实程序路径并手动移除程序文件。
 
 ### Linux
 

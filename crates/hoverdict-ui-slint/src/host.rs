@@ -749,26 +749,16 @@ impl SlintUiRegistry {
         g.set_font_family(platform_default_font().into());
         let ctrl = SettingsController::attach(&win, Arc::clone(&self.ctx));
         {
-            let cache_c = Arc::clone(&self.cache);
-            let ctx_close = Arc::clone(&self.ctx);
             win.window().on_close_requested(move || {
                 hoverdict_core::controller::set_hotkey_recording(false);
-                cache_c.set_visible(WindowId::Settings, false);
-                let ctx_flush = Arc::clone(&ctx_close);
-                let _ = slint::invoke_from_event_loop(move || {
+                let _ = slint::invoke_from_event_loop(|| {
                     UI_REG.with(|cell| {
                         if let Some(reg) = cell.borrow_mut().as_mut() {
-                            if let Some((_, ref ctrl)) = reg.settings {
-                                ctrl.flush_pending_save(&ctx_flush);
-                            }
-                            if !reg.cache.is_visible(WindowId::Settings) {
-                                reg.settings = None;
-                                trim_process_working_set();
-                            }
+                            reg.destroy_window_now(WindowId::Settings);
                         }
                     });
                 });
-                CloseRequestResponse::HideWindow
+                CloseRequestResponse::KeepWindowShown
             });
         }
         {
@@ -1162,12 +1152,19 @@ impl SlintUiRegistry {
                 trim_process_working_set();
             }
             WindowId::Settings => {
-                if let Some((win, ctrl)) = self.settings.take() {
-                    ctrl.flush_pending_save(&self.ctx);
-                    let _ = win.hide();
+                if let Some((win, ctrl)) = &self.settings {
+                    ctrl.finish_save(win, &self.ctx, || {
+                        UI_REG.with(|cell| {
+                            if let Some(reg) = cell.borrow_mut().as_mut() {
+                                if let Some((win, _)) = reg.settings.take() {
+                                    let _ = win.hide();
+                                }
+                                reg.cache.set_visible(WindowId::Settings, false);
+                                trim_process_working_set();
+                            }
+                        });
+                    });
                 }
-                self.cache.set_visible(WindowId::Settings, false);
-                trim_process_working_set();
             }
             WindowId::Mini => self.hide_mini_now(),
         }
@@ -1768,6 +1765,14 @@ impl SlintUiRegistry {
                     ctrl.refresh_vocab_and_history(win);
                 }
             }
+            UiEvent::HistoryCleared => {
+                if let Some((win, ctrl)) = &self.mini {
+                    ctrl.forget_history(win);
+                }
+                if let Some((win, ctrl)) = &self.settings {
+                    ctrl.refresh_vocab_and_history(win);
+                }
+            }
             UiEvent::HistoryUpdated => {
                 if let Some((win, ctrl)) = &self.settings {
                     ctrl.refresh_vocab_and_history(win);
@@ -2058,20 +2063,13 @@ impl UiHost for SlintHost {
         let _ = slint::invoke_from_event_loop(|| {
             UI_REG.with(|cell| {
                 if let Some(reg) = cell.borrow_mut().as_mut() {
-                    if let Some((_, ref ctrl)) = reg.settings {
-                        ctrl.flush_pending_save_sync(&reg.ctx);
+                    if let Some((win, ctrl)) = &reg.settings {
+                        ctrl.finish_save(win, &reg.ctx, || { let _ = slint::quit_event_loop(); });
+                        return;
                     }
-                    let st = Arc::clone(&reg.ctx.state);
-                    hoverdict_core::runtime::block_on(async move {
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(3),
-                            st.config_save_lock.lock(),
-                        )
-                        .await;
-                    });
                 }
+                let _ = slint::quit_event_loop();
             });
-            let _ = slint::quit_event_loop();
         });
     }
 }

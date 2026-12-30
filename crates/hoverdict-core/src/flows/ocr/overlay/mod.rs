@@ -453,6 +453,8 @@ pub(super) async fn run_ocr_blocks_overlay(
     // so repeated labels/headers are translated once and fanned out to every matching block.
     // Form contextual requests before fragment-level deduplication or cache
     // lookup. Identical words may mean different things in different formulas.
+    // Count original indices before cache lookup, grouping and deduplication.
+    let expected_blocks = work_items.len();
     let mut contextual = context::prepare(&mut work_items, &text_rects, regions, &cfg);
     let unique_items = deduplicate_work_items(work_items);
 
@@ -683,18 +685,31 @@ pub(super) async fn run_ocr_blocks_overlay(
         .collect();
     done.extend(cached_done);
     if cfg.auto_copy_translation && st.overlay.seq.load(Ordering::SeqCst) == seq {
-        let mut sorted = done;
-        sorted.sort_by_key(|(idx, _)| *idx);
-        let all_txt = sorted
-            .into_iter()
-            .filter(|(_, t)| !t.is_empty())
-            .map(|(_, t)| t)
-            .collect::<Vec<_>>()
-            .join("\n");
-        if !all_txt.is_empty() {
-            drop(tokio::task::spawn_blocking(move || write_clipboard(&all_txt)));
+        match complete_page(done, expected_blocks, truncated_blocks) {
+            Some(text) => copy_if_current(ctx, seq, text),
+            None => send_notification("HoverDict OCR", "译文不完整，已跳过自动复制"),
         }
     }
+}
+
+// Formulae and intentional skips have no work index. Each submitted block,
+// including a repeated label, must produce exactly one non-empty translation.
+fn complete_page(mut done: Vec<(usize, String)>, expected: usize, truncated: usize) -> Option<String> {
+    if truncated != 0 || expected == 0 || done.len() != expected { return None }
+    done.sort_unstable_by_key(|(idx, _)| *idx);
+    if done.iter().enumerate().any(|(i, (idx, txt))| i != *idx || txt.trim().is_empty()) {
+        return None;
+    }
+    Some(done.into_iter().map(|(_, t)| t).collect::<Vec<_>>().join("\n"))
+}
+
+fn copy_if_current(ctx: &Arc<AppContext>, seq: u64, text: String) {
+    let ctx = Arc::clone(ctx);
+    drop(tokio::task::spawn_blocking(move || {
+        if ctx.state.overlay.seq.load(Ordering::SeqCst) == seq && !write_clipboard(&text) {
+            send_notification("HoverDict OCR", "复制失败，请手动重试");
+        }
+    }));
 }
 
 /// Show an in-place background-matched translation overlay directly over the selected text.
@@ -821,8 +836,7 @@ pub async fn show_selection_overlay(
         return;
     }
     if cfg.auto_copy_translation && outcome.error.is_none() && !outcome.text.is_empty() {
-        let cp = outcome.text.clone();
-        drop(tokio::task::spawn_blocking(move || write_clipboard(&cp)));
+        copy_if_current(ctx, seq, outcome.text.clone());
     }
     ctx.emit_overlay_block_update(OverlayBlockUpdate {
         seq,
@@ -835,6 +849,16 @@ pub async fn show_selection_overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_complete_pages_are_copied_in_order() {
+        let page = vec![(2, "a".into()), (0, "a".into()), (1, "b".into())];
+        assert_eq!(complete_page(page.clone(), 3, 0).as_deref(), Some("a\nb\na"));
+        assert!(complete_page(page.clone(), 3, 1).is_none());
+        assert!(complete_page(page[..2].to_vec(), 3, 0).is_none());
+        assert!(complete_page(vec![(0, "a".into()), (0, "b".into())], 2, 0).is_none());
+        assert!(complete_page(vec![(0, " ".into())], 1, 0).is_none());
+    }
 
     #[test]
     fn deduplicate_work_items_fans_out_indices() {

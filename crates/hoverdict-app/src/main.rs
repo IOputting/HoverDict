@@ -308,7 +308,6 @@ fn main() {
         }
         return;
     }
-    hoverdict_core::platform::ocr::ppocr::cleanup_pending_deletes();
     install_panic_hook();
 
     if let Some(code) = try_handle_cli() {
@@ -413,6 +412,8 @@ fn main() {
         }
         return;
     }
+    // Only the endpoint owner may recover interrupted model installations.
+    hoverdict_core::platform::ocr::ppocr::cleanup_pending_deletes();
 
     spawn_input_listener(Arc::clone(&ctx), listener_cfg);
     spawn_background_prewarm(Arc::clone(&ctx));
@@ -428,4 +429,5 @@ fn main() {
         hoverdict_core::core::log::error("slint", &format!("event loop error: {e}"));
     }
     ctx.cleanup_on_exit();
+    ipc::cleanup_runtime();
 }

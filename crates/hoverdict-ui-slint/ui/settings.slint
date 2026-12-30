@@ -148,6 +148,8 @@ export component SettingsWindow inherits Window {
     in-out property <string> footer-status: "所有更改自动保存并即时生效";
     // 0=muted, 1=success, 2=danger
     in-out property <int> footer-status-kind: 0;
+    in-out property <bool> can-discard-failed-edit: false;
+    callback discard-failed-edit();
 
     // --- Tab 0: General ---
     in-out property <int> theme-idx: 0; // 0=auto, 1=dark, 2=light
@@ -2336,6 +2338,10 @@ export component SettingsWindow inherits Window {
                     overflow: elide;
                     vertical-alignment: center;
                 }
+            if root.can-discard-failed-edit: PillBtn {
+                label: "放弃未保存修改并关闭";
+                clicked => { root.discard-failed-edit(); }
+            }
             }
         }
     }

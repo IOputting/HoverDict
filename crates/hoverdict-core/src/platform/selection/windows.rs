@@ -623,13 +623,16 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
         return None;
     }
 
-    // Snapshot clipboard (including screenshots / copied files up to 24 MiB) so synthetic
-    // copy works even right after taking a screenshot and restores the original payload intact.
+    let pid = ctx?.pid;
+    if pid == 0 { return None }
+    let seq_before = unsafe { GetClipboardSequenceNumber() };
     let prev_snap = win_snapshot_clipboard();
     if matches!(prev_snap, WinClipboardSnap::Unavailable) {
         return None;
     }
-    let seq_before = unsafe { GetClipboardSequenceNumber() };
+    if seq_before == 0 || !target_matches() || unsafe { GetClipboardSequenceNumber() } != seq_before {
+        return None;
+    }
 
     // 1. Try Ctrl+Insert first: copies in standard Win32 apps and terminals without
     //    ever sending Ctrl+C (SIGINT).
@@ -668,25 +671,18 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
         return None;
     }
 
-    let copied_raw = read_clipboard();
-    if unsafe { GetClipboardSequenceNumber() } == seq_after {
-        match prev_snap {
-            WinClipboardSnap::Empty => {
-                let _ = win_clear_clipboard();
-            }
-            WinClipboardSnap::Text(prev_clip) => {
-                if prev_clip.is_empty() {
-                    let _ = win_clear_clipboard();
-                } else if prev_clip != copied_raw {
-                    let _ = write_clipboard_private(&prev_clip);
-                }
-            }
-            WinClipboardSnap::Formats(prev_formats) => {
-                let _ = win_restore_clipboard_formats(&prev_formats);
-            }
-            WinClipboardSnap::Unavailable => {}
-        }
-    }
+    let copied_raw = crate::platform::clipboard::during_probe(seq_after, pid, || {
+        let value = read_clipboard();
+        // Both read and restore re-check ownership after OpenClipboard.
+        if unsafe { GetClipboardSequenceNumber() } != seq_after { return None }
+        let restored = match prev_snap {
+            WinClipboardSnap::Empty => win_clear_clipboard(),
+            WinClipboardSnap::Text(text) => write_clipboard_private(&text),
+            WinClipboardSnap::Formats(formats) => win_restore_clipboard_formats(&formats),
+            WinClipboardSnap::Unavailable => false,
+        };
+        (restored && target_matches()).then_some(value)
+    })?;
     let trimmed = copied_raw.trim().to_string();
     if trimmed.is_empty() {
         None
