@@ -246,7 +246,7 @@ fn extract_root_domain(host: &str) -> String {
     if matches!(
         last2.as_str(),
         "com.cn" | "net.cn" | "org.cn" | "gov.cn" | "co.uk" | "co.jp" | "com.hk" | "com.tw"
-    ) && parts.len() >= 3
+    )
     {
         format!("{}.{last2}", parts[parts.len() - 3])
     } else {
@@ -267,7 +267,7 @@ fn detect_image_mime(bytes: &[u8], header_ct: &str) -> Option<&'static str> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Some("image/jpeg");
     }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+    if &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some("image/webp");
     }
     // Reject remote SVG documents to avoid active-content / parser attack surface

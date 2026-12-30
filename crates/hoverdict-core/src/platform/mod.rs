@@ -555,7 +555,7 @@ pub(crate) fn selection_source_blocked(blacklist: &[String], app: Option<&str>) 
     };
     blacklist.iter().any(|entry| {
         let e = entry.trim().to_lowercase();
-        !e.is_empty() && (app == e || app.contains(&e))
+        !e.is_empty() && app.contains(&e)
     })
 }
 

@@ -49,6 +49,11 @@ struct SettingsInner {
     undecryptable: Vec<String>,
     selected_svc: String,
     svc_test_seq: u64,
+    ocr_snapshot: Option<hoverdict_core::platform::ocr::ppocr::OcrStorageStatus>,
+    ocr_scan_running: bool,
+    ocr_scan_again: bool,
+    ocr_jobs: usize,
+    ocr_poll_scheduled: bool,
     svc_tests: HashMap<String, ServiceTestState>,
     delete_confirm_gen: u64,
     ocr_delete_all_gen: u64,
@@ -97,6 +102,11 @@ impl SettingsController {
             undecryptable: secret_status.undecryptable_services,
             selected_svc,
             svc_test_seq: 0,
+            ocr_snapshot: None,
+            ocr_scan_running: false,
+            ocr_scan_again: false,
+            ocr_jobs: 0,
+            ocr_poll_scheduled: false,
             svc_tests: HashMap::new(),
             delete_confirm_gen: 0,
             ocr_delete_all_gen: 0,
@@ -1591,7 +1601,6 @@ impl SettingsController {
             let inner_c = Arc::clone(&inner);
             let ctx_c = Arc::clone(&ctx);
             let weak = win.as_weak();
-            let poll_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
             win.on_ocr_download_clicked(move |comp_id| {
                 let cid = comp_id.to_string();
                 let mirror = inner_c
@@ -1602,32 +1611,12 @@ impl SettingsController {
                     w.set_ocr_delete_all_confirm(false);
                     w.set_ocr_download_busy(true);
                 }
-                // Spawn a single shared UI progress poller while any component is downloading.
-                if poll_running
-                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-                {
-                    let poll_flag = Arc::clone(&poll_running);
-                    let weak_poll = weak.clone();
-                    let inner_poll = Arc::clone(&inner_c);
-                    hoverdict_core::runtime::spawn(async move {
-                        // Give the spawned download task a brief moment to register itself.
-                        tokio::time::sleep(Duration::from_millis(80)).await;
-                        loop {
-                            let weak_ui = weak_poll.clone();
-                            let inner_ui = Arc::clone(&inner_poll);
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(w) = weak_ui.upgrade() {
-                                    sync_ocr_storage_ui(&w, &inner_ui);
-                                }
-                            });
-                            if !hoverdict_core::platform::ocr::ppocr::has_active_downloads() {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(180)).await;
-                        }
-                        poll_flag.store(false, Ordering::SeqCst);
-                    });
+                let first = inner_c.lock().is_ok_and(|mut g| {
+                    g.ocr_jobs += 1;
+                    !std::mem::replace(&mut g.ocr_poll_scheduled, true)
+                });
+                if first {
+                    poll_ocr_progress(weak.clone(), Arc::clone(&inner_c));
                 }
                 let ctx_run = Arc::clone(&ctx_c);
                 let inner_done = Arc::clone(&inner_c);
@@ -1636,6 +1625,9 @@ impl SettingsController {
                     let res = controller::download_ocr_component(&ctx_run, cid, mirror).await;
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_done.upgrade() {
+                            if let Ok(mut g) = inner_done.lock() {
+                                g.ocr_jobs = g.ocr_jobs.saturating_sub(1);
+                            }
                             sync_ocr_storage_ui(&w, &inner_done);
                             match res {
                                 Ok(msg) => {
@@ -2691,28 +2683,62 @@ fn sync_ocr_config_to_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>
     win.set_ocr_mirror_idx(if o.download_mirror == "huggingface" { 1 } else { 0 });
 }
 
+fn poll_ocr_progress(weak: slint::Weak<SettingsWindow>, inner: Arc<Mutex<SettingsInner>>) {
+    slint::Timer::single_shot(Duration::from_millis(180), move || {
+        let Some(win) = weak.upgrade() else { return };
+        if inner.lock().is_ok_and(|mut g| {
+            g.ocr_poll_scheduled = g.ocr_jobs > 0;
+            g.ocr_poll_scheduled
+        }) {
+            render_ocr_snapshot(&win, &inner);
+            poll_ocr_progress(weak, inner);
+        }
+    });
+}
+
 fn sync_ocr_storage_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
-    let st = controller::get_ocr_storage_status();
-    let (ov_ready, sn_ready, hv_ready) = inner
-        .lock()
-        .map(|g| {
-            let o = &g.cfg.ocr;
-            (
-                hoverdict_core::platform::ocr::ppocr::is_pair_ready(
-                    &o.overlay.det_model,
-                    &o.overlay.rec_model,
-                ),
-                hoverdict_core::platform::ocr::ppocr::is_pair_ready(
-                    &o.snip_text.det_model,
-                    &o.snip_text.rec_model,
-                ),
-                hoverdict_core::platform::ocr::ppocr::is_pair_ready(
-                    &o.hover.det_model,
-                    &o.hover.rec_model,
-                ),
-            )
-        })
-        .unwrap_or((false, false, false));
+    {
+        let Ok(mut g) = inner.lock() else { return };
+        if g.ocr_scan_running {
+            g.ocr_scan_again = true;
+            return;
+        }
+        g.ocr_scan_running = true;
+    }
+    let weak = win.as_weak();
+    let inner = Arc::clone(inner);
+    hoverdict_core::runtime::spawn(async move {
+        let result = tokio::task::spawn_blocking(controller::get_ocr_storage_status).await;
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let again = {
+                let Ok(mut g) = inner.lock() else { return };
+                g.ocr_scan_running = false;
+                if let Ok(st) = result { g.ocr_snapshot = Some(st); }
+                std::mem::take(&mut g.ocr_scan_again)
+            };
+            if again {
+                sync_ocr_storage_ui(&win, &inner);
+            } else {
+                render_ocr_snapshot(&win, &inner);
+            }
+        });
+    });
+}
+
+fn render_ocr_snapshot(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
+    let Ok(g) = inner.lock() else { return };
+    let Some(mut st) = g.ocr_snapshot.clone() else { return };
+    let o = &g.cfg.ocr;
+    let installed = |id: &str| st.components.iter().any(|c| c.id == id && c.installed);
+    let ready = |det: &str, rec: &str| st.runtime_installed && installed(det) && installed(rec);
+    let ov_ready = ready(&o.overlay.det_model, &o.overlay.rec_model);
+    let sn_ready = ready(&o.snip_text.det_model, &o.snip_text.rec_model);
+    let hv_ready = ready(&o.hover.det_model, &o.hover.rec_model);
+    let jobs = g.ocr_jobs;
+    drop(g);
+    st.refresh_progress();
+    st.any_downloading |= jobs != 0;
 
     win.set_formula_ready(st.runtime_installed && st.components.iter().any(|c| {
         c.id == hoverdict_core::platform::ocr::ppocr::COMP_MFD && c.installed

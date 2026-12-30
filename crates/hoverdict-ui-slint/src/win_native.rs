@@ -293,6 +293,15 @@ pub fn apply_rounded_region(win: &slint::Window, radius_logical: f64, inset_logi
     let _ = (win, radius_logical, inset_logical);
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // Variants depend on the native backend.
+pub enum RegionResult {
+    Submitted,
+    Matched,
+    Retry,
+    Unsupported,
+}
+
 /// Apply a multi-rectangle rounded clip region on `OverlayWindow`.
 /// - Windows: `CombineRgn(RGN_OR)` + `SetWindowRgn`
 /// - Linux X11 / XWayland: `XShapeCombineRectangles` (`ShapeBounding` + `ShapeInput`)
@@ -300,7 +309,7 @@ pub fn apply_rounded_region(win: &slint::Window, radius_logical: f64, inset_logi
 /// Only the actual translated block rects and floating toolbar pill are painted/opaque;
 /// every pixel outside those rects is 100% native OS transparent & click-through.
 /// Passing an empty slice hides the entire overlay visually (e.g. during `Space` peek) while keeping focus.
-pub fn apply_overlay_region(win: &slint::Window, rects_logical: &[(f64, f64, f64, f64, f64)]) -> bool {
+pub fn apply_overlay_region(win: &slint::Window, rects_logical: &[(f64, f64, f64, f64, f64)]) -> RegionResult {
     #[cfg(target_os = "windows")]
     {
         let mut applied = false;
@@ -355,11 +364,11 @@ pub fn apply_overlay_region(win: &slint::Window, rects_logical: &[(f64, f64, f64
         if applied {
             win.request_redraw();
         }
-        applied
+        if applied { RegionResult::Submitted } else { RegionResult::Retry }
     }
     #[cfg(target_os = "linux")]
     {
-        let mut applied = false;
+        let mut result = RegionResult::Retry;
         let _ = win.with_winit_window(|w| {
             let sf = w.scale_factor().max(0.5);
             let mut xrects: Vec<XRectangle> = Vec::with_capacity(rects_logical.len() * 8);
@@ -374,18 +383,17 @@ pub fn apply_overlay_region(win: &slint::Window, rects_logical: &[(f64, f64, f64
                 let rad = (lr * sf).round().max(0.0) as i32;
                 xrects.extend(rounded_rect_scanlines(x0, y0, x1, y1, rad));
             }
-            apply_x11_shape_rects(w, &xrects);
-            applied = true;
+            result = apply_x11_shape_rects(w, &xrects);
         });
-        if applied {
+        if result == RegionResult::Submitted {
             win.request_redraw();
         }
-        applied
+        result
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = (win, rects_logical);
-        true
+        RegionResult::Unsupported
     }
 }
 
@@ -1338,10 +1346,11 @@ fn rounded_rect_scanlines(x0: i32, y0: i32, x1: i32, y1: i32, radius: i32) -> Ve
 }
 
 #[cfg(target_os = "linux")]
-fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) {
+fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) -> RegionResult {
     use std::sync::{Mutex, OnceLock};
     let Some(xid) = x11_window_id(w) else {
-        return;
+        use raw_window_handle::HasWindowHandle;
+        return if w.window_handle().is_err() { RegionResult::Retry } else { RegionResult::Unsupported };
     };
     type LastShapeCache = Mutex<Option<(u64, Vec<XRectangle>)>>;
     static LAST_SHAPE: OnceLock<LastShapeCache> = OnceLock::new();
@@ -1349,15 +1358,15 @@ fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) {
     if let Ok(g) = cache.lock() {
         if let Some((prev_id, prev_rects)) = g.as_ref() {
             if *prev_id == xid && prev_rects.as_slice() == rects {
-                return;
+                return RegionResult::Matched;
             }
         }
     }
     let Some(fns) = linux_x11::load() else {
-        return;
+        return RegionResult::Unsupported;
     };
     let Some(combine_rects) = fns.xshape_combine_rectangles else {
-        return;
+        return RegionResult::Unsupported;
     };
     const SHAPE_BOUNDING: std::ffi::c_int = 0;
     const SHAPE_INPUT: std::ffi::c_int = 2;
@@ -1366,7 +1375,7 @@ fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) {
     unsafe {
         let dpy = (fns.open_display)(std::ptr::null());
         if dpy.is_null() {
-            return;
+            return RegionResult::Retry;
         }
         let ptr = if rects.is_empty() {
             std::ptr::null()
@@ -1402,6 +1411,7 @@ fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) {
     if let Ok(mut g) = cache.lock() {
         *g = Some((xid, rects.to_vec()));
     }
+    RegionResult::Submitted
 }
 
 #[cfg(all(test, target_os = "linux"))]

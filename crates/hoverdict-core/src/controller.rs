@@ -379,6 +379,27 @@ pub fn translate_single_service(
     Ok(attempt_id)
 }
 
+/// Invalidate buffered callbacks before dropping the active card tasks.
+pub fn cancel_mini_query(ctx: &AppContext) -> u64 {
+    let mini = &ctx.state.mini;
+    let id = mini.query_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    mini.abort_query_tasks();
+    id
+}
+
+pub async fn copy_card_if_current(
+    text: String,
+    current: impl FnOnce() -> bool + Send + 'static,
+) -> Option<bool> {
+    tokio::task::spawn_blocking(move || current().then(|| write_clipboard(&text)))
+        .await.unwrap_or(Some(false))
+}
+
+#[tokio::test]
+async fn obsolete_copy_is_skipped() {
+    assert_eq!(copy_card_if_current(String::new(), || false).await, None);
+}
+
 pub fn copy_text(text: String) {
     crate::runtime::spawn_blocking(move || {
         write_clipboard(&text);

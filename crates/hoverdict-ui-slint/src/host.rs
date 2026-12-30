@@ -1085,7 +1085,8 @@ impl SlintUiRegistry {
     }
 
     fn hide_mini_now(&mut self) {
-        if let Some((win, _)) = &self.mini {
+        if let Some((win, mini)) = &self.mini {
+            mini.cancel_on_hide(win, &self.ctx);
             if let Some(geom) = read_window_inner_geom(win.window()) {
                 persist_window_geom(Arc::clone(&self.ctx.state), MINI_GEOMETRY, geom, true);
             }

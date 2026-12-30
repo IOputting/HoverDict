@@ -327,6 +327,20 @@ pub fn cancel_active_download() {
     }
 }
 
+impl OcrStorageStatus {
+    /// Refresh only the in-memory progress counters; never touch the file system.
+    pub fn refresh_progress(&mut self) {
+        let active = ACTIVE_DOWNLOADS.lock_safe();
+        self.any_downloading = !active.is_empty();
+        for item in &mut self.components {
+            let task = active.get(&item.id);
+            item.downloading = task.is_some();
+            item.download_progress = task.map_or(0.0, |d| d.progress);
+            item.download_text = task.map(|d| d.status_text.clone()).unwrap_or_default();
+        }
+    }
+}
+
 pub fn get_storage_status() -> OcrStorageStatus {
     let runtime_pending = is_runtime_pending_delete();
     let runtime_ok = is_runtime_installed();

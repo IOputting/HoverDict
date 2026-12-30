@@ -180,18 +180,9 @@ pub(super) fn run_tesseract_lang_timeout_res(
     }
 }
 
-pub(super) fn run_tesseract_lang_timeout(
-    png_bytes: &[u8],
-    lang: &str,
-    psm: &str,
-    tsv: bool,
-    timeout: Duration,
-) -> Option<String> {
-    run_tesseract_lang_timeout_res(Cow::Borrowed(png_bytes), lang, psm, tsv, timeout).ok()
-}
-
-pub(super) fn run_tesseract_lang(png_bytes: &[u8], lang: &str, psm: &str, tsv: bool) -> Option<String> {
-    run_tesseract_lang_timeout(png_bytes, lang, psm, tsv, TESSERACT_HOVER_TIMEOUT)
+pub(super) fn run_hover_tsv(image: &[u8], lang: &str, psm: &str) -> Option<String> {
+    run_tesseract_lang_timeout_res(Cow::Borrowed(image), lang, psm, true, TESSERACT_HOVER_TIMEOUT)
+        .ok()
 }
 
 pub(super) fn run_tesseract_region_res(

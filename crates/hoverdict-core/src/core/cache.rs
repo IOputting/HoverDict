@@ -196,14 +196,111 @@ pub fn hover_result_has_valid_meaning(
     !(is_cross_lang && trimmed.eq_ignore_ascii_case(word.trim()))
 }
 
-/// Persistent disk-backed LRU cache for hover-lookup word translations (used when `keep_hover_cache` is enabled).
-/// Stores `Arc<TranslationResult>` so periodic disk flushes only bump refcounts under the mutex.
-struct HoverWordStore {
-    entries: HashMap<String, (Arc<TranslationResult>, u64)>,
-    seq: u64,
-    write_version: u64,
-    flushed_version: u64,
+// The shard assignment is part of the v2 disk format. Keep it stable across processes.
+const SHARDS: usize = 32;
+const SHARD_CAP: usize = 20_000 / SHARDS;
+const SHARD_BYTES: usize = 1024 * 1024;
+const HOVER_TTL: u64 = 30 * 24 * 3600;
+
+fn shard_id(key: &str) -> usize {
+    let hash = key.bytes().fold(0x811c9dc5_u32, |h, b| (h ^ b as u32).wrapping_mul(0x01000193));
+    hash as usize % SHARDS
 }
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+struct HoverEntry {
+    value: Arc<TranslationResult>,
+    rank: u64,
+    created: u64,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct HoverShard {
+    entries: HashMap<String, HoverEntry>,
+    order: std::collections::BTreeSet<(u64, String)>,
+    seq: u64,
+    bytes: usize,
+    dirty: bool,
+}
+
+type Snapshot = Vec<(String, u64, u64, Arc<TranslationResult>)>;
+type DiskRow = (String, u64, u64, TranslationResult);
+
+impl HoverShard {
+    fn remove(&mut self, key: &str) {
+        if let Some(old) = self.entries.remove(key) {
+            self.order.remove(&(old.rank, key.to_owned()));
+            self.bytes -= old.bytes;
+            self.dirty = true;
+        }
+    }
+
+    fn insert(&mut self, key: String, value: TranslationResult, created: u64, bytes: usize) {
+        if bytes > SHARD_BYTES - 2 { return; }
+        self.remove(&key);
+        while self.entries.len() >= SHARD_CAP || self.bytes + bytes + 2 > SHARD_BYTES {
+            let Some((_, oldest)) = self.order.first().cloned() else { break };
+            self.remove(&oldest);
+        }
+        self.seq += 1;
+        self.order.insert((self.seq, key.clone()));
+        self.entries.insert(key, HoverEntry { value: Arc::new(value), rank: self.seq, created, bytes });
+        self.bytes += bytes;
+        self.dirty = true;
+    }
+
+    fn touch(&mut self, key: &str) -> Option<Arc<TranslationResult>> {
+        let entry = self.entries.get_mut(key)?;
+        self.order.remove(&(entry.rank, key.to_owned()));
+        self.seq += 1;
+        entry.rank = self.seq;
+        self.order.insert((entry.rank, key.to_owned()));
+        self.dirty = true;
+        Some(Arc::clone(&entry.value))
+    }
+
+    fn snapshot(&mut self) -> Option<Snapshot> {
+        if !std::mem::take(&mut self.dirty) { return None; }
+        Some(self.entries.iter().map(|(key, row)| {
+            (key.clone(), row.rank, row.created, Arc::clone(&row.value))
+        }).collect())
+    }
+
+    fn restore(&mut self, mut rows: Vec<DiskRow>, index: usize, now: u64) {
+        rows.sort_unstable_by_key(|row| row.1);
+        for (key, _, created, value) in rows {
+            if shard_id(&key) != index || created > now || now - created >= HOVER_TTL { continue; }
+            let bytes = entry_size(&key, &value);
+            self.insert(key, value, created, bytes);
+        }
+        self.dirty = false;
+    }
+}
+
+fn entry_size(key: &str, value: &TranslationResult) -> usize {
+    // Include separators and the maximum decimal width of both counters.
+    serde_json::to_vec(&(key, u64::MAX, u64::MAX, value))
+        .map_or(usize::MAX, |json| json.len() + 1)
+}
+
+fn encode_snapshot(rows: &Snapshot) -> Option<Vec<u8>> {
+    let refs: Vec<_> = rows.iter().map(|(k, r, t, v)| (k, r, t, v.as_ref())).collect();
+    serde_json::to_vec(&refs).ok().filter(|b| b.len() <= SHARD_BYTES)
+}
+
+#[derive(Default)]
+struct HoverWordStore {
+    shards: [HoverShard; SHARDS],
+}
+
+impl HoverWordStore {
+    fn dirty(&self) -> bool { self.shards.iter().any(|s| s.dirty) }
+}
+
 
 static HOVER_WORD_CACHE: OnceLock<Mutex<HoverWordStore>> = OnceLock::new();
 static HOVER_FLUSH_SCHEDULED: std::sync::atomic::AtomicBool =
@@ -224,30 +321,41 @@ pub fn prewarm_hover_word_cache() {
     let _ = hover_word_store();
 }
 
-fn hover_word_store() -> &'static Mutex<HoverWordStore> {
-    HOVER_WORD_CACHE.get_or_init(|| {
-        let map = std::fs::read_to_string(hover_cache_path())
-            .ok()
-            .and_then(|s| serde_json::from_str::<HashMap<String, TranslationResult>>(&s).ok())
-            .unwrap_or_default();
-        let mut seq = 0u64;
-        let entries = map
-            .into_iter()
-            .map(|(k, v)| {
-                seq = seq.saturating_add(1);
-                (k, (Arc::new(v), seq))
-            })
-            .collect();
-        Mutex::new(HoverWordStore {
-            entries,
-            seq,
-            write_version: 0,
-            flushed_version: 0,
-        })
-    })
+fn shard_path(index: usize) -> PathBuf {
+    cache_dir().join(format!("hover_words.v2-{index:02}.json"))
 }
 
-const HOVER_WORD_CACHE_CAP: usize = 20000;
+fn read_bounded(path: &std::path::Path, max: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    std::fs::File::open(path).ok()?.take(max as u64 + 1).read_to_end(&mut data).ok()?;
+    (data.len() <= max).then_some(data)
+}
+
+fn hover_word_store() -> &'static Mutex<HoverWordStore> {
+    HOVER_WORD_CACHE.get_or_init(|| {
+        let mut store = HoverWordStore::default();
+        let now = now_secs();
+        if (0..SHARDS).any(|i| shard_path(i).exists()) {
+            for (index, shard) in store.shards.iter_mut().enumerate() {
+                if let Some(rows) = read_bounded(&shard_path(index), SHARD_BYTES)
+                    .and_then(|raw| serde_json::from_slice::<Vec<DiskRow>>(&raw).ok())
+                {
+                    shard.restore(rows, index, now);
+                }
+            }
+        } else if let Some(legacy) = read_bounded(&hover_cache_path(), SHARDS * SHARD_BYTES)
+            .and_then(|raw| serde_json::from_slice::<HashMap<String, TranslationResult>>(&raw).ok())
+        {
+            // Legacy entries lack timestamps. Preserve the old file for rollback.
+            for (key, value) in legacy {
+                let bytes = entry_size(&key, &value);
+                store.shards[shard_id(&key)].insert(key, value, now, bytes);
+            }
+        }
+        Mutex::new(store)
+    })
+}
 
 pub fn get_hover_word_cache(
     service_id: &str,
@@ -256,38 +364,22 @@ pub fn get_hover_word_cache(
     word: &str,
 ) -> Option<TranslationResult> {
     let key = hover_cache_key(service_id, config_fp, target_lang, word);
-    let mut needs_flush = false;
-    let result = {
+    let value = {
         let mut guard = hover_word_store().lock_safe();
-        let invalid = guard
-            .entries
-            .get(&key)
-            .map(|(res, _)| {
-                res.service_id != service_id
-                    || !hover_result_has_valid_meaning(word, target_lang, res)
-            })
-            .unwrap_or(false);
-        if invalid {
-            guard.entries.remove(&key);
-            guard.write_version = guard.write_version.saturating_add(1);
-            needs_flush = true;
+        let shard = &mut guard.shards[shard_id(&key)];
+        let row = shard.entries.get(&key)?;
+        if now_secs().saturating_sub(row.created) >= HOVER_TTL
+            || row.value.service_id != service_id
+            || !hover_result_has_valid_meaning(word, target_lang, &row.value)
+        {
+            shard.remove(&key);
             None
         } else {
-            let next_seq = guard.seq.saturating_add(1);
-            if let Some((res, last_hit)) = guard.entries.get_mut(&key) {
-                *last_hit = next_seq;
-                let cloned = (**res).clone();
-                guard.seq = next_seq;
-                Some(cloned)
-            } else {
-                None
-            }
+            shard.touch(&key)
         }
     };
-    if needs_flush {
-        schedule_hover_cache_flush();
-    }
-    result
+    schedule_hover_cache_flush();
+    value.as_deref().cloned()
 }
 
 static HOVER_FLUSH_LOCK: Mutex<()> = Mutex::new(());
@@ -297,33 +389,13 @@ pub fn flush_hover_word_cache() {
         return;
     };
     let _flush_guard = HOVER_FLUSH_LOCK.lock_safe();
-    let snapshot = {
-        let guard = store.lock_safe();
-        if guard.write_version <= guard.flushed_version {
-            None
-        } else {
-            let pairs: Vec<(String, Arc<TranslationResult>)> = guard
-                .entries
-                .iter()
-                .map(|(k, (v, _))| (k.clone(), Arc::clone(v)))
-                .collect();
-            Some((guard.write_version, pairs))
-        }
-    };
-    if let Some((snap_ver, pairs)) = snapshot {
-        let map_ref: HashMap<&str, &TranslationResult> = pairs
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_ref()))
-            .collect();
-        if let Ok(json) = serde_json::to_string(&map_ref) {
-            let path = hover_cache_path();
-            if crate::core::config::atomic_write_bytes(&path, json.as_bytes(), false).is_ok() {
-                let mut guard = store.lock_safe();
-                if snap_ver > guard.flushed_version {
-                    guard.flushed_version = snap_ver;
-                }
-            }
-        }
+    for index in 0..SHARDS {
+        let Some(rows) = store.lock_safe().shards[index].snapshot() else { continue };
+        let ok = encode_snapshot(&rows).is_some_and(|json| {
+            crate::core::config::atomic_write_bytes(&shard_path(index), &json, false).is_ok()
+        });
+        // A concurrent mutation sets dirty again, even if this write succeeds.
+        if !ok { store.lock_safe().shards[index].dirty = true; }
     }
 }
 
@@ -337,36 +409,21 @@ fn schedule_hover_cache_flush() {
     }
     if std::thread::Builder::new()
         .name("hoverdict-cache-flush".into())
-        .spawn(move || loop {
-            for _ in 0..4 {
-                std::thread::sleep(Duration::from_secs(5));
+        .spawn(move || {
+            let mut delay = 5;
+            loop {
+                std::thread::sleep(Duration::from_secs(delay));
                 flush_hover_word_cache();
-                let still_dirty = HOVER_WORD_CACHE
-                    .get()
-                    .map(|s| {
-                        let g = s.lock_safe();
-                        g.write_version > g.flushed_version
-                    })
-                    .unwrap_or(false);
-                if !still_dirty {
-                    break;
+                let Some(store) = HOVER_WORD_CACHE.get() else { break };
+                let guard = store.lock_safe();
+                if !guard.dirty() {
+                    // Release the scheduler flag under the same lock that guards mutations.
+                    HOVER_FLUSH_SCHEDULED.store(false, Ordering::SeqCst);
+                    return;
                 }
+                delay = (delay * 2).min(300);
             }
             HOVER_FLUSH_SCHEDULED.store(false, Ordering::SeqCst);
-            let still_dirty = HOVER_WORD_CACHE
-                .get()
-                .map(|s| {
-                    let g = s.lock_safe();
-                    g.write_version > g.flushed_version
-                })
-                .unwrap_or(false);
-            if !still_dirty
-                || HOVER_FLUSH_SCHEDULED
-                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_err()
-            {
-                break;
-            }
         })
         .is_err()
     {
@@ -385,28 +442,37 @@ pub fn put_hover_word_cache(
         return;
     }
     let key = hover_cache_key(service_id, config_fp, target_lang, word);
-    {
-        let mut guard = hover_word_store().lock_safe();
-        if guard.entries.len() >= HOVER_WORD_CACHE_CAP && !guard.entries.contains_key(&key) {
-            if let Some(evict_key) = guard
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, last_hit))| *last_hit)
-                .map(|(k, _)| k.clone())
-            {
-                guard.entries.remove(&evict_key);
-            }
-        }
-        let mut stored = res.clone();
-        stored.timing_ms = 0;
-        stored.is_streaming = false;
-        stored.is_finished = true;
-        guard.seq = guard.seq.saturating_add(1);
-        let seq = guard.seq;
-        guard.entries.insert(key, (Arc::new(stored), seq));
-        guard.write_version = guard.write_version.saturating_add(1);
-    }
+    let mut stored = res.clone();
+    stored.timing_ms = 0;
+    stored.is_streaming = false;
+    stored.is_finished = true;
+    let bytes = entry_size(&key, &stored);
+    hover_word_store().lock_safe().shards[shard_id(&key)].insert(key, stored, now_secs(), bytes);
     schedule_hover_cache_flush();
+}
+
+#[test]
+fn hover_shards_restore_heat_expire_and_bound_writes() {
+    let mut shard = HoverShard::default();
+    let value = crate::services::empty_result("youdao", "sample", "zh-CN");
+    let keys: Vec<_> = (0..).map(|n| n.to_string()).filter(|k| shard_id(k) == 0)
+        .take(SHARD_CAP + 1).collect();
+    for key in &keys[..SHARD_CAP] {
+        shard.insert(key.clone(), value.clone(), 10, entry_size(key, &value));
+    }
+    shard.touch(&keys[0]).unwrap();
+    let bytes = encode_snapshot(&shard.snapshot().unwrap()).unwrap();
+    assert!(shard.snapshot().is_none());
+    let mut loaded = HoverShard::default();
+    loaded.restore(serde_json::from_slice(&bytes).unwrap(), 0, 11);
+    loaded.insert(keys[SHARD_CAP].clone(), value.clone(), 11, entry_size(&keys[SHARD_CAP], &value));
+    assert!(loaded.entries.contains_key(&keys[0]));
+    assert!(!loaded.entries.contains_key(&keys[1]));
+    loaded.insert("huge".into(), value, 11, SHARD_BYTES);
+    assert!(!loaded.entries.contains_key("huge"));
+    let mut expired = HoverShard::default();
+    expired.restore(serde_json::from_slice(&bytes).unwrap(), 0, 10 + HOVER_TTL);
+    assert!(expired.entries.is_empty());
 }
 
 /// Resolve and verify HoverDict's private temporary directory.

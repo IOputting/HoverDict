@@ -105,21 +105,6 @@ pub(super) fn format_translation_text(
     None
 }
 
-pub(super) fn response_matches_expected_lines(
-    translated: &str,
-    expected_lines: Option<usize>,
-) -> bool {
-    let Some(expected) = expected_lines else {
-        return true;
-    };
-    translated
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .count()
-        == expected
-}
-
 pub(super) fn select_overlay_candidates(
     cfg: &crate::core::config::AppConfig,
     text: &str,
@@ -206,7 +191,7 @@ impl Expected<'_> {
     fn accepts(&self, text: &str) -> bool {
         match self {
             Self::Text => true,
-            Self::Lines(n) => response_matches_expected_lines(text, Some(*n)),
+            Self::Lines(n) => text.lines().filter(|line| !line.trim().is_empty()).count() == *n,
             Self::Context(plan) => plan.restore(text).is_some(),
         }
     }
@@ -216,6 +201,12 @@ pub(super) struct RaceOutcome {
     pub text: String,
     pub error: Option<String>,
     pub service_id: Option<String>,
+}
+
+// The timeout and failure paths share this gate. A failed free backup
+// must not start a paid candidate while an earlier request is still running.
+fn may_launch(in_flight: usize, protected_running: bool, protected_next: bool) -> bool {
+    in_flight == 0 || (!protected_running && !protected_next)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -269,11 +260,23 @@ pub(super) async fn translate_fastest_race(
     let mut next_hedge_at = deadline;
     let mut last_err: Option<String> = None;
 
+    let permitted = |idx: usize, active: usize| {
+        candidates.get(idx).is_some_and(|next| {
+            // A protected request always starts alone. It is therefore still
+            // running exactly when active > 0 and the last launch was protected.
+            let previous_protected = idx.checked_sub(1).is_some_and(|n|
+                crate::services::should_avoid_speculative_hedge(&candidates[n], &cfg));
+            may_launch(active, previous_protected,
+                crate::services::should_avoid_speculative_hedge(next, &cfg))
+        })
+    };
     let launch_next = |next_idx: &mut usize,
                        in_flight: &mut usize,
                        next_hedge_at: &mut tokio::time::Instant,
                        handles: &mut Vec<tokio::task::JoinHandle<()>>| {
-        if *next_idx >= candidates.len() || state.overlay.seq.load(Ordering::SeqCst) != seq {
+        if !permitted(*next_idx, *in_flight)
+            || tokio::time::Instant::now() >= deadline
+            || state.overlay.seq.load(Ordering::SeqCst) != seq {
             return;
         }
         let sid = candidates[*next_idx].clone();
@@ -286,6 +289,8 @@ pub(super) async fn translate_fastest_race(
         let tgt = target.clone();
         let tx_c = tx.clone();
         let sid_task = sid.clone();
+        let attempt = *next_idx + 1;
+        let reason = if attempt == 1 { "primary" } else if *in_flight > 0 { "parallel" } else { "fallback" };
         handles.push(crate::runtime::spawn(async move {
             let Ok(_permit) = sem.acquire_owned().await else {
                 return;
@@ -293,6 +298,9 @@ pub(super) async fn translate_fastest_race(
             if st_task.overlay.seq.load(Ordering::SeqCst) != seq {
                 return;
             }
+            crate::core::log::info("overlay", &format!(
+                "page={seq} attempt={attempt} service={sid_task} trigger={reason}"
+            ));
             let t0 = Instant::now();
             let res = eng
                 .translate_one(seq, &sid_task, &c, &t, &src_lang, &tgt, false, |_| {})
@@ -328,8 +336,7 @@ pub(super) async fn translate_fastest_race(
             }
         }
 
-        let can_speculative_hedge = next_idx < candidates.len()
-            && !crate::services::should_avoid_speculative_hedge(&candidates[next_idx], &cfg);
+        let can_speculative_hedge = permitted(next_idx, in_flight);
         let cancel_tick = tokio::time::Instant::now() + Duration::from_millis(200);
         let wait_until = if can_speculative_hedge {
             deadline.min(next_hedge_at).min(cancel_tick)
@@ -354,12 +361,14 @@ pub(super) async fn translate_fastest_race(
                         service_id: Some(sid),
                     };
                 }
+                crate::core::log::info("overlay", &format!("page={seq} service={sid} retry=invalid_layout"));
                 record_service_failure(&sid);
                 last_err = Some("译文行数或占位符不匹配".into());
                 launch_next(&mut next_idx, &mut in_flight, &mut next_hedge_at, &mut handles);
             }
             Ok(Some((sid, _elapsed_ms, Err(e)))) => {
                 in_flight = in_flight.saturating_sub(1);
+                crate::core::log::info("overlay", &format!("page={seq} service={sid} retry=service_failure"));
                 record_service_failure(&sid);
                 last_err = Some(e);
                 launch_next(&mut next_idx, &mut in_flight, &mut next_hedge_at, &mut handles);
@@ -397,6 +406,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn metered_requests_never_overlap_even_after_a_quick_failure() {
+        assert!(may_launch(1, false, false)); // A still running, free B starts
+        assert!(!may_launch(1, false, true)); // B failed, paid C waits
+        assert!(may_launch(0, false, true)); // A failed too
+        assert!(!may_launch(1, true, false)); // paid C runs alone
+    }
+
+    #[test]
     fn concise_word_meaning_strips_pos_and_extra_defs() {
         assert_eq!(
             extract_concise_word_meaning(
@@ -420,10 +437,10 @@ mod tests {
 
     #[test]
     fn batch_line_count_validation_rejects_merged_response() {
-        assert!(response_matches_expected_lines("a\nb\nc", Some(3)));
-        assert!(response_matches_expected_lines("a\n\nb\n c \n", Some(3)));
-        assert!(!response_matches_expected_lines("merged into one line", Some(3)));
-        assert!(response_matches_expected_lines("any text", None));
+        assert!(Expected::Lines(3).accepts("a\nb\nc"));
+        assert!(Expected::Lines(3).accepts("a\n\nb\n c \n"));
+        assert!(!Expected::Lines(3).accepts("merged into one line"));
+        assert!(Expected::Text.accepts("any text"));
     }
 
     #[test]

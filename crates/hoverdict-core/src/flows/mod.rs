@@ -114,15 +114,11 @@ fn apply_linux_hotkey_filter(
 }
 
 fn resolve_fallback_selection_rect(
-    rect: Option<[i32; 4]>,
     recent_drag_span: Option<[i32; 4]>,
     recent_consumed_rect: Option<[i32; 4]>,
     fallback_anchor: Option<(i32, i32)>,
     text: &str,
 ) -> Option<[i32; 4]> {
-    if rect.is_some() {
-        return rect;
-    }
     if let Some(span) = recent_drag_span {
         if let Some(r) = selection::compute_selection_rect(Some(span), None, None, text) {
             return Some(r);
@@ -233,7 +229,6 @@ async fn read_selected_text(
             let effective_anchor = fallback_anchor
                 .or_else(|| st.selection.recent_gesture_anchor(Duration::from_secs(3)));
             resolve_fallback_selection_rect(
-                None,
                 st.selection.recent_drag_span(Duration::from_secs(20)),
                 st.selection.recent_consumed_rect(Duration::from_secs(20)),
                 effective_anchor,
@@ -559,21 +554,11 @@ mod tests {
 
     #[test]
     fn fallback_selection_rect_prefers_original_text_over_gesture_end() {
-        // 1. Exact rect wins over everything.
-        assert_eq!(
-            resolve_fallback_selection_rect(
-                Some([10, 20, 100, 30]),
-                Some([50, 60, 200, 62]),
-                Some([70, 80, 90, 25]),
-                Some((400, 500)),
-                "hello world",
-            ),
-            Some([10, 20, 100, 30])
-        );
+        // No bounds, drag or anchor: leave the rectangle unknown.
+        assert_eq!(resolve_fallback_selection_rect(None, None, None, "hello"), None);
 
         // 2. When UIA/copy fallback returns None, recent drag span covers the dragged text.
         let from_drag = resolve_fallback_selection_rect(
-            None,
             Some([200, 300, 420, 304]),
             Some([70, 80, 90, 25]),
             Some((600, 310)),
@@ -587,7 +572,6 @@ mod tests {
         assert_eq!(
             resolve_fallback_selection_rect(
                 None,
-                None,
                 Some([70, 80, 90, 25]),
                 Some((600, 310)),
                 "selected sentence",
@@ -597,7 +581,6 @@ mod tests {
 
         // 4. Keyboard selection + mouse gesture falls back to gesture start pos (not end pos).
         let from_anchor = resolve_fallback_selection_rect(
-            None,
             None,
             None,
             Some((250, 300)),

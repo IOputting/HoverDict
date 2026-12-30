@@ -520,14 +520,6 @@ fn is_selection_highlight_rgb(p: [u8; 3]) -> bool {
     b >= 140 && b > r + 35 && b > g + 15
 }
 
-pub(super) fn sample_rgb_border_color(
-    rgb: &image::RgbImage,
-    filter_selection_blue: bool,
-) -> (String, String, bool) {
-    let (w, h) = rgb.dimensions();
-    sample_rgb_rect_border_color(rgb, 0, 0, w, h, filter_selection_blue)
-}
-
 fn sample_rgb_rect_border_stats(
     rgb: &image::RgbImage,
     rx: u32,
@@ -621,16 +613,9 @@ fn sample_rgb_rect_border_stats(
     (bg_rgb, is_dark, is_flat)
 }
 
-fn sample_rgb_rect_border_color(
-    rgb: &image::RgbImage,
-    rx: u32,
-    ry: u32,
-    w: u32,
-    h: u32,
-    filter_selection_blue: bool,
-) -> (String, String, bool) {
-    let (bg_rgb, is_dark, _) =
-        sample_rgb_rect_border_stats(rgb, rx, ry, w, h, filter_selection_blue);
+pub(super) fn sample_selection_border_color(rgb: &image::RgbImage) -> (String, String, bool) {
+    let (w, h) = rgb.dimensions();
+    let (bg_rgb, is_dark, _) = sample_rgb_rect_border_stats(rgb, 0, 0, w, h, true);
     let bg = format!("#{:02x}{:02x}{:02x}", bg_rgb[0], bg_rgb[1], bg_rgb[2]);
     let fg = if is_dark {
         "#faf6ee".to_string()
@@ -803,7 +788,7 @@ mod tests {
         for x in 0..40 {
             img.put_pixel(x, 0, image::Rgb([250, 250, 250]));
         }
-        let (bg, _, is_dark) = sample_rgb_border_color(&img, true);
+        let (bg, _, is_dark) = sample_selection_border_color(&img);
         assert!(!is_dark);
         assert_eq!(bg, "#fafafa");
     }

@@ -45,15 +45,23 @@ fn try_handle_cli() -> Option<i32> {
             Err(e) => { eprintln!("Keyring cleanup failed: {e}"); 1 }
         });
     }
-    if args.len() >= 3 && args[1] == "--ctl" {
+    if args.get(1).is_some_and(|s| s == "--ctl") {
+        if args.len() < 3 {
+            eprintln!("--ctl requires an action");
+            return Some(2);
+        }
         let action = args[2].as_str();
         let text = if args.len() > 3 {
             Some(args[3..].join(" "))
         } else {
             None
         };
-        if action == "quit" {
-            return Some(if ipc::send_command("quit", None) { 0 } else { 1 });
+        if let Err(reason) = ipc::validate_command(action, text.as_deref()) {
+            eprintln!("--ctl: {reason}");
+            return Some(2);
+        }
+        if matches!(action.trim(), "quit" | "ping") {
+            return Some(if ipc::send_command(action.trim(), None) { 0 } else { 1 });
         }
         if !ipc::is_instance_running() {
             if let Ok(exe) = std::env::current_exe() {

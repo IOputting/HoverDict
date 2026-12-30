@@ -50,13 +50,6 @@ pub fn detect_language(text: &str) -> &'static str {
 
 pub fn resolve_target_language(detected: &str, requested_to: &str) -> String {
     if !requested_to.is_empty() && requested_to != "auto" {
-        if requested_to == detected {
-            return if detected.starts_with("zh") {
-                "en".into()
-            } else {
-                "zh-CN".into()
-            };
-        }
         return requested_to.to_string();
     }
     if detected.starts_with("zh") {

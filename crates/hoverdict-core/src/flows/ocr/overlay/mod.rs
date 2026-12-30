@@ -20,7 +20,7 @@ use crate::ui_host::{
 
 use color::{
     build_adaptive_backdrop, compute_safe_clear_margins, sample_block_style,
-    sample_rgb_border_color, BlockStyle, MAX_OVERLAY_BACKDROP_BYTES,
+    sample_selection_border_color, BlockStyle, MAX_OVERLAY_BACKDROP_BYTES,
 };
 use layout::{
     clamp_expand_bounds_for_regions, clamp_overlay_rects, compute_padded_block_rects,
@@ -759,7 +759,7 @@ pub async fn show_selection_overlay(
             )
             .await
         {
-            sample_rgb_border_color(&crop, true)
+            sample_selection_border_color(&crop)
         } else {
             fallback_colors()
         }

@@ -4,7 +4,7 @@ use super::super::preprocess::{
     binarize_crop_adaptive, encode_pgm, extract_color_contrast_crop, extract_white_text_mask,
     pad_white, preprocess_crop_around,
 };
-use super::super::tesseract::{parse_tsv, run_tesseract_lang, tesseract_default_lang};
+use super::super::tesseract::{parse_tsv, run_hover_tsv, tesseract_default_lang};
 use super::super::word_hit::{
     has_consensus_early_return, hit_test_candidate, select_best_candidate, HitCandidate,
     HoverOcrHints,
@@ -64,7 +64,7 @@ pub(super) fn run_tesseract_hover_passes(
     std::thread::scope(|s| {
         let h_tight = s.spawn(|| {
             let (pgm, rx, ry) = tight_pgm.as_ref()?;
-            let tsv = run_tesseract_lang(pgm, def_lang, "7", true)?;
+            let tsv = run_hover_tsv(pgm, def_lang, "7")?;
             let boxes = parse_tsv(&tsv, tess_scale_i, pad as i32, def_min_conf);
             hit_test_candidate(&boxes, *rx, *ry, tess_tol, 24).map(|mut c| {
                 c.pass_id = 1;
@@ -73,7 +73,7 @@ pub(super) fn run_tesseract_hover_passes(
         });
         let h_strip = s.spawn(|| {
             let (pgm2, sry) = strip_pgm.as_ref()?;
-            let tsv2 = run_tesseract_lang(pgm2, def_lang, "6", true)?;
+            let tsv2 = run_hover_tsv(pgm2, def_lang, "6")?;
             let boxes2 = parse_tsv(&tsv2, tess_scale_i, pad as i32, def_min_conf);
             hit_test_candidate(&boxes2, rel_x, *sry, tess_tol, 22).map(|mut c| {
                 c.pass_id = 2;
@@ -108,7 +108,7 @@ pub(super) fn run_tesseract_hover_passes(
                 return None;
             }
             let (pgm, rx, ry) = tight_pgm.as_ref()?;
-            let tsv = run_tesseract_lang(pgm, "eng", "7", true)?;
+            let tsv = run_hover_tsv(pgm, "eng", "7")?;
             let boxes = parse_tsv(&tsv, tess_scale_i, pad as i32, tuning.tess_eng_min_conf);
             hit_test_candidate(&boxes, *rx, *ry, tess_tol, 20).map(|mut c| {
                 c.pass_id = 1;
@@ -122,7 +122,7 @@ pub(super) fn run_tesseract_hover_passes(
                 pad,
             );
             let cc_pgm = encode_pgm(&cc);
-            let tsv_cc = run_tesseract_lang(&cc_pgm, def_lang, "6", true)?;
+            let tsv_cc = run_hover_tsv(&cc_pgm, def_lang, "6")?;
             let boxes_cc = parse_tsv(&tsv_cc, tess_scale_i, pad as i32, def_min_conf);
             hit_test_candidate(&boxes_cc, rel_x, *sry, tess_tol, 24).map(|mut c| {
                 c.pass_id = 3;
@@ -130,7 +130,7 @@ pub(super) fn run_tesseract_hover_passes(
             })
         });
         let h_full = s.spawn(|| {
-            let tsv = run_tesseract_lang(&full_pgm, def_lang, "11", true)?;
+            let tsv = run_hover_tsv(&full_pgm, def_lang, "11")?;
             let boxes = parse_tsv(&tsv, full_scale as i32, pad as i32, def_min_conf);
             hit_test_candidate(&boxes, rel_x, rel_y, full_tol, 20).map(|mut c| {
                 c.pass_id = 6;
@@ -160,7 +160,7 @@ pub(super) fn run_tesseract_hover_passes(
                 let (strip, sry) = strip_opt?;
                 let bin = pad_white(&binarize_crop_adaptive(strip, tess_scale), pad);
                 let bin_pgm = encode_pgm(&bin);
-                let tsv_bin = run_tesseract_lang(&bin_pgm, def_lang, "6", true)?;
+                let tsv_bin = run_hover_tsv(&bin_pgm, def_lang, "6")?;
                 let boxes_bin = parse_tsv(&tsv_bin, tess_scale_i, pad as i32, def_min_conf);
                 hit_test_candidate(&boxes_bin, rel_x, *sry, tess_tol, 20).map(|mut c| {
                     c.pass_id = 4;
@@ -171,7 +171,7 @@ pub(super) fn run_tesseract_hover_passes(
                 let (strip, sry) = strip_opt?;
                 let wm2 = pad_white(&extract_white_text_mask(strip, tess_scale), pad);
                 let wm2_pgm = encode_pgm(&wm2);
-                let tsv_wm = run_tesseract_lang(&wm2_pgm, def_lang, "6", true)?;
+                let tsv_wm = run_hover_tsv(&wm2_pgm, def_lang, "6")?;
                 let boxes_wm = parse_tsv(&tsv_wm, tess_scale_i, pad as i32, def_min_conf);
                 hit_test_candidate(&boxes_wm, rel_x, *sry, tess_tol, 18).map(|mut c| {
                     c.pass_id = 5;
