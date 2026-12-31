@@ -39,6 +39,7 @@ export struct LookupToken {
     idx: int,
     is-pos: bool,
     is-word: bool,
+    is-highlight: bool,
 }
 
 export struct TokenRow {
@@ -215,23 +216,23 @@ export component TokenFlow inherits Rectangle {
                         && ta.has-hover && !ta.pressed
                         && ta.mouse-y >= row-el.y && ta.mouse-y < row-el.y + row-el.height
                         && ta.mouse-x >= chip.x && ta.mouse-x < chip.x + chip.width;
-                    border-radius: 3px;
-                    background: self.is-selected ? Theme.badge-bg
+                    border-radius: tok.is-pos ? 4px : 3px;
+                    background: tok.is-pos ? Theme.badge-bg
+                        : self.is-selected ? Theme.badge-bg
+                        : tok.is-highlight ? (Theme.dark ? #ffcf22.transparentize(0.74) : #ffcf22.transparentize(0.62))
                         : self.is-hovered ? Theme.surface-alt
                         : transparent;
 
                     HorizontalLayout {
-                        padding-left: 0px;
-                        padding-right: 0px;
-                        padding-top: 0px;
-                        padding-bottom: 0px;
+                        padding-left: tok.is-pos ? 5px : (tok.is-highlight ? 2px : 0px);
+                        padding-right: tok.is-pos ? 5px : (tok.is-highlight ? 2px : 0px);
+                        padding-top: tok.is-pos ? 1px : 0px;
+                        padding-bottom: tok.is-pos ? 1px : 0px;
                         Text {
                             text: tok.display;
-                            font-size: root.font-size;
-                            font-italic: tok.is-pos;
-                            font-weight: tok.is-pos ? 700 : 400;
-                            color: tok.is-pos ? Theme.accent
-                                : (chip.is-selected ? Theme.accent : root.text-color);
+                            font-size: tok.is-pos ? max(11px, root.font-size - 1px) : root.font-size;
+                            font-weight: (tok.is-pos || tok.is-highlight) ? 700 : 400;
+                            color: (tok.is-pos || tok.is-highlight || chip.is-selected) ? Theme.accent : root.text-color;
                             vertical-alignment: center;
                         }
                     }
@@ -571,7 +572,7 @@ export component ThemedLineEdit inherits Rectangle {
     border-radius: 7px;
     border-width: ti.has-focus ? 1.5px : 1px;
     border-color: !root.enabled ? Theme.border.transparentize(0.4)
-        : ti.has-focus ? Theme.accent
+        : ti.has-focus ? Theme.primary-pressed
         : hover-ta.has-hover ? Theme.outline
         : Theme.border;
     background: !root.enabled ? Theme.surface-alt : Theme.surface;
@@ -610,5 +611,61 @@ export component ThemedLineEdit inherits Rectangle {
         vertical-alignment: center;
         edited => { root.edited(self.text); }
         accepted => { root.accepted(self.text); }
+    }
+}
+
+export component ThemedTextEdit inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder-text: "";
+    in property <bool> enabled: true;
+    callback edited(string);
+
+    min-height: 60px;
+    border-radius: 8px;
+    border-width: ti.has-focus ? 1.5px : 1px;
+    border-color: !root.enabled ? Theme.border.transparentize(0.4)
+        : ti.has-focus ? Theme.primary-pressed
+        : hover-ta.has-hover ? Theme.outline
+        : Theme.border;
+    background: !root.enabled ? Theme.surface-alt : Theme.surface;
+    animate border-color { duration: 110ms; }
+    clip: true;
+
+    hover-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.text : MouseCursor.default;
+        clicked => { ti.focus(); }
+    }
+
+    sv := ScrollView {
+        x: 8px;
+        y: 6px;
+        width: parent.width - 16px;
+        height: parent.height - 12px;
+        content-width: self.visible-width;
+
+        ti := TextInput {
+            width: sv.visible-width;
+            min-height: sv.visible-height;
+            text <=> root.text;
+            enabled: root.enabled;
+            single-line: false;
+            wrap: word-wrap;
+            font-size: Theme.fs-sm;
+            color: root.enabled ? Theme.text : Theme.muted;
+            selection-background-color: Theme.primary;
+            selection-foreground-color: Theme.on-primary;
+            edited => { root.edited(self.text); }
+        }
+    }
+
+    if root.text == "" && root.placeholder-text != "": Text {
+        x: 10px;
+        y: 7px;
+        width: parent.width - 20px;
+        text: root.placeholder-text;
+        font-size: Theme.fs-xs;
+        color: Theme.muted;
+        wrap: word-wrap;
     }
 }

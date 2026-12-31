@@ -1,6 +1,6 @@
-import { Palette, ScrollView, Slider, TextEdit } from "std-widgets.slint";
+import { Palette, ScrollView, Slider } from "std-widgets.slint";
 import {
-    Theme, CheckRow, IconBtn, PillBtn, ThemedCombo, ThemedLineEdit,
+    Theme, CheckRow, IconBtn, PillBtn, ThemedCombo, ThemedLineEdit, ThemedTextEdit,
     SettingsServiceItem, RouteConcurrentItem, MiniRouteItem, VocabRowItem, HistoryRowItem, BlacklistRow, OcrComponentItem
 } from "theme.slint";
 
@@ -337,8 +337,9 @@ component ProviderInlineEditor inherits Rectangle {
         if root.is-ai: VerticalLayout {
             spacing: 4px;
             Text { text: "自定义提示词（支持 {target_lang}、{source_lang} 占位符）"; font-size: Theme.fs-xxs; color: Theme.muted; }
-            TextEdit {
-                height: 60px;
+            ThemedTextEdit {
+                height: 64px;
+                placeholder-text: "留空使用默认翻译提示词";
                 text <=> root.prompt;
                 edited(_) => { root.detail-changed(); }
             }
