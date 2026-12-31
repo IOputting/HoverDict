@@ -1269,8 +1269,8 @@ export component SettingsWindow inherits Window {
                                                     horizontal-stretch: 1;
                                                     text: item.name;
                                                     font-size: Theme.fs-xs;
-                                                    font-weight: item.auto-translate || self.is-dragging ? 600 : 400;
-                                                    color: self.is-dragging ? Theme.accent : Theme.text;
+                                                    font-weight: item.auto-translate || root.mini-dragging-idx == idx ? 600 : 400;
+                                                    color: root.mini-dragging-idx == idx ? Theme.accent : Theme.text;
                                                     vertical-alignment: center;
                                                     overflow: elide;
                                                 }
