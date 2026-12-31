@@ -700,8 +700,8 @@ impl Default for AppConfig {
             screencast_restore_token: String::new(),
             mini_auto_hide: true,
             mini_follow_cursor: false,
-            ocr_overlay_replace: false,
-            selection_overlay_replace: false,
+            ocr_overlay_replace: true,
+            selection_overlay_replace: true,
             hide_failed_services: false,
             prioritize_ready_results: false,
             auto_remove_line_breaks: false,
@@ -1281,11 +1281,25 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
 
-        // Missing file -> not write-blocked, saves initial default
+        // Missing file -> not write-blocked, saves initial default (both overlays on)
         let missing = dir.join("missing.json");
-        let (_, blocked_missing, save_init) = AppConfig::load_from_path(&missing);
+        let (cfg_missing, blocked_missing, save_init) = AppConfig::load_from_path(&missing);
         assert!(!blocked_missing);
         assert!(save_init);
+        assert!(cfg_missing.ocr_overlay_replace);
+        assert!(cfg_missing.selection_overlay_replace);
+
+        // Existing config with explicit false -> preserved
+        let explicit_false = dir.join("explicit_false.json");
+        fs::write(
+            &explicit_false,
+            r#"{"ocr_overlay_replace": false, "selection_overlay_replace": false}"#,
+        )
+        .unwrap();
+        let (cfg_false, blocked_false, _) = AppConfig::load_from_path(&explicit_false);
+        assert!(!blocked_false);
+        assert!(!cfg_false.ocr_overlay_replace);
+        assert!(!cfg_false.selection_overlay_replace);
 
         // Directory passed as config path -> read_to_string fails (non-NotFound) -> write_blocked = true
         let (_, blocked_dir, save_dir) = AppConfig::load_from_path(&dir);

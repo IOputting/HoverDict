@@ -38,6 +38,8 @@ struct OverlayInner {
     is_selection: bool,
     truncated_blocks: usize,
     pinned: bool,
+    #[cfg(target_os = "macos")]
+    macos_peeking: bool,
     blocks: Vec<OverlayBlockState>,
     last_region_key: Option<RegionCacheKey>,
     region_retries: u8,
@@ -58,6 +60,8 @@ impl Default for OverlayInner {
             is_selection: false,
             truncated_blocks: 0,
             pinned: false,
+            #[cfg(target_os = "macos")]
+            macos_peeking: false,
             blocks: Vec::new(),
             last_region_key: None,
             region_retries: 0,
@@ -78,6 +82,11 @@ impl OverlayController {
         win.set_blocks(ModelRc::from(model.clone()));
         #[cfg(target_os = "linux")]
         win.set_external_space_peek(hoverdict_core::platform::hotkeys::has_evdev_access());
+        #[cfg(target_os = "macos")]
+        {
+            win.set_external_space_peek(true);
+            win.set_mac_markers(true);
+        }
 
         {
             let inner_c = Arc::clone(&inner);
@@ -88,6 +97,7 @@ impl OverlayController {
                     .map(|g| {
                         g.blocks
                             .iter()
+                            .filter(|e| e.error.is_none())
                             .map(|e| e.data.text.trim())
                             .filter(|s| !s.is_empty())
                             .collect::<Vec<_>>()
@@ -184,16 +194,7 @@ impl OverlayController {
                 let (win_w, win_h) = window_logical_size(&w);
                 let update = {
                     let Ok(mut g) = inner_c.lock() else { return };
-                    let ctx_geom = OverlayGeom {
-                        content_x: g.content_x,
-                        content_y: g.content_y,
-                        content_w: g.content_w,
-                        content_h: g.content_h,
-                        win_w: win_w.max(g.content_x + g.content_w),
-                        win_h: win_h.max(g.content_y + g.content_h + 32.0),
-                        tools_pos: g.tools_pos,
-                        is_selection: g.is_selection,
-                    };
+                    let ctx_geom = OverlayGeom::from_inner(&g, win_w, win_h);
                     let row = g
                         .blocks
                         .iter_mut()
@@ -244,27 +245,23 @@ impl OverlayController {
                         .iter()
                         .any(|e| e.preserved_original && !e.revealed);
                     let target_reveal = any_hidden;
-                    let ctx_geom = OverlayGeom {
-                        content_x: g.content_x,
-                        content_y: g.content_y,
-                        content_w: g.content_w,
-                        content_h: g.content_h,
-                        win_w: win_w.max(g.content_x + g.content_w),
-                        win_h: win_h.max(g.content_y + g.content_h + 32.0),
-                        tools_pos: g.tools_pos,
-                        is_selection: g.is_selection,
-                    };
+                    let ctx_geom = OverlayGeom::from_inner(&g, win_w, win_h);
                     let mut out = Vec::with_capacity(g.blocks.len());
+                    let mut placed_pops: Vec<(f64, f64, f64, f64)> = Vec::new();
                     for entry in &mut g.blocks {
                         if entry.preserved_original {
                             entry.revealed = target_reveal;
                         }
-                        let built = build_block_item(
+                        let mut built = build_block_item(
                             &entry.data,
                             entry.error.as_deref(),
                             entry.revealed,
                             ctx_geom,
                         );
+                        if entry.preserved_original && entry.revealed {
+                            avoid_popout_overlap(&mut built, &placed_pops, ctx_geom);
+                            placed_pops.push(built.pop_rect);
+                        }
                         entry.visible_fit = built.item.visible;
                         entry.preserved_original = built.item.preserved_original;
                         entry.eff_rect = built.eff_rect;
@@ -305,6 +302,7 @@ impl OverlayController {
         };
         {
             let Ok(mut g) = self.inner.lock() else { return };
+            let same_page = g.seq == payload.seq && g.seq != 0;
             g.seq = payload.seq;
             g.original = payload.original;
             g.status_text = status_text.clone();
@@ -316,6 +314,12 @@ impl OverlayController {
             g.is_selection = payload.is_selection;
             g.truncated_blocks = payload.truncated_blocks;
             g.pinned = false;
+            #[cfg(target_os = "macos")]
+            if !same_page {
+                g.macos_peeking = false;
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = same_page;
             g.last_region_key = None;
             g.region_retries = 0;
             g.region_sync_scheduled = false;
@@ -361,16 +365,7 @@ impl OverlayController {
             if g.seq != upd.seq {
                 return;
             }
-            let ctx_geom = OverlayGeom {
-                content_x: g.content_x,
-                content_y: g.content_y,
-                content_w: g.content_w,
-                content_h: g.content_h,
-                win_w: win_w.max(g.content_x + g.content_w),
-                win_h: win_h.max(g.content_y + g.content_h + 32.0),
-                tools_pos: g.tools_pos,
-                is_selection: g.is_selection,
-            };
+            let ctx_geom = OverlayGeom::from_inner(&g, win_w, win_h);
             let found = g
                 .blocks
                 .iter_mut()
@@ -460,6 +455,14 @@ impl OverlayController {
             .unwrap_or(false)
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn is_macos_peeking(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.macos_peeking)
+            .unwrap_or(false)
+    }
+
     pub fn set_peeking(
         &self,
         win: &OverlayWindow,
@@ -470,9 +473,27 @@ impl OverlayController {
         {
             // On macOS, hiding blocks in Slint causes softbuffer to paint 0x00000000
             // (solid black) inside the CAShapeLayer mask. Toggle NSWindow alphaValue
-            // directly for instant, zero-flash WindowServer peek.
+            // directly for instant, zero-flash WindowServer peek, idempotently across
+            // both local winit focus Space events and global key events.
             let _ = target_rect;
-            crate::win_native::set_macos_window_alpha(win.window(), if peeking { 0.0 } else { 1.0 });
+            let changed = self
+                .inner
+                .lock()
+                .map(|mut g| {
+                    if g.macos_peeking == peeking {
+                        false
+                    } else {
+                        g.macos_peeking = peeking;
+                        true
+                    }
+                })
+                .unwrap_or(true);
+            if changed {
+                crate::win_native::set_macos_window_alpha(
+                    win.window(),
+                    if peeking { 0.0 } else { 1.0 },
+                );
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -545,26 +566,22 @@ impl OverlayController {
         let (win_w, win_h) = window_logical_size(win);
         let (items, status, has_pres, all_rev) = {
             let Ok(mut g) = self.inner.lock() else { return };
-            let ctx_geom = OverlayGeom {
-                content_x: g.content_x,
-                content_y: g.content_y,
-                content_w: g.content_w,
-                content_h: g.content_h,
-                win_w: win_w.max(g.content_x + g.content_w),
-                win_h: win_h.max(g.content_y + g.content_h + 32.0),
-                tools_pos: g.tools_pos,
-                is_selection: g.is_selection,
-            };
+            let ctx_geom = OverlayGeom::from_inner(&g, win_w, win_h);
+            let mut placed_pops: Vec<(f64, f64, f64, f64)> = Vec::new();
             let items: Vec<OverlayBlockItem> = g
                 .blocks
                 .iter_mut()
                 .map(|entry| {
-                    let built = build_block_item(
+                    let mut built = build_block_item(
                         &entry.data,
                         entry.error.as_deref(),
                         entry.revealed,
                         ctx_geom,
                     );
+                    if entry.preserved_original && entry.revealed {
+                        avoid_popout_overlap(&mut built, &placed_pops, ctx_geom);
+                        placed_pops.push(built.pop_rect);
+                    }
                     entry.visible_fit = built.item.visible;
                     entry.preserved_original = built.item.preserved_original;
                     entry.eff_rect = built.eff_rect;
@@ -847,6 +864,66 @@ fn compute_preserved_popup_rect(
     ((pop_x, pop_y, pop_w, pop_h), pop_fs as f32)
 }
 
+impl OverlayGeom {
+    fn from_inner(g: &OverlayInner, win_w: f64, win_h: f64) -> Self {
+        let bottom_toolbar = if g.tools_pos == 1 { 32.0 } else { 0.0 };
+        Self {
+            content_x: g.content_x,
+            content_y: g.content_y,
+            content_w: g.content_w,
+            content_h: g.content_h,
+            win_w: win_w.max(g.content_x + g.content_w),
+            win_h: win_h.max(g.content_y + g.content_h + bottom_toolbar),
+            tools_pos: g.tools_pos,
+            is_selection: g.is_selection,
+        }
+    }
+}
+
+/// Shift a revealed popout card vertically when it overlaps an earlier revealed card,
+/// staying cleanly clamped inside the window's usable content band.
+fn avoid_popout_overlap(
+    built: &mut BuiltBlockItem,
+    placed: &[(f64, f64, f64, f64)],
+    geom: OverlayGeom,
+) {
+    let (px, mut py, pw, ph) = built.pop_rect;
+    let top_min = if geom.tools_pos == 0 { 32.0 } else { 4.0 };
+    let bot_max = if geom.tools_pos == 1 {
+        (geom.win_h - 32.0).max(top_min + 26.0)
+    } else {
+        (geom.win_h - 4.0).max(top_min + 26.0)
+    };
+    let overlaps = |y: f64| -> Option<(f64, f64)> {
+        for &(ox, oy, ow, oh) in placed {
+            let x_ov = px < ox + ow - 2.0 && px + pw > ox + 2.0;
+            let y_ov = y < oy + oh - 2.0 && y + ph > oy + 2.0;
+            if x_ov && y_ov {
+                return Some((oy, oh));
+            }
+        }
+        None
+    };
+    for _ in 0..8 {
+        let Some((oy, oh)) = overlaps(py) else {
+            break;
+        };
+        let below = oy + oh + 4.0;
+        let above = oy - ph - 4.0;
+        if below + ph <= bot_max {
+            py = below;
+        } else if above >= top_min {
+            py = above;
+        } else {
+            py = below.min((bot_max - ph).max(top_min));
+            break;
+        }
+    }
+    py = py.clamp(top_min, (bot_max - ph).max(top_min));
+    built.pop_rect = (px, py, pw, ph);
+    built.item.pop_y = py as f32;
+}
+
 fn build_block_item(
     b: &OverlayBlockData,
     err: Option<&str>,
@@ -854,7 +931,7 @@ fn build_block_item(
     geom: OverlayGeom,
 ) -> BuiltBlockItem {
     let suppressed = b.w <= 1e-4 || b.h <= 1e-4;
-    let has_error = err.is_some() && b.text.trim().is_empty();
+    let has_error = err.is_some();
     let display_text = if has_error {
         err.unwrap_or_default().to_string()
     } else {
@@ -1027,21 +1104,30 @@ fn sync_overlay_region(win: &OverlayWindow, inner: &Arc<Mutex<OverlayInner>>) {
                         let by = g.content_y + entry.eff_rect.1 * g.content_h;
                         let bw = (entry.eff_rect.2 * g.content_w).max(12.0);
                         let bh = (entry.eff_rect.3 * g.content_h).max(12.0);
+                        #[cfg(target_os = "macos")]
+                        {
+                            // Only expose the visible underline + corner dot in CAShapeLayer mask;
+                            // exposing the full transparent hit box renders solid black on macOS softbuffer.
+                            rects.push((bx + 1.0, by + bh - 2.0, (bw - 2.0).max(4.0), 1.5, 0.75));
+                            rects.push((bx + bw - 4.5, by + 0.5, 4.0, 4.0, 2.0));
+                        }
+                        #[cfg(not(target_os = "macos"))]
                         rects.push((bx, by, bw, bh, 3.0));
                     }
                 }
             }
         }
 
+        let scale = win.window().scale_factor().max(0.5) as f64;
         let quantized: Vec<QuantizedRegionRect> = rects
             .iter()
             .map(|&(x, y, w, h, r)| {
                 (
-                    x.round() as i32,
-                    y.round() as i32,
-                    w.round() as i32,
-                    h.round() as i32,
-                    r.round() as i32,
+                    (x * scale).round() as i32,
+                    (y * scale).round() as i32,
+                    (w * scale).round() as i32,
+                    (h * scale).round() as i32,
+                    (r * scale).round() as i32,
                 )
             })
             .collect();
@@ -1441,5 +1527,89 @@ mod tests {
             compute_overlay_status(&revealed),
             ("已展开 1 处原图译文 · 点此收起".into(), true, true)
         );
+    }
+
+    #[test]
+    fn error_with_nonempty_text_still_counts_as_error_not_translation() {
+        let ocr_geom = OverlayGeom {
+            content_x: 0.0,
+            content_y: 32.0,
+            content_w: 300.0,
+            content_h: 100.0,
+            win_w: 300.0,
+            win_h: 132.0,
+            tools_pos: 0,
+            is_selection: false,
+        };
+        let blk = OverlayBlockData {
+            idx: 0,
+            x: 0.1,
+            y: 0.2,
+            w: 0.5,
+            h: 0.3,
+            safe_expand: [0.0; 4],
+            lines: 1,
+            line_h_norm: 0.0,
+            bg: "#ffffff".into(),
+            fg: "#211f1c".into(),
+            dark: false,
+            bold: false,
+            backdrop: None,
+            text: "翻译超时".into(),
+            loading: false,
+        };
+        let built = build_block_item(&blk, Some("翻译超时"), false, ocr_geom);
+        assert!(built.item.has_error);
+        assert!(!built.item.visible);
+        assert!(!built.item.preserved_original);
+    }
+
+    #[test]
+    fn popout_cards_stay_within_window_bounds_and_avoid_overlap() {
+        let geom = OverlayGeom::from_inner(
+            &OverlayInner {
+                content_x: 0.0,
+                content_y: 32.0,
+                content_w: 300.0,
+                content_h: 100.0,
+                tools_pos: 0,
+                ..Default::default()
+            },
+            300.0,
+            132.0,
+        );
+        assert_eq!(geom.win_h, 132.0, "top toolbar must not inflate win_h by +32");
+        let mk_blk = |idx: usize, y: f64| OverlayBlockData {
+            idx,
+            x: 0.1,
+            y,
+            w: 0.05,
+            h: 0.05,
+            safe_expand: [0.0; 4],
+            lines: 1,
+            line_h_norm: 0.0,
+            bg: "#ffffff".into(),
+            fg: "#211f1c".into(),
+            dark: false,
+            bold: false,
+            backdrop: None,
+            text: "这是一段保留原图的完整译文".into(),
+            loading: false,
+        };
+        let mut b1 = build_block_item(&mk_blk(0, 0.2), None, true, geom);
+        let mut b2 = build_block_item(&mk_blk(1, 0.22), None, true, geom);
+        let mut placed = vec![b1.pop_rect];
+        avoid_popout_overlap(&mut b2, &placed, geom);
+        placed.push(b2.pop_rect);
+        for &(_, py, _, ph) in &placed {
+            assert!(py >= 32.0 && py + ph <= 132.0);
+        }
+        assert!(
+            b2.pop_rect.1 >= b1.pop_rect.1 + b1.pop_rect.3
+                || b2.pop_rect.1 + b2.pop_rect.3 <= b1.pop_rect.1,
+            "second popout card should shift to avoid overlapping the first"
+        );
+        b1.item.pop_y = b1.pop_rect.1 as f32;
+        assert_eq!(b1.item.pop_y, b1.pop_rect.1 as f32);
     }
 }

@@ -253,7 +253,7 @@ pub(super) async fn translate_fastest_race(
     if raw_candidates.is_empty() {
         let msg = "未启用支持自动翻译的服务，请在设置中开启".to_string();
         return RaceOutcome {
-            text: msg.clone(),
+            text: String::new(),
             error: Some(msg),
             service_id: None,
         };
@@ -439,7 +439,7 @@ pub(super) async fn translate_fastest_race(
         h.abort();
     }
     RaceOutcome {
-        text: last_err.clone().unwrap_or_else(|| "翻译超时".into()),
+        text: String::new(),
         error: last_err.or_else(|| Some("翻译超时".into())),
         service_id: None,
     }

@@ -351,7 +351,18 @@ pub fn handle_selection_gesture(
                 if st.selection.current_gesture_id() != gesture_id {
                     return;
                 }
-                snapshot = probe(tctx.clone())
+                #[allow(unused_mut)]
+                let mut retry_ctx = tctx.clone();
+                // On macOS, if the user released a drag slightly past the text margin,
+                // probe an interior point along the drag vector so AX hit-testing lands on text.
+                #[cfg(target_os = "macos")]
+                if let Some([x0, y0, x1, y1]) = drag_span {
+                    let dx = (x1 - x0).clamp(-20, 20);
+                    let inset_x = x1 - dx / 2;
+                    let inset_y = (y0 + y1) / 2;
+                    retry_ctx.cursor = Some((inset_x, inset_y));
+                }
+                snapshot = probe(retry_ctx)
                     .await
                     .unwrap_or((selection::PassiveSelection::Unavailable, None));
                 if st.selection.current_gesture_id() != gesture_id {

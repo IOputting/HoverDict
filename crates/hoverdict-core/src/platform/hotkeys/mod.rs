@@ -21,7 +21,7 @@ mod windows;
 #[cfg(target_os = "linux")]
 pub use linux::start_input_listener;
 #[cfg(target_os = "macos")]
-pub use macos::{start_input_listener, using_key_events};
+pub use macos::{request_listener_refresh, start_input_listener, using_key_events};
 #[cfg(target_os = "windows")]
 pub use windows::start_input_listener;
 

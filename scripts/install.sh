@@ -150,11 +150,8 @@ if [[ "$OS" == Darwin ]]; then
     exit 1
   fi
   echo "Installed HoverDict $VERSION at $app"
-  if [[ "$replacing" == 1 && "${HOVERDICT_NO_LAUNCH:-0}" != 1 ]]; then
-    for svc in Accessibility ScreenCapture ListenEvent; do
-      /usr/bin/tccutil reset "$svc" io.github.hoverdict.macos >/dev/null 2>&1 || true
-    done
-    echo "Cleared stale macOS TCC permission entries from previous signature; please re-enable Accessibility and Screen Recording in System Settings."
+  if [[ "$replacing" == 1 ]]; then
+    echo "Updated existing installation. If permissions stop working after update, open Settings → 取词设置 → macOS 权限 to reset and re-authorize."
   fi
   if [[ -x "$HOME/.local/bin/hoverdict" ]]; then echo "An older standalone copy still exists in ~/.local/bin. Use the app in Finder."; fi
   if [[ "${HOVERDICT_NO_LAUNCH:-0}" != 1 ]]; then

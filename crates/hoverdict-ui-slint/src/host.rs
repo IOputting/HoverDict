@@ -674,11 +674,70 @@ impl SlintUiRegistry {
             let cache_c = Arc::clone(&self.cache);
             let weak = win.as_weak();
             let native_configured = std::cell::Cell::new(false);
+            #[cfg(target_os = "macos")]
+            let local_space_down = std::cell::Cell::new(false);
+            #[cfg(target_os = "macos")]
+            let local_mods = std::cell::Cell::new(winit::keyboard::ModifiersState::empty());
             win.window().on_winit_window_event(move |ww, ev| {
                 if !native_configured.replace(true) {
                     configure_popup_window(ww, true);
                 }
                 match ev {
+                    #[cfg(target_os = "macos")]
+                    winit::event::WindowEvent::ModifiersChanged(mods) => {
+                        local_mods.set(mods.state());
+                    }
+                    #[cfg(target_os = "macos")]
+                    winit::event::WindowEvent::KeyboardInput { event, .. }
+                        if event.physical_key
+                            == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Space) =>
+                    {
+                        match event.state {
+                            winit::event::ElementState::Pressed => {
+                                if !event.repeat && local_mods.get().is_empty() {
+                                    local_space_down.set(true);
+                                    if let Some(w) = weak.upgrade() {
+                                        UI_REG.with(|cell| {
+                                            if let Some(reg) = cell.borrow().as_ref() {
+                                                if let Some((_, ctrl)) = &reg.overlay {
+                                                    ctrl.set_peeking(&w, true, None);
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                                return EventResult::PreventDefault;
+                            }
+                            winit::event::ElementState::Released => {
+                                if local_space_down.replace(false) {
+                                    if let Some(w) = weak.upgrade() {
+                                        UI_REG.with(|cell| {
+                                            if let Some(reg) = cell.borrow().as_ref() {
+                                                if let Some((_, ctrl)) = &reg.overlay {
+                                                    ctrl.set_peeking(&w, false, None);
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                                return EventResult::PreventDefault;
+                            }
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    winit::event::WindowEvent::Focused(false) => {
+                        if local_space_down.replace(false) {
+                            if let Some(w) = weak.upgrade() {
+                                UI_REG.with(|cell| {
+                                    if let Some(reg) = cell.borrow().as_ref() {
+                                        if let Some((_, ctrl)) = &reg.overlay {
+                                            ctrl.set_peeking(&w, false, None);
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
                     winit::event::WindowEvent::MouseWheel { .. } => {
                         let has_popover = UI_REG.with(|cell| {
                             cell.borrow()
@@ -1544,7 +1603,8 @@ impl SlintUiRegistry {
             ctrl.sync_region(win);
             #[cfg(target_os = "macos")]
             {
-                crate::win_native::set_macos_window_alpha(win.window(), 1.0);
+                let alpha = if ctrl.is_macos_peeking() { 0.0 } else { 1.0 };
+                crate::win_native::set_macos_window_alpha(win.window(), alpha);
                 crate::win_native::order_front_macos_regardless(win.window());
             }
             force_activate_overlay(win.window());
