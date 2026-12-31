@@ -18,7 +18,7 @@ use crate::platform::cursor::query_pointer_fast;
 use crate::platform::selection as sel_platform;
 #[cfg(target_os = "linux")]
 use crate::platform::send_notification;
-use crate::state::{MAX_RAW_SELECTION_CHARS, MAX_SELECTION_CHARS};
+use crate::state::MAX_RAW_SELECTION_CHARS;
 use crate::ui_host::{AppContext, UiEvent, WindowId};
 
 pub fn handle_selection_hotkey_tap(ctx: Arc<AppContext>) {
@@ -183,11 +183,16 @@ async fn read_selected_text(
         SelectionReadPlan::ReadWithCopyFallback | SelectionReadPlan::ReadPassive => {
             let use_copy_fallback = matches!(plan, SelectionReadPlan::ReadWithCopyFallback);
             let blacklist = st.config_snapshot().app_blacklist.clone();
+            #[cfg(target_os = "macos")]
+            let probe_cursor = fallback_anchor
+                .or_else(|| st.selection.recent_gesture_anchor(Duration::from_secs(6)));
+            #[cfg(not(target_os = "macos"))]
+            let probe_cursor: Option<(i32, i32)> = None;
             let (t, rect) = tokio::task::spawn_blocking(move || {
                 if crate::platform::is_app_blacklisted(&blacklist) {
                     return (String::new(), None);
                 }
-                let tctx = sel_platform::capture_target_ctx(None);
+                let tctx = sel_platform::capture_target_ctx(probe_cursor);
                 #[cfg(target_os = "macos")]
                 if origin == 0 || tctx.pid != origin {
                     return (String::new(), None);
@@ -223,17 +228,31 @@ async fn read_selected_text(
         return None;
     }
     if txt.is_empty() || crate::platform::is_app_blacklisted(&st.config_snapshot().app_blacklist) {
+        #[cfg(target_os = "macos")]
+        crate::core::log::info(
+            "selection",
+            &format!("macOS shortcut selection read empty (origin_pid={origin})"),
+        );
         None
     } else {
         let sel_rect = sel_rect.or_else(|| {
             let effective_anchor = fallback_anchor
                 .or_else(|| st.selection.recent_gesture_anchor(Duration::from_secs(3)));
-            resolve_fallback_selection_rect(
+            #[cfg(target_os = "macos")]
+            let (drag_span, consumed_rect) = if recent_gesture {
+                (
+                    st.selection.recent_drag_span(Duration::from_secs(6)),
+                    st.selection.recent_consumed_rect(Duration::from_secs(6)),
+                )
+            } else {
+                (None, None)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let (drag_span, consumed_rect) = (
                 st.selection.recent_drag_span(Duration::from_secs(20)),
                 st.selection.recent_consumed_rect(Duration::from_secs(20)),
-                effective_anchor,
-                &txt,
-            )
+            );
+            resolve_fallback_selection_rect(drag_span, consumed_rect, effective_anchor, &txt)
         });
         Some((txt, sel_rect))
     }
@@ -260,7 +279,7 @@ async fn run_translate_selection(
 
 async fn present_selection(ctx: &Arc<AppContext>, text: &str, rect: Option<[i32; 4]>) {
     if ctx.state.config_snapshot().selection_overlay_replace {
-        show_selection_overlay(ctx, truncate_chars(text, MAX_SELECTION_CHARS), rect).await;
+        show_selection_overlay(ctx, text.to_string(), rect).await;
     } else {
         ctx.query_in_mini(&truncate_chars(text, MAX_RAW_SELECTION_CHARS));
     }

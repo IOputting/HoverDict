@@ -130,17 +130,18 @@ int hd_selection_at(pid_t pid, int x, int y, CFStringRef *text, double *bounds) 
     }
 }
 
-void hd_enable_ax_manual(pid_t pid) {
+bool hd_enable_ax_manual(pid_t pid) {
     @autoreleasepool {
-        if (pid <= 0 || !AXIsProcessTrusted()) return;
+        if (pid <= 0 || !AXIsProcessTrusted()) return false;
         AXUIElementRef app = AXUIElementCreateApplication(pid);
-        if (!app) return;
+        if (!app) return false;
         AXUIElementSetMessagingTimeout(app, 0.1f);
         // Electron / VS Code / Obsidian check AXManualAccessibility;
         // Chrome / Edge / Arc / Safari WebKit check AXEnhancedUserInterface.
-        AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
-        AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+        AXError e1 = AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+        AXError e2 = AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
         CFRelease(app);
+        return e1 == kAXErrorSuccess || e2 == kAXErrorSuccess;
     }
 }
 

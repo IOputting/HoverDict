@@ -187,16 +187,21 @@ unsafe fn focused_element() -> AXUIElementRef {
 
 fn ensure_ax_manual(pid: u32) {
     static ENABLED_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-    let mut guard = ENABLED_PIDS.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.contains(&pid) {
-        return;
+    {
+        let guard = ENABLED_PIDS.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.contains(&pid) {
+            return;
+        }
     }
-    if guard.len() >= 64 {
-        guard.remove(0);
+    if apple::enable_ax_manual(pid) {
+        let mut guard = ENABLED_PIDS.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.contains(&pid) {
+            if guard.len() >= 64 {
+                guard.remove(0);
+            }
+            guard.push(pid);
+        }
     }
-    guard.push(pid);
-    drop(guard);
-    apple::enable_ax_manual(pid);
 }
 
 pub fn read_snapshot(ctx: Option<&TargetCtx>) -> (PassiveSelection, Option<[i32; 4]>) {

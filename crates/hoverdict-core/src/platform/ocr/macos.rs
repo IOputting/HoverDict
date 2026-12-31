@@ -94,15 +94,50 @@ impl HelperDaemon {
         })
     }
 
-    fn request(&mut self, line: &str) -> Result<(i32, String), String> {
+    fn request(
+        &mut self,
+        line: &str,
+        timeout: std::time::Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(i32, String), String> {
+        use std::os::unix::io::AsRawFd;
         self.stdin
             .write_all(line.as_bytes())
             .and_then(|_| self.stdin.write_all(b"\n"))
             .and_then(|_| self.stdin.flush())
             .map_err(|e| format!("助手写入失败: {e}"))?;
+        let deadline = std::time::Instant::now() + timeout;
+        let fd = self.stdout.get_ref().as_raw_fd();
         let mut out = String::new();
         let mut buf = String::new();
         loop {
+            if self.stdout.buffer().is_empty() {
+                loop {
+                    if cancelled() {
+                        return Err("识别已取消".into());
+                    }
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        return Err("Vision 助手响应超时".into());
+                    }
+                    let wait_ms = rem.as_millis().min(100) as i32;
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                    if rc > 0 {
+                        break;
+                    } else if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(format!("助手轮询失败: {err}"));
+                    }
+                }
+            }
             buf.clear();
             let n = self
                 .stdout
@@ -129,7 +164,9 @@ pub(super) fn prewarm_daemon() {
     let mut guard = OCR_DAEMON.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         if let Ok(mut d) = HelperDaemon::spawn() {
-            if d.request("ping").is_ok() {
+            if d.request("ping", std::time::Duration::from_secs(5), &|| false)
+                .is_ok()
+            {
                 *guard = Some(d);
             }
         }
@@ -158,7 +195,11 @@ fn run_daemon(
         if guard.is_none() {
             *guard = Some(HelperDaemon::spawn()?);
         }
-        let res = guard.as_mut().unwrap().request(&req_line);
+        let res =
+            guard
+                .as_mut()
+                .unwrap()
+                .request(&req_line, std::time::Duration::from_secs(15), cancelled);
         match res {
             Ok((0, output)) => return Ok(output),
             Ok((2, _)) => return Err("Vision 无法解码图片".into()),
@@ -166,7 +207,7 @@ fn run_daemon(
             Ok((code, _)) => return Err(format!("助手异常退出 Some({code})")),
             Err(e) => {
                 *guard = None;
-                if attempt == 1 {
+                if cancelled() || attempt == 1 {
                     return Err(e);
                 }
             }

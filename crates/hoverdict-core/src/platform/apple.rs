@@ -6,7 +6,7 @@ unsafe extern "C" {
     fn hd_copy(pid: i32) -> *mut c_char;
     fn hd_display(x: i32, y: i32, bounds: *mut i32) -> bool;
     fn hd_write_clipboard(utf8: *const c_char) -> bool;
-    fn hd_enable_ax_manual(pid: i32);
+    fn hd_enable_ax_manual(pid: i32) -> bool;
     fn hd_macos_set_accessory_policy();
 }
 
@@ -51,9 +51,11 @@ pub(super) fn write_clipboard(text: &str) -> bool {
     unsafe { hd_write_clipboard(cstr.as_ptr()) }
 }
 
-pub(super) fn enable_ax_manual(pid: u32) {
+pub(super) fn enable_ax_manual(pid: u32) -> bool {
     if pid > 0 {
-        unsafe { hd_enable_ax_manual(pid as i32) };
+        unsafe { hd_enable_ax_manual(pid as i32) }
+    } else {
+        false
     }
 }
 
@@ -63,34 +65,70 @@ pub fn set_accessory_activation_policy() {
 
 pub const MACOS_BUNDLE_ID: &str = "io.github.hoverdict.macos";
 
-/// Reset stale macOS TCC permission entries for `io.github.hoverdict.macos`
-/// when an ad-hoc signed update invalidates the old CDHash while System Settings
-/// still shows the old checkbox as enabled. Only resets permissions that are
-/// currently NOT granted.
-pub fn reset_stale_tcc_permissions(
+#[derive(Debug, Clone)]
+pub struct TccResetOutcome {
+    pub service: &'static str,
+    pub label: &'static str,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// Explicitly reset user-selected macOS TCC permission entries for `io.github.hoverdict.macos`.
+/// Never skips an item based on preflight status (because ad-hoc signature updates can leave
+/// preflight returning stale values). Captures stdout/stderr and reports per-item results.
+pub fn reset_selected_permissions(
     reset_ax: bool,
     reset_capture: bool,
     reset_listen: bool,
-) -> Vec<&'static str> {
-    let mut cleared = Vec::new();
+) -> Vec<TccResetOutcome> {
+    let mut results = Vec::new();
     let targets = [
-        (reset_ax, "Accessibility"),
-        (reset_capture, "ScreenCapture"),
-        (reset_listen, "ListenEvent"),
+        (reset_ax, "Accessibility", "辅助功能"),
+        (reset_capture, "ScreenCapture", "屏幕录制"),
+        (reset_listen, "ListenEvent", "输入监控"),
     ];
-    for (should_reset, service) in targets {
+    for (should_reset, service, label) in targets {
         if !should_reset {
             continue;
         }
-        let ok = std::process::Command::new("/usr/bin/tccutil")
+        match std::process::Command::new("/usr/bin/tccutil")
             .args(["reset", service, MACOS_BUNDLE_ID])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if ok {
-            cleared.push(service);
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                results.push(TccResetOutcome {
+                    service,
+                    label,
+                    ok: true,
+                    detail: "已重置，待重新授权".into(),
+                });
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let msg = if !stderr.is_empty() {
+                    stderr
+                } else if !stdout.is_empty() {
+                    stdout
+                } else {
+                    format!("退出码 {:?}", out.status.code())
+                };
+                results.push(TccResetOutcome {
+                    service,
+                    label,
+                    ok: false,
+                    detail: msg,
+                });
+            }
+            Err(e) => {
+                results.push(TccResetOutcome {
+                    service,
+                    label,
+                    ok: false,
+                    detail: format!("无法启动 tccutil：{e}"),
+                });
+            }
         }
     }
-    cleared
+    results
 }

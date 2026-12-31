@@ -245,12 +245,15 @@ fn spawn_background_prewarm(ctx: Arc<AppContext>) {
             )
             .await;
         }
-        if cfg_warm.enable_hover_lookup {
-            let _ = tokio::task::spawn_blocking(hoverdict_core::platform::ocr::prewarm_ocr).await;
-        }
         #[cfg(target_os = "macos")]
         {
-            let _ = tokio::task::spawn_blocking(check_macos_post_update_permissions).await;
+            // Schedule independently of OCR prewarm so a stalled Vision helper never blocks startup permission checks.
+            hoverdict_core::runtime::spawn(async move {
+                let _ = tokio::task::spawn_blocking(check_macos_post_update_permissions).await;
+            });
+        }
+        if cfg_warm.enable_hover_lookup {
+            let _ = tokio::task::spawn_blocking(hoverdict_core::platform::ocr::prewarm_ocr).await;
         }
         #[cfg(target_os = "windows")]
         {
@@ -261,7 +264,7 @@ fn spawn_background_prewarm(ctx: Arc<AppContext>) {
 
 #[cfg(target_os = "macos")]
 fn check_macos_post_update_permissions() {
-    use hoverdict_core::platform::{hotkeys, reset_stale_tcc_permissions, screencast, selection};
+    use hoverdict_core::platform::{hotkeys, screencast, selection};
     let stamp_path = hoverdict_core::core::config::cache_dir().join("macos_last_build");
     let cur_build = format!(
         "{}-{}",
@@ -269,32 +272,26 @@ fn check_macos_post_update_permissions() {
         hoverdict_core::core::updater::BUILD_COMMIT
     );
     let prev_build = std::fs::read_to_string(&stamp_path).ok();
+    let changed = prev_build
+        .as_deref()
+        .map(|s| s.trim() != cur_build)
+        .unwrap_or(false);
+    if changed {
+        let ax_ok = selection::ax_granted();
+        let cap_ok = screencast::capture_granted();
+        let listen_ok = hotkeys::using_key_events();
+        hoverdict_core::core::log::info(
+            "macos",
+            &format!("post-update TCC check: ax={ax_ok} cap={cap_ok} listen={listen_ok}"),
+        );
+        if !ax_ok || !cap_ok {
+            send_notification(
+                "HoverDict 更新后需重新授权",
+                "检测到应用版本已更新且权限未生效。请打开「设置 → 取词设置 → macOS 权限」按项重置并重新授权，完成后重启应用。",
+            );
+        }
+    }
     let _ = std::fs::write(&stamp_path, &cur_build);
-    let Some(prev) = prev_build else {
-        return;
-    };
-    if prev.trim() == cur_build {
-        return;
-    }
-    let ax_ok = selection::ax_granted();
-    let cap_ok = screencast::capture_granted();
-    let listen_ok = hotkeys::using_key_events();
-    if ax_ok && cap_ok {
-        return;
-    }
-    let cleared = reset_stale_tcc_permissions(!ax_ok, !cap_ok, !listen_ok);
-    hoverdict_core::core::log::info(
-        "macos",
-        &format!(
-            "post-update TCC check: ax={ax_ok} cap={cap_ok} listen={listen_ok} cleared={cleared:?}"
-        ),
-    );
-    let body = if !cleared.is_empty() {
-        "检测到应用已更新导致旧签名权限失效，已自动清理失效记录。请打开「设置 → 取词设置 → macOS 权限」重新勾选辅助功能与屏幕录制，授权后重启生效。"
-    } else {
-        "检测到应用已更新导致旧签名权限失效。请在「系统设置 → 隐私与安全性」中先选中旧的 HoverDict 点「−」删除，再重新勾选授权后重启。"
-    };
-    send_notification("HoverDict 更新后需重新授权", body);
 }
 
 fn spawn_periodic_janitor(ctx: Arc<AppContext>) {

@@ -9,9 +9,15 @@ use super::{
 };
 
 static USING_EVENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REFRESH_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 pub fn using_key_events() -> bool {
     USING_EVENTS.load(Ordering::Acquire)
+}
+
+pub fn request_listener_refresh() {
+    REFRESH_REQUESTED.store(true, Ordering::Release);
 }
 
 fn key_to_macos_code(key: &str) -> Option<u16> {
@@ -48,7 +54,7 @@ where
     if let Err(err) = std::thread::Builder::new()
         .name("hoverdict-mac-input".into())
         .spawn(move || unsafe {
-            let events = hd_start_key_events();
+            let mut events = hd_start_key_events();
             USING_EVENTS.store(events, Ordering::Release);
             crate::core::log::info("input", if events {
                 "Using read-only macOS key events"
@@ -73,6 +79,21 @@ where
             };
 
             loop {
+                if REFRESH_REQUESTED.swap(false, Ordering::AcqRel) {
+                    let next_events = hd_start_key_events();
+                    if next_events != events {
+                        events = next_events;
+                        USING_EVENTS.store(events, Ordering::Release);
+                        crate::core::log::info(
+                            "input",
+                            if events {
+                                "Upgraded macOS listener to read-only key events"
+                            } else {
+                                "macOS listener using keyboard snapshots"
+                            },
+                        );
+                    }
+                }
                 let mut flags = 0;
                 let change = if events {
                     hd_wait_key_event(&mut flags)

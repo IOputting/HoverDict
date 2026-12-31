@@ -492,7 +492,7 @@ export component SettingsWindow inherits Window {
     in-out property <string> reauth-status: "";
     in-out property <int> reauth-status-kind: 0; // 0=muted, 1=success, 2=danger
     in-out property <bool> ocr-overlay-replace: true;
-    in-out property <bool> selection-overlay-replace: false;
+    in-out property <bool> selection-overlay-replace: true;
     in-out property <[string]> running-apps: ["选择运行中的应用…"];
     in-out property <int> running-app-idx: 0;
     in-out property <string> blacklist-input: "";
@@ -530,7 +530,13 @@ export component SettingsWindow inherits Window {
     in property <bool> mac-keys;
     in property <string> mac-permissions;
     in property <string> mac-location;
+    in-out property <bool> mac-reset-open: false;
+    in-out property <bool> mac-reset-ax: true;
+    in-out property <bool> mac-reset-cap: true;
+    in-out property <bool> mac-reset-listen: false;
+    in-out property <bool> mac-reset-busy: false;
     callback mac-privacy(int);
+    callback mac-reset-confirmed(bool, bool, bool);
     private property <string> ctrl-label: root.mac-keys ? "⌃ Control" : "Ctrl";
     private property <string> alt-label: root.mac-keys ? "⌥ Option" : "Alt";
     private property <string> shift-label: root.mac-keys ? "⇧ Shift" : "Shift";
@@ -1400,9 +1406,52 @@ export component SettingsWindow inherits Window {
                                     PillBtn { label: "划词 · 辅助功能"; clicked => { root.mac-privacy(1); } }
                                     PillBtn { label: "OCR · 屏幕录制"; clicked => { root.mac-privacy(2); } }
                                     PillBtn { label: "输入监控（可选）"; clicked => { root.mac-privacy(3); } }
-                                    PillBtn { label: "重置失效权限"; clicked => { root.mac-privacy(4); } }
+                                    PillBtn {
+                                        label: root.mac-reset-open ? "收起重置" : "按项重置权限";
+                                        clicked => { root.mac-privacy(4); }
+                                    }
                                     PillBtn { label: "重新检测"; clicked => { root.mac-privacy(0); } }
                                     Rectangle { horizontal-stretch: 1; }
+                                }
+                                if root.mac-reset-open: Rectangle {
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.surface-alt;
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 8px;
+                                        Text {
+                                            text: "勾选需要撤销并重新授权的权限（仅针对 HoverDict，即使系统预检显示“已允许”也可强制重置）：";
+                                            font-size: Theme.fs-xs;
+                                            color: Theme.muted;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 14px;
+                                            CheckRow { label: "辅助功能"; checked <=> root.mac-reset-ax; }
+                                            CheckRow { label: "屏幕录制"; checked <=> root.mac-reset-cap; }
+                                            CheckRow { label: "输入监控"; checked <=> root.mac-reset-listen; }
+                                            Rectangle { horizontal-stretch: 1; }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            PillBtn {
+                                                label: root.mac-reset-busy ? "正在重置…" : "确认重置所选";
+                                                danger: true;
+                                                enabled: !root.mac-reset-busy && (root.mac-reset-ax || root.mac-reset-cap || root.mac-reset-listen);
+                                                clicked => {
+                                                    root.mac-reset-confirmed(root.mac-reset-ax, root.mac-reset-cap, root.mac-reset-listen);
+                                                }
+                                            }
+                                            PillBtn {
+                                                label: "取消";
+                                                enabled: !root.mac-reset-busy;
+                                                clicked => { root.mac-reset-open = false; }
+                                            }
+                                        }
+                                    }
                                 }
                                 Text { text: "当前程序 · " + root.mac-location; color: Theme.muted; font-size: Theme.fs-xs; wrap: word-wrap; }
                             }

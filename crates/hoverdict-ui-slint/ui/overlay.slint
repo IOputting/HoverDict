@@ -12,6 +12,7 @@ export component OverlayWindow inherits Window {
     in-out property <bool> space-peeking: false;
     in-out property <bool> eye-peeking: false;
     in-out property <bool> external-space-peek: false;
+    in property <bool> mac-markers: false;
     in-out property <bool> pinned: false;
     in-out property <bool> copy-flashed: false;
     in-out property <bool> has-preserved-original: false;
@@ -134,8 +135,8 @@ export component OverlayWindow inherits Window {
                 height: max(12px, blk.h-pct * parent.height);
                 visible: blk.preserved-original && !blk.revealed && !blk.loading;
                 border-radius: 3px;
-                background: pres-ta.has-hover ? Theme.accent.transparentize(0.86) : transparent;
-                border-width: pres-ta.has-hover ? 1px : 0px;
+                background: !root.mac-markers && pres-ta.has-hover ? Theme.accent.transparentize(0.86) : transparent;
+                border-width: !root.mac-markers && pres-ta.has-hover ? 1px : 0px;
                 border-color: Theme.accent.transparentize(0.42);
                 animate background { duration: 100ms; }
 

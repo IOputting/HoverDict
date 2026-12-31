@@ -3,6 +3,7 @@
 // Only the dedicated listener thread owns this run loop and its source.
 // Deliver one hardware transition per wake-up, without intercepting the event.
 static _Thread_local CFMachPortRef listener;
+static _Thread_local CFRunLoopSourceRef listener_source;
 static _Thread_local int transition;
 static _Thread_local CGEventFlags modifiers;
 
@@ -25,7 +26,21 @@ uint32_t hd_scroll_count(void) {
     return CGEventSourceCounterForEventType(kCGEventSourceStateCombinedSessionState, kCGEventScrollWheel);
 }
 
+void hd_stop_key_events(void) {
+    if (listener_source) {
+        CFRunLoopRemoveSource(CFRunLoopGetCurrent(), listener_source, kCFRunLoopDefaultMode);
+        CFRelease(listener_source);
+        listener_source = NULL;
+    }
+    if (listener) {
+        CGEventTapEnable(listener, false);
+        CFRelease(listener);
+        listener = NULL;
+    }
+}
+
 bool hd_start_key_events(void) {
+    hd_stop_key_events();
     // No additional permission prompt. Keep the snapshot fallback when unavailable.
     if (!CGPreflightListenEventAccess()) return false;
     CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp)
@@ -33,14 +48,13 @@ bool hd_start_key_events(void) {
     listener = CGEventTapCreate(kCGSessionEventTap, kCGTailAppendEventTap,
         kCGEventTapOptionListenOnly, mask, observe, NULL);
     if (!listener) return false;
-    CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(NULL, listener, 0);
-    if (!source) {
+    listener_source = CFMachPortCreateRunLoopSource(NULL, listener, 0);
+    if (!listener_source) {
         CFRelease(listener);
         listener = NULL;
         return false;
     }
-    CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode);
-    CFRelease(source);
+    CFRunLoopAddSource(CFRunLoopGetCurrent(), listener_source, kCFRunLoopDefaultMode);
     CGEventTapEnable(listener, true);
     return true;
 }

@@ -738,10 +738,22 @@ pub async fn show_selection_overlay(
         return;
     }
 
-    let cleaned = if cfg.auto_remove_line_breaks && text.contains('\n') {
-        remove_pdf_line_breaks(&text)
+    let raw_trimmed = text.trim();
+    let truncated = raw_trimmed.chars().count() > crate::state::MAX_SELECTION_CHARS;
+    let bounded = if truncated {
+        crate::core::text::truncate_chars(raw_trimmed, crate::state::MAX_SELECTION_CHARS)
     } else {
-        text.trim().to_string()
+        raw_trimmed.to_string()
+    };
+    let cleaned = if cfg.auto_remove_line_breaks && bounded.contains('\n') {
+        remove_pdf_line_breaks(&bounded)
+    } else {
+        bounded
+    };
+    let status_text = if truncated {
+        format!("原文超过 {} 字，仅翻译前 {} 字", crate::state::MAX_SELECTION_CHARS, crate::state::MAX_SELECTION_CHARS)
+    } else {
+        String::new()
     };
 
     let dpi_scale = crate::geometry::platform_coord_scale(
@@ -757,7 +769,7 @@ pub async fn show_selection_overlay(
         seq,
         dark,
         original: cleaned.clone(),
-        status_text: String::new(),
+        status_text,
         content_x: layout.content_x,
         content_y: layout.content_y,
         content_w: layout.content_w,
@@ -802,7 +814,11 @@ pub async fn show_selection_overlay(
     if st.overlay.seq.load(Ordering::SeqCst) != seq {
         return;
     }
-    if cfg.auto_copy_translation && outcome.error.is_none() && !outcome.text.is_empty() {
+    if cfg.auto_copy_translation
+        && !truncated
+        && outcome.error.is_none()
+        && !outcome.text.is_empty()
+    {
         copy_if_current(ctx, seq, outcome.text.clone());
     }
     ctx.emit_overlay_block_update(OverlayBlockUpdate {
