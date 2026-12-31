@@ -133,6 +133,251 @@ component SectionCard inherits Rectangle {
     }
 }
 
+component ProviderRowHeader inherits Rectangle {
+    in property <SettingsServiceItem> svc;
+    in property <bool> expanded: false;
+    callback toggle-enabled();
+    callback toggle-expand();
+
+    min-height: max(40px, Theme.font-size + 24px);
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: root.expanded ? Theme.primary : (row-ta.has-hover ? Theme.outline : Theme.border.transparentize(0.35));
+    background: root.expanded ? Theme.badge-bg : (row-ta.has-hover ? Theme.surface-alt : Theme.surface-alt.transparentize(0.45));
+    animate background { duration: 100ms; }
+
+    row-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggle-expand(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        Image {
+            source: root.svc.icon;
+            width: 18px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+        }
+
+        Text {
+            text: root.svc.name;
+            font-size: Theme.fs-sm;
+            font-weight: root.svc.enabled ? 600 : 400;
+            color: root.svc.enabled ? Theme.text : Theme.muted;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if root.svc.tag != "": Rectangle {
+            y: (parent.height - self.height) / 2;
+            height: max(20px, Theme.font-size + 5px);
+            border-radius: 99px;
+            background: root.svc.tag-ok ? Theme.badge-bg : Theme.surface;
+            border-width: 1px;
+            border-color: root.svc.tag-ok ? Theme.primary.transparentize(0.55) : Theme.border;
+            HorizontalLayout {
+                padding-left: 7px;
+                padding-right: 7px;
+                Text {
+                    text: root.svc.tag;
+                    font-size: Theme.fs-xxs;
+                    color: root.svc.tag-ok ? Theme.accent : Theme.muted;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Rectangle { horizontal-stretch: 1; }
+
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            height: max(24px, Theme.font-size + 10px);
+            border-radius: 6px;
+            background: exp-ta.has-hover ? Theme.surface : transparent;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                Text {
+                    text: root.expanded ? "收起 ▴" : "配置 ▾";
+                    font-size: Theme.fs-xxs;
+                    color: root.expanded ? Theme.accent : Theme.muted;
+                    vertical-alignment: center;
+                }
+            }
+            exp-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.toggle-expand(); }
+            }
+        }
+
+        // Inline enable/disable switch
+        Rectangle {
+            width: 36px;
+            height: 20px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 10px;
+            background: root.svc.enabled ? Theme.toggle : Theme.outline;
+            animate background { duration: 120ms; }
+            Rectangle {
+                x: root.svc.enabled ? 18px : 2px;
+                y: 2px;
+                width: 16px;
+                height: 16px;
+                border-radius: 8px;
+                background: #ffffff;
+                animate x { duration: 120ms; }
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.toggle-enabled(); }
+            }
+        }
+    }
+}
+
+component ProviderInlineEditor inherits Rectangle {
+    in property <string> desc;
+    in property <bool> builtin;
+    in property <bool> is-ai;
+    in property <bool> has-key;
+    in property <string> key-label;
+    in property <string> key-placeholder;
+    in property <bool> is-bing;
+    in-out property <string> name;
+    in-out property <string> endpoint;
+    in-out property <int> bing-ep-idx;
+    in-out property <string> api-key;
+    in-out property <string> model;
+    in-out property <string> prompt;
+    in property <bool> undecryptable;
+    in property <bool> secret-plaintext-warn;
+    in property <bool> testing;
+    in property <string> test-status;
+    in property <int> test-kind;
+    in property <bool> delete-confirm;
+
+    callback detail-changed();
+    callback test-clicked();
+    callback fetch-icon-clicked();
+    callback delete-clicked();
+    callback clear-key-clicked();
+
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: Theme.primary.transparentize(0.5);
+    background: Theme.surface;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 9px;
+        alignment: start;
+
+        if root.desc != "": Text {
+            text: root.desc;
+            font-size: Theme.fs-xs;
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
+
+        if root.is-bing: HorizontalLayout {
+            spacing: 10px;
+            Text { text: "线路域名"; font-size: Theme.fs-xs; color: Theme.text; vertical-alignment: center; width: max(72px, Theme.font-size * 5.2); }
+            ThemedCombo {
+                horizontal-stretch: 1;
+                model: ["自动（失败时自动切换）", "cn.bing.com", "www.bing.com"];
+                current-index <=> root.bing-ep-idx;
+                selected(_) => { root.detail-changed(); }
+            }
+        }
+
+        if !root.builtin: HorizontalLayout {
+            spacing: 10px;
+            Text { text: "服务名称"; font-size: Theme.fs-xs; color: Theme.text; vertical-alignment: center; width: max(72px, Theme.font-size * 5.2); }
+            ThemedLineEdit { horizontal-stretch: 1; placeholder-text: "例如 DeepSeek / OpenAI / Ollama"; text <=> root.name; edited(_) => { root.detail-changed(); } }
+        }
+
+        if root.has-key: HorizontalLayout {
+            spacing: 10px;
+            Text { text: "接口地址"; font-size: Theme.fs-xs; color: Theme.text; vertical-alignment: center; width: max(72px, Theme.font-size * 5.2); }
+            ThemedLineEdit { horizontal-stretch: 1; placeholder-text: "https://api.openai.com/v1/chat/completions"; text <=> root.endpoint; edited(_) => { root.detail-changed(); } }
+        }
+
+        if root.has-key: HorizontalLayout {
+            spacing: 10px;
+            Text { text: root.key-label; font-size: Theme.fs-xs; color: Theme.text; vertical-alignment: center; width: max(72px, Theme.font-size * 5.2); }
+            ThemedLineEdit {
+                horizontal-stretch: 1;
+                input-type: password;
+                placeholder-text: root.key-placeholder;
+                text <=> root.api-key;
+                edited(_) => { root.detail-changed(); }
+            }
+        }
+
+        if root.is-ai: HorizontalLayout {
+            spacing: 10px;
+            Text { text: "模型名称"; font-size: Theme.fs-xs; color: Theme.text; vertical-alignment: center; width: max(72px, Theme.font-size * 5.2); }
+            ThemedLineEdit { horizontal-stretch: 1; placeholder-text: "例如 deepseek-chat / gpt-4o-mini / qwen2.5:7b"; text <=> root.model; edited(_) => { root.detail-changed(); } }
+        }
+
+        if root.is-ai: VerticalLayout {
+            spacing: 4px;
+            Text { text: "自定义提示词（支持 {target_lang}、{source_lang} 占位符）"; font-size: Theme.fs-xxs; color: Theme.muted; }
+            TextEdit {
+                height: 60px;
+                text <=> root.prompt;
+                edited(_) => { root.detail-changed(); }
+            }
+        }
+
+        if root.undecryptable: HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Text { horizontal-stretch: 1; text: "旧密钥无法解密，请清除后重填"; font-size: Theme.fs-xs; color: Theme.danger; wrap: word-wrap; vertical-alignment: center; }
+            PillBtn { label: "清除旧密钥"; danger: true; clicked => { root.clear-key-clicked(); } }
+        }
+
+        if root.secret-plaintext-warn && root.has-key: Text {
+            text: "提示：当前系统无密钥串，API Key 以 0600 权限本地保存。";
+            font-size: Theme.fs-xxs;
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            PillBtn {
+                label: root.testing ? "测试中…" : "测试连接";
+                enabled: !root.testing;
+                clicked => { root.test-clicked(); }
+            }
+            if !root.builtin: PillBtn {
+                label: "获取图标";
+                enabled: !root.testing;
+                clicked => { root.fetch-icon-clicked(); }
+            }
+            if !root.builtin: PillBtn {
+                label: root.delete-confirm ? "再次点击确认删除" : "删除";
+                danger: true;
+                clicked => { root.delete-clicked(); }
+            }
+        }
+
+        if root.test-status != "": Text {
+            text: root.test-status;
+            font-size: Theme.fs-xs;
+            color: root.test-kind == 1 ? Theme.success
+                : root.test-kind == 2 ? Theme.danger : Theme.muted;
+            wrap: word-wrap;
+        }
+    }
+}
+
 export component SettingsWindow inherits Window {
     init => { Palette.color-scheme = Theme.dark ? ColorScheme.dark : ColorScheme.light; }
     title: "HoverDict 设置";
@@ -168,25 +413,16 @@ export component SettingsWindow inherits Window {
 
     // --- Tab 1: Services ---
     in-out property <int> services-subtab: 0; // 0=providers, 1=scenario routing
-    in-out property <[string]> route-primary-labels: ["自动（按排序匹配）"];
-    in-out property <[string]> route-fallback-labels: ["自动（下一启用服务）", "不回退"];
-    in-out property <[bool]> route-overlay-primary-disabled: [];
-    in-out property <[bool]> route-overlay-fallback-disabled: [];
-    in-out property <int> route-word-primary-idx: 0;
-    in-out property <int> route-word-fallback-idx: 0;
-    in-out property <string> route-word-summary: "";
-    in-out property <int> route-overlay-primary-idx: 0;
-    in-out property <int> route-overlay-fallback-idx: 0;
-    in-out property <bool> route-overlay-concurrent: false;
-    in-out property <[RouteConcurrentItem]> route-overlay-concurrent-list: [];
-    in-out property <string> route-overlay-summary: "";
-    in-out property <[MiniRouteItem]> route-mini-list: [];
-    in-out property <string> route-mini-summary: "";
-    in-out property <[SettingsServiceItem]> services-list: [];
+    in-out property <[SettingsServiceItem]> free-services-list: [];
+    in-out property <[SettingsServiceItem]> api-services-list: [];
+    in-out property <[SettingsServiceItem]> custom-services-list: [];
+    in-out property <string> free-enabled-badge: "";
+    in-out property <string> api-enabled-badge: "";
+    in-out property <int> api-enabled-count: 0;
+    in-out property <string> custom-enabled-badge: "";
+    in-out property <int> custom-enabled-count: 0;
     in-out property <string> sel-svc-id: "";
-    in-out property <int> sel-svc-idx: 0;
     in-out property <string> sel-svc-name: "";
-    in-out property <image> sel-svc-icon;
     in-out property <string> sel-svc-desc: "";
     in-out property <bool> sel-svc-builtin: true;
     in-out property <bool> sel-svc-is-ai: false;
@@ -194,10 +430,6 @@ export component SettingsWindow inherits Window {
     in-out property <string> sel-svc-key-label: "API Key";
     in-out property <string> sel-svc-key-placeholder: "请输入 API Key";
     in-out property <bool> sel-svc-is-bing: false;
-    in-out property <bool> sel-svc-enabled: true;
-    in-out property <bool> sel-svc-auto-translate: true;
-    in-out property <bool> sel-svc-query-word: true;
-    in-out property <bool> sel-svc-query-sentence: true;
     in-out property <string> sel-svc-endpoint: "";
     in-out property <int> sel-svc-bing-ep-idx: 0; // 0=auto, 1=cn.bing.com, 2=www.bing.com
     in-out property <string> sel-svc-api-key: "";
@@ -209,18 +441,27 @@ export component SettingsWindow inherits Window {
     in-out property <int> svc-test-kind: 0; // 0=muted, 1=success, 2=danger
     in-out property <bool> svc-testing: false;
     in-out property <bool> svc-delete-confirm: false;
-    property <int> dragging-svc-idx: -1;
-    property <length> drag-offset-y: 0px;
-    property <length> svc-row-h: max(34px, Theme.font-size + 20px);
-    property <length> svc-content-h: root.services-list.length * (root.svc-row-h + 4px) + 20px;
+
+    in-out property <[string]> route-word-primary-labels: ["自动（按排序匹配）"];
+    in-out property <[string]> route-word-fallback-labels: ["自动（下一启用服务）", "不回退"];
+    in-out property <[string]> route-overlay-primary-labels: ["自动（按排序匹配）"];
+    in-out property <[string]> route-overlay-fallback-labels: ["自动（下一启用服务）", "不回退"];
+    in-out property <int> route-word-primary-idx: 0;
+    in-out property <int> route-word-fallback-idx: 0;
+    in-out property <string> route-word-summary: "";
+    in-out property <int> route-overlay-primary-idx: 0;
+    in-out property <int> route-overlay-fallback-idx: 0;
+    in-out property <bool> route-overlay-concurrent: false;
+    in-out property <[RouteConcurrentItem]> route-overlay-concurrent-list: [];
+    in-out property <string> route-overlay-summary: "";
+    in-out property <[MiniRouteItem]> route-mini-list: [];
+    in-out property <string> route-mini-summary: "";
 
     // --- Tab 2: Capture ---
     in-out property <int> selection-mode-idx: 0; // 0=both, 1=popup, 2=hotkey, 3=none
     in-out property <string> pop-auto-hide-str: "2000";
     in-out property <bool> enable-hover-lookup: false;
     in-out property <int> hover-modifier-idx: 0; // 0=ctrl, 1=alt, 2=shift, 3=none
-    in-out property <[string]> hover-service-labels: ["自动（首个启用服务）"];
-    in-out property <int> hover-service-idx: 0;
     in property <bool> single-selection-key;
     private property <bool> selection-delay-active: root.single-selection-key && (root.selection-mode-idx == 0 || root.selection-mode-idx == 2);
     private property <bool> hover-delay-active: root.enable-hover-lookup && root.hover-modifier-idx != 3;
@@ -360,11 +601,8 @@ export component SettingsWindow inherits Window {
     // Callbacks
     callback tab-changed(int);
     callback general-changed();
-    callback service-selected(string);
-    callback service-move-up();
-    callback service-move-down();
-    callback service-reorder-live(int, int);
-    callback service-reorder-commit();
+    callback service-toggle-enabled(string);
+    callback service-toggle-expand(string);
     callback service-add-custom();
     callback service-detail-changed();
     callback service-test-clicked();
@@ -626,27 +864,27 @@ export component SettingsWindow inherits Window {
 
                         // ===== TAB 1: SERVICES =====
                         if root.active-tab == 1: VerticalLayout {
-                            spacing: 10px;
+                            spacing: 12px;
 
                             // Sub-tab switcher: Providers vs Scenario Routing
                             HorizontalLayout {
                                 spacing: 8px;
                                 alignment: start;
                                 for sub in [
-                                    { idx: 0, label: "服务厂商配置" },
-                                    { idx: 1, label: "场景路由策略" },
+                                    { idx: 0, label: "服务配置" },
+                                    { idx: 1, label: "场景分工" },
                                 ]: Rectangle {
-                                    height: max(30px, Theme.font-size + 16px);
+                                    height: max(32px, Theme.font-size + 16px);
                                     border-radius: 8px;
                                     border-width: 1px;
                                     border-color: root.services-subtab == sub.idx ? Theme.primary : Theme.border;
                                     background: root.services-subtab == sub.idx ? Theme.badge-bg : Theme.surface;
                                     HorizontalLayout {
-                                        padding-left: 14px;
-                                        padding-right: 14px;
+                                        padding-left: 16px;
+                                        padding-right: 16px;
                                         Text {
                                             text: sub.label;
-                                            font-size: Theme.fs-xs;
+                                            font-size: Theme.fs-sm;
                                             font-weight: root.services-subtab == sub.idx ? 600 : 400;
                                             color: root.services-subtab == sub.idx ? Theme.accent : Theme.text;
                                             vertical-alignment: center;
@@ -660,14 +898,160 @@ export component SettingsWindow inherits Window {
                                 Rectangle { horizontal-stretch: 1; }
                             }
 
-                            // Sub-tab 1: Per-scenario routing (Word / Overlay / Mini)
+                            // Sub-tab 0: Flat grouped provider cards with inline switches & accordion editor
+                            if root.services-subtab == 0: VerticalLayout {
+                                spacing: 12px;
+
+                                SectionCard {
+                                    title: "免配置内置服务";
+                                    badge: root.free-enabled-badge;
+                                    badge-active: true;
+
+                                    for svc in root.free-services-list: VerticalLayout {
+                                        spacing: 6px;
+                                        ProviderRowHeader {
+                                            svc: svc;
+                                            expanded: root.sel-svc-id == svc.id;
+                                            toggle-enabled => { root.service-toggle-enabled(svc.id); }
+                                            toggle-expand => { root.service-toggle-expand(svc.id); }
+                                        }
+                                        if root.sel-svc-id == svc.id: ProviderInlineEditor {
+                                            desc: root.sel-svc-desc;
+                                            builtin: root.sel-svc-builtin;
+                                            is-ai: root.sel-svc-is-ai;
+                                            has-key: root.sel-svc-has-key;
+                                            key-label: root.sel-svc-key-label;
+                                            key-placeholder: root.sel-svc-key-placeholder;
+                                            is-bing: root.sel-svc-is-bing;
+                                            name <=> root.sel-svc-name;
+                                            endpoint <=> root.sel-svc-endpoint;
+                                            bing-ep-idx <=> root.sel-svc-bing-ep-idx;
+                                            api-key <=> root.sel-svc-api-key;
+                                            model <=> root.sel-svc-model;
+                                            prompt <=> root.sel-svc-prompt;
+                                            undecryptable: root.sel-svc-undecryptable;
+                                            secret-plaintext-warn: root.secret-plaintext-warn;
+                                            testing: root.svc-testing;
+                                            test-status: root.svc-test-status;
+                                            test-kind: root.svc-test-kind;
+                                            delete-confirm: root.svc-delete-confirm;
+                                            detail-changed => { root.service-detail-changed(); }
+                                            test-clicked => { root.service-test-clicked(); }
+                                            fetch-icon-clicked => { root.service-fetch-icon-clicked(); }
+                                            delete-clicked => { root.service-delete-clicked(); }
+                                            clear-key-clicked => { root.service-clear-key-clicked(); }
+                                        }
+                                    }
+                                }
+
+                                SectionCard {
+                                    title: "独立协议 API 服务";
+                                    badge: root.api-enabled-badge;
+                                    badge-active: root.api-enabled-count > 0;
+
+                                    for svc in root.api-services-list: VerticalLayout {
+                                        spacing: 6px;
+                                        ProviderRowHeader {
+                                            svc: svc;
+                                            expanded: root.sel-svc-id == svc.id;
+                                            toggle-enabled => { root.service-toggle-enabled(svc.id); }
+                                            toggle-expand => { root.service-toggle-expand(svc.id); }
+                                        }
+                                        if root.sel-svc-id == svc.id: ProviderInlineEditor {
+                                            desc: root.sel-svc-desc;
+                                            builtin: root.sel-svc-builtin;
+                                            is-ai: root.sel-svc-is-ai;
+                                            has-key: root.sel-svc-has-key;
+                                            key-label: root.sel-svc-key-label;
+                                            key-placeholder: root.sel-svc-key-placeholder;
+                                            is-bing: root.sel-svc-is-bing;
+                                            name <=> root.sel-svc-name;
+                                            endpoint <=> root.sel-svc-endpoint;
+                                            bing-ep-idx <=> root.sel-svc-bing-ep-idx;
+                                            api-key <=> root.sel-svc-api-key;
+                                            model <=> root.sel-svc-model;
+                                            prompt <=> root.sel-svc-prompt;
+                                            undecryptable: root.sel-svc-undecryptable;
+                                            secret-plaintext-warn: root.secret-plaintext-warn;
+                                            testing: root.svc-testing;
+                                            test-status: root.svc-test-status;
+                                            test-kind: root.svc-test-kind;
+                                            delete-confirm: root.svc-delete-confirm;
+                                            detail-changed => { root.service-detail-changed(); }
+                                            test-clicked => { root.service-test-clicked(); }
+                                            fetch-icon-clicked => { root.service-fetch-icon-clicked(); }
+                                            delete-clicked => { root.service-delete-clicked(); }
+                                            clear-key-clicked => { root.service-clear-key-clicked(); }
+                                        }
+                                    }
+                                }
+
+                                SectionCard {
+                                    title: "自定义 OpenAI 兼容服务";
+                                    badge: root.custom-enabled-badge;
+                                    badge-active: root.custom-enabled-count > 0;
+
+                                    Text {
+                                        text: "支持 DeepSeek、OpenAI、Gemini、智谱、硅基流动、通义千问、Kimi、Ollama 本地模型及任意 OpenAI 兼容中转站，按需自行填写接口地址与模型。";
+                                        font-size: Theme.fs-xs;
+                                        color: Theme.muted;
+                                        wrap: word-wrap;
+                                    }
+
+                                    for svc in root.custom-services-list: VerticalLayout {
+                                        spacing: 6px;
+                                        ProviderRowHeader {
+                                            svc: svc;
+                                            expanded: root.sel-svc-id == svc.id;
+                                            toggle-enabled => { root.service-toggle-enabled(svc.id); }
+                                            toggle-expand => { root.service-toggle-expand(svc.id); }
+                                        }
+                                        if root.sel-svc-id == svc.id: ProviderInlineEditor {
+                                            desc: root.sel-svc-desc;
+                                            builtin: root.sel-svc-builtin;
+                                            is-ai: root.sel-svc-is-ai;
+                                            has-key: root.sel-svc-has-key;
+                                            key-label: root.sel-svc-key-label;
+                                            key-placeholder: root.sel-svc-key-placeholder;
+                                            is-bing: root.sel-svc-is-bing;
+                                            name <=> root.sel-svc-name;
+                                            endpoint <=> root.sel-svc-endpoint;
+                                            bing-ep-idx <=> root.sel-svc-bing-ep-idx;
+                                            api-key <=> root.sel-svc-api-key;
+                                            model <=> root.sel-svc-model;
+                                            prompt <=> root.sel-svc-prompt;
+                                            undecryptable: root.sel-svc-undecryptable;
+                                            secret-plaintext-warn: root.secret-plaintext-warn;
+                                            testing: root.svc-testing;
+                                            test-status: root.svc-test-status;
+                                            test-kind: root.svc-test-kind;
+                                            delete-confirm: root.svc-delete-confirm;
+                                            detail-changed => { root.service-detail-changed(); }
+                                            test-clicked => { root.service-test-clicked(); }
+                                            fetch-icon-clicked => { root.service-fetch-icon-clicked(); }
+                                            delete-clicked => { root.service-delete-clicked(); }
+                                            clear-key-clicked => { root.service-clear-key-clicked(); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        PillBtn {
+                                            label: "+ 添加 OpenAI 兼容服务";
+                                            clicked => { root.service-add-custom(); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Sub-tab 1: Per-scenario routing (enabled services only)
                             if root.services-subtab == 1: VerticalLayout {
                                 spacing: 12px;
 
                                 SectionCard {
                                     title: "场景一 · 悬停 / 划词查词（单词卡片）";
                                     Text {
-                                        text: "用于鼠标悬停取词和选中单词查词卡片，优先展示词典音标与释义。";
+                                        text: "仅从已启用服务中选择。用于鼠标悬停取词和选中单词查词卡片，优先展示词典音标与释义。";
                                         font-size: Theme.fs-xs;
                                         color: Theme.muted;
                                         wrap: word-wrap;
@@ -679,7 +1063,7 @@ export component SettingsWindow inherits Window {
                                             spacing: 4px;
                                             Text { text: "首选服务"; font-size: Theme.fs-xs; color: Theme.muted; }
                                             ThemedCombo {
-                                                model: root.route-primary-labels;
+                                                model: root.route-word-primary-labels;
                                                 current-index <=> root.route-word-primary-idx;
                                                 selected => { root.routing-changed(); }
                                             }
@@ -689,7 +1073,7 @@ export component SettingsWindow inherits Window {
                                             spacing: 4px;
                                             Text { text: "失败回退"; font-size: Theme.fs-xs; color: Theme.muted; }
                                             ThemedCombo {
-                                                model: root.route-fallback-labels;
+                                                model: root.route-word-fallback-labels;
                                                 current-index <=> root.route-word-fallback-idx;
                                                 selected => { root.routing-changed(); }
                                             }
@@ -716,7 +1100,7 @@ export component SettingsWindow inherits Window {
                                 SectionCard {
                                     title: "场景二 · 划词 / 截图原地覆盖翻译（句子 / 段落）";
                                     Text {
-                                        text: "用于划词原地替换和截图 OCR 覆盖翻译。默认按顺序请求（首选失败或触发 429 限流后自动冷却 60 秒并切换回退），避免并发打爆免费接口。";
+                                        text: "仅列出已启用且支持句子翻译的服务。默认顺序请求（失败或 429 限流自动冷却 60 秒并切换回退），避免打爆免费接口。";
                                         font-size: Theme.fs-xs;
                                         color: Theme.muted;
                                         wrap: word-wrap;
@@ -728,8 +1112,7 @@ export component SettingsWindow inherits Window {
                                             spacing: 4px;
                                             Text { text: "首选服务"; font-size: Theme.fs-xs; color: Theme.muted; }
                                             ThemedCombo {
-                                                model: root.route-primary-labels;
-                                                disabled-items: root.route-overlay-primary-disabled;
+                                                model: root.route-overlay-primary-labels;
                                                 current-index <=> root.route-overlay-primary-idx;
                                                 selected => { root.routing-changed(); }
                                             }
@@ -739,8 +1122,7 @@ export component SettingsWindow inherits Window {
                                             spacing: 4px;
                                             Text { text: "失败回退"; font-size: Theme.fs-xs; color: Theme.muted; }
                                             ThemedCombo {
-                                                model: root.route-fallback-labels;
-                                                disabled-items: root.route-overlay-fallback-disabled;
+                                                model: root.route-overlay-fallback-labels;
                                                 current-index <=> root.route-overlay-fallback-idx;
                                                 selected => { root.routing-changed(); }
                                             }
@@ -808,18 +1190,32 @@ export component SettingsWindow inherits Window {
                                 }
 
                                 SectionCard {
-                                    title: "场景三 · 主翻译窗口（多卡片对照）";
+                                    title: "场景三 · 主翻译窗口（多卡片对照与排序）";
                                     Text {
-                                        text: "独立控制每家已启用服务在主窗口中的显示顺序，以及是否自动展开、参与查词或查句。";
+                                        text: "调整已启用服务在主窗口中的显示顺序，以及各卡片是否自动展开、参与查词或查句。";
                                         font-size: Theme.fs-xs;
                                         color: Theme.muted;
                                         wrap: word-wrap;
                                     }
+                                    if root.route-mini-list.length == 0: HorizontalLayout {
+                                        spacing: 10px;
+                                        alignment: start;
+                                        Text {
+                                            text: "当前暂无已启用的翻译服务，请先前往「服务配置」启用至少一家服务。";
+                                            font-size: Theme.fs-xs;
+                                            color: Theme.muted;
+                                            vertical-alignment: center;
+                                        }
+                                        PillBtn {
+                                            label: "前往「服务配置」";
+                                            clicked => { root.services-subtab = 0; }
+                                        }
+                                    }
                                     for item in root.route-mini-list: Rectangle {
-                                        height: max(34px, Theme.font-size + 18px);
-                                        border-radius: 7px;
+                                        height: max(36px, Theme.font-size + 20px);
+                                        border-radius: 8px;
                                         border-width: 1px;
-                                        border-color: item.auto-translate ? Theme.primary : Theme.border;
+                                        border-color: item.auto-translate ? Theme.primary.transparentize(0.4) : Theme.border;
                                         background: item.auto-translate ? Theme.badge-bg : Theme.surface-alt;
                                         HorizontalLayout {
                                             padding-left: 10px;
@@ -875,324 +1271,7 @@ export component SettingsWindow inherits Window {
                                             }
                                         }
                                     }
-                                    HorizontalLayout {
-                                        alignment: start;
-                                        PillBtn {
-                                            label: "前往「服务厂商配置」调整启用与排序";
-                                            clicked => { root.services-subtab = 0; }
-                                        }
-                                    }
                                 }
-                            }
-
-                            // Sub-tab 0: Provider list + details
-                            if root.services-subtab == 0: HorizontalLayout {
-                            spacing: 12px;
-                            height: max(430px, right-sv.visible-height - 56px);
-
-                            // Left service list card + bottom controls (drag-and-drop reorderable)
-                            VerticalLayout {
-                                width: clamp(Theme.font-size * 12.0, 180px, 230px);
-                                spacing: 8px;
-
-                                Rectangle {
-                                    vertical-stretch: 1;
-                                    background: Theme.surface;
-                                    border-radius: 12px;
-                                    border-width: 1px;
-                                    border-color: Theme.border;
-                                    clip: true;
-
-                                    svc-sv := ScrollView {
-                                        width: 100%;
-                                        height: 100%;
-                                        content-width: self.visible-width;
-                                        content-height: max(self.visible-height, root.svc-content-h);
-
-                                        Rectangle {
-                                            x: 0px;
-                                            y: 0px;
-                                            width: svc-sv.visible-width;
-                                            height: max(svc-sv.visible-height, root.svc-content-h);
-
-                                            for svc[idx] in root.services-list: Rectangle {
-                                                property <bool> is-dragging: root.dragging-svc-idx == idx && svc-drag-ta.drag-moved;
-                                                x: 8px;
-                                                y: 10px + idx * (root.svc-row-h + 4px) + (self.is-dragging ? root.drag-offset-y : 0px);
-                                                width: parent.width - 18px;
-                                                height: root.svc-row-h;
-                                                border-radius: 8px;
-                                                border-width: self.is-dragging ? 1.5px : 0px;
-                                                border-color: Theme.primary;
-                                                background: self.is-dragging ? Theme.badge-bg
-                                                    : svc.selected ? Theme.badge-bg
-                                                    : (svc-drag-ta.has-hover && root.dragging-svc-idx < 0 && svc-drag-ta.hover-idx == idx) ? Theme.surface-alt
-                                                    : transparent;
-                                                z: self.is-dragging ? 10 : 1;
-                                                animate y { duration: self.is-dragging ? 0ms : 140ms; easing: ease-out; }
-
-                                                HorizontalLayout {
-                                                    padding-left: 8px;
-                                                    padding-right: 10px;
-                                                    spacing: 8px;
-                                                    VerticalLayout {
-                                                        alignment: center;
-                                                        spacing: 2px;
-                                                        for _row in [0, 1, 2]: HorizontalLayout {
-                                                            spacing: 2px;
-                                                            for _col in [0, 1]: Rectangle {
-                                                                width: 2.5px;
-                                                                height: 2.5px;
-                                                                border-radius: 1.5px;
-                                                                background: root.dragging-svc-idx == idx || (svc-drag-ta.has-hover && svc-drag-ta.hover-idx == idx)
-                                                                    ? Theme.accent : Theme.muted.transparentize(0.25);
-                                                            }
-                                                        }
-                                                    }
-                                                    Image {
-                                                        source: svc.icon;
-                                                        width: 17px;
-                                                        height: 17px;
-                                                        y: (parent.height - self.height) / 2;
-                                                    }
-                                                    Text {
-                                                        horizontal-stretch: 1;
-                                                        text: svc.name;
-                                                        font-size: Theme.fs-xs;
-                                                        font-weight: svc.selected || root.dragging-svc-idx == idx ? 600 : 400;
-                                                        color: svc.selected || root.dragging-svc-idx == idx ? Theme.accent : Theme.text;
-                                                        overflow: elide;
-                                                        vertical-alignment: center;
-                                                    }
-                                                    Rectangle {
-                                                        width: 7px;
-                                                        height: 7px;
-                                                        y: (parent.height - self.height) / 2;
-                                                        border-radius: 4px;
-                                                        border-width: svc.status == 1 ? 1.5px : 0px;
-                                                        border-color: Theme.accent;
-                                                        background: svc.status == 2 ? Theme.success
-                                                            : svc.status == 1 ? transparent : Theme.border;
-                                                    }
-                                                }
-                                            }
-
-                                            svc-drag-ta := TouchArea {
-                                                width: 100%;
-                                                height: 100%;
-                                                z: 20;
-                                                property <bool> drag-moved: false;
-                                                property <length> drag-anchor-y: 0px;
-                                                property <int> hover-idx: self.has-hover
-                                                    ? Math.floor((self.mouse-y - 10px) / (root.svc-row-h + 4px))
-                                                    : -1;
-                                                mouse-cursor: (root.dragging-svc-idx >= 0 && self.drag-moved) ? grabbing
-                                                    : (self.hover-idx >= 0 && self.hover-idx < root.services-list.length ? grab : default);
-                                                pointer-event(ev) => {
-                                                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
-                                                        let hit = Math.floor((self.mouse-y - 10px) / (root.svc-row-h + 4px));
-                                                        if (hit >= 0 && hit < root.services-list.length) {
-                                                            self.drag-moved = false;
-                                                            self.drag-anchor-y = self.mouse-y;
-                                                            root.dragging-svc-idx = hit;
-                                                            root.drag-offset-y = 0px;
-                                                        }
-                                                    } else if (ev.kind == PointerEventKind.up) {
-                                                        let idx = root.dragging-svc-idx;
-                                                        let moved = self.drag-moved;
-                                                        root.dragging-svc-idx = -1;
-                                                        root.drag-offset-y = 0px;
-                                                        self.drag-moved = false;
-                                                        if (moved) {
-                                                            root.service-reorder-commit();
-                                                        } else if (idx >= 0 && idx < root.services-list.length) {
-                                                            root.service-selected(root.services-list[idx].id);
-                                                        }
-                                                    } else if (ev.kind == PointerEventKind.cancel) {
-                                                        root.dragging-svc-idx = -1;
-                                                        root.drag-offset-y = 0px;
-                                                        self.drag-moved = false;
-                                                    }
-                                                }
-                                                moved => {
-                                                    if (self.pressed && root.dragging-svc-idx >= 0) {
-                                                        let step-h = root.svc-row-h + 4px;
-                                                        let dy = self.mouse-y - self.drag-anchor-y;
-                                                        if (abs(dy) > 4px) {
-                                                            self.drag-moved = true;
-                                                        }
-                                                        if (self.drag-moved) {
-                                                            let target = clamp(
-                                                                Math.floor((self.mouse-y - 10px) / step-h),
-                                                                0,
-                                                                max(0, root.services-list.length - 1)
-                                                            );
-                                                            if (target != root.dragging-svc-idx) {
-                                                                let old-idx = root.dragging-svc-idx;
-                                                                root.dragging-svc-idx = target;
-                                                                self.drag-anchor-y += (target - old-idx) * step-h;
-                                                                root.service-reorder-live(old-idx, target);
-                                                            }
-                                                            root.drag-offset-y = clamp(
-                                                                self.mouse-y - self.drag-anchor-y,
-                                                                -step-h * 0.65,
-                                                                step-h * 0.65
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    alignment: start;
-                                    PillBtn { label: "+ 自定义 AI"; clicked => { root.service-add-custom(); } }
-                                    IconBtn {
-                                        icon: @image-url("icons/ui/arrow-up.svg");
-                                        btn-size: 30px;
-                                        enabled: root.sel-svc-idx > 0;
-                                        clicked => { root.service-move-up(); }
-                                    }
-                                    IconBtn {
-                                        icon: @image-url("icons/ui/arrow-down.svg");
-                                        btn-size: 30px;
-                                        enabled: root.sel-svc-idx >= 0 && root.sel-svc-idx + 1 < root.services-list.length;
-                                        clicked => { root.service-move-down(); }
-                                    }
-                                }
-                            }
-
-                            // Right detail card (scrollable so tall AI configs never clip)
-                            Rectangle {
-                                horizontal-stretch: 1;
-                                background: Theme.surface;
-                                border-radius: 12px;
-                                border-width: 1px;
-                                border-color: Theme.border;
-                                clip: true;
-                                svc-detail-sv := ScrollView {
-                                    width: 100%;
-                                    height: 100%;
-                                    content-width: self.visible-width;
-                                    VerticalLayout {
-                                        width: svc-detail-sv.visible-width;
-                                        padding: 16px;
-                                        spacing: 10px;
-                                        alignment: start;
-
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        Image { source: root.sel-svc-icon; width: 22px; height: 22px; }
-                                        Text { text: root.sel-svc-name; font-size: Theme.fs-lg; font-weight: 700; color: Theme.text; vertical-alignment: center; }
-                                    }
-
-                                    CheckRow { label: "启用此服务"; checked <=> root.sel-svc-enabled; toggled(_) => { root.service-detail-changed(); } }
-
-                                    if root.sel-svc-desc != "": Text {
-                                        text: root.sel-svc-desc;
-                                        font-size: Theme.fs-xs;
-                                        color: Theme.muted;
-                                        wrap: word-wrap;
-                                    }
-
-                                    if root.sel-svc-is-bing: HorizontalLayout {
-                                        spacing: 10px;
-                                        Text { text: "线路域名"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(68px, Theme.font-size * 5.2); }
-                                        ThemedCombo {
-                                            horizontal-stretch: 1;
-                                            model: ["自动（失败时自动切换）", "cn.bing.com", "www.bing.com"];
-                                            current-index <=> root.sel-svc-bing-ep-idx;
-                                            selected(_) => { root.service-detail-changed(); }
-                                        }
-                                    }
-
-                                    if !root.sel-svc-builtin: HorizontalLayout {
-                                        spacing: 10px;
-                                        Text { text: "服务名称"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(68px, Theme.font-size * 5.2); }
-                                        ThemedLineEdit { horizontal-stretch: 1; placeholder-text: "自定义服务名称"; text <=> root.sel-svc-name; edited(_) => { root.service-detail-changed(); } }
-                                    }
-
-                                    if root.sel-svc-has-key: HorizontalLayout {
-                                        spacing: 10px;
-                                        Text { text: "接口地址"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(68px, Theme.font-size * 5.2); }
-                                        ThemedLineEdit { horizontal-stretch: 1; placeholder-text: "https://api.openai.com/v1/chat/completions"; text <=> root.sel-svc-endpoint; edited(_) => { root.service-detail-changed(); } }
-                                    }
-
-                                    if root.sel-svc-has-key: HorizontalLayout {
-                                        spacing: 10px;
-                                        Text { text: root.sel-svc-key-label; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(68px, Theme.font-size * 5.2); }
-                                        ThemedLineEdit {
-                                            horizontal-stretch: 1;
-                                            input-type: password;
-                                            placeholder-text: root.sel-svc-key-placeholder;
-                                            text <=> root.sel-svc-api-key;
-                                            edited(_) => { root.service-detail-changed(); }
-                                        }
-                                    }
-
-                                    if root.sel-svc-is-ai: HorizontalLayout {
-                                        spacing: 10px;
-                                        Text { text: "模型名称"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(68px, Theme.font-size * 5.2); }
-                                        ThemedLineEdit { horizontal-stretch: 1; placeholder-text: "例如 gpt-4o-mini / deepseek-chat"; text <=> root.sel-svc-model; edited(_) => { root.service-detail-changed(); } }
-                                    }
-
-                                    if root.sel-svc-is-ai: VerticalLayout {
-                                        spacing: 4px;
-                                        Text { text: "自定义提示词（支持 {target_lang}、{source_lang} 占位符）"; font-size: Theme.fs-xs; color: Theme.muted; }
-                                        TextEdit {
-                                            height: 64px;
-                                            text <=> root.sel-svc-prompt;
-                                            edited(_) => { root.service-detail-changed(); }
-                                        }
-                                    }
-
-                                    if root.sel-svc-undecryptable: HorizontalLayout {
-                                        spacing: 8px;
-                                        alignment: start;
-                                        Text { horizontal-stretch: 1; text: "旧密钥无法解密，请清除后重填"; font-size: Theme.fs-xs; color: Theme.danger; wrap: word-wrap; vertical-alignment: center; }
-                                        PillBtn { label: "清除旧密钥"; danger: true; clicked => { root.service-clear-key-clicked(); } }
-                                    }
-
-                                    if root.secret-plaintext-warn: Text {
-                                        text: "提示：当前系统无密钥串，API Key 以 0600 权限本地保存。";
-                                        font-size: Theme.fs-xxs;
-                                        color: Theme.muted;
-                                        wrap: word-wrap;
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        alignment: start;
-                                        PillBtn {
-                                            label: root.svc-testing ? "测试中…" : "测试连接";
-                                            enabled: !root.svc-testing;
-                                            clicked => { root.service-test-clicked(); }
-                                        }
-                                        if !root.sel-svc-builtin: PillBtn {
-                                            label: "获取图标";
-                                            enabled: !root.svc-testing;
-                                            clicked => { root.service-fetch-icon-clicked(); }
-                                        }
-                                        if !root.sel-svc-builtin: PillBtn {
-                                            label: root.svc-delete-confirm ? "再次点击确认删除" : "删除";
-                                            danger: true;
-                                            clicked => { root.service-delete-clicked(); }
-                                        }
-                                    }
-
-                                    if root.svc-test-status != "": Text {
-                                        text: root.svc-test-status;
-                                        font-size: Theme.fs-xs;
-                                        color: root.svc-test-kind == 1 ? Theme.success
-                                            : root.svc-test-kind == 2 ? Theme.danger : Theme.muted;
-                                        wrap: word-wrap;
-                                    }
-                                    }
-                                }
-                            }
                             }
                         }
 
@@ -1340,12 +1419,35 @@ export component SettingsWindow inherits Window {
                                     VerticalLayout {
                                         horizontal-stretch: 1;
                                         spacing: 4px;
-                                        Text { text: "悬浮取词首选服务（失败自动回退）"; font-size: Theme.fs-xs; color: Theme.muted; }
-                                        ThemedCombo {
-                                            enabled: root.enable-hover-lookup;
-                                            model: root.hover-service-labels;
-                                            current-index <=> root.hover-service-idx;
-                                            selected(_) => { root.capture-changed(); }
+                                        Text { text: "查词服务（在「翻译服务 → 场景分工」配置）"; font-size: Theme.fs-xs; color: Theme.muted; }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Rectangle {
+                                                horizontal-stretch: 1;
+                                                height: max(32px, Theme.font-size + 18px);
+                                                border-radius: 8px;
+                                                background: Theme.surface-alt;
+                                                border-width: 1px;
+                                                border-color: Theme.border;
+                                                HorizontalLayout {
+                                                    padding-left: 10px;
+                                                    padding-right: 10px;
+                                                    Text {
+                                                        text: root.route-word-summary;
+                                                        font-size: Theme.fs-xs;
+                                                        color: Theme.text;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                }
+                                            }
+                                            PillBtn {
+                                                label: "去修改";
+                                                clicked => {
+                                                    root.active-tab = 1;
+                                                    root.services-subtab = 1;
+                                                }
+                                            }
                                         }
                                     }
                                 }

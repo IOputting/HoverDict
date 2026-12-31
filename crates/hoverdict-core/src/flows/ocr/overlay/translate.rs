@@ -513,12 +513,27 @@ mod tests {
     #[test]
     fn overlay_candidates_respects_local_only_ollama() {
         let mut cfg = crate::core::config::AppConfig::default();
-        for (id, svc) in cfg.services.iter_mut() {
-            svc.enabled = id == "ollama";
+        for svc in cfg.services.values_mut() {
+            svc.enabled = false;
         }
+        cfg.services.insert(
+            "custom_ollama".into(),
+            crate::core::config::ServiceConfig {
+                enabled: true,
+                auto_translate: true,
+                query_word: true,
+                query_sentence: true,
+                builtin: false,
+                name: "Ollama".into(),
+                endpoint: "http://localhost:11434/v1/chat/completions".into(),
+                model: "qwen2.5:7b".into(),
+                ..Default::default()
+            },
+        );
+        cfg.service_order.push("custom_ollama".into());
         assert_eq!(
             select_overlay_candidates(&cfg, "hello world"),
-            vec!["ollama".to_string()]
+            vec!["custom_ollama".to_string()]
         );
     }
 

@@ -125,8 +125,9 @@ export struct SettingsServiceItem {
     id: string,
     name: string,
     icon: image,
-    status: int, // 0=off, 1=manual, 2=on
-    selected: bool,
+    enabled: bool,
+    tag: string,
+    tag-ok: bool,
 }
 
 export struct RouteConcurrentItem {
