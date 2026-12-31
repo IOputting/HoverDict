@@ -30,7 +30,7 @@ fn segment_windows_native(text: &str, char_len: usize) -> Option<Vec<(usize, usi
     use std::sync::OnceLock;
     use windows::core::HSTRING;
     use windows::Data::Text::WordsSegmenter;
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    let _com = crate::platform::ComApartment::enter()?;
 
     struct SyncSegmenter(WordsSegmenter);
     // WinRT WordsSegmenter is agile/free-threaded when initialized in MTA.
@@ -40,9 +40,6 @@ fn segment_windows_native(text: &str, char_len: usize) -> Option<Vec<(usize, usi
     static SEG: OnceLock<Option<SyncSegmenter>> = OnceLock::new();
     let seg = SEG
         .get_or_init(|| {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
             let seg = WordsSegmenter::CreateWithLanguage(&HSTRING::from("zh-Hans")).ok()?;
             // Verify the system actually has the zh-Hans word-breaker dictionary installed;
             // English-only Windows installs succeed CreateWithLanguage but silently degrade

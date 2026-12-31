@@ -201,7 +201,7 @@ thread_local! {
 
 pub struct SlintHost {
     cache: Arc<WindowCache>,
-    ctx_slot: OnceLock<Arc<AppContext>>,
+    ctx_slot: OnceLock<std::sync::Weak<AppContext>>,
 }
 
 impl SlintHost {
@@ -213,7 +213,7 @@ impl SlintHost {
     }
 
     pub fn bind_context(&self, ctx: Arc<AppContext>) {
-        let _ = self.ctx_slot.set(Arc::clone(&ctx));
+        let _ = self.ctx_slot.set(Arc::downgrade(&ctx));
         let cache = Arc::clone(&self.cache);
         UI_REG.with(|cell| {
             let mut reg = SlintUiRegistry {
@@ -1819,7 +1819,7 @@ impl SlintUiRegistry {
 impl UiHost for SlintHost {
     fn show_managed_window(&self, id: WindowId) {
         let cursor_opt = if id == WindowId::Mini {
-            if let Some(ctx) = self.ctx_slot.get() {
+            if let Some(ctx) = self.ctx_slot.get().and_then(std::sync::Weak::upgrade) {
                 ctx.state.mark_internal_click("mini");
                 if ctx.state.config_snapshot().mini_follow_cursor {
                     probe_exact_cursor()
@@ -1867,7 +1867,7 @@ impl UiHost for SlintHost {
         let visible = self.is_window_visible(WindowId::Mini)
             && !self.cache.is_minimized(WindowId::Mini);
         if visible {
-            if let Some(ctx) = self.ctx_slot.get() {
+            if let Some(ctx) = self.ctx_slot.get().and_then(std::sync::Weak::upgrade) {
                 if ctx.state.mini.shown_age() < Duration::from_millis(450) {
                     return;
                 }
@@ -1914,11 +1914,12 @@ impl UiHost for SlintHost {
         let expected_hover_seq = if id == WindowId::Hover {
             self.ctx_slot
                 .get()
+                .and_then(std::sync::Weak::upgrade)
                 .map(|ctx| ctx.state.hover.seq.load(Ordering::SeqCst))
         } else {
             None
         };
-        if let Some(ctx) = self.ctx_slot.get() {
+        if let Some(ctx) = self.ctx_slot.get().and_then(std::sync::Weak::upgrade) {
             ctx.state.mark_internal_click(id.as_label());
         }
         self.cache.set_visible(id, true);
@@ -1938,7 +1939,7 @@ impl UiHost for SlintHost {
     }
 
     fn show_overlay_rect(&self, rx: i32, ry: i32, rw: i32, rh: i32) -> OverlayLayout {
-        if let Some(ctx) = self.ctx_slot.get() {
+        if let Some(ctx) = self.ctx_slot.get().and_then(std::sync::Weak::upgrade) {
             ctx.state.mark_internal_click("overlay");
         }
         let mons = self.available_monitors();

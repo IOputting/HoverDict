@@ -344,7 +344,7 @@ pub async fn fetch_service_icon(
     candidates.push(format!("https://icons.duckduckgo.com/ip3/{root}.ico"));
 
     for url in candidates {
-        let Ok(resp) = http
+        let Ok(mut resp) = http
             .get(&url)
             .timeout(std::time::Duration::from_secs(5))
             .send()
@@ -361,9 +361,20 @@ pub async fn fetch_service_icon(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let Ok(bytes) = resp.bytes().await else {
-            continue;
-        };
+        // Apply the cap to the decoded body before buffering it in full.
+        let mut bytes = Vec::new();
+        loop {
+            match resp.chunk().await {
+                Ok(Some(part)) if part.len() <= 256 * 1024 - bytes.len() => {
+                    bytes.extend_from_slice(&part);
+                }
+                Ok(None) => break,
+                _ => {
+                    bytes.clear();
+                    break;
+                }
+            }
+        }
         if let Some(mime) = detect_image_mime(&bytes, &ct) {
             let ext = ext_from_mime(mime);
             let fname = format!("{}.{ext}", fnv1a_hex(&root));
@@ -1003,7 +1014,15 @@ impl ServiceEngine {
         } else {
             scfg.name.clone()
         };
-        let icon = resolve_service_icon(service_id, &scfg);
+        // Preserve compact built-in paths. Mini resolves data URIs once per card.
+        let icon = if ["local-icon:", "data:"]
+            .iter()
+            .any(|p| scfg.icon_url.trim_start().starts_with(*p))
+        {
+            String::new()
+        } else {
+            resolve_service_icon(service_id, &scfg)
+        };
         let key = CacheKey {
             scope: CacheScope::OverlayBatch,
             service_id: service_id.to_string(),
@@ -1041,7 +1060,15 @@ impl ServiceEngine {
         } else {
             scfg.name.clone()
         };
-        let icon = resolve_service_icon(service_id, &scfg);
+        // Preserve compact built-in paths. Mini resolves data URIs once per card.
+        let icon = if ["local-icon:", "data:"]
+            .iter()
+            .any(|p| scfg.icon_url.trim_start().starts_with(*p))
+        {
+            String::new()
+        } else {
+            resolve_service_icon(service_id, &scfg)
+        };
         let cache_key = CacheKey {
             scope: CacheScope::Full,
             service_id: service_id.to_string(),

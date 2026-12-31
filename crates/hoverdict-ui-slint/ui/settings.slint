@@ -138,6 +138,7 @@ component ProviderRowHeader inherits Rectangle {
     in property <bool> expanded: false;
     callback toggle-enabled();
     callback toggle-expand();
+    callback delete-clicked();
 
     min-height: max(40px, Theme.font-size + 24px);
     border-radius: 9px;
@@ -212,6 +213,15 @@ component ProviderRowHeader inherits Rectangle {
                 mouse-cursor: pointer;
                 clicked => { root.toggle-expand(); }
             }
+        }
+
+        if !root.svc.builtin: IconBtn {
+            icon: @image-url("icons/ui/x.svg");
+            btn-size: 26px;
+            icon-size: 13px;
+            danger: true;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.delete-clicked(); }
         }
 
         // Inline enable/disable switch
@@ -456,6 +466,9 @@ export component SettingsWindow inherits Window {
     in-out property <string> route-overlay-summary: "";
     in-out property <[MiniRouteItem]> route-mini-list: [];
     in-out property <string> route-mini-summary: "";
+    property <int> mini-dragging-idx: -1;
+    property <length> mini-drag-offset-y: 0px;
+    property <length> mini-row-h: max(38px, Theme.font-size + 22px);
 
     // --- Tab 2: Capture ---
     in-out property <int> selection-mode-idx: 0; // 0=both, 1=popup, 2=hotkey, 3=none
@@ -579,7 +592,7 @@ export component SettingsWindow inherits Window {
     in-out property <string> log-status: "";
     in-out property <int> log-status-kind: 0; // 0=muted, 1=success, 2=danger
 
-    // --- Tab 7: Mouse Gestures (Experimental) ---
+    // --- Tab 7: Mouse Gestures ---
     in-out property <bool> gesture-enabled: false;
     in-out property <int> gesture-button-idx: 0; // 0=right, 1=middle
     in-out property <string> gesture-min-dist-str: "60";
@@ -607,13 +620,15 @@ export component SettingsWindow inherits Window {
     callback service-detail-changed();
     callback service-test-clicked();
     callback service-fetch-icon-clicked();
-    callback service-delete-clicked();
+    callback service-delete-clicked(string);
     callback service-clear-key-clicked();
     callback routing-changed();
     callback route-overlay-toggle-concurrent(string);
     callback route-overlay-move-concurrent(string, int);
     callback route-mini-toggle(string, int);
     callback route-mini-move(string, int);
+    callback route-mini-reorder-live(int, int);
+    callback route-mini-reorder-commit();
     callback capture-changed();
     callback reauth-screencast-clicked();
     callback refresh-running-apps();
@@ -938,7 +953,7 @@ export component SettingsWindow inherits Window {
                                             detail-changed => { root.service-detail-changed(); }
                                             test-clicked => { root.service-test-clicked(); }
                                             fetch-icon-clicked => { root.service-fetch-icon-clicked(); }
-                                            delete-clicked => { root.service-delete-clicked(); }
+                                            delete-clicked => { root.service-delete-clicked(svc.id); }
                                             clear-key-clicked => { root.service-clear-key-clicked(); }
                                         }
                                     }
@@ -980,7 +995,7 @@ export component SettingsWindow inherits Window {
                                             detail-changed => { root.service-detail-changed(); }
                                             test-clicked => { root.service-test-clicked(); }
                                             fetch-icon-clicked => { root.service-fetch-icon-clicked(); }
-                                            delete-clicked => { root.service-delete-clicked(); }
+                                            delete-clicked => { root.service-delete-clicked(svc.id); }
                                             clear-key-clicked => { root.service-clear-key-clicked(); }
                                         }
                                     }
@@ -1005,6 +1020,7 @@ export component SettingsWindow inherits Window {
                                             expanded: root.sel-svc-id == svc.id;
                                             toggle-enabled => { root.service-toggle-enabled(svc.id); }
                                             toggle-expand => { root.service-toggle-expand(svc.id); }
+                                            delete-clicked => { root.service-delete-clicked(svc.id); }
                                         }
                                         if root.sel-svc-id == svc.id: ProviderInlineEditor {
                                             desc: root.sel-svc-desc;
@@ -1029,7 +1045,7 @@ export component SettingsWindow inherits Window {
                                             detail-changed => { root.service-detail-changed(); }
                                             test-clicked => { root.service-test-clicked(); }
                                             fetch-icon-clicked => { root.service-fetch-icon-clicked(); }
-                                            delete-clicked => { root.service-delete-clicked(); }
+                                            delete-clicked => { root.service-delete-clicked(svc.id); }
                                             clear-key-clicked => { root.service-clear-key-clicked(); }
                                         }
                                     }
@@ -1192,7 +1208,7 @@ export component SettingsWindow inherits Window {
                                 SectionCard {
                                     title: "场景三 · 主翻译窗口（多卡片对照与排序）";
                                     Text {
-                                        text: "调整已启用服务在主窗口中的显示顺序，以及各卡片是否自动展开、参与查词或查句。";
+                                        text: "按住左侧抓手上下拖动即可调整卡片显示顺序；关闭「自动展开」时卡片默认折叠且不发起网络请求，点击卡片后再按需查询。";
                                         font-size: Theme.fs-xs;
                                         color: Theme.muted;
                                         wrap: word-wrap;
@@ -1211,47 +1227,143 @@ export component SettingsWindow inherits Window {
                                             clicked => { root.services-subtab = 0; }
                                         }
                                     }
-                                    for item in root.route-mini-list: Rectangle {
-                                        height: max(36px, Theme.font-size + 20px);
-                                        border-radius: 8px;
-                                        border-width: 1px;
-                                        border-color: item.auto-translate ? Theme.primary.transparentize(0.4) : Theme.border;
-                                        background: item.auto-translate ? Theme.badge-bg : Theme.surface-alt;
-                                        HorizontalLayout {
-                                            padding-left: 10px;
-                                            padding-right: 8px;
-                                            spacing: 8px;
-                                            Text {
-                                                horizontal-stretch: 1;
-                                                text: item.name;
-                                                font-size: Theme.fs-xs;
-                                                font-weight: item.auto-translate ? 600 : 400;
-                                                color: Theme.text;
-                                                vertical-alignment: center;
-                                                overflow: elide;
+                                    if root.route-mini-list.length > 0: Rectangle {
+                                        height: root.route-mini-list.length * (root.mini-row-h + 6px) - 6px;
+
+                                        for item[idx] in root.route-mini-list: Rectangle {
+                                            property <bool> is-dragging: root.mini-dragging-idx == idx && mini-drag-ta.drag-moved;
+                                            x: 0px;
+                                            y: idx * (root.mini-row-h + 6px) + (self.is-dragging ? root.mini-drag-offset-y : 0px);
+                                            width: parent.width;
+                                            height: root.mini-row-h;
+                                            border-radius: 8px;
+                                            border-width: self.is-dragging ? 1.5px : 1px;
+                                            border-color: self.is-dragging ? Theme.primary
+                                                : item.auto-translate ? Theme.primary.transparentize(0.4) : Theme.border;
+                                            background: self.is-dragging ? Theme.badge-bg
+                                                : item.auto-translate ? Theme.badge-bg : Theme.surface-alt;
+                                            z: self.is-dragging ? 10 : 1;
+                                            animate y { duration: self.is-dragging ? 0ms : 140ms; easing: ease-out; }
+
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 8px;
+                                                spacing: 8px;
+                                                // 6-dot drag handle
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    spacing: 2px;
+                                                    for _row in [0, 1, 2]: HorizontalLayout {
+                                                        spacing: 2px;
+                                                        for _col in [0, 1]: Rectangle {
+                                                            width: 2.5px;
+                                                            height: 2.5px;
+                                                            border-radius: 1.5px;
+                                                            background: root.mini-dragging-idx == idx
+                                                                || (mini-drag-ta.has-hover && root.mini-dragging-idx < 0 && mini-drag-ta.hover-idx == idx)
+                                                                ? Theme.accent : Theme.muted.transparentize(0.2);
+                                                        }
+                                                    }
+                                                }
+                                                Text {
+                                                    horizontal-stretch: 1;
+                                                    text: item.name;
+                                                    font-size: Theme.fs-xs;
+                                                    font-weight: item.auto-translate || self.is-dragging ? 600 : 400;
+                                                    color: self.is-dragging ? Theme.accent : Theme.text;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                                CheckRow {
+                                                    label: "自动展开";
+                                                    checked: item.auto-translate;
+                                                    toggled => { root.route-mini-toggle(item.id, 0); }
+                                                }
+                                                CheckRow {
+                                                    label: "查词";
+                                                    checked: item.query-word;
+                                                    toggled => { root.route-mini-toggle(item.id, 1); }
+                                                }
+                                                CheckRow {
+                                                    label: "查句";
+                                                    checked: item.query-sentence;
+                                                    toggled => { root.route-mini-toggle(item.id, 2); }
+                                                }
+                                                PillBtn {
+                                                    label: "↑";
+                                                    clicked => { root.route-mini-move(item.id, -1); }
+                                                }
+                                                PillBtn {
+                                                    label: "↓";
+                                                    clicked => { root.route-mini-move(item.id, 1); }
+                                                }
                                             }
-                                            CheckRow {
-                                                label: "自动展开";
-                                                checked: item.auto-translate;
-                                                toggled => { root.route-mini-toggle(item.id, 0); }
+                                        }
+
+                                        // Left-side drag zone over handle + service name (leaves right checkboxes/buttons clickable)
+                                        mini-drag-ta := TouchArea {
+                                            x: 0px;
+                                            y: 0px;
+                                            width: clamp(parent.width * 0.34, 120px, 190px);
+                                            height: parent.height;
+                                            z: 20;
+                                            property <bool> drag-moved: false;
+                                            property <length> drag-anchor-y: 0px;
+                                            property <int> hover-idx: self.has-hover
+                                                ? Math.floor(self.mouse-y / (root.mini-row-h + 6px))
+                                                : -1;
+                                            mouse-cursor: (root.mini-dragging-idx >= 0 && self.drag-moved) ? grabbing
+                                                : (self.hover-idx >= 0 && self.hover-idx < root.route-mini-list.length ? grab : default);
+                                            pointer-event(ev) => {
+                                                let step-h = root.mini-row-h + 6px;
+                                                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                                    let hit = Math.floor(self.mouse-y / step-h);
+                                                    if (hit >= 0 && hit < root.route-mini-list.length) {
+                                                        self.drag-moved = false;
+                                                        self.drag-anchor-y = self.mouse-y;
+                                                        root.mini-dragging-idx = hit;
+                                                        root.mini-drag-offset-y = 0px;
+                                                    }
+                                                } else if (ev.kind == PointerEventKind.up) {
+                                                    let moved = self.drag-moved;
+                                                    root.mini-dragging-idx = -1;
+                                                    root.mini-drag-offset-y = 0px;
+                                                    self.drag-moved = false;
+                                                    if (moved) {
+                                                        root.route-mini-reorder-commit();
+                                                    }
+                                                } else if (ev.kind == PointerEventKind.cancel) {
+                                                    root.mini-dragging-idx = -1;
+                                                    root.mini-drag-offset-y = 0px;
+                                                    self.drag-moved = false;
+                                                }
                                             }
-                                            CheckRow {
-                                                label: "查词";
-                                                checked: item.query-word;
-                                                toggled => { root.route-mini-toggle(item.id, 1); }
-                                            }
-                                            CheckRow {
-                                                label: "查句";
-                                                checked: item.query-sentence;
-                                                toggled => { root.route-mini-toggle(item.id, 2); }
-                                            }
-                                            PillBtn {
-                                                label: "↑";
-                                                clicked => { root.route-mini-move(item.id, -1); }
-                                            }
-                                            PillBtn {
-                                                label: "↓";
-                                                clicked => { root.route-mini-move(item.id, 1); }
+                                            moved => {
+                                                if (self.pressed && root.mini-dragging-idx >= 0) {
+                                                    let step-h = root.mini-row-h + 6px;
+                                                    let dy = self.mouse-y - self.drag-anchor-y;
+                                                    if (abs(dy) > 4px) {
+                                                        self.drag-moved = true;
+                                                    }
+                                                    if (self.drag-moved) {
+                                                        let target = clamp(
+                                                            Math.floor(self.mouse-y / step-h),
+                                                            0,
+                                                            max(0, root.route-mini-list.length - 1)
+                                                        );
+                                                        if (target != root.mini-dragging-idx) {
+                                                            let old-idx = root.mini-dragging-idx;
+                                                            root.mini-dragging-idx = target;
+                                                            self.drag-anchor-y += (target - old-idx) * step-h;
+                                                            root.route-mini-reorder-live(old-idx, target);
+                                                        }
+                                                        root.mini-drag-offset-y = clamp(
+                                                            self.mouse-y - self.drag-anchor-y,
+                                                            -step-h * 0.65,
+                                                            step-h * 0.65
+                                                        );
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -2566,14 +2678,30 @@ export component SettingsWindow inherits Window {
                                     color: root.log-status-kind == 2 ? Theme.danger : Theme.success;
                                 }
                             }
+
+                            SectionCard {
+                                title: "开源许可与致谢";
+                                Text {
+                                    text: "HoverDict 基于 GNU General Public License v3.0 (GPL-3.0) 开源发布，无任何担保。源码仓库：github.com/IOputting/HoverDict";
+                                    font-size: Theme.fs-xs;
+                                    color: Theme.text;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: "主要上游组件与致谢：\n• Slint (GPL-3.0) — 原生跨平台 GUI 框架\n• PaddleOCR / PP-OCRv6 (Apache-2.0) — 可选按需下载的多语种文字检测与识别模型\n• ONNX Runtime (MIT) & ort (MIT / Apache-2.0) — 可选本地 CPU 推理运行库与 Rust 绑定\n• Pix2Text-MFD — 可选按需下载的数学公式定位模型\n• Tesseract OCR (Apache-2.0) — Linux 平台默认本地 OCR 引擎\n• 交互灵感致谢：Easydict（桌面端词典与悬浮查词体验启发）";
+                                    font-size: Theme.fs-xs;
+                                    color: Theme.muted;
+                                    wrap: word-wrap;
+                                }
+                            }
                         }
 
-                        // ===== TAB 7: MOUSE GESTURES (EXPERIMENTAL) =====
+                        // ===== TAB 7: MOUSE GESTURES =====
                         if root.active-tab == 7: VerticalLayout {
                             spacing: 12px;
 
                             SectionCard {
-                                title: "鼠标手势（实验性）";
+                                title: "鼠标手势";
                                 show-switch: true;
                                 switched: root.gesture-enabled;
                                 switch-clicked => {

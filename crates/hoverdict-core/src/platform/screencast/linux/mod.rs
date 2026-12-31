@@ -20,6 +20,8 @@ use portal::close_portal_session;
 struct PwStream {
     pipeline: gst::Pipeline,
     appsink: gst_app::AppSink,
+    // Declared after the pipeline and sink so these are dropped first.
+    _remote: std::os::fd::OwnedFd,
     mon_x: i32,
     mon_y: i32,
     mon_w: i32,

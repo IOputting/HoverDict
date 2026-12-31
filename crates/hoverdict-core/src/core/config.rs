@@ -827,18 +827,29 @@ impl AppConfig {
             }
         }
         // Migrate any previously configured legacy OpenAI-compatible built-in preset
-        // (enabled or has a non-empty api_key) into a user-owned `custom_migrated_*` service
-        // so existing credentials and routing are never lost; untouched presets are dropped.
+        // (enabled, has a non-empty api_key, or has a custom prompt/modified endpoint)
+        // into a user-owned `custom_migrated_*` service so existing credentials and
+        // local Ollama customizations are never lost; untouched presets are dropped.
         let mut migrated_ids: Vec<(String, String)> = Vec::new();
         for old_id in LEGACY_OPENAI_PRESETS {
             if let Some(mut svc) = self.services.remove(old_id) {
-                if svc.enabled || !svc.api_key.trim().is_empty() {
-                    let new_id = format!("custom_migrated_{old_id}");
+                let has_custom = !svc.prompt.trim().is_empty()
+                    || (old_id == "ollama"
+                        && (!svc.endpoint.trim().is_empty()
+                            && svc.endpoint != "http://localhost:11434/v1/chat/completions"
+                            || (!svc.model.trim().is_empty() && svc.model != "qwen2.5:7b")));
+                if svc.enabled || !svc.api_key.trim().is_empty() || has_custom {
+                    let mut new_id = format!("custom_migrated_{old_id}");
+                    let mut suffix = 2u32;
+                    while self.services.contains_key(&new_id) {
+                        new_id = format!("custom_migrated_{old_id}_{suffix}");
+                        suffix += 1;
+                    }
                     svc.builtin = false;
                     if svc.name.is_empty() {
                         svc.name = old_id.to_string();
                     }
-                    self.services.entry(new_id.clone()).or_insert(svc);
+                    self.services.insert(new_id.clone(), svc);
                     migrated_ids.push((old_id.to_string(), new_id));
                 }
             }

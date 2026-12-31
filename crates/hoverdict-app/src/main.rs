@@ -298,6 +298,19 @@ fn check_macos_post_update_permissions() {
 }
 
 fn spawn_periodic_janitor(ctx: Arc<AppContext>) {
+    let state = Arc::clone(&ctx.state);
+    hoverdict_core::runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let secs = state.config_snapshot().ocr.idle_unload_secs;
+            if secs != 0 {
+                let _ = tokio::task::spawn_blocking(move || {
+                    hoverdict_core::platform::ocr::ppocr::unload_if_idle(secs);
+                })
+                .await;
+            }
+        }
+    });
     hoverdict_core::runtime::spawn(async move {
         tokio::time::sleep(JANITOR_INITIAL_DELAY).await;
         let mut ticker = tokio::time::interval(JANITOR_INTERVAL);
@@ -306,8 +319,6 @@ fn spawn_periodic_janitor(ctx: Arc<AppContext>) {
             ticker.tick().await;
             ctx.state.engine.purge_expired_cache();
             hoverdict_core::services::bing::purge_expired_creds().await;
-            let idle_ocr_secs = ctx.state.config_snapshot().ocr.idle_unload_secs;
-            hoverdict_core::platform::ocr::ppocr::unload_if_idle(idle_ocr_secs);
             ctx.state.capturer.purge_stale_frame();
             ctx.state.purge_expired_internal_clicks(INTERNAL_CLICK_TTL);
             ctx.state.selection.purge_expired_pending();

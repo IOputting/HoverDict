@@ -58,6 +58,7 @@ struct SettingsInner {
     ocr_poll_scheduled: bool,
     svc_tests: HashMap<String, ServiceTestState>,
     delete_confirm_gen: u64,
+    delete_confirm_sid: String,
     ocr_delete_all_gen: u64,
     history_clear_confirm_gen: u64,
     saved_gen: u64,
@@ -108,6 +109,7 @@ impl SettingsController {
             ocr_poll_scheduled: false,
             svc_tests: HashMap::new(),
             delete_confirm_gen: 0,
+            delete_confirm_sid: String::new(),
             ocr_delete_all_gen: 0,
             history_clear_confirm_gen: 0,
             saved_gen: 0,
@@ -405,6 +407,7 @@ impl SettingsController {
                         g.selected_svc = sid_s;
                     }
                     g.delete_confirm_gen += 1;
+                    g.delete_confirm_sid.clear();
                 }
                 if let Some(w) = weak.upgrade() {
                     w.set_svc_delete_confirm(false);
@@ -725,19 +728,54 @@ impl SettingsController {
             let ctx_c = Arc::clone(&ctx);
             let sg = Arc::clone(&save_gen);
             let weak = win.as_weak();
-            win.on_service_delete_clicked(move || {
+            win.on_service_delete_clicked(move |sid| {
                 let Some(w) = weak.upgrade() else { return };
-                if !w.get_svc_delete_confirm() {
-                    w.set_svc_delete_confirm(true);
-                    let gen = inner_c.lock().map(|mut g| {
+                let sid_s = sid.to_string();
+                let need_confirm = inner_c
+                    .lock()
+                    .map(|mut g| {
+                        let Some(svc) = g.cfg.services.get(&sid_s) else {
+                            return None;
+                        };
+                        if svc.builtin {
+                            return None;
+                        }
+                        let has_key = !svc.api_key.trim().is_empty();
+                        if has_key && g.delete_confirm_sid != sid_s {
+                            g.delete_confirm_sid = sid_s.clone();
+                            g.delete_confirm_gen += 1;
+                            return Some((true, g.delete_confirm_gen, svc.name.clone()));
+                        }
+                        g.delete_confirm_sid.clear();
                         g.delete_confirm_gen += 1;
-                        g.delete_confirm_gen
-                    }).unwrap_or(0);
+                        Some((false, g.delete_confirm_gen, svc.name.clone()))
+                    })
+                    .unwrap_or(None);
+
+                let Some((ask_confirm, gen, svc_name)) = need_confirm else {
+                    return;
+                };
+
+                if ask_confirm {
+                    w.set_svc_delete_confirm(true);
+                    let label = if svc_name.is_empty() { sid_s.as_str() } else { svc_name.as_str() };
+                    w.set_footer_status(format!("请再次点击删除按钮以确认移除「{label}」").into());
+                    w.set_footer_status_kind(2);
                     let inner_t = Arc::clone(&inner_c);
                     let weak_t = weak.clone();
                     hoverdict_core::runtime::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(3)).await;
-                        let same = inner_t.lock().map(|g| g.delete_confirm_gen == gen).unwrap_or(false);
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        let same = inner_t
+                            .lock()
+                            .map(|mut g| {
+                                if g.delete_confirm_gen == gen {
+                                    g.delete_confirm_sid.clear();
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
                         if same {
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(w) = weak_t.upgrade() {
@@ -748,14 +786,33 @@ impl SettingsController {
                     });
                     return;
                 }
+
                 w.set_svc_delete_confirm(false);
                 if let Ok(mut g) = inner_c.lock() {
-                    let sid = g.selected_svc.clone();
-                    if g.cfg.services.get(&sid).map(|s| !s.builtin).unwrap_or(false) {
-                        g.cfg.services.remove(&sid);
-                        g.svc_tests.remove(&sid);
-                        g.cfg.service_order.retain(|x| x != &sid);
-                        g.selected_svc.clear();
+                    if g.cfg.services.get(&sid_s).map(|s| !s.builtin).unwrap_or(false) {
+                        g.cfg.services.remove(&sid_s);
+                        g.icons.remove(&sid_s);
+                        g.svc_tests.remove(&sid_s);
+                        g.cfg.service_order.retain(|x| x != &sid_s);
+                        if g.cfg.hover_service == sid_s {
+                            g.cfg.hover_service = "auto".into();
+                        }
+                        if g.cfg.routing.word.primary == sid_s {
+                            g.cfg.routing.word.primary = "auto".into();
+                        }
+                        if g.cfg.routing.word.fallback == sid_s {
+                            g.cfg.routing.word.fallback = "auto".into();
+                        }
+                        if g.cfg.routing.overlay.primary == sid_s {
+                            g.cfg.routing.overlay.primary = "auto".into();
+                        }
+                        if g.cfg.routing.overlay.fallback == sid_s {
+                            g.cfg.routing.overlay.fallback = "auto".into();
+                        }
+                        g.cfg.routing.overlay.concurrent_services.retain(|x| x != &sid_s);
+                        if g.selected_svc == sid_s {
+                            g.selected_svc.clear();
+                        }
                     }
                 }
                 sync_services_ui(&w, &inner_c);
@@ -992,6 +1049,63 @@ impl SettingsController {
                 }
                 sync_hover_service_list(&w, &inner_c);
                 schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 150);
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let weak = win.as_weak();
+            win.on_route_mini_reorder_live(move |from, to| {
+                let moved = inner_c
+                    .lock()
+                    .map(|mut g| {
+                        let enabled_ids: Vec<String> = g
+                            .cfg
+                            .service_order
+                            .iter()
+                            .filter(|id| g.cfg.services.get(*id).map(|s| s.enabled).unwrap_or(false))
+                            .cloned()
+                            .collect();
+                        let (Ok(fi), Ok(ti)) = (usize::try_from(from), usize::try_from(to)) else {
+                            return false;
+                        };
+                        if fi >= enabled_ids.len() || ti >= enabled_ids.len() || fi == ti {
+                            return false;
+                        }
+                        let from_id = &enabled_ids[fi];
+                        let to_id = &enabled_ids[ti];
+                        let p1 = g.cfg.service_order.iter().position(|x| x == from_id);
+                        let p2 = g.cfg.service_order.iter().position(|x| x == to_id);
+                        if let (Some(i1), Some(i2)) = (p1, p2) {
+                            let item = g.cfg.service_order.remove(i1);
+                            g.cfg.service_order.insert(i2, item);
+                            return true;
+                        }
+                        false
+                    })
+                    .unwrap_or(false);
+                if moved {
+                    if let Some(w) = weak.upgrade() {
+                        sync_hover_service_list(&w, &inner_c);
+                    }
+                }
+            });
+        }
+        {
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
+            win.on_route_mini_reorder_commit(move || {
+                if let Some(w) = weak.upgrade() {
+                    sync_hover_service_list(&w, &inner_c);
+                }
+                schedule_save(
+                    weak.clone(),
+                    Arc::clone(&ctx_c),
+                    Arc::clone(&inner_c),
+                    Arc::clone(&sg),
+                    100,
+                );
             });
         }
         {
@@ -2367,6 +2481,7 @@ fn sync_services_list_only(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner
             },
             icon: load_service_icon(icon_ref),
             enabled: svc.enabled,
+            builtin: svc.builtin,
             tag: tag.into(),
             tag_ok,
         }
@@ -2451,7 +2566,6 @@ fn sync_services_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
     };
     let is_bing = sid == "bing" || sid == "bing_dict";
 
-    win.set_sel_svc_id(sid.clone().into());
     win.set_sel_svc_name(svc.name.clone().into());
     win.set_sel_svc_desc(meta.map(|m| m.description).unwrap_or_default().into());
     win.set_sel_svc_builtin(svc.builtin);
@@ -2470,6 +2584,7 @@ fn sync_services_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
     win.set_sel_svc_model(svc.model.clone().into());
     win.set_sel_svc_prompt(svc.prompt.clone().into());
     win.set_sel_svc_undecryptable(g.undecryptable.contains(&sid));
+    win.set_sel_svc_id(sid.clone().into());
     if let Some(tst) = g.svc_tests.get(&sid) {
         win.set_svc_testing(tst.testing);
         win.set_svc_test_status(tst.status.clone().into());
@@ -2484,18 +2599,66 @@ fn sync_services_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
 fn sync_hover_service_list(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
     let Ok(mut g) = inner.lock() else { return };
 
+    // Resolve what "auto" actually picks right now so dropdowns show concrete service names
+    let disp_name = |cfg: &AppConfig, sid: &str| -> String {
+        cfg.services
+            .get(sid)
+            .map(|s| s.name.as_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(sid)
+            .to_string()
+    };
+    let word_auto_primary = {
+        let mut tmp = g.cfg.clone();
+        tmp.hover_service = "auto".into();
+        tmp.routing.word.primary = "auto".into();
+        hoverdict_core::services::select_hover_services(&tmp, true)
+            .ok()
+            .and_then(|v| v.first().cloned())
+            .map(|id| format!("自动（当前：{}）", disp_name(&g.cfg, &id)))
+            .unwrap_or_else(|| "自动（当前：无可用服务）".into())
+    };
+    let word_auto_fallback = {
+        let mut tmp = g.cfg.clone();
+        tmp.routing.word.fallback = "auto".into();
+        hoverdict_core::services::select_hover_services(&tmp, true)
+            .ok()
+            .and_then(|v| v.get(1).cloned())
+            .map(|id| format!("自动（当前：{}）", disp_name(&g.cfg, &id)))
+            .unwrap_or_else(|| "自动（当前：无备选）".into())
+    };
+    let overlay_auto_primary = {
+        let mut tmp = g.cfg.clone();
+        tmp.routing.overlay.primary = "auto".into();
+        hoverdict_core::services::select_overlay_services(&tmp, false)
+            .first()
+            .cloned()
+            .map(|id| format!("自动（当前：{}）", disp_name(&g.cfg, &id)))
+            .unwrap_or_else(|| "自动（当前：无可用服务）".into())
+    };
+    let overlay_auto_fallback = {
+        let mut tmp = g.cfg.clone();
+        tmp.routing.overlay.fallback = "auto".into();
+        tmp.routing.overlay.concurrent = false;
+        hoverdict_core::services::select_overlay_services(&tmp, false)
+            .get(1)
+            .cloned()
+            .map(|id| format!("自动（当前：{}）", disp_name(&g.cfg, &id)))
+            .unwrap_or_else(|| "自动（当前：无备选）".into())
+    };
+
     // Build enabled-only service ID lists for Word and Overlay dropdowns
     let mut word_ids: Vec<String> = Vec::new();
-    let mut word_primary_labels = vec![SharedString::from("自动（按排序匹配）")];
+    let mut word_primary_labels = vec![SharedString::from(word_auto_primary)];
     let mut word_fallback_labels = vec![
-        SharedString::from("自动（下一启用服务）"),
+        SharedString::from(word_auto_fallback),
         SharedString::from("不回退"),
     ];
 
     let mut overlay_ids: Vec<String> = Vec::new();
-    let mut overlay_primary_labels = vec![SharedString::from("自动（按排序匹配）")];
+    let mut overlay_primary_labels = vec![SharedString::from(overlay_auto_primary)];
     let mut overlay_fallback_labels = vec![
-        SharedString::from("自动（下一启用服务）"),
+        SharedString::from(overlay_auto_fallback),
         SharedString::from("不回退"),
     ];
 
@@ -2776,21 +2939,19 @@ fn refresh_vocab_history_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsIn
         let epoch = controller::history_epoch();
         let (vocab, history) = tokio::join!(controller::get_vocab(), controller::get_query_history());
         if let Ok(mut g) = inner.lock() {
-            let vocab_map: HashMap<String, VocabEntry> = vocab
-                .iter()
-                .map(|v| (v.word.clone(), v.clone()))
-                .collect();
             if g.review.total > 0 {
+                let vocab_map: HashMap<&str, &VocabEntry> =
+                    vocab.iter().map(|v| (v.word.as_str(), v)).collect();
                 let prev_front = g.review.queue.first().map(|c| c.word.clone());
                 g.review.queue.retain_mut(|card| {
-                    if let Some(fresh) = vocab_map.get(&card.word) {
+                    if let Some(fresh) = vocab_map.get(card.word.as_str()).copied() {
                         *card = fresh.clone();
                         true
                     } else {
                         false
                     }
                 });
-                g.review.weak_set.retain(|w| vocab_map.contains_key(w));
+                g.review.weak_set.retain(|w| vocab_map.contains_key(w.as_str()));
                 g.review.total = g.review.mastered + g.review.queue.len();
                 let new_front = g.review.queue.first().map(|c| c.word.as_str());
                 if new_front != prev_front.as_deref() {

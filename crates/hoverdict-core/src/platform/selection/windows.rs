@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    CoCreateInstance, CLSCTX_INPROC_SERVER,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
@@ -201,7 +201,7 @@ enum UiaRequest {
     },
 }
 
-static UIA_WORKER: OnceLock<mpsc::Sender<UiaRequest>> = OnceLock::new();
+static UIA_WORKER: OnceLock<mpsc::SyncSender<UiaRequest>> = OnceLock::new();
 
 /// Eagerly spawn the UIA COM worker thread at startup so the first selection
 /// gesture or hotkey after launch never stalls on `CoCreateInstance(&CUIAutomation)`.
@@ -209,15 +209,15 @@ pub fn prewarm() {
     let _ = uia_worker();
 }
 
-fn uia_worker() -> &'static mpsc::Sender<UiaRequest> {
+fn uia_worker() -> &'static mpsc::SyncSender<UiaRequest> {
     UIA_WORKER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<UiaRequest>();
+        let (tx, rx) = mpsc::sync_channel::<UiaRequest>(8);
         let _ = std::thread::Builder::new()
             .name("hd-uia-worker".into())
             .spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
+                let Some(_com) = crate::platform::ComApartment::enter() else {
+                    return;
+                };
                 let uia: Option<IUIAutomation> =
                     unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
                 while let Ok(req) = rx.recv() {
@@ -356,7 +356,7 @@ pub fn read_hover_uia(x: i32, y: i32) -> HoverUiaResult {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     let timeout = Duration::from_millis(120);
     if uia_worker()
-        .send(UiaRequest::HoverElement {
+        .try_send(UiaRequest::HoverElement {
             x,
             y,
             deadline: Instant::now() + timeout,
@@ -400,7 +400,7 @@ pub fn read_selection_container_rect(ctx: Option<&TargetCtx>) -> Option<[i32; 4]
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     let timeout = Duration::from_millis(80);
     if uia_worker()
-        .send(UiaRequest::SelectionBounds {
+        .try_send(UiaRequest::SelectionBounds {
             cursor,
             deadline: Instant::now() + timeout,
             reply: reply_tx,
@@ -474,7 +474,7 @@ pub fn read_passive_status(ctx: Option<&TargetCtx>) -> PassiveSelection {
     let cursor = ctx.and_then(|c| c.cursor);
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     if uia_worker()
-        .send(UiaRequest::Selection {
+        .try_send(UiaRequest::Selection {
             cursor,
             deadline: Instant::now() + UIA_TIMEOUT,
             reply: reply_tx,
