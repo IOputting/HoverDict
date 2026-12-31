@@ -68,7 +68,9 @@ impl SilentCapturer {
                 return None;
             }
             let old = SelectObject(hdc_mem, hbm as _);
-            let ok = BitBlt(hdc_mem, 0, 0, aw, ah, hdc_screen, ax, ay, SRCCOPY);
+            let ok = !old.is_null()
+                && BitBlt(hdc_mem, 0, 0, aw, ah, hdc_screen, ax, ay, SRCCOPY) != 0
+                && !SelectObject(hdc_mem, old).is_null();
 
             let mut bmi: BITMAPINFO = std::mem::zeroed();
             bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -79,9 +81,9 @@ impl SilentCapturer {
             bmi.bmiHeader.biCompression = BI_RGB;
 
             let mut bgra = vec![0u8; (aw as usize) * (ah as usize) * 4];
-            let got = if ok != 0 {
+            let got = if ok {
                 GetDIBits(
-                    hdc_mem,
+                    hdc_screen,
                     hbm,
                     0,
                     ah as u32,
@@ -93,12 +95,11 @@ impl SilentCapturer {
                 0
             };
 
-            SelectObject(hdc_mem, old);
-            DeleteObject(hbm as _);
             DeleteDC(hdc_mem);
+            DeleteObject(hbm as _);
             ReleaseDC(std::ptr::null_mut(), hdc_screen);
 
-            if got == 0 {
+            if got != ah {
                 return None;
             }
             let mut rgb = Vec::with_capacity((aw as usize) * (ah as usize) * 3);

@@ -908,14 +908,12 @@ async fn lookup_and_emit_hover(
                 if remaining.is_zero() {
                     break;
                 }
-                let is_ai = matches!(
-                    svc_id.as_str(),
-                    "openai" | "deepseek" | "gemini" | "ollama"
-                ) || cfg_c
-                    .services
-                    .get(svc_id)
-                    .map(|s| !s.builtin)
-                    .unwrap_or(false);
+                let is_ai = svc_id == "claude"
+                    || cfg_c
+                        .services
+                        .get(svc_id)
+                        .map(|s| !s.builtin)
+                        .unwrap_or(false);
                 let step_budget = remaining.min(Duration::from_millis(if is_ai {
                     6500
                 } else {

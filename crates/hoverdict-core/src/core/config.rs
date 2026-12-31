@@ -18,9 +18,23 @@ pub const BUILTIN_SERVICES: [&str; 11] = [
     "freedict",
     "mymemory",
     "deepl",
+    "baidu",
+    "tencent",
+    "caiyun",
+    "claude",
+];
+
+const LEGACY_OPENAI_PRESETS: [&str; 11] = [
     "deepseek",
     "openai",
     "gemini",
+    "zhipu",
+    "siliconflow",
+    "qwen",
+    "moonshot",
+    "volcengine_ai",
+    "groq",
+    "openrouter",
     "ollama",
 ];
 
@@ -496,46 +510,43 @@ pub fn default_services() -> HashMap<String, ServiceConfig> {
             },
         ),
         (
-            "deepseek".into(),
+            "baidu".into(),
             ServiceConfig {
                 enabled: false,
                 builtin: true,
-                name: "DeepSeek".into(),
-                endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
-                model: "deepseek-chat".into(),
+                name: "百度翻译".into(),
+                endpoint: "https://fanyi-api.baidu.com/api/trans/vip/translate".into(),
                 ..Default::default()
             },
         ),
         (
-            "openai".into(),
+            "tencent".into(),
             ServiceConfig {
                 enabled: false,
                 builtin: true,
-                name: "OpenAI".into(),
-                endpoint: "https://api.openai.com/v1/chat/completions".into(),
-                model: "gpt-4o-mini".into(),
+                name: "腾讯翻译君".into(),
+                endpoint: "https://tmt.tencentcloudapi.com/".into(),
                 ..Default::default()
             },
         ),
         (
-            "gemini".into(),
+            "caiyun".into(),
             ServiceConfig {
                 enabled: false,
                 builtin: true,
-                name: "Gemini".into(),
-                endpoint: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions".into(),
-                model: "gemini-2.0-flash".into(),
+                name: "彩云小译".into(),
+                endpoint: "https://api.interpreter.caiyunai.com/v1/translator".into(),
                 ..Default::default()
             },
         ),
         (
-            "ollama".into(),
+            "claude".into(),
             ServiceConfig {
                 enabled: false,
                 builtin: true,
-                name: "Ollama (本地)".into(),
-                endpoint: "http://localhost:11434/v1/chat/completions".into(),
-                model: "qwen2.5:7b".into(),
+                name: "Claude (Anthropic)".into(),
+                endpoint: "https://api.anthropic.com/v1/messages".into(),
+                model: "claude-3-5-haiku-latest".into(),
                 ..Default::default()
             },
         ),
@@ -815,9 +826,65 @@ impl AppConfig {
                 entry.model = defaults[sid].model.clone();
             }
         }
-        // Keep only built-in and valid custom_* services
+        // Migrate any previously configured legacy OpenAI-compatible built-in preset
+        // (enabled, has a non-empty api_key, or has a custom prompt/modified endpoint)
+        // into a user-owned `custom_migrated_*` service so existing credentials and
+        // local Ollama customizations are never lost; untouched presets are dropped.
+        let mut migrated_ids: Vec<(String, String)> = Vec::new();
+        for old_id in LEGACY_OPENAI_PRESETS {
+            if let Some(mut svc) = self.services.remove(old_id) {
+                let has_custom = !svc.prompt.trim().is_empty()
+                    || (old_id == "ollama"
+                        && (!svc.endpoint.trim().is_empty()
+                            && svc.endpoint != "http://localhost:11434/v1/chat/completions"
+                            || (!svc.model.trim().is_empty() && svc.model != "qwen2.5:7b")));
+                if svc.enabled || !svc.api_key.trim().is_empty() || has_custom {
+                    let mut new_id = format!("custom_migrated_{old_id}");
+                    let mut suffix = 2u32;
+                    while self.services.contains_key(&new_id) {
+                        new_id = format!("custom_migrated_{old_id}_{suffix}");
+                        suffix += 1;
+                    }
+                    svc.builtin = false;
+                    if svc.name.is_empty() {
+                        svc.name = old_id.to_string();
+                    }
+                    self.services.insert(new_id.clone(), svc);
+                    migrated_ids.push((old_id.to_string(), new_id));
+                }
+            }
+        }
+        for (old_id, new_id) in migrated_ids {
+            for slot in &mut self.service_order {
+                if *slot == old_id {
+                    *slot = new_id.clone();
+                }
+            }
+            if self.hover_service == old_id {
+                self.hover_service = new_id.clone();
+            }
+            if self.routing.word.primary == old_id {
+                self.routing.word.primary = new_id.clone();
+            }
+            if self.routing.word.fallback == old_id {
+                self.routing.word.fallback = new_id.clone();
+            }
+            if self.routing.overlay.primary == old_id {
+                self.routing.overlay.primary = new_id.clone();
+            }
+            if self.routing.overlay.fallback == old_id {
+                self.routing.overlay.fallback = new_id.clone();
+            }
+            for slot in &mut self.routing.overlay.concurrent_services {
+                if *slot == old_id {
+                    *slot = new_id.clone();
+                }
+            }
+        }
+
+        // Keep only built-in and custom_* services (allow empty endpoint while user is editing)
         self.services
-            .retain(|k, v| BUILTIN_SERVICES.contains(&k.as_str()) || (k.starts_with("custom_") && !v.endpoint.is_empty()));
+            .retain(|k, _| BUILTIN_SERVICES.contains(&k.as_str()) || k.starts_with("custom_"));
 
         let valid_hk = default_hotkeys();
         self.hotkeys.retain(|k, _| valid_hk.contains_key(k));
@@ -1129,10 +1196,21 @@ mod tests {
         assert!(!cfg.is_local_only_services());
         assert_eq!(cfg.effective_tts_policy(), TtsPolicy::Online);
 
-        // Disable all services except local Ollama
-        for (id, svc) in cfg.services.iter_mut() {
-            svc.enabled = id == "ollama";
+        // Disable all services except a local custom Ollama endpoint
+        for svc in cfg.services.values_mut() {
+            svc.enabled = false;
         }
+        cfg.services.insert(
+            "custom_ollama".into(),
+            ServiceConfig {
+                enabled: true,
+                builtin: false,
+                name: "Ollama".into(),
+                endpoint: "http://localhost:11434/v1/chat/completions".into(),
+                model: "qwen2.5:7b".into(),
+                ..Default::default()
+            },
+        );
         assert!(cfg.is_local_only_services());
         assert_eq!(cfg.effective_tts_policy(), TtsPolicy::LocalOnly);
 
@@ -1143,17 +1221,56 @@ mod tests {
         assert_eq!(cfg.effective_tts_policy(), TtsPolicy::Off);
         cfg.tts_mode = "auto".into();
 
-        // Pointing Ollama to a remote host is NOT local
-        cfg.services.get_mut("ollama").unwrap().endpoint =
+        // Pointing custom Ollama to a remote host is NOT local
+        cfg.services.get_mut("custom_ollama").unwrap().endpoint =
             "https://ollama.example.com/v1/chat/completions".into();
         assert!(!cfg.is_local_only_services());
         assert_eq!(cfg.effective_tts_policy(), TtsPolicy::Online);
 
         // Local custom LAN endpoint IS local
-        cfg.services.get_mut("ollama").unwrap().endpoint =
+        cfg.services.get_mut("custom_ollama").unwrap().endpoint =
             "http://192.168.1.50:11434/v1/chat/completions".into();
         assert!(cfg.is_local_only_services());
         assert_eq!(cfg.effective_tts_policy(), TtsPolicy::LocalOnly);
+    }
+
+    #[test]
+    fn test_legacy_openai_presets_migrated_only_when_configured() {
+        let mut cfg = AppConfig::default();
+        cfg.services.insert(
+            "deepseek".into(),
+            ServiceConfig {
+                enabled: true,
+                builtin: true,
+                name: "DeepSeek".into(),
+                endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
+                api_key: "sk-test-123".into(),
+                model: "deepseek-chat".into(),
+                ..Default::default()
+            },
+        );
+        cfg.services.insert(
+            "groq".into(),
+            ServiceConfig {
+                enabled: false,
+                builtin: true,
+                name: "Groq".into(),
+                endpoint: "https://api.groq.com/openai/v1/chat/completions".into(),
+                ..Default::default()
+            },
+        );
+        cfg.routing.overlay.primary = "deepseek".into();
+        cfg.normalize();
+
+        assert!(!cfg.services.contains_key("deepseek"));
+        assert!(!cfg.services.contains_key("groq"));
+        let migrated = cfg
+            .services
+            .get("custom_migrated_deepseek")
+            .expect("configured legacy preset should migrate");
+        assert!(!migrated.builtin);
+        assert_eq!(migrated.api_key, "sk-test-123");
+        assert_eq!(cfg.routing.overlay.primary, "custom_migrated_deepseek");
     }
 
     #[test]

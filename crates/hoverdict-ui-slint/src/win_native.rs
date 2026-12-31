@@ -151,6 +151,8 @@ fn appkit_ns_view(w: &winit::window::Window) -> Option<*mut std::ffi::c_void> {
 #[cfg(target_os = "macos")]
 extern "C" {
     fn hd_macos_configure_popup(ns_view: *mut std::ffi::c_void, is_overlay: bool);
+    fn hd_macos_configure_mini(ns_view: *mut std::ffi::c_void);
+    fn hd_macos_order_front_regardless(ns_view: *mut std::ffi::c_void);
     fn hd_macos_set_window_alpha(ns_view: *mut std::ffi::c_void, alpha: f64);
     fn hd_macos_hide_window_immediately(ns_view: *mut std::ffi::c_void);
     fn hd_macos_apply_overlay_region(
@@ -158,6 +160,28 @@ extern "C" {
         rects: *const f64,
         count: i32,
     ) -> bool;
+}
+
+#[cfg(target_os = "macos")]
+pub fn configure_macos_mini_window(win: &slint::Window) {
+    let _ = win.with_winit_window(|w| {
+        if let Some(view) = appkit_ns_view(w) {
+            unsafe {
+                hd_macos_configure_mini(view);
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+pub fn order_front_macos_regardless(win: &slint::Window) {
+    let _ = win.with_winit_window(|w| {
+        if let Some(view) = appkit_ns_view(w) {
+            unsafe {
+                hd_macos_order_front_regardless(view);
+            }
+        }
+    });
 }
 
 #[cfg(target_os = "macos")]

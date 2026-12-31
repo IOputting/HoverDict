@@ -1,11 +1,15 @@
+pub mod baidu;
 pub mod bing;
 pub mod bing_dict;
+pub mod caiyun;
+pub mod claude;
 pub mod deepl;
 pub mod freedict;
 pub mod google;
 pub mod mymemory;
 pub mod openai;
 pub mod spell;
+pub mod tencent;
 pub mod youdao;
 
 use serde::{Deserialize, Serialize};
@@ -119,28 +123,28 @@ pub const BUILTIN_CATALOG: &[ServiceMeta] = &[
         description: "支持 DeepL 官方 Auth Key（:fx 免费 Key 自动走 api-free）或自建 DeepLX 接口地址。",
     },
     ServiceMeta {
-        id: "deepseek",
-        is_ai: true,
-        icon: "icons/DeepSeek.png",
-        description: "DeepSeek OpenAI 兼容接口，填入 API Key 即可使用（默认 deepseek-chat，支持流式输出）。",
+        id: "baidu",
+        is_ai: false,
+        icon: "app-icon.png",
+        description: "百度翻译开放平台 API，密钥请按「AppID:密钥」格式填写（用英文冒号分隔）。",
     },
     ServiceMeta {
-        id: "openai",
-        is_ai: true,
-        icon: "icons/OpenAI.png",
-        description: "OpenAI 官方或兼容中转接口，填入 API Key 即可使用（默认 gpt-4o-mini）。",
+        id: "tencent",
+        is_ai: false,
+        icon: "app-icon.png",
+        description: "腾讯云机器翻译（腾讯翻译君），密钥请按「SecretId:SecretKey」格式填写。",
     },
     ServiceMeta {
-        id: "gemini",
-        is_ai: true,
-        icon: "icons/Gemini.png",
-        description: "Google Gemini OpenAI 兼容接口，填入 Gemini API Key 即可使用（默认 gemini-2.0-flash）。",
+        id: "caiyun",
+        is_ai: false,
+        icon: "app-icon.png",
+        description: "彩云小译开放平台 API，填入彩云 API Token 即可使用（中/英/日互译）。",
     },
     ServiceMeta {
-        id: "ollama",
+        id: "claude",
         is_ai: true,
-        icon: "icons/Ollama.png",
-        description: "本地 Ollama 模型服务，无需 API Key，确保本地 Ollama 已启动并拉取对应模型即可。",
+        icon: "icons/CustomOpenAI.png",
+        description: "Anthropic Claude 官方 Messages 接口，填入 x-api-key 即可使用（默认 claude-3-5-haiku-latest，支持流式输出）。",
     },
 ];
 
@@ -340,7 +344,7 @@ pub async fn fetch_service_icon(
     candidates.push(format!("https://icons.duckduckgo.com/ip3/{root}.ico"));
 
     for url in candidates {
-        let Ok(resp) = http
+        let Ok(mut resp) = http
             .get(&url)
             .timeout(std::time::Duration::from_secs(5))
             .send()
@@ -357,9 +361,20 @@ pub async fn fetch_service_icon(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let Ok(bytes) = resp.bytes().await else {
-            continue;
-        };
+        // Apply the cap to the decoded body before buffering it in full.
+        let mut bytes = Vec::new();
+        loop {
+            match resp.chunk().await {
+                Ok(Some(part)) if part.len() <= 256 * 1024 - bytes.len() => {
+                    bytes.extend_from_slice(&part);
+                }
+                Ok(None) => break,
+                _ => {
+                    bytes.clear();
+                    break;
+                }
+            }
+        }
         if let Some(mime) = detect_image_mime(&bytes, &ct) {
             let ext = ext_from_mime(mime);
             let fname = format!("{}.{ext}", fnv1a_hex(&root));
@@ -406,7 +421,7 @@ pub fn should_avoid_speculative_hedge(service_id: &str, cfg: &AppConfig) -> bool
     !scfg.builtin
         || matches!(
             service_id,
-            "openai" | "deepseek" | "gemini" | "ollama" | "deepl"
+            "claude" | "deepl" | "baidu" | "tencent" | "caiyun"
         )
         || !scfg.api_key.trim().is_empty()
 }
@@ -999,7 +1014,15 @@ impl ServiceEngine {
         } else {
             scfg.name.clone()
         };
-        let icon = resolve_service_icon(service_id, &scfg);
+        // Preserve compact built-in paths. Mini resolves data URIs once per card.
+        let icon = if ["local-icon:", "data:"]
+            .iter()
+            .any(|p| scfg.icon_url.trim_start().starts_with(*p))
+        {
+            String::new()
+        } else {
+            resolve_service_icon(service_id, &scfg)
+        };
         let key = CacheKey {
             scope: CacheScope::OverlayBatch,
             service_id: service_id.to_string(),
@@ -1037,7 +1060,15 @@ impl ServiceEngine {
         } else {
             scfg.name.clone()
         };
-        let icon = resolve_service_icon(service_id, &scfg);
+        // Preserve compact built-in paths. Mini resolves data URIs once per card.
+        let icon = if ["local-icon:", "data:"]
+            .iter()
+            .any(|p| scfg.icon_url.trim_start().starts_with(*p))
+        {
+            String::new()
+        } else {
+            resolve_service_icon(service_id, &scfg)
+        };
         let cache_key = CacheKey {
             scope: CacheScope::Full,
             service_id: service_id.to_string(),
@@ -1068,6 +1099,24 @@ impl ServiceEngine {
             "freedict" => freedict::translate(&http, text, from_lang, to_lang).await,
             "mymemory" => mymemory::translate(&http, text, from_lang, to_lang).await,
             "deepl" => deepl::translate(&http, &scfg, text, from_lang, to_lang).await,
+            "baidu" => baidu::translate(&http, &scfg, text, from_lang, to_lang).await,
+            "tencent" => tencent::translate(&http, &scfg, text, from_lang, to_lang).await,
+            "caiyun" => caiyun::translate(&http, &scfg, text, from_lang, to_lang).await,
+            "claude" => {
+                claude::translate_stream(
+                    &http,
+                    query_id,
+                    service_id,
+                    &name,
+                    &icon,
+                    &scfg,
+                    text,
+                    from_lang,
+                    to_lang,
+                    &on_stream,
+                )
+                .await
+            }
             _ => {
                 if scfg.endpoint.to_lowercase().contains("deepl") {
                     deepl::translate(&http, &scfg, text, from_lang, to_lang).await
@@ -1149,12 +1198,21 @@ mod tests {
         for s in cfg.services.values_mut() {
             s.enabled = false;
         }
-        if let Some(openai) = cfg.services.get_mut("openai") {
-            openai.enabled = true;
-            openai.auto_translate = false;
-            openai.query_word = true;
-            openai.query_sentence = true;
-        }
+        cfg.services.insert(
+            "custom_openai".into(),
+            ServiceConfig {
+                enabled: true,
+                auto_translate: false,
+                query_word: true,
+                query_sentence: true,
+                builtin: false,
+                name: "OpenAI".into(),
+                endpoint: "https://api.openai.com/v1/chat/completions".into(),
+                model: "gpt-4o-mini".into(),
+                ..Default::default()
+            },
+        );
+        cfg.service_order.push("custom_openai".into());
 
         // Overlay and hover(auto) must NOT auto-call manual-only OpenAI
         assert!(select_overlay_services(&cfg, false).is_empty());
@@ -1162,13 +1220,13 @@ mod tests {
         assert!(select_hover_services(&cfg, true).is_err());
 
         // Mini still lists it (as a collapsed clickable card)
-        assert_eq!(select_mini_services(&cfg, false), vec!["openai".to_string()]);
+        assert_eq!(select_mini_services(&cfg, false), vec!["custom_openai".to_string()]);
 
         // Explicit hover_service choice respects user's explicit selection when enabled
-        cfg.hover_service = "openai".into();
+        cfg.hover_service = "custom_openai".into();
         assert_eq!(
             select_hover_services(&cfg, true).unwrap(),
-            vec!["openai".to_string()]
+            vec!["custom_openai".to_string()]
         );
     }
 
@@ -1231,13 +1289,22 @@ mod tests {
 
     #[test]
     fn metered_hedge_guard_protects_ai_and_deepl_but_allows_free_mt() {
-        let cfg = AppConfig::default();
+        let mut cfg = AppConfig::default();
+        cfg.services.insert(
+            "custom_llm".into(),
+            ServiceConfig {
+                enabled: true,
+                builtin: false,
+                endpoint: "http://localhost:11434/v1/chat/completions".into(),
+                ..Default::default()
+            },
+        );
         assert!(!should_avoid_speculative_hedge("google", &cfg));
         assert!(!should_avoid_speculative_hedge("youdao", &cfg));
-        assert!(should_avoid_speculative_hedge("openai", &cfg));
-        assert!(should_avoid_speculative_hedge("deepseek", &cfg));
+        assert!(should_avoid_speculative_hedge("claude", &cfg));
         assert!(should_avoid_speculative_hedge("deepl", &cfg));
-        assert!(should_avoid_speculative_hedge("ollama", &cfg));
+        assert!(should_avoid_speculative_hedge("baidu", &cfg));
+        assert!(should_avoid_speculative_hedge("custom_llm", &cfg));
     }
 
     #[test]

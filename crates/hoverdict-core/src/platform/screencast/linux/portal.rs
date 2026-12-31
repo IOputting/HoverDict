@@ -5,7 +5,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use std::collections::HashMap;
-use std::os::unix::io::IntoRawFd;
+use std::os::fd::AsRawFd;
 use std::time::Instant;
 use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
@@ -174,7 +174,9 @@ impl SilentCapturer {
                     continue;
                 }
             };
-            let raw_fd = std::os::fd::OwnedFd::from(pw_fd).into_raw_fd();
+            // pipewiresrc borrows the fd. PipeWire connects with its own duplicate.
+            let remote = std::os::fd::OwnedFd::from(pw_fd);
+            let raw_fd = remote.as_raw_fd();
             let (mon_x, mon_y) = props
                 .get("position")
                 .and_then(|v| v.try_clone().ok())
@@ -199,11 +201,9 @@ impl SilentCapturer {
             let Ok(elem) = gst::parse::launch(&direct_desc)
                 .or_else(|_| gst::parse::launch(&fallback_desc))
             else {
-                unsafe { libc::close(raw_fd) };
                 continue;
             };
             let Ok(pipeline) = elem.dynamic_cast::<gst::Pipeline>() else {
-                unsafe { libc::close(raw_fd) };
                 continue;
             };
             let Some(appsink) = pipeline
@@ -211,7 +211,6 @@ impl SilentCapturer {
                 .and_then(|s| s.dynamic_cast::<gst_app::AppSink>().ok())
             else {
                 let _ = pipeline.set_state(gst::State::Null);
-                unsafe { libc::close(raw_fd) };
                 continue;
             };
             if pipeline.set_state(gst::State::Playing).is_err() {
@@ -223,6 +222,7 @@ impl SilentCapturer {
                 &format!("started stream node={node_id} geom=({mon_x},{mon_y} {mon_w}x{mon_h})"),
             );
             built_streams.push(PwStream {
+                _remote: remote,
                 pipeline,
                 appsink,
                 mon_x,

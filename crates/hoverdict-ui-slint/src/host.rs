@@ -201,7 +201,7 @@ thread_local! {
 
 pub struct SlintHost {
     cache: Arc<WindowCache>,
-    ctx_slot: OnceLock<Arc<AppContext>>,
+    ctx_slot: OnceLock<std::sync::Weak<AppContext>>,
 }
 
 impl SlintHost {
@@ -213,7 +213,7 @@ impl SlintHost {
     }
 
     pub fn bind_context(&self, ctx: Arc<AppContext>) {
-        let _ = self.ctx_slot.set(Arc::clone(&ctx));
+        let _ = self.ctx_slot.set(Arc::downgrade(&ctx));
         let cache = Arc::clone(&self.cache);
         UI_REG.with(|cell| {
             let mut reg = SlintUiRegistry {
@@ -1011,6 +1011,10 @@ impl SlintUiRegistry {
                 };
                 if let Some((win, _)) = &self.mini {
                     let dark = resolve_dark(&self.ctx.state.config_snapshot());
+                    #[cfg(target_os = "macos")]
+                    {
+                        crate::win_native::configure_macos_mini_window(win.window());
+                    }
                     let _ = win.show();
                     apply_native_win_icon(win.window());
                     apply_window_titlebar_theme(win.window(), dark);
@@ -1065,6 +1069,10 @@ impl SlintUiRegistry {
                 self.ensure_settings();
                 if let Some((win, _)) = &self.settings {
                     let dark = resolve_dark(&self.ctx.state.config_snapshot());
+                    #[cfg(target_os = "macos")]
+                    {
+                        crate::win_native::configure_macos_mini_window(win.window());
+                    }
                     let _ = win.show();
                     apply_native_win_icon(win.window());
                     apply_window_titlebar_theme(win.window(), dark);
@@ -1256,7 +1264,10 @@ impl SlintUiRegistry {
                     position_popup_window(win.window(), px, py, pw, ph, false, true);
                     apply_rounded_region_phys(win.window(), pw, ph, 9.0, 2.0);
                     #[cfg(target_os = "macos")]
-                    crate::win_native::set_macos_window_alpha(win.window(), 1.0);
+                    {
+                        crate::win_native::set_macos_window_alpha(win.window(), 1.0);
+                        crate::win_native::order_front_macos_regardless(win.window());
+                    }
                     self.cache
                         .set_outer_rect(WindowId::Pop, read_window_outer_rect(win.window()));
                 }
@@ -1355,7 +1366,10 @@ impl SlintUiRegistry {
                     position_popup_window(win.window(), px, py, pw, ph, false, true);
                     apply_rounded_region_phys(win.window(), pw, ph, 12.0, 2.0);
                     #[cfg(target_os = "macos")]
-                    crate::win_native::set_macos_window_alpha(win.window(), 1.0);
+                    {
+                        crate::win_native::set_macos_window_alpha(win.window(), 1.0);
+                        crate::win_native::order_front_macos_regardless(win.window());
+                    }
                     let actual = read_window_outer_rect(win.window());
                     hoverdict_core::core::log::info(
                         "ui",
@@ -1528,6 +1542,11 @@ impl SlintUiRegistry {
             }
             position_popup_window(win.window(), win_x, win_y, win_w, win_h, true, true);
             ctrl.sync_region(win);
+            #[cfg(target_os = "macos")]
+            {
+                crate::win_native::set_macos_window_alpha(win.window(), 1.0);
+                crate::win_native::order_front_macos_regardless(win.window());
+            }
             force_activate_overlay(win.window());
             win.invoke_focus_root();
             let actual = read_window_outer_rect(win.window());
@@ -1800,7 +1819,7 @@ impl SlintUiRegistry {
 impl UiHost for SlintHost {
     fn show_managed_window(&self, id: WindowId) {
         let cursor_opt = if id == WindowId::Mini {
-            if let Some(ctx) = self.ctx_slot.get() {
+            if let Some(ctx) = self.ctx_slot.get().and_then(std::sync::Weak::upgrade) {
                 ctx.state.mark_internal_click("mini");
                 if ctx.state.config_snapshot().mini_follow_cursor {
                     probe_exact_cursor()
@@ -1848,7 +1867,7 @@ impl UiHost for SlintHost {
         let visible = self.is_window_visible(WindowId::Mini)
             && !self.cache.is_minimized(WindowId::Mini);
         if visible {
-            if let Some(ctx) = self.ctx_slot.get() {
+            if let Some(ctx) = self.ctx_slot.get().and_then(std::sync::Weak::upgrade) {
                 if ctx.state.mini.shown_age() < Duration::from_millis(450) {
                     return;
                 }
@@ -1895,11 +1914,12 @@ impl UiHost for SlintHost {
         let expected_hover_seq = if id == WindowId::Hover {
             self.ctx_slot
                 .get()
+                .and_then(std::sync::Weak::upgrade)
                 .map(|ctx| ctx.state.hover.seq.load(Ordering::SeqCst))
         } else {
             None
         };
-        if let Some(ctx) = self.ctx_slot.get() {
+        if let Some(ctx) = self.ctx_slot.get().and_then(std::sync::Weak::upgrade) {
             ctx.state.mark_internal_click(id.as_label());
         }
         self.cache.set_visible(id, true);
@@ -1919,7 +1939,7 @@ impl UiHost for SlintHost {
     }
 
     fn show_overlay_rect(&self, rx: i32, ry: i32, rw: i32, rh: i32) -> OverlayLayout {
-        if let Some(ctx) = self.ctx_slot.get() {
+        if let Some(ctx) = self.ctx_slot.get().and_then(std::sync::Weak::upgrade) {
             ctx.state.mark_internal_click("overlay");
         }
         let mons = self.available_monitors();

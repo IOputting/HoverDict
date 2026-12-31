@@ -13,7 +13,6 @@ use std::sync::OnceLock;
 use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::{OcrEngine, OcrResult};
 use windows::Storage::Streams::DataWriter;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 use super::super::preprocess::{binarize_crop_adaptive, extract_white_text_mask};
 use super::super::{looks_garbled_latin, score_ocr_text};
@@ -50,9 +49,6 @@ fn find_engine_by_prefix(prefix: &str) -> Option<OcrEngine> {
 
 fn get_engines() -> &'static CachedEngines {
     ENGINES.get_or_init(|| {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
         let primary = OcrEngine::TryCreateFromUserProfileLanguages().ok().or_else(|| {
             let langs = OcrEngine::AvailableRecognizerLanguages().ok()?;
             if langs.Size().unwrap_or(0) > 0 {
@@ -150,9 +146,6 @@ fn bitmap_from_gray(gray: &image::GrayImage) -> Option<SoftwareBitmap> {
 }
 
 fn recognize_bitmap(bitmap: &SoftwareBitmap) -> Option<OcrResult> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
     let engines = get_engines();
     let primary = engines.primary.as_ref()?;
 
@@ -205,6 +198,7 @@ fn recognize_gray(gray: &image::GrayImage) -> Option<OcrResult> {
 }
 
 pub fn ocr_rgb(rgb_in: &image::RgbImage) -> Option<String> {
+    let _com = crate::platform::ComApartment::enter()?;
     let (w, h) = rgb_in.dimensions();
     if w == 0 || h == 0 {
         return None;
@@ -270,9 +264,6 @@ pub fn ocr_file(path: &PathBuf) -> Option<String> {
 }
 
 fn recognize_all_langs_bitmap(bitmap: &SoftwareBitmap) -> Vec<(OcrResult, bool)> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
     let engines = get_engines();
     // Launch all installed language engines concurrently on the shared immutable SoftwareBitmap.
     let mut ops = Vec::with_capacity(3);
@@ -307,9 +298,6 @@ fn recognize_all_langs_gray(gray: &image::GrayImage) -> Vec<(OcrResult, bool)> {
 }
 
 fn recognize_en_only_rgb(rgb: &image::RgbImage) -> Option<OcrResult> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
     let engines = get_engines();
     let en_eng = engines.english.as_ref().or(if engines.primary_is_english {
         engines.primary.as_ref()
@@ -321,6 +309,9 @@ fn recognize_en_only_rgb(rgb: &image::RgbImage) -> Option<OcrResult> {
 }
 
 pub fn prewarm() {
+    let Some(_com) = crate::platform::ComApartment::enter() else {
+        return;
+    };
     let _ = get_engines();
 }
 

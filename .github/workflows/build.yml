@@ -197,7 +197,18 @@ jobs:
           Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" dist\HoverDict\
           Copy-Item README.md dist\HoverDict\
           Copy-Item scripts\uninstall.ps1 dist\HoverDict\
-          Compress-Archive -Path dist\HoverDict\* -DestinationPath "dist\${{ matrix.archive }}" -Force
+          @'
+          import pathlib, sys, zipfile
+          folder = pathlib.Path("dist/HoverDict")
+          names = ("hoverdict.exe", "README.md", "uninstall.ps1")
+          with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+              for name in names:
+                  z.write(folder / name, name)
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              assert z.testzip() is None
+              assert all(z.read(name) == (folder / name).read_bytes() for name in names)
+          '@ | python - "dist\${{ matrix.archive }}"
+          if ($LASTEXITCODE -ne 0) { throw "ZIP packaging failed" }
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7

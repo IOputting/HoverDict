@@ -75,6 +75,9 @@ pub(super) fn recognize_tile_lines(
     sx: f32,
     sy: f32,
 ) -> (Vec<OcrBlock>, bool) {
+    let Some(_com) = crate::platform::ComApartment::enter() else {
+        return (Vec::new(), false);
+    };
     let mut best_res = recognize_rgb(rgb);
     let best_text = best_res.as_ref().map(ocr_result_text).unwrap_or_default();
     let mut best_score = score_ocr_text(&best_text);
@@ -131,6 +134,9 @@ fn compute_axis_tiles(dim: u32, max_dim: u32, overlap: u32) -> Vec<(u32, u32)> {
 }
 
 pub fn ocr_rgb_lines(rgb: &image::RgbImage) -> WinOcrLinesOutcome {
+    let Some(_com) = crate::platform::ComApartment::enter() else {
+        return WinOcrLinesOutcome::Empty;
+    };
     let (ow, oh) = rgb.dimensions();
     if ow == 0 || oh == 0 {
         return WinOcrLinesOutcome::Empty;
@@ -333,6 +339,9 @@ fn extract_filtered_box_sets(
 }
 
 pub fn ocr_boxes_from_rgb(rgb: &image::RgbImage, scale: u32) -> Vec<Vec<OcrBox>> {
+    let Some(_com) = crate::platform::ComApartment::enter() else {
+        return Vec::new();
+    };
     let owned_scaled;
     let src = if scale > 1 {
         owned_scaled = image::imageops::resize(
@@ -352,6 +361,9 @@ pub fn ocr_boxes_from_rgb(rgb: &image::RgbImage, scale: u32) -> Vec<Vec<OcrBox>>
 }
 
 pub fn ocr_boxes_from_rgb_en(rgb: &image::RgbImage, scale: u32) -> Vec<OcrBox> {
+    let Some(_com) = crate::platform::ComApartment::enter() else {
+        return Vec::new();
+    };
     let owned_scaled;
     let src = if scale > 1 {
         owned_scaled = image::imageops::resize(
@@ -372,6 +384,9 @@ pub fn ocr_boxes_from_rgb_en(rgb: &image::RgbImage, scale: u32) -> Vec<OcrBox> {
 }
 
 pub fn ocr_boxes_from_gray(gray: &image::GrayImage, scale: i32) -> Vec<Vec<OcrBox>> {
+    let Some(_com) = crate::platform::ComApartment::enter() else {
+        return Vec::new();
+    };
     let padded = pad_white(gray, WIN_BOX_PAD);
     let sc = scale.max(1);
     let results = recognize_all_langs_gray(&padded);

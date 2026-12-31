@@ -125,8 +125,10 @@ export struct SettingsServiceItem {
     id: string,
     name: string,
     icon: image,
-    status: int, // 0=off, 1=manual, 2=on
-    selected: bool,
+    enabled: bool,
+    builtin: bool,
+    tag: string,
+    tag-ok: bool,
 }
 
 export struct RouteConcurrentItem {
@@ -134,6 +136,14 @@ export struct RouteConcurrentItem {
     name: string,
     checked: bool,
     priority: int, // 0=not participating, 1..N=priority rank
+}
+
+export struct MiniRouteItem {
+    id: string,
+    name: string,
+    auto-translate: bool,
+    query-word: bool,
+    query-sentence: bool,
 }
 
 export struct VocabRowItem {
@@ -546,5 +556,59 @@ export component ThemedCombo inherits Rectangle {
                 }
             }
         }
+    }
+}
+
+export component ThemedLineEdit inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder-text: "";
+    in property <bool> enabled: true;
+    in property <InputType> input-type: InputType.text;
+    callback edited(string);
+    callback accepted(string);
+
+    min-height: max(30px, Theme.font-size + 16px);
+    border-radius: 7px;
+    border-width: ti.has-focus ? 1.5px : 1px;
+    border-color: !root.enabled ? Theme.border.transparentize(0.4)
+        : ti.has-focus ? Theme.accent
+        : hover-ta.has-hover ? Theme.outline
+        : Theme.border;
+    background: !root.enabled ? Theme.surface-alt : Theme.surface;
+    animate border-color { duration: 110ms; }
+    clip: true;
+
+    hover-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.text : MouseCursor.default;
+        clicked => { ti.focus(); }
+    }
+
+    if root.text == "" && root.placeholder-text != "": Text {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.placeholder-text;
+        font-size: Theme.fs-sm;
+        color: Theme.muted;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    ti := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text <=> root.text;
+        enabled: root.enabled;
+        input-type: root.input-type;
+        single-line: true;
+        font-size: Theme.fs-sm;
+        color: root.enabled ? Theme.text : Theme.muted;
+        selection-background-color: Theme.primary;
+        selection-foreground-color: Theme.on-primary;
+        vertical-alignment: center;
+        edited => { root.edited(self.text); }
+        accepted => { root.accepted(self.text); }
     }
 }

@@ -1,7 +1,7 @@
 #[cfg(target_os = "macos")]
 pub(crate) mod apple;
 #[cfg(target_os = "macos")]
-pub use apple::reset_stale_tcc_permissions;
+pub use apple::{reset_stale_tcc_permissions, set_accessory_activation_policy};
 pub mod clipboard;
 pub mod cursor;
 pub mod hotkeys;
@@ -10,6 +10,32 @@ pub mod ocr;
 pub mod screencast;
 pub mod selection;
 pub mod tts;
+
+#[cfg(target_os = "windows")]
+#[must_use]
+pub(crate) struct ComApartment(std::marker::PhantomData<std::rc::Rc<()>>);
+
+#[cfg(target_os = "windows")]
+impl ComApartment {
+    // Never move this guard across threads or hold it across an await.
+    pub(crate) fn enter() -> Option<Self> {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        let status = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        // S_FALSE also adds a reference. A failed call must not be balanced.
+        if status.is_ok() {
+            Some(Self(std::marker::PhantomData))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        unsafe { windows::Win32::System::Com::CoUninitialize() }
+    }
+}
 
 #[cfg(not(target_os = "windows"))]
 use std::process::Command;

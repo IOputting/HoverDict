@@ -7,6 +7,7 @@ unsafe extern "C" {
     fn hd_display(x: i32, y: i32, bounds: *mut i32) -> bool;
     fn hd_write_clipboard(utf8: *const c_char) -> bool;
     fn hd_enable_ax_manual(pid: i32);
+    fn hd_macos_set_accessory_policy();
 }
 
 fn owned(p: *mut c_char) -> Option<String> {
@@ -54,6 +55,10 @@ pub(super) fn enable_ax_manual(pid: u32) {
     if pid > 0 {
         unsafe { hd_enable_ax_manual(pid as i32) };
     }
+}
+
+pub fn set_accessory_activation_policy() {
+    unsafe { hd_macos_set_accessory_policy() };
 }
 
 pub const MACOS_BUNDLE_ID: &str = "io.github.hoverdict.macos";
