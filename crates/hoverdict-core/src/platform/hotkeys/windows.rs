@@ -425,6 +425,13 @@ impl HookAdapter {
         }
 
         let recording = is_hotkey_recording();
+        if !recording && self.gesture_btn_active.is_none() && crate::game::active() {
+            return if crate::game::handle_mouse(msg, pos) {
+                MouseHookOutcome::Suppress
+            } else {
+                MouseHookOutcome::Pass
+            };
+        }
         match msg {
             WM_LBUTTONDOWN => {
                 if !recording {

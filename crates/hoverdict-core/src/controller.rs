@@ -154,6 +154,10 @@ pub async fn save_config(
     }
 
     ctx.state.sync_listener_config(&cfg_to_persist);
+    #[cfg(target_os = "windows")]
+    if prev_cfg.game != cfg_to_persist.game {
+        crate::game::start(ctx);
+    }
     if prev_cfg.enable_hover_lookup != cfg_to_persist.enable_hover_lookup
         || prev_cfg.hover_lookup_modifier != cfg_to_persist.hover_lookup_modifier
     {

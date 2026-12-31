@@ -315,6 +315,10 @@ pub fn handle_mouse_gesture(
 
 pub fn handle_action(ctx: &Arc<AppContext>, action: &str, payload: Option<String>) {
     let norm = action.replace('-', "_");
+    #[cfg(target_os = "windows")]
+    if crate::game::route(ctx, &norm) {
+        return;
+    }
     match norm.as_str() {
         "toggle_mini" => ctx.ui.toggle_mini(),
         "show_mini" => ctx.ui.show_managed_window(WindowId::Mini),

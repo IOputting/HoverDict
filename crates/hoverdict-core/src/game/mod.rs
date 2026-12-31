@@ -1,6 +1,12 @@
 //! Windows game mode. Screen coordinates are physical pixels. All regions kept
 //! across requests are relative to the captured window, never desktop coordinates.
 mod capture;
+mod hud;
+mod lookup;
+mod session;
+
+pub use session::{handle_input, start};
+pub(crate) use session::{active, handle_mouse, route};
 
 use crate::core::config::GameConfig;
 use windows_sys::Win32::{
@@ -10,11 +16,11 @@ use windows_sys::Win32::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Area {
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
+struct Area {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
 }
 
 impl Area {
@@ -58,10 +64,10 @@ fn foreground() -> (isize, u32) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Target {
+struct Target {
     hwnd: isize,
     pid: u32,
-    pub bounds: Area,
+    bounds: Area,
 }
 
 impl Target {

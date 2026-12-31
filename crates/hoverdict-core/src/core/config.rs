@@ -629,11 +629,12 @@ impl Default for GameConfig {
 
 impl GameConfig {
     pub fn matches(&self, stem: &str) -> bool {
+        let stem = stem.to_lowercase();
         self.enabled && !stem.is_empty() && self.processes
             .split([',', '，', ';', '；', '\n'])
             .any(|name| {
                 let name = name.trim().to_lowercase();
-                name.strip_suffix(".exe").unwrap_or(&name) == stem.to_lowercase()
+                name.strip_suffix(".exe").unwrap_or(&name) == stem
             })
     }
 }

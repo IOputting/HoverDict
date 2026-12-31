@@ -111,7 +111,13 @@ fn install_panic_hook() {
 }
 
 fn spawn_input_listener(ctx: Arc<AppContext>, listener_cfg: Arc<Mutex<ListenerConfig>>) {
+    #[cfg(target_os = "windows")]
+    hoverdict_core::game::start(&ctx);
     start_input_listener(listener_cfg, move |ev| {
+        #[cfg(target_os = "windows")]
+        if hoverdict_core::game::handle_input(&ctx, &ev) {
+            return;
+        }
         let ctx_c = Arc::clone(&ctx);
         match ev {
             InputAction::Hotkey(act) => handle_action(&ctx_c, &act, None),

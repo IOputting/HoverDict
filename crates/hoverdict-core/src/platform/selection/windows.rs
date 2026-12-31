@@ -616,6 +616,9 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
         .unwrap_or_else(|e| e.into_inner());
 
     let target_matches = || {
+        if crate::game::active() {
+            return false;
+        }
         let fg = unsafe { GetForegroundWindow() };
         match ctx {
             Some(c) if c.hwnd != 0 => (fg as isize) == c.hwnd,

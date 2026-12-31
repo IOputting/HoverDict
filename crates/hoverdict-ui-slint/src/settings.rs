@@ -359,7 +359,7 @@ impl SettingsController {
                 controller::set_hotkey_recording(false);
                 if let Some(w) = weak.upgrade() {
                     w.set_recording_hk_idx(-1);
-                    if tab == 2 {
+                    if tab == 2 || tab == 8 {
                         refresh_running_apps_async(&w, Arc::clone(&inner_c));
                     } else if tab == 3 {
                         w.set_ocr_delete_all_confirm(false);
@@ -920,6 +920,38 @@ impl SettingsController {
                         0,
                     );
                 }
+            });
+        }
+
+        // Keep game preferences independent of the desktop capture controls.
+        {
+            let weak = win.as_weak();
+            win.on_add_game(move |app| {
+                let Some(w) = weak.upgrade() else { return };
+                let current = w.get_game_processes();
+                let stem = app.trim();
+                if stem.is_empty() || current.split([',', '，', ';', '；'])
+                    .any(|s| s.trim().eq_ignore_ascii_case(stem)
+                        || s.trim().eq_ignore_ascii_case(&format!("{stem}.exe"))) {
+                    return;
+                }
+                let sep = if current.trim().is_empty() { "" } else { ", " };
+                w.set_game_processes(format!("{}{sep}{stem}.exe", current.trim()).into());
+                w.invoke_game_changed();
+            });
+            let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
+            let sg = Arc::clone(&save_gen);
+            let weak = win.as_weak();
+            win.on_game_changed(move || {
+                let Some(w) = weak.upgrade() else { return };
+                if let Ok(mut g) = inner_c.lock() {
+                    g.cfg.game.enabled = w.get_game_enabled();
+                    g.cfg.game.processes = w.get_game_processes().to_string();
+                    g.cfg.game.fixed_region = w.get_game_region_idx() == 1;
+                    g.cfg.game.subtitle_band = w.get_game_region_idx() == 2;
+                }
+                schedule_save(weak.clone(), Arc::clone(&ctx_c), Arc::clone(&inner_c), Arc::clone(&sg), 350);
             });
         }
 
@@ -2492,6 +2524,10 @@ fn sync_all_config_to_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>
         win.set_keep_hover_cache(c.keep_hover_cache);
         win.set_hover_spell_suggest(c.hover_spell_suggest);
         win.set_ocr_overlay_replace(c.ocr_overlay_replace);
+        win.set_game_supported(cfg!(target_os = "windows"));
+        win.set_game_enabled(c.game.enabled);
+        win.set_game_processes(c.game.processes.clone().into());
+        win.set_game_region_idx(if c.game.subtitle_band { 2 } else { i32::from(c.game.fixed_region) });
         win.set_selection_overlay_replace(c.selection_overlay_replace);
 
         win.set_review_auto_speak(c.review_auto_speak);
@@ -2902,7 +2938,9 @@ fn refresh_running_apps_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsInn
             .map(|g| g.cfg.app_blacklist.iter().cloned().collect())
             .unwrap_or_default();
         let mut list = vec![SharedString::from("选择运行中的应用…")];
+        let mut games = vec![SharedString::from("添加运行中的游戏…")];
         for a in apps {
+            games.push(SharedString::from(a.as_str()));
             if !bl.contains(&a.to_lowercase()) {
                 list.push(SharedString::from(a));
             }
@@ -2911,6 +2949,7 @@ fn refresh_running_apps_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsInn
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = weak_c.upgrade() {
                 w.set_running_apps(ModelRc::from(Rc::new(VecModel::from(list))));
+                w.set_game_apps(ModelRc::from(Rc::new(VecModel::from(games))));
                 w.set_running_app_idx(0);
                 if w.get_footer_status().as_str() == "正在刷新运行中应用…" {
                     w.set_footer_status(format!("✓ 已刷新运行中应用（{count} 个）").into());

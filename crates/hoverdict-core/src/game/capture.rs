@@ -112,7 +112,7 @@ fn read_crop(
         for (y, row) in image.rows_mut().enumerate() {
             let start = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
             let bytes = std::slice::from_raw_parts(start, desc.Width as usize * 4);
-            for (pixel, bgra) in row.zip(bytes.chunks_exact(4)) {
+            for (pixel, bgra) in row.zip(bytes.as_chunks::<4>().0) {
                 *pixel = image::Rgb([bgra[2], bgra[1], bgra[0]]);
             }
         }

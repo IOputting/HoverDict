@@ -492,6 +492,13 @@ export component SettingsWindow inherits Window {
     in-out property <string> reauth-status: "";
     in-out property <int> reauth-status-kind: 0; // 0=muted, 1=success, 2=danger
     in-out property <bool> ocr-overlay-replace: true;
+    in property <bool> game-supported;
+    in-out property <bool> game-enabled;
+    in-out property <string> game-processes;
+    in-out property <int> game-region-idx;
+    in property <[string]> game-apps;
+    callback game-changed();
+    callback add-game(string);
     in-out property <bool> selection-overlay-replace: true;
     in-out property <[string]> running-apps: ["选择运行中的应用…"];
     in-out property <int> running-app-idx: 0;
@@ -764,10 +771,13 @@ export component SettingsWindow inherits Window {
                             { tab: 3, icon: @image-url("icons/ui/ocr.svg"), label: "OCR 设置" },
                             { tab: 4, icon: @image-url("icons/ui/keyboard.svg"), label: "快捷键" },
                             { tab: 7, icon: @image-url("icons/ui/reticle.svg"), label: "鼠标手势" },
+                            { tab: 8, icon: @image-url("icons/ui/gamepad.svg"), label: "游戏模式" },
                             { tab: 5, icon: @image-url("icons/ui/book.svg"), label: "生词与历史" },
                             { tab: 6, icon: @image-url("icons/ui/globe.svg"), label: "网络与关于" },
                         ]: Rectangle {
-                            min-height: max(36px, Theme.font-size + 22px);
+                            visible: item.tab != 8 || root.game-supported;
+                            min-height: self.visible ? max(36px, Theme.font-size + 22px) : 0px;
+                            max-height: self.visible ? max(36px, Theme.font-size + 22px) : 0px;
                             border-radius: 8px;
                             background: root.active-tab == item.tab ? Theme.badge-bg
                                 : nav-ta.has-hover ? Theme.surface-alt : transparent;
@@ -2739,6 +2749,79 @@ export component SettingsWindow inherits Window {
                                 }
                                 Text {
                                     text: "主要上游组件与致谢：\n• Slint (GPL-3.0) — 原生跨平台 GUI 框架\n• PaddleOCR / PP-OCRv6 (Apache-2.0) — 可选按需下载的多语种文字检测与识别模型\n• ONNX Runtime (MIT) & ort (MIT / Apache-2.0) — 可选本地 CPU 推理运行库与 Rust 绑定\n• Pix2Text-MFD — 可选按需下载的数学公式定位模型\n• Tesseract OCR (Apache-2.0) — Linux 平台默认本地 OCR 引擎\n• 交互灵感致谢：Easydict（桌面端词典与悬浮查词体验启发）";
+                                    font-size: Theme.fs-xs;
+                                    color: Theme.muted;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        if root.active-tab == 8 && root.game-supported: VerticalLayout {
+                            spacing: 12px;
+                            SectionCard {
+                                title: "游戏模式";
+                                show-switch: true;
+                                switched: root.game-enabled;
+                                switch-clicked => {
+                                    root.game-enabled = !root.game-enabled;
+                                    root.game-changed();
+                                }
+                                Text {
+                                    text: "仅在下列游戏位于前台时生效。切换窗口或退出游戏后，自动恢复日常取词设置。";
+                                    wrap: word-wrap;
+                                    font-size: Theme.fs-sm;
+                                    color: Theme.text;
+                                }
+                                ThemedLineEdit {
+                                    placeholder-text: "游戏进程名，多个用逗号分隔，例如 AI.exe, game.exe";
+                                    text <=> root.game-processes;
+                                    edited(_) => { root.game-changed(); }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    ThemedCombo {
+                                        min-width: 0px;
+                                        horizontal-stretch: 1;
+                                        model: root.game-apps;
+                                        selected(v) => {
+                                            if (self.current-index > 0) {
+                                                root.add-game(v);
+                                                self.current-index = 0;
+                                            }
+                                        }
+                                    }
+                                    PillBtn { label: "刷新"; clicked => { root.refresh-running-apps(); } }
+                                }
+                                Text {
+                                    text: "可直接编辑进程名，用逗号分隔。建议游戏使用无边框全屏，独占全屏可能无法捕获或显示译文。";
+                                    wrap: word-wrap;
+                                    font-size: Theme.fs-xs;
+                                    color: Theme.muted;
+                                }
+                            }
+                            SectionCard {
+                                title: "截图翻译区域";
+                                badge: root.hk-ocr-translate;
+                                ThemedCombo {
+                                    model: ["每次手动框选", "记住首次框选区域", "画面底部字幕区（适合锁定鼠标的游戏）"];
+                                    current-index <=> root.game-region-idx;
+                                    selected(_) => { root.game-changed(); }
+                                }
+                                Text {
+                                    text: root.game-region-idx == 2
+                                        ? "按截图翻译快捷键，直接识别画面下三分之一的中央区域，无需移动鼠标。"
+                                        : root.game-region-idx == 1
+                                        ? "首次按截图翻译快捷键后拖动左键框选。再按一次翻译同一区域，间隔约半秒连按两次可重新框选。切出游戏后清除区域。"
+                                        : "每次按截图翻译快捷键后拖动左键框选，Esc 取消。游戏可能同时响应按键或鼠标。";
+                                    font-size: Theme.fs-sm;
+                                    color: Theme.text;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            SectionCard {
+                                title: "游戏内取词";
+                                Text {
+                                    text: "沿用「取词设置」的悬停键和「快捷键」的 OCR 组合键。按需捕获当前游戏窗口，译文不抢焦点，可穿透点击，6 秒后隐藏。暂停划词、鼠标手势和模拟复制。静默 OCR 仍会将识别文字写入剪贴板。";
                                     font-size: Theme.fs-xs;
                                     color: Theme.muted;
                                     wrap: word-wrap;
