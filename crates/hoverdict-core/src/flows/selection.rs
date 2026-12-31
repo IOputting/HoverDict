@@ -351,6 +351,7 @@ pub fn handle_selection_gesture(
                 if st.selection.current_gesture_id() != gesture_id {
                     return;
                 }
+                #[allow(unused_mut)]
                 let mut retry_ctx = tctx.clone();
                 // On macOS, if the user released a drag slightly past the text margin,
                 // probe an interior point along the drag vector so AX hit-testing lands on text.
