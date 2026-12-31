@@ -192,8 +192,8 @@ export component HoverWindow inherits Window {
                             min-width: 80px;
                             min-height: max(26px, Theme.font-size + 14px);
                             border-radius: 5px;
-                            border-width: word-input.has-focus ? 1px : 0px;
-                            border-color: Theme.accent;
+                            border-width: word-input.has-focus ? 1.5px : 0px;
+                            border-color: Theme.primary-pressed;
                             background: word-input.has-focus ? Theme.surface-alt : transparent;
 
                             word-input := TextInput {

@@ -191,6 +191,17 @@ pub fn split_code_identifier(text: &str) -> Option<String> {
         out.push(c);
     }
     let cleaned = out.trim().to_string();
+    // Do not split single-letter lowercase prefix brand/proper words like
+    // "iPhone", "iPad", "iMac", "iOS", "eBay", "eBook".
+    if !has_sep {
+        let parts: Vec<&str> = cleaned.split(' ').collect();
+        if parts.len() == 2
+            && parts[0].len() == 1
+            && parts[0].bytes().all(|b| b.is_ascii_lowercase())
+        {
+            return None;
+        }
+    }
     if cleaned.contains(' ') && cleaned != s {
         Some(cleaned)
     } else {
@@ -328,6 +339,10 @@ mod tests {
             Some("auto remove line breaks")
         );
         assert_eq!(split_code_identifier("well-known"), None);
+        assert_eq!(split_code_identifier("iPhone"), None);
+        assert_eq!(split_code_identifier("iPad"), None);
+        assert_eq!(split_code_identifier("iOS"), None);
+        assert_eq!(split_code_identifier("eBay"), None);
         assert_eq!(split_code_identifier("hello"), None);
         assert_eq!(split_code_identifier("hello world"), None);
     }

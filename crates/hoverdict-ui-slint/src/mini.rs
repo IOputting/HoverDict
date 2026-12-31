@@ -1239,6 +1239,7 @@ struct RawToken {
     query: String,
     is_pos: bool,
     is_word: bool,
+    is_highlight: bool,
     byte_start: usize,
     byte_end: usize,
 }
@@ -1267,6 +1268,7 @@ fn tokenize_sentence_raw(text: &str) -> Vec<RawToken> {
             query: q,
             is_pos: false,
             is_word,
+            is_highlight: false,
             byte_start: s,
             byte_end: end,
         });
@@ -1281,6 +1283,7 @@ fn tokenize_sentence_raw(text: &str) -> Vec<RawToken> {
                 query: String::new(),
                 is_pos: false,
                 is_word: false,
+                is_highlight: false,
                 byte_start: byte_idx,
                 byte_end: next_idx,
             });
@@ -1296,6 +1299,7 @@ fn tokenize_sentence_raw(text: &str) -> Vec<RawToken> {
                     query: String::new(),
                     is_pos: false,
                     is_word: false,
+                    is_highlight: false,
                     byte_start: byte_idx,
                     byte_end: next_idx,
                 });
@@ -1307,6 +1311,7 @@ fn tokenize_sentence_raw(text: &str) -> Vec<RawToken> {
                 query: String::new(),
                 is_pos: false,
                 is_word: false,
+                is_highlight: false,
                 byte_start: byte_idx,
                 byte_end: next_idx,
             });
@@ -1322,6 +1327,7 @@ fn tokenize_sentence_raw(text: &str) -> Vec<RawToken> {
                 query: String::new(),
                 is_pos: false,
                 is_word: false,
+                is_highlight: false,
                 byte_start: byte_idx,
                 byte_end: next_idx,
             });
@@ -1349,6 +1355,7 @@ fn split_overwide_token(tok: RawToken, max_units: f64) -> Vec<RawToken> {
                 query: tok.query.clone(),
                 is_pos: tok.is_pos,
                 is_word: tok.is_word,
+                is_highlight: tok.is_highlight,
                 byte_start: if tok.is_pos { 0 } else { tok.byte_start + chunk_start },
                 byte_end: if tok.is_pos { 0 } else { tok.byte_start + rel_idx },
             });
@@ -1363,11 +1370,47 @@ fn split_overwide_token(tok: RawToken, max_units: f64) -> Vec<RawToken> {
             query: tok.query,
             is_pos: tok.is_pos,
             is_word: tok.is_word,
+            is_highlight: tok.is_highlight,
             byte_start: if tok.is_pos { 0 } else { tok.byte_start + chunk_start },
             byte_end: if tok.is_pos { 0 } else { tok.byte_end },
         });
     }
     chunks
+}
+
+/// Characters forbidden at the start of a wrapped line (kinsoku / 避头标点).
+fn is_no_line_start(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| {
+            matches!(
+                c,
+                '，' | '。' | '！' | '？' | '；' | '：' | '、'
+                    | '）' | '】' | '》' | '」' | '』' | '”' | '’' | '〕' | '〗' | '〉'
+                    | ',' | '.' | '!' | '?' | ';' | ':' | ')' | ']' | '}' | '%' | '…' | '—' | '～' | '~'
+            )
+        })
+}
+
+/// Characters forbidden at the end of a wrapped line (kinsoku / 避尾标点).
+fn is_no_line_end(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| {
+            matches!(
+                c,
+                '（' | '【' | '《' | '「' | '『' | '“' | '‘' | '〔' | '〖' | '〈'
+                    | '(' | '[' | '{'
+            )
+        })
+}
+
+fn token_advance_units(tok: &RawToken) -> f64 {
+    let is_pos_badge = tok.is_pos && !tok.display.trim().is_empty();
+    token_units(&tok.display)
+        + if is_pos_badge {
+            0.85
+        } else {
+            0.0
+        }
 }
 
 fn pack_raw_into_rows(
@@ -1380,12 +1423,22 @@ fn pack_raw_into_rows(
     let mut meta_rows: Vec<Vec<FlowTokenMeta>> = Vec::new();
     let mut tokens_by_idx: Vec<FlowTokenMeta> = Vec::new();
 
+    let mut expanded: Vec<RawToken> = Vec::with_capacity(raw_tokens.len());
+    for raw_tok in raw_tokens {
+        if raw_tok.display == "\n" {
+            expanded.push(raw_tok);
+        } else {
+            expanded.extend(split_overwide_token(raw_tok, max_units));
+        }
+    }
+
     let mut cur: Vec<LookupToken> = Vec::new();
     let mut cur_meta: Vec<FlowTokenMeta> = Vec::new();
     let mut cur_u = 0.0f64;
 
-    for raw_tok in raw_tokens {
-        if raw_tok.display == "\n" {
+    let mut i = 0;
+    while i < expanded.len() {
+        if expanded[i].display == "\n" {
             if !cur.is_empty() {
                 rows.push(TokenRow {
                     tokens: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
@@ -1393,23 +1446,51 @@ fn pack_raw_into_rows(
                 meta_rows.push(std::mem::take(&mut cur_meta));
                 cur_u = 0.0;
             }
+            i += 1;
             continue;
         }
-        for tok in split_overwide_token(raw_tok, max_units) {
-            if tok.display == " " && cur.is_empty() {
+        if expanded[i].display == " " && cur.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        // Build an unbreakable kinsoku line-wrap group while keeping every token independent:
+        // - Leading opening punctuation (`(`/`「`/`“`) binds to the following token.
+        // - Trailing closing/stop punctuation (`,`/`。`/`?!`/`……`) binds to the preceding token.
+        let mut group_end = i + 1;
+        while group_end < expanded.len()
+            && expanded[i].display != " "
+            && is_no_line_end(&expanded[group_end - 1].display)
+            && expanded[group_end].display != "\n"
+            && expanded[group_end].display != " "
+        {
+            group_end += 1;
+        }
+        if expanded[i].display != " " {
+            while group_end < expanded.len()
+                && !expanded[group_end].is_pos
+                && is_no_line_start(&expanded[group_end].display)
+            {
+                group_end += 1;
+            }
+        }
+
+        let group_u: f64 = expanded[i..group_end].iter().map(token_advance_units).sum();
+        if !cur.is_empty() && cur_u + group_u > max_units {
+            rows.push(TokenRow {
+                tokens: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
+            });
+            meta_rows.push(std::mem::take(&mut cur_meta));
+            cur_u = 0.0;
+            if expanded[i].display == " " {
+                i += 1;
                 continue;
             }
-            let u = token_units(&tok.display);
-            if !cur.is_empty() && cur_u + u > max_units {
-                rows.push(TokenRow {
-                    tokens: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
-                });
-                meta_rows.push(std::mem::take(&mut cur_meta));
-                cur_u = 0.0;
-                if tok.display == " " {
-                    continue;
-                }
-            }
+        }
+
+        for tok in &expanded[i..group_end] {
+            let is_pos_badge = tok.is_pos && !tok.display.trim().is_empty();
+            let u = token_advance_units(tok);
             let idx = tokens_by_idx.len() as i32;
             let x_start = cur_u * font_px;
             let x_end = (cur_u + u) * font_px;
@@ -1424,15 +1505,17 @@ fn pack_raw_into_rows(
                 x_end,
             };
             cur.push(LookupToken {
-                display: tok.display.into(),
+                display: tok.display.clone().into(),
                 idx,
-                is_pos: tok.is_pos,
+                is_pos: is_pos_badge,
                 is_word: tok.is_word,
+                is_highlight: tok.is_highlight,
             });
             cur_meta.push(meta.clone());
             tokens_by_idx.push(meta);
             cur_u += u;
         }
+        i = group_end;
     }
     if !cur.is_empty() {
         rows.push(TokenRow {
@@ -1464,6 +1547,7 @@ pub(crate) fn tokenize_glosses_to_rows(
             query: String::new(),
             is_pos: true,
             is_word: false,
+            is_highlight: false,
             byte_start: 0,
             byte_end: 0,
         });
@@ -1472,6 +1556,7 @@ pub(crate) fn tokenize_glosses_to_rows(
             query: String::new(),
             is_pos: true,
             is_word: false,
+            is_highlight: false,
             byte_start: 0,
             byte_end: 0,
         });
@@ -1492,6 +1577,123 @@ pub(crate) fn tokenize_text_to_rows(
     font_px: f64,
 ) -> (ModelRc<TokenRow>, FlowMeta) {
     pack_raw_into_rows(text.to_string(), tokenize_sentence_raw(text), max_units, font_px)
+}
+
+fn build_highlight_terms(
+    original_text: &str,
+    exchanges: &[hoverdict_core::services::WordExchange],
+) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    let push_term = |t: &str, out: &mut Vec<String>| {
+        let cleaned = clean_lookup_query(t).to_lowercase();
+        if !cleaned.is_empty() && !out.contains(&cleaned) {
+            out.push(cleaned);
+        }
+    };
+    let trimmed = original_text.trim();
+    if trimmed.chars().count() <= 40 {
+        if trimmed.chars().any(is_cjk) {
+            if !trimmed.is_empty() {
+                terms.push(trimmed.to_string());
+            }
+        } else {
+            for part in trimmed.split_whitespace() {
+                push_term(part, &mut terms);
+            }
+        }
+    }
+    for ex in exchanges {
+        for part in ex.value.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '，' | '；' | '/')) {
+            push_term(part, &mut terms);
+        }
+    }
+    terms
+}
+
+fn matches_highlight_word(word_lower: &str, term: &str) -> bool {
+    if word_lower == term {
+        return true;
+    }
+    // Common English inflections (plurals, past, progressive, comparative/superlative)
+    if term.len() < 3 || !term.is_ascii() || !word_lower.is_ascii() {
+        return false;
+    }
+    if let Some(rest) = word_lower.strip_prefix(term) {
+        if matches!(rest, "s" | "es" | "ed" | "d" | "ing" | "er" | "est" | "'s") {
+            return true;
+        }
+        // Doubled final consonant (e.g. run -> running, stop -> stopped)
+        if let Some(last) = term.bytes().last() {
+            if rest.as_bytes().first() == Some(&last)
+                && matches!(&rest[1..], "ed" | "ing" | "er" | "est")
+            {
+                return true;
+            }
+        }
+    }
+    // Drop trailing 'e' (e.g. make -> making, move -> moved)
+    if let Some(stem) = term.strip_suffix('e') {
+        if let Some(rest) = word_lower.strip_prefix(stem) {
+            if matches!(rest, "ing" | "ed" | "er" | "est") {
+                return true;
+            }
+        }
+    }
+    // Replace trailing 'y' with 'i' (e.g. study -> studies / studied)
+    if let Some(stem) = term.strip_suffix('y') {
+        if let Some(rest) = word_lower.strip_prefix(stem) {
+            if matches!(rest, "ies" | "ied" | "ier" | "iest") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn apply_example_highlights(raw: &mut [RawToken], text: &str, terms: &[String]) {
+    if terms.is_empty() {
+        return;
+    }
+    let mut cjk_ranges: Vec<(usize, usize)> = Vec::new();
+    for term in terms {
+        if term.chars().any(is_cjk) {
+            let mut offset = 0;
+            while let Some(pos) = text[offset..].find(term.as_str()) {
+                let start = offset + pos;
+                let end = start + term.len();
+                cjk_ranges.push((start, end));
+                offset = end;
+            }
+        }
+    }
+    for tok in raw.iter_mut() {
+        if tok.is_pos {
+            continue;
+        }
+        if tok.is_word {
+            let lower = tok.query.to_lowercase();
+            if terms.iter().any(|t| !t.chars().any(is_cjk) && matches_highlight_word(&lower, t)) {
+                tok.is_highlight = true;
+            }
+        } else if !cjk_ranges.is_empty()
+            && cjk_ranges
+                .iter()
+                .any(|&(s, e)| tok.byte_start >= s && tok.byte_end <= e && tok.byte_end > tok.byte_start)
+        {
+            tok.is_highlight = true;
+        }
+    }
+}
+
+fn tokenize_text_to_rows_highlighted(
+    text: &str,
+    max_units: f64,
+    font_px: f64,
+    terms: &[String],
+) -> (ModelRc<TokenRow>, FlowMeta) {
+    let mut raw = tokenize_sentence_raw(text);
+    apply_example_highlights(&mut raw, text, terms);
+    pack_raw_into_rows(text.to_string(), raw, max_units, font_px)
 }
 
 fn nav_flags(g: &MiniInner) -> (bool, bool, bool) {
@@ -2017,6 +2219,7 @@ fn build_card_item(
                 value: e.value.clone().into(),
             })
             .collect();
+        let hl_terms = build_highlight_terms(&r.original_text, &r.exchanges);
         let exms = r
             .examples
             .iter()
@@ -2025,7 +2228,7 @@ fn build_card_item(
             .map(|(e_idx, e)| {
                 let src_fid = base_flow_id + 500 + (e_idx as i32) * 2;
                 let (src_rows, src_meta) =
-                    tokenize_text_to_rows(&e.source, m.ex_src_units, m.ex_src_px);
+                    tokenize_text_to_rows_highlighted(&e.source, m.ex_src_units, m.ex_src_px, &hl_terms);
                 flows.insert(src_fid, src_meta);
 
                 let (tgt_fid, tgt_rows) = if e.target.trim().is_empty() {
@@ -2033,7 +2236,7 @@ fn build_card_item(
                 } else {
                     let tfid = src_fid + 1;
                     let (trows, tmeta) =
-                        tokenize_text_to_rows(&e.target, m.ex_tgt_units, m.ex_tgt_px);
+                        tokenize_text_to_rows_highlighted(&e.target, m.ex_tgt_units, m.ex_tgt_px, &hl_terms);
                     flows.insert(tfid, tmeta);
                     (tfid, trows)
                 };
@@ -2057,6 +2260,7 @@ fn build_card_item(
                                 query: String::new(),
                                 is_pos: false,
                                 is_word: false,
+                                is_highlight: false,
                                 byte_start: 0,
                                 byte_end: 0,
                             },
@@ -2065,6 +2269,7 @@ fn build_card_item(
                                 query: String::new(),
                                 is_pos: false,
                                 is_word: false,
+                                is_highlight: false,
                                 byte_start: 0,
                                 byte_end: 0,
                             },
@@ -2312,5 +2517,72 @@ mod tests {
         ];
         let rows = pack_phonetics_into_rows(items, 262.0, 11.0);
         assert_eq!(rows.row_count(), 1, "US and UK phonetics should fit on 1 row");
+    }
+
+    #[test]
+    fn kinsoku_prevents_orphan_punctuation_while_keeping_tokens_independent() {
+        // Comma must not start the second line; `rollback` + `,` move together while staying separate tokens.
+        let s = "Upon transaction commit or rollback, the agent becomes idle";
+        let (rows, flow) = tokenize_text_to_rows(s, 17.5, 12.0);
+        assert!(rows.row_count() >= 2);
+        for r in 1..rows.row_count() {
+            let row = rows.row_data(r).unwrap();
+            let first = row.tokens.row_data(0).unwrap();
+            assert!(
+                !is_no_line_start(first.display.as_str()),
+                "line {r} must not start with punctuation {:?}",
+                first.display
+            );
+        }
+        // `rollback` remains an independent clickable word token (separate from `,`).
+        let rb = flow
+            .tokens_by_idx
+            .iter()
+            .find(|t| t.query == "rollback")
+            .expect("rollback word token");
+        assert!(rb.is_word);
+        assert_eq!(extract_flow_range_text(&flow, rb.idx, rb.idx), "rollback");
+
+        // Opening bracket must not be stranded at line end.
+        let (rows_open, _) = tokenize_text_to_rows("hello world (test)", 6.5, 12.0);
+        for r in 0..rows_open.row_count().saturating_sub(1) {
+            let row = rows_open.row_data(r).unwrap();
+            let last = row.tokens.row_data(row.tokens.row_count() - 1).unwrap();
+            assert!(
+                !is_no_line_end(last.display.as_str()),
+                "line {r} must not end with opening punctuation {:?}",
+                last.display
+            );
+        }
+
+        // Consecutive CJK punctuation `？！` stays attached to preceding char.
+        let (rows_cjk, _) = tokenize_text_to_rows("你好世界？！测试", 4.5, 12.0);
+        for r in 1..rows_cjk.row_count() {
+            let row = rows_cjk.row_data(r).unwrap();
+            let first = row.tokens.row_data(0).unwrap();
+            assert!(
+                !is_no_line_start(first.display.as_str()),
+                "CJK line {r} must not start with punctuation {:?}",
+                first.display
+            );
+        }
+    }
+
+    #[test]
+    fn example_highlight_matches_target_word_and_inflections() {
+        let terms = build_highlight_terms("rollback", &[]);
+        let (rows, _) = tokenize_text_to_rows_highlighted(
+            "The system rolled back after rollbacks failed.",
+            40.0,
+            12.0,
+            &terms,
+        );
+        let row = rows.row_data(0).unwrap();
+        let highlighted: Vec<String> = (0..row.tokens.row_count())
+            .filter_map(|i| row.tokens.row_data(i))
+            .filter(|t| t.is_highlight)
+            .map(|t| t.display.to_string())
+            .collect();
+        assert_eq!(highlighted, vec!["rollbacks".to_string()]);
     }
 }
