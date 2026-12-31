@@ -734,21 +734,28 @@ impl SettingsController {
                 let need_confirm = inner_c
                     .lock()
                     .map(|mut g| {
-                        let Some(svc) = g.cfg.services.get(&sid_s) else {
+                        let Some((is_builtin, has_key, svc_name)) =
+                            g.cfg.services.get(&sid_s).map(|svc| {
+                                (
+                                    svc.builtin,
+                                    !svc.api_key.trim().is_empty(),
+                                    svc.name.clone(),
+                                )
+                            })
+                        else {
                             return None;
                         };
-                        if svc.builtin {
+                        if is_builtin {
                             return None;
                         }
-                        let has_key = !svc.api_key.trim().is_empty();
                         if has_key && g.delete_confirm_sid != sid_s {
                             g.delete_confirm_sid = sid_s.clone();
                             g.delete_confirm_gen += 1;
-                            return Some((true, g.delete_confirm_gen, svc.name.clone()));
+                            return Some((true, g.delete_confirm_gen, svc_name));
                         }
                         g.delete_confirm_sid.clear();
                         g.delete_confirm_gen += 1;
-                        Some((false, g.delete_confirm_gen, svc.name.clone()))
+                        Some((false, g.delete_confirm_gen, svc_name))
                     })
                     .unwrap_or(None);
 
