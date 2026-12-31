@@ -1408,8 +1408,6 @@ fn token_advance_units(tok: &RawToken) -> f64 {
     token_units(&tok.display)
         + if is_pos_badge {
             0.85
-        } else if tok.is_highlight {
-            0.25
         } else {
             0.0
         }

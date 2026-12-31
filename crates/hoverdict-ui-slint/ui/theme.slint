@@ -219,13 +219,12 @@ export component TokenFlow inherits Rectangle {
                     border-radius: tok.is-pos ? 4px : 3px;
                     background: tok.is-pos ? Theme.badge-bg
                         : self.is-selected ? Theme.badge-bg
-                        : tok.is-highlight ? (Theme.dark ? #ffcf22.transparentize(0.74) : #ffcf22.transparentize(0.62))
                         : self.is-hovered ? Theme.surface-alt
                         : transparent;
 
                     HorizontalLayout {
-                        padding-left: tok.is-pos ? 5px : (tok.is-highlight ? 2px : 0px);
-                        padding-right: tok.is-pos ? 5px : (tok.is-highlight ? 2px : 0px);
+                        padding-left: tok.is-pos ? 5px : 0px;
+                        padding-right: tok.is-pos ? 5px : 0px;
                         padding-top: tok.is-pos ? 1px : 0px;
                         padding-bottom: tok.is-pos ? 1px : 0px;
                         Text {
