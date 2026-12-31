@@ -734,17 +734,14 @@ impl SettingsController {
                 let need_confirm = inner_c
                     .lock()
                     .map(|mut g| {
-                        let Some((is_builtin, has_key, svc_name)) =
+                        let (is_builtin, has_key, svc_name) =
                             g.cfg.services.get(&sid_s).map(|svc| {
                                 (
                                     svc.builtin,
                                     !svc.api_key.trim().is_empty(),
                                     svc.name.clone(),
                                 )
-                            })
-                        else {
-                            return None;
-                        };
+                            })?;
                         if is_builtin {
                             return None;
                         }
