@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use hoverdict_core::controller;
 use hoverdict_core::core::config::{
-    AppConfig, ServiceConfig, OCR_ENGINE_PPOCR_V6, OCR_ENGINE_SYSTEM, PPOCR_DET_SMALL,
+    AppConfig, GameCapture, ServiceConfig, OCR_ENGINE_PPOCR_V6, OCR_ENGINE_SYSTEM, PPOCR_DET_SMALL,
     PPOCR_DET_TINY, PPOCR_REC_SMALL, PPOCR_REC_TINY,
 };
 use hoverdict_core::core::vocab::{HistoryEntry, VocabEntry};
@@ -947,6 +947,13 @@ impl SettingsController {
                 let Some(w) = weak.upgrade() else { return };
                 if let Ok(mut g) = inner_c.lock() {
                     g.cfg.game.enabled = w.get_game_enabled();
+                    g.cfg.game.capture = if w.get_game_engine_idx() == 1 {
+                        GameCapture::Wgc
+                    } else {
+                        GameCapture::Dxgi
+                    };
+                    g.cfg.game.strict_ocr = w.get_game_strict_ocr();
+                    g.cfg.game.diagnostics = w.get_game_diagnostics();
                     g.cfg.game.processes = w.get_game_processes().to_string();
                     g.cfg.game.fixed_region = w.get_game_region_idx() == 1;
                     g.cfg.game.subtitle_band = w.get_game_region_idx() == 2;
@@ -2526,6 +2533,9 @@ fn sync_all_config_to_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>
         win.set_ocr_overlay_replace(c.ocr_overlay_replace);
         win.set_game_supported(cfg!(target_os = "windows"));
         win.set_game_enabled(c.game.enabled);
+        win.set_game_engine_idx(i32::from(c.game.capture == GameCapture::Wgc));
+        win.set_game_strict_ocr(c.game.strict_ocr);
+        win.set_game_diagnostics(c.game.diagnostics);
         win.set_game_processes(c.game.processes.clone().into());
         win.set_game_region_idx(if c.game.subtitle_band { 2 } else { i32::from(c.game.fixed_region) });
         win.set_selection_overlay_replace(c.selection_overlay_replace);

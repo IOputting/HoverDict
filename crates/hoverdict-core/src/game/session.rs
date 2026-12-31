@@ -1,4 +1,7 @@
-use super::{foreground, hud::Hud, lookup::Request, Area, GameConfig, Target};
+use super::{
+    diagnostics::Trace, foreground, guard, hud::Hud, lookup::Request, Area, GameCapture,
+    GameConfig, Target,
+};
 use crate::{
     platform::{clipboard::write_clipboard, cursor::query_pointer_fast, hotkeys::InputAction},
     runtime,
@@ -37,6 +40,7 @@ enum Event {
 }
 
 pub fn start(ctx: &Arc<AppContext>) {
+    guard::init(&ctx.state);
     if ctx.state.config_snapshot().game.enabled {
         EVENTS.get_or_init(|| {
             let (tx, rx) = mpsc::channel();
@@ -101,8 +105,8 @@ pub fn handle_input(ctx: &Arc<AppContext>, input: &InputAction) -> bool {
         InputAction::HoverTrigger => "hover",
         InputAction::Dismiss => "cancel",
         InputAction::CancelHover => "cancel_hover",
-        InputAction::SelectionHotkeyTap
-        | InputAction::SelectionGesture { .. }
+        InputAction::SelectionHotkeyTap => "selection_tap",
+        InputAction::SelectionGesture { .. }
         | InputAction::SelectionSpan(_)
         | InputAction::ExternalGestureAnchor(_)
         | InputAction::MouseGesture { .. } => "translate_selection",
@@ -127,7 +131,15 @@ pub(crate) fn route(ctx: &Arc<AppContext>, action: &str) -> bool {
     {
         return false;
     }
+    let trace = Trace::new(&cfg.game);
     let event = match action {
+        "selection_tap" => {
+            if !tap_lookup(&cfg) || crate::platform::is_app_blacklisted(&cfg.app_blacklist) {
+                return true;
+            }
+            trace.record("hover.tap");
+            Action::Hover
+        }
         "ocr_translate" | "ocr_refresh_last" => Action::Ocr(false),
         "ocr_silent" => Action::Ocr(true),
         "hover" if !crate::platform::is_app_blacklisted(&cfg.app_blacklist) => Action::Hover,
@@ -136,8 +148,46 @@ pub(crate) fn route(ctx: &Arc<AppContext>, action: &str) -> bool {
         "hover" | "translate_selection" | "lookup_selection" | "toggle_hover_free" => return true,
         _ => return false,
     };
-    send(hwnd, event);
+    trace.record(match event {
+        Action::Hover => "hover.request",
+        Action::Ocr(true) => "ocr.copy.request",
+        Action::Ocr(false) => "ocr.translate.request",
+        _ => "cancel",
+    });
+    if !send(hwnd, event) {
+        trace.record("dispatch.failed");
+    }
     true
+}
+
+// The keyboard state machine emits a tap only if the hold timer did not fire.
+// Reuse it when the same modifier is assigned to selection and hover.
+fn tap_lookup(cfg: &crate::core::config::AppConfig) -> bool {
+    cfg.enable_hover_lookup
+        && cfg.selection_hotkey_enabled()
+        && cfg
+            .hotkeys
+            .get("translate_selection")
+            .and_then(|s| crate::platform::hotkeys::pure_modifier_hotkey(s))
+            == Some(cfg.hover_lookup_modifier.as_str())
+}
+
+#[test]
+fn only_a_shared_modifier_becomes_a_game_lookup() {
+    let mut cfg = crate::core::config::AppConfig {
+        enable_hover_lookup: true,
+        hover_lookup_modifier: "ctrl".into(),
+        selection_trigger_mode: "hotkey".into(),
+        ..Default::default()
+    };
+    cfg.hotkeys
+        .insert("translate_selection".into(), "Ctrl".into());
+    assert!(tap_lookup(&cfg));
+    cfg.enable_hover_lookup = false;
+    assert!(!tap_lookup(&cfg));
+    cfg.enable_hover_lookup = true;
+    cfg.hover_lookup_modifier = "alt".into();
+    assert!(!tap_lookup(&cfg));
 }
 
 fn monitor(ctx: Arc<AppContext>, rx: mpsc::Receiver<Event>) {
@@ -165,7 +215,7 @@ fn monitor(ctx: Arc<AppContext>, rx: mpsc::Receiver<Event>) {
             session = None;
             previous = Some((id, cfg.game.clone()));
             if let Some(target) = Target::detect(&cfg.game) {
-                session = Session::new(&ctx, target);
+                session = Session::new(&ctx, target, &cfg.game);
             }
         }
         let interval = match &mut session {
@@ -185,6 +235,9 @@ fn monitor(ctx: Arc<AppContext>, rx: mpsc::Receiver<Event>) {
                 }
             }
             None => {
+                if pending.is_some() {
+                    Trace::new(&cfg.game).record("dispatch.no_target");
+                }
                 pending = None;
                 125
             }
@@ -200,6 +253,7 @@ fn monitor(ctx: Arc<AppContext>, rx: mpsc::Receiver<Event>) {
 
 struct Job {
     request: Request,
+    captured: mpsc::Receiver<()>,
     task: tokio::task::JoinHandle<Result<String, String>>,
 }
 
@@ -241,6 +295,7 @@ impl FixedRegion {
 }
 
 struct Session {
+    trace: Trace,
     target: Target,
     hud: Hud,
     fixed: FixedRegion,
@@ -250,8 +305,13 @@ struct Session {
 }
 
 impl Session {
-    fn new(ctx: &AppContext, target: Target) -> Option<Self> {
-        let hud = Hud::new()?;
+    fn new(ctx: &AppContext, target: Target, game: &GameConfig) -> Option<Self> {
+        let trace = Trace::new(game);
+        let Some(hud) = Hud::new() else {
+            trace.record("hud.failed");
+            return None;
+        };
+        trace.record("session.enter");
         OWNER.store(target.hwnd, Ordering::Release);
         ctx.state.hover.seq.fetch_add(1, Ordering::SeqCst);
         let gesture = ctx.state.selection.begin_gesture();
@@ -261,13 +321,22 @@ impl Session {
                 ctx.ui.hide_window(id);
             }
         }
+        hud.caption(
+            target.bounds,
+            None,
+            match game.capture {
+                GameCapture::Dxgi => "HoverDict   ·   游戏模式已接管   ·   DXGI",
+                GameCapture::Wgc => "HoverDict   ·   游戏模式已接管   ·   WGC",
+            },
+        );
         Some(Self {
+            trace,
             target,
             hud,
             fixed: FixedRegion::default(),
             selecting: None,
             job: None,
-            until: None,
+            until: Some(Instant::now() + Duration::from_secs(2)),
         })
     }
 
@@ -277,6 +346,7 @@ impl Session {
         self.selecting = None;
         self.until = None;
         if let Some(job) = self.job.take() {
+            self.trace.record("job.cancel");
             job.task.abort();
         }
         self.hud.hide();
@@ -305,9 +375,11 @@ impl Session {
                     return;
                 }
                 let Some((x, y)) = query_pointer_fast() else {
+                    self.trace.record("hover.no_cursor");
                     return;
                 };
                 if !(b.x..b.x + b.w).contains(&x) || !(b.y..b.y + b.h).contains(&y) {
+                    self.trace.record("hover.outside_game");
                     return;
                 }
                 if let Some(area) = b.region((x - 300, y - 70), (x + 300, y + 70)) {
@@ -319,6 +391,7 @@ impl Session {
                     self.launch(ctx, area, None, copy);
                 } else {
                     self.clear();
+                    self.trace.record("selection.start");
                     self.selecting = Some(Selection {
                         copy,
                         start: None,
@@ -326,7 +399,7 @@ impl Session {
                     });
                     self.until = Some(Instant::now() + Duration::from_secs(20));
                     self.hud
-                        .caption(b, None, "拖动鼠标左键选择文字区域   ·   Esc 取消");
+                        .caption(b, None, "游戏模式   ·   拖动左键框选   ·   Esc 取消");
                     SELECTING.store(self.target.hwnd, Ordering::Release);
                 }
             }
@@ -340,6 +413,7 @@ impl Session {
                     return;
                 };
                 if let Some(area) = sel.start.and_then(|start| b.region(start, p)) {
+                    self.trace.record("selection.complete");
                     self.fixed.area = Some(area);
                     self.fixed.last = None;
                     self.launch(ctx, area, None, sel.copy);
@@ -358,12 +432,14 @@ impl Session {
             pointer,
             copy,
         };
-        let task = runtime::spawn(request.run(ctx.state.clone()));
-        self.job = Some(Job { request, task });
+        let (tx, captured) = mpsc::channel();
+        let task = runtime::spawn(request.run(ctx.state.clone(), tx));
+        self.job = Some(Job {
+            request,
+            task,
+            captured,
+        });
         self.until = Some(Instant::now() + Duration::from_secs(25));
-        if pointer.is_none() {
-            self.hud.caption(self.target.bounds, None, "正在识别…");
-        }
     }
 
     fn tick(&mut self) {
@@ -372,8 +448,21 @@ impl Session {
             .until
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
+            if self.job.is_some() {
+                self.trace.record("job.timeout");
+            }
             self.clear();
             return;
+        }
+        // Only show progress after copying the frame, so DXGI cannot read our own text.
+        if let Some(job) = &self.job {
+            if job.captured.try_recv().is_ok() && !job.task.is_finished() {
+                self.hud.caption(
+                    self.target.bounds,
+                    job.request.pointer,
+                    "游戏模式   ·   正在识别…",
+                );
+            }
         }
         if let Some(sel) = &mut self.selecting {
             if let (Some(start), Some(end)) = (sel.start, query_pointer_fast()) {
@@ -394,6 +483,11 @@ impl Session {
             if !self.target.current() {
                 return;
             }
+            self.trace.record(if result.is_ok() {
+                "result.ok"
+            } else {
+                "result.failed"
+            });
             let message = match result {
                 Ok(text) if job.request.copy => String::from(if write_clipboard(&text) {
                     "已复制识别文字"
@@ -413,6 +507,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         OWNER.store(0, Ordering::Release);
         self.clear();
+        self.trace.record("session.exit");
     }
 }
 

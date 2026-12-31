@@ -607,11 +607,22 @@ pub struct RoutingConfig {
     pub overlay: ScenarioRoute,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GameCapture {
+    #[default]
+    Dxgi,
+    Wgc,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct GameConfig {
     pub enabled: bool,
     pub processes: String,
+    pub capture: GameCapture,
+    pub strict_ocr: bool,
+    pub diagnostics: bool,
     pub fixed_region: bool,
     pub subtitle_band: bool,
 }
@@ -621,6 +632,9 @@ impl Default for GameConfig {
         Self {
             enabled: false,
             processes: "AI.exe".into(),
+            capture: GameCapture::Dxgi,
+            strict_ocr: true,
+            diagnostics: true,
             fixed_region: true,
             subtitle_band: false,
         }
@@ -630,13 +644,22 @@ impl Default for GameConfig {
 impl GameConfig {
     pub fn matches(&self, stem: &str) -> bool {
         let stem = stem.to_lowercase();
-        self.enabled && !stem.is_empty() && self.processes
-            .split([',', '，', ';', '；', '\n'])
-            .any(|name| {
+        self.enabled && !stem.is_empty()
+            && self.processes.split([',', '，', ';', '；', '\n']).any(|name| {
                 let name = name.trim().to_lowercase();
                 name.strip_suffix(".exe").unwrap_or(&name) == stem
             })
     }
+}
+
+#[test]
+fn game_upgrade_protects_existing_lists_and_preserves_explicit_choices() {
+    let cfg: GameConfig = serde_json::from_str(r#"{"enabled":true,"processes":"AI.exe,","fixed_region":true}"#).unwrap();
+    assert!(cfg.matches("ai") && cfg.strict_ocr && cfg.diagnostics);
+    assert_eq!(cfg.capture, GameCapture::Dxgi);
+    let manual: GameConfig = serde_json::from_str(r#"{"capture":"wgc","strict_ocr":false,"diagnostics":false}"#).unwrap();
+    assert_eq!(manual.capture, GameCapture::Wgc);
+    assert!(!manual.strict_ocr && !manual.diagnostics && !manual.enabled);
 }
 
 #[test]

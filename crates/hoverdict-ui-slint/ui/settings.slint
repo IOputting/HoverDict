@@ -494,6 +494,9 @@ export component SettingsWindow inherits Window {
     in-out property <bool> ocr-overlay-replace: true;
     in property <bool> game-supported;
     in-out property <bool> game-enabled;
+    in-out property <int> game-engine-idx;
+    in-out property <bool> game-strict-ocr;
+    in-out property <bool> game-diagnostics;
     in-out property <string> game-processes;
     in-out property <int> game-region-idx;
     in property <[string]> game-apps;
@@ -2767,7 +2770,7 @@ export component SettingsWindow inherits Window {
                                     root.game-changed();
                                 }
                                 Text {
-                                    text: "仅在下列游戏位于前台时生效。切换窗口或退出游戏后，自动恢复日常取词设置。";
+                                    text: "游戏切到前台时会短暂显示「游戏模式已接管」和截图引擎。切出时清除译文和选区，退出游戏后恢复普通截图。";
                                     wrap: word-wrap;
                                     font-size: Theme.fs-sm;
                                     color: Theme.text;
@@ -2800,6 +2803,38 @@ export component SettingsWindow inherits Window {
                                 }
                             }
                             SectionCard {
+                                title: "截图引擎与保护";
+                                ThemedCombo {
+                                    model: ["DXGI · 屏幕区域", "WGC · 仅游戏窗口"];
+                                    current-index <=> root.game-engine-idx;
+                                    selected(_) => { root.game-changed(); }
+                                }
+                                Text {
+                                    text: root.game-engine-idx == 0
+                                        ? "按需读取单个横屏的可见区域。浮窗或通知可能被识别并发送给翻译服务，请先移开遮挡。"
+                                        : "仅捕获游戏窗口，系统可能显示捕获边框。两种引擎失败后均不会自动切换到普通截图。";
+                                    font-size: Theme.fs-xs;
+                                    color: Theme.muted;
+                                    wrap: word-wrap;
+                                }
+                                CheckRow {
+                                    label: "游戏进程运行时禁用普通截图（包括切到桌面时）";
+                                    checked <=> root.game-strict-ocr;
+                                    toggled(_) => { root.game-changed(); }
+                                }
+                                CheckRow {
+                                    label: "记录游戏模式诊断日志";
+                                    checked <=> root.game-diagnostics;
+                                    toggled(_) => { root.game-changed(); }
+                                }
+                                Text {
+                                    text: "保存在 %LOCALAPPDATA%\\HoverDict\\cache\\game.log，仅记录时间、引擎和处理步骤，不含截图、原文和译文。";
+                                    font-size: Theme.fs-xs;
+                                    color: Theme.muted;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            SectionCard {
                                 title: "截图翻译区域";
                                 badge: root.hk-ocr-translate;
                                 ThemedCombo {
@@ -2821,7 +2856,7 @@ export component SettingsWindow inherits Window {
                             SectionCard {
                                 title: "游戏内取词";
                                 Text {
-                                    text: "沿用「取词设置」的悬停键和「快捷键」的 OCR 组合键。按需捕获当前游戏窗口，译文不抢焦点，可穿透点击，6 秒后隐藏。暂停划词、鼠标手势和模拟复制。静默 OCR 仍会将识别文字写入剪贴板。";
+                                    text: "沿用悬停键和 OCR 快捷键。与划词共用同一个修饰键时，轻按也可取词。译文不抢焦点，可穿透点击，6 秒后隐藏。暂停划词、鼠标手势和模拟复制。静默 OCR 仍会将识别文字写入剪贴板。";
                                     font-size: Theme.fs-xs;
                                     color: Theme.muted;
                                     wrap: word-wrap;

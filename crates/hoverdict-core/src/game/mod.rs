@@ -1,6 +1,9 @@
 //! Windows game mode. Screen coordinates are physical pixels. All regions kept
 //! across requests are relative to the captured window, never desktop coordinates.
 mod capture;
+mod diagnostics;
+mod guard;
+pub(crate) use guard::desktop_blocked;
 mod hud;
 mod lookup;
 mod session;
@@ -8,7 +11,7 @@ mod session;
 pub(crate) use session::{active, handle_mouse, route};
 pub use session::{handle_input, start};
 
-use crate::core::config::GameConfig;
+use crate::core::config::{GameCapture, GameConfig};
 use windows_sys::Win32::{
     Foundation::RECT,
     Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS},
@@ -100,10 +103,18 @@ impl Target {
         foreground() == (self.hwnd, self.pid) && Area::window(self.hwnd) == Some(self.bounds)
     }
 
-    fn capture(self, area: Area) -> Result<image::RgbImage, String> {
-        capture::grab(self, area).map_err(|err| {
-            crate::core::log::info("game", &format!("WGC: {err:?}"));
-            "无法捕获游戏窗口，请尝试无边框窗口模式".into()
+    fn capture(self, area: Area, backend: GameCapture) -> Result<image::RgbImage, String> {
+        let result = match backend {
+            GameCapture::Dxgi => capture::dxgi(self, area),
+            GameCapture::Wgc => capture::wgc(self, area),
+        };
+        result.map_err(|err| {
+            crate::core::log::info("game", &format!("{backend:?}: {:?}", err.code()));
+            match backend {
+                GameCapture::Dxgi => "DXGI 捕获失败，请确认选区在同一横屏内且无遮挡，或改用 WGC",
+                GameCapture::Wgc => "WGC 捕获失败，请尝试无边框窗口或改用 DXGI",
+            }
+            .to_string()
         })
     }
 }

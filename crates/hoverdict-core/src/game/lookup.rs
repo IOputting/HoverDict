@@ -1,4 +1,4 @@
-use super::{Area, Target};
+use super::{diagnostics::Trace, Area, Target};
 use crate::{
     core::{
         config::AppConfig,
@@ -20,8 +20,25 @@ pub(super) struct Request {
 }
 
 impl Request {
-    fn recognize(self, cfg: &AppConfig) -> Result<String, String> {
-        let image = self.target.capture(self.area)?;
+    fn recognize(
+        self,
+        cfg: &AppConfig,
+        captured: std::sync::mpsc::Sender<()>,
+    ) -> Result<String, String> {
+        let trace = Trace::new(&cfg.game);
+        if !cfg.game.enabled || !self.target.current() {
+            return Err("游戏窗口已切换".into());
+        }
+        trace.record("capture.start");
+        let image = self
+            .target
+            .capture(self.area, cfg.game.capture)
+            .inspect_err(|_| trace.record("capture.failed"))?;
+        if !self.target.current() || captured.send(()).is_err() {
+            trace.record("capture.discard");
+            return Err("游戏窗口已切换".into());
+        }
+        trace.record("capture.ok ocr.start");
         if let Some((x, y)) = self.pointer {
             let hints = HoverOcrHints {
                 is_desktop: false,
@@ -52,19 +69,26 @@ impl Request {
         }
     }
 
-    pub async fn run(self, state: Arc<AppState>) -> Result<String, String> {
+    pub async fn run(
+        self,
+        state: Arc<AppState>,
+        captured: std::sync::mpsc::Sender<()>,
+    ) -> Result<String, String> {
         // Dropping a blocking JoinHandle cannot stop a driver call. Bound the number
         // of outstanding GPU readbacks even across rapid cancellation and re-entry.
         static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let permit = SLOT.acquire().await.map_err(|_| "捕获不可用")?;
         let cfg = state.config_snapshot();
+        let trace = Trace::new(&cfg.game);
         let snapshot = cfg.clone();
         let text = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            self.recognize(&snapshot)
+            self.recognize(&snapshot, captured)
         })
         .await
-        .map_err(|_| "游戏识别线程异常")??;
+        .map_err(|_| "游戏识别线程异常")?
+        .inspect_err(|_| trace.record("recognition.failed"))?;
+        trace.record("ocr.ok");
         if self.copy {
             // The foreground worker checks ownership again before clipboard writes.
             return Ok(text);
@@ -83,6 +107,7 @@ impl Request {
             return Err("请在翻译服务中启用可用的翻译引擎".into());
         }
         let lang = resolve_target_language(detect_language(&text), "auto");
+        trace.record("translation.start");
         for service in candidates {
             if !self.target.current() || state.config_snapshot().game != cfg.game {
                 return Err("游戏窗口已切换".into());

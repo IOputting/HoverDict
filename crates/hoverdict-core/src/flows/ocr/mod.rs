@@ -145,7 +145,8 @@ fn disabled_detection_and_formula_only_capture_do_not_need_ocr() {
 
 pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
     #[cfg(target_os = "windows")]
-    if crate::game::route(&ctx, if silent { "ocr_silent" } else { "ocr_translate" }) {
+    if crate::game::route(&ctx, if silent { "ocr_silent" } else { "ocr_translate" })
+        || crate::game::desktop_blocked() {
         return;
     }
     if ctx
@@ -456,7 +457,7 @@ async fn run_overlay_ocr_on_capture(
 /// (zero background polling; hides our own overlay first to prevent self-capture).
 pub fn refresh_last_ocr_region(ctx: Arc<AppContext>) {
     #[cfg(target_os = "windows")]
-    if crate::game::route(&ctx, "ocr_refresh_last") {
+    if crate::game::route(&ctx, "ocr_refresh_last") || crate::game::desktop_blocked() {
         return;
     }
     let Some([rx, ry, rw, rh]) = ctx.state.overlay.last_ocr_rect() else {
