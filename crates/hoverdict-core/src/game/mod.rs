@@ -5,14 +5,14 @@ mod hud;
 mod lookup;
 mod session;
 
-pub use session::{handle_input, start};
 pub(crate) use session::{active, handle_mouse, route};
+pub use session::{handle_input, start};
 
 use crate::core::config::GameConfig;
 use windows_sys::Win32::{
     Foundation::RECT,
     Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS},
-    UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, GetWindowRect},
+    UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,8 +25,12 @@ struct Area {
 
 impl Area {
     fn fits(self, w: i32, h: i32) -> bool {
-        self.x >= 0 && self.y >= 0 && self.w > 0 && self.h > 0
-            && self.w <= w - self.x && self.h <= h - self.y
+        self.x >= 0
+            && self.y >= 0
+            && self.w > 0
+            && self.h > 0
+            && self.w <= w - self.x
+            && self.h <= h - self.y
     }
 
     fn window(hwnd: isize) -> Option<Self> {
@@ -34,18 +38,27 @@ impl Area {
         // WGC excludes invisible resize borders on windowed games.
         unsafe {
             if DwmGetWindowAttribute(
-                hwnd as _, DWMWA_EXTENDED_FRAME_BOUNDS as u32,
-                std::ptr::addr_of_mut!(rect).cast(), std::mem::size_of::<RECT>() as u32,
-            ) < 0 && GetWindowRect(hwnd as _, &mut rect) == 0 {
+                hwnd as _,
+                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                std::ptr::addr_of_mut!(rect).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            ) < 0
+                && GetWindowRect(hwnd as _, &mut rect) == 0
+            {
                 return None;
             }
         }
         let w = rect.right - rect.left;
         let h = rect.bottom - rect.top;
-        (w > 0 && h > 0).then_some(Self { x: rect.left, y: rect.top, w, h })
+        (w > 0 && h > 0).then_some(Self {
+            x: rect.left,
+            y: rect.top,
+            w,
+            h,
+        })
     }
 
-    pub fn region(self, start: (i32, i32), end: (i32, i32)) -> Option<Self> {
+    fn region(self, start: (i32, i32), end: (i32, i32)) -> Option<Self> {
         let x = (start.0.min(end.0) - self.x).clamp(0, self.w);
         let y = (start.1.min(end.1) - self.y).clamp(0, self.h);
         let w = (start.0.max(end.0) - self.x).clamp(0, self.w) - x;
@@ -71,7 +84,7 @@ struct Target {
 }
 
 impl Target {
-    pub fn detect(game: &GameConfig) -> Option<Self> {
+    fn detect(game: &GameConfig) -> Option<Self> {
         if !game.enabled {
             return None;
         }
@@ -87,7 +100,7 @@ impl Target {
         foreground() == (self.hwnd, self.pid) && Area::window(self.hwnd) == Some(self.bounds)
     }
 
-    pub fn capture(self, area: Area) -> Result<image::RgbImage, String> {
+    fn capture(self, area: Area) -> Result<image::RgbImage, String> {
         capture::grab(self, area).map_err(|err| {
             crate::core::log::info("game", &format!("WGC: {err:?}"));
             "无法捕获游戏窗口，请尝试无边框窗口模式".into()
@@ -97,9 +110,22 @@ impl Target {
 
 #[test]
 fn reverse_drag_is_clipped_and_relative_to_the_game() {
-    let window = Area { x: -1920, y: 50, w: 1920, h: 1080 };
+    let window = Area {
+        x: -1920,
+        y: 50,
+        w: 1920,
+        h: 1080,
+    };
     let region = window.region((-30, 1200), (-2000, 900)).unwrap();
-    assert_eq!(region, Area { x: 0, y: 850, w: 1890, h: 230 });
+    assert_eq!(
+        region,
+        Area {
+            x: 0,
+            y: 850,
+            w: 1890,
+            h: 230
+        }
+    );
     assert!(region.fits(1920, 1080));
     assert!(!region.fits(1280, 720));
     assert!(window.region((10, 90), (150, 250)).is_none());

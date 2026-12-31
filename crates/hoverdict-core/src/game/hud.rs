@@ -3,7 +3,11 @@ use super::Area;
 use std::{cell::RefCell, mem::zeroed, ptr::null_mut};
 use windows_sys::{
     core::w,
-    Win32::{Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM}, Graphics::Gdi::*, UI::WindowsAndMessaging::*},
+    Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::Gdi::*,
+        UI::WindowsAndMessaging::*,
+    },
 };
 
 thread_local! {
@@ -15,8 +19,22 @@ const STYLE: u32 = WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_
 const FORMAT: u32 = DT_WORDBREAK | DT_NOPREFIX | DT_CENTER;
 
 unsafe fn draw(dc: HDC, rect: &mut RECT, text: &[u16], size: i32, flags: u32) {
-    let font = CreateFontW(-size, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0,
-        DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, w!("Microsoft YaHei UI"));
+    let font = CreateFontW(
+        -size,
+        0,
+        0,
+        0,
+        FW_SEMIBOLD as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        0,
+        0,
+        CLEARTYPE_QUALITY as u32,
+        0,
+        w!("Microsoft YaHei UI"),
+    );
     let old = SelectObject(dc, font);
     DrawTextW(dc, text.as_ptr(), text.len() as i32, rect, FORMAT | flags);
     SelectObject(dc, old);
@@ -64,11 +82,25 @@ impl Hud {
         unsafe {
             let name = w!("HoverDict.GameHud");
             let class = WNDCLASSW {
-                lpfnWndProc: Some(proc), lpszClassName: name, ..zeroed()
+                lpfnWndProc: Some(proc),
+                lpszClassName: name,
+                ..zeroed()
             };
             RegisterClassW(&class);
-            let hwnd = CreateWindowExW(STYLE, name, null_mut(), WS_POPUP,
-                0, 0, 0, 0, null_mut(), null_mut(), null_mut(), null_mut());
+            let hwnd = CreateWindowExW(
+                STYLE,
+                name,
+                null_mut(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            );
             (!hwnd.is_null()).then_some(Self(hwnd))
         }
     }
@@ -91,8 +123,15 @@ impl Hud {
     fn show(&self, area: Area, alpha: u8) {
         unsafe {
             SetLayeredWindowAttributes(self.0, 0, alpha, LWA_ALPHA);
-            SetWindowPos(self.0, HWND_TOPMOST, area.x, area.y, area.w, area.h,
-                SWP_SHOWWINDOW | SWP_NOACTIVATE);
+            SetWindowPos(
+                self.0,
+                HWND_TOPMOST,
+                area.x,
+                area.y,
+                area.w,
+                area.h,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            );
             InvalidateRect(self.0, null_mut(), 0);
             UpdateWindow(self.0);
         }
@@ -100,7 +139,14 @@ impl Hud {
 
     pub fn selection(&self, bounds: Area, area: Area) {
         CAPTION.with_borrow_mut(|(text, _)| text.clear());
-        self.show(Area { x: bounds.x + area.x, y: bounds.y + area.y, ..area }, 82);
+        self.show(
+            Area {
+                x: bounds.x + area.x,
+                y: bounds.y + area.y,
+                ..area
+            },
+            82,
+        );
     }
 
     pub fn caption(&self, bounds: Area, pointer: Option<(i32, i32)>, message: &str) {
@@ -109,8 +155,15 @@ impl Hud {
         }
         let size = (bounds.h / 45).clamp(18, 40);
         let max_width = (bounds.w * 4 / 5).min(size * if pointer.is_some() { 19 } else { 38 });
-        let text: Vec<_> = crate::core::text::truncate_chars(message, 600).encode_utf16().collect();
-        let mut rect = RECT { left: 0, top: 0, right: max_width, bottom: 0 };
+        let text: Vec<_> = crate::core::text::truncate_chars(message, 600)
+            .encode_utf16()
+            .collect();
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: max_width,
+            bottom: 0,
+        };
         unsafe {
             let dc = GetDC(self.0);
             draw(dc, &mut rect, &text, size, DT_CALCRECT);
@@ -121,9 +174,16 @@ impl Hud {
         let (x, y) = match pointer {
             Some((px, py)) => (
                 (px + 16).clamp(bounds.x, bounds.x + bounds.w - w),
-                if py + 24 + h <= bounds.y + bounds.h { py + 24 } else { (py - h - 12).max(bounds.y) },
+                if py + 24 + h <= bounds.y + bounds.h {
+                    py + 24
+                } else {
+                    (py - h - 12).max(bounds.y)
+                },
             ),
-            None => (bounds.x + (bounds.w - w) / 2, bounds.y + bounds.h * 9 / 10 - h),
+            None => (
+                bounds.x + (bounds.w - w) / 2,
+                bounds.y + bounds.h * 9 / 10 - h,
+            ),
         };
         CAPTION.with_borrow_mut(|slot| *slot = (text, size));
         self.show(Area { x, y, w, h }, 232);
@@ -138,6 +198,17 @@ impl Drop for Hud {
 
 #[test]
 fn hud_is_never_activatable_or_interactive() {
+    let hud = Hud::new().expect("create a hidden Windows game caption");
     let required = WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
-    assert_eq!(STYLE & required, required);
+    let style = unsafe { GetWindowLongW(hud.0, GWL_EXSTYLE) } as u32;
+    assert_eq!(style & required, required);
+    assert_eq!(
+        unsafe { SendMessageW(hud.0, WM_MOUSEACTIVATE, 0, 0) },
+        MA_NOACTIVATE as isize
+    );
+    assert_eq!(
+        unsafe { SendMessageW(hud.0, WM_NCHITTEST, 0, 0) },
+        HTTRANSPARENT as isize
+    );
+    assert_eq!(unsafe { IsWindowVisible(hud.0) }, 0);
 }

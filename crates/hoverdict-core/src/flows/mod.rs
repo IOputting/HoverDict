@@ -316,7 +316,8 @@ pub fn handle_mouse_gesture(
 pub fn handle_action(ctx: &Arc<AppContext>, action: &str, payload: Option<String>) {
     let norm = action.replace('-', "_");
     #[cfg(target_os = "windows")]
-    if crate::game::route(ctx, &norm) {
+    if matches!(norm.as_str(), "translate_selection" | "lookup_selection" | "toggle_hover_free")
+        && crate::game::route(ctx, &norm) {
         return;
     }
     match norm.as_str() {

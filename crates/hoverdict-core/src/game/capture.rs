@@ -13,7 +13,8 @@ use windows::Win32::Graphics::{
 };
 use windows::Win32::System::WinRT::{
     Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
-    Graphics::Capture::IGraphicsCaptureItemInterop, RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED,
+    Graphics::Capture::IGraphicsCaptureItemInterop,
+    RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED,
 };
 
 struct Apartment;
@@ -39,8 +40,15 @@ pub(super) fn grab(target: Target, area: Area) -> Result<RgbImage> {
     let (mut device, mut ctx) = (None, None);
     unsafe {
         D3D11CreateDevice(
-            None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx),
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut ctx),
         )?;
     }
     let device = device.ok_or_else(windows::core::Error::empty)?;
@@ -48,7 +56,10 @@ pub(super) fn grab(target: Target, area: Area) -> Result<RgbImage> {
     let dxgi: IDXGIDevice = device.cast()?;
     let winrt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-        &winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, size,
+        &winrt,
+        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+        1,
+        size,
     )?;
     let result = (|| {
         let session = pool.CreateCaptureSession(&item)?;
@@ -90,8 +101,12 @@ fn read_crop(
         return Err(windows::core::Error::empty());
     }
     let region = D3D11_BOX {
-        left: area.x as u32, top: area.y as u32, front: 0,
-        right: (area.x + area.w) as u32, bottom: (area.y + area.h) as u32, back: 1,
+        left: area.x as u32,
+        top: area.y as u32,
+        front: 0,
+        right: (area.x + area.w) as u32,
+        bottom: (area.y + area.h) as u32,
+        back: 1,
     };
     desc.Width = area.w as u32;
     desc.Height = area.h as u32;

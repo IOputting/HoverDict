@@ -1,6 +1,10 @@
 use super::{Area, Target};
 use crate::{
-    core::{config::AppConfig, lang::{detect_language, resolve_target_language}, text::is_single_word_query},
+    core::{
+        config::AppConfig,
+        lang::{detect_language, resolve_target_language},
+        text::is_single_word_query,
+    },
     platform::ocr::{ocr_rgb_text_with_route, ocr_word_at_crop_cancellable, HoverOcrHints},
     services::{select_hover_services, select_overlay_services},
     state::AppState,
@@ -27,11 +31,19 @@ impl Request {
                 ocr_cpu_threads: cfg.ocr.cpu_threads,
             };
             return ocr_word_at_crop_cancellable(
-                &image, x - self.target.bounds.x - self.area.x, y - self.target.bounds.y - self.area.y,
-                &hints, None,
-            ).ok_or_else(|| "鼠标下未识别到单词".into());
+                &image,
+                x - self.target.bounds.x - self.area.x,
+                y - self.target.bounds.y - self.area.y,
+                &hints,
+                None,
+            )
+            .ok_or_else(|| "鼠标下未识别到单词".into());
         }
-        let route = if self.copy { &cfg.ocr.snip_text } else { &cfg.ocr.overlay };
+        let route = if self.copy {
+            &cfg.ocr.snip_text
+        } else {
+            &cfg.ocr.overlay
+        };
         let text = ocr_rgb_text_with_route(&image, route, cfg.ocr.cpu_threads)?;
         if text.trim().is_empty() {
             Err("未识别到文字，请检查区域或尝试无边框窗口模式".into())
@@ -50,10 +62,15 @@ impl Request {
         let text = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             self.recognize(&snapshot)
-        }).await.map_err(|_| "游戏识别线程异常")??;
+        })
+        .await
+        .map_err(|_| "游戏识别线程异常")??;
         if self.copy {
             // The foreground worker checks ownership again before clipboard writes.
             return Ok(text);
+        }
+        if text.chars().count() > crate::state::MAX_SELECTION_CHARS {
+            return Err("文字过多，请缩小游戏识别区域".into());
         }
         let hover = self.pointer.is_some();
         let word = is_single_word_query(&text);
@@ -70,7 +87,10 @@ impl Request {
             if !self.target.current() || state.config_snapshot().game != cfg.game {
                 return Err("游戏窗口已切换".into());
             }
-            let task = state.engine.translate_one(0, &service, &cfg, &text, "auto", &lang, false, |_| {});
+            let task =
+                state
+                    .engine
+                    .translate_one(0, &service, &cfg, &text, "auto", &lang, false, |_| {});
             let Ok(result) = tokio::time::timeout(Duration::from_secs(6), task).await else {
                 continue;
             };
@@ -79,11 +99,21 @@ impl Request {
             }
             let mut translated = result.translated_text;
             if translated.trim().is_empty() {
-                translated = result.parts.iter().flat_map(|part| part.means.iter())
-                    .take(4).cloned().collect::<Vec<_>>().join("；");
+                translated = result
+                    .parts
+                    .iter()
+                    .flat_map(|part| part.means.iter())
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("；");
             }
             if !translated.trim().is_empty() {
-                return Ok(if hover { format!("{text}  ·  {translated}") } else { translated });
+                return Ok(if hover {
+                    format!("{text}  ·  {translated}")
+                } else {
+                    translated
+                });
             }
         }
         Err("翻译失败，请检查网络和已启用的翻译服务".into())

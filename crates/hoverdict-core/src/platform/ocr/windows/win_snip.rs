@@ -208,6 +208,9 @@ fn wait_modifiers_released() {
 
 pub fn capture_area() -> Option<(RgbImage, [i32; 4])> {
     wait_modifiers_released();
+    if crate::game::active() {
+        return None;
+    }
 
     unsafe {
         static REG: Once = Once::new();
@@ -319,7 +322,7 @@ pub fn capture_area() -> Option<(RgbImage, [i32; 4])> {
             && !SelectObject(orig_dc, orig_bmp as _).is_null()
             && !SelectObject(dim_dc, dim_bmp as _).is_null()
             && !SelectObject(back_dc, back_bmp as _).is_null();
-        if display_ready {
+        if display_ready && !crate::game::active() {
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 CLASS_NAME.as_ptr(),
