@@ -1378,6 +1378,43 @@ fn split_overwide_token(tok: RawToken, max_units: f64) -> Vec<RawToken> {
     chunks
 }
 
+/// Characters forbidden at the start of a wrapped line (kinsoku / 避头标点).
+fn is_no_line_start(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| {
+            matches!(
+                c,
+                '，' | '。' | '！' | '？' | '；' | '：' | '、'
+                    | '）' | '】' | '》' | '」' | '』' | '”' | '’' | '〕' | '〗' | '〉'
+                    | ',' | '.' | '!' | '?' | ';' | ':' | ')' | ']' | '}' | '%' | '…' | '—' | '～' | '~'
+            )
+        })
+}
+
+/// Characters forbidden at the end of a wrapped line (kinsoku / 避尾标点).
+fn is_no_line_end(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| {
+            matches!(
+                c,
+                '（' | '【' | '《' | '「' | '『' | '“' | '‘' | '〔' | '〖' | '〈'
+                    | '(' | '[' | '{'
+            )
+        })
+}
+
+fn token_advance_units(tok: &RawToken) -> f64 {
+    let is_pos_badge = tok.is_pos && !tok.display.trim().is_empty();
+    token_units(&tok.display)
+        + if is_pos_badge {
+            0.85
+        } else if tok.is_highlight {
+            0.25
+        } else {
+            0.0
+        }
+}
+
 fn pack_raw_into_rows(
     source_text: String,
     raw_tokens: Vec<RawToken>,
@@ -1388,12 +1425,22 @@ fn pack_raw_into_rows(
     let mut meta_rows: Vec<Vec<FlowTokenMeta>> = Vec::new();
     let mut tokens_by_idx: Vec<FlowTokenMeta> = Vec::new();
 
+    let mut expanded: Vec<RawToken> = Vec::with_capacity(raw_tokens.len());
+    for raw_tok in raw_tokens {
+        if raw_tok.display == "\n" {
+            expanded.push(raw_tok);
+        } else {
+            expanded.extend(split_overwide_token(raw_tok, max_units));
+        }
+    }
+
     let mut cur: Vec<LookupToken> = Vec::new();
     let mut cur_meta: Vec<FlowTokenMeta> = Vec::new();
     let mut cur_u = 0.0f64;
 
-    for raw_tok in raw_tokens {
-        if raw_tok.display == "\n" {
+    let mut i = 0;
+    while i < expanded.len() {
+        if expanded[i].display == "\n" {
             if !cur.is_empty() {
                 rows.push(TokenRow {
                     tokens: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
@@ -1401,31 +1448,51 @@ fn pack_raw_into_rows(
                 meta_rows.push(std::mem::take(&mut cur_meta));
                 cur_u = 0.0;
             }
+            i += 1;
             continue;
         }
-        for tok in split_overwide_token(raw_tok, max_units) {
-            if tok.display == " " && cur.is_empty() {
+        if expanded[i].display == " " && cur.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        // Build an unbreakable kinsoku line-wrap group while keeping every token independent:
+        // - Leading opening punctuation (`(`/`「`/`“`) binds to the following token.
+        // - Trailing closing/stop punctuation (`,`/`。`/`?!`/`……`) binds to the preceding token.
+        let mut group_end = i + 1;
+        while group_end < expanded.len()
+            && expanded[i].display != " "
+            && is_no_line_end(&expanded[group_end - 1].display)
+            && expanded[group_end].display != "\n"
+            && expanded[group_end].display != " "
+        {
+            group_end += 1;
+        }
+        if expanded[i].display != " " {
+            while group_end < expanded.len()
+                && !expanded[group_end].is_pos
+                && is_no_line_start(&expanded[group_end].display)
+            {
+                group_end += 1;
+            }
+        }
+
+        let group_u: f64 = expanded[i..group_end].iter().map(token_advance_units).sum();
+        if !cur.is_empty() && cur_u + group_u > max_units {
+            rows.push(TokenRow {
+                tokens: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
+            });
+            meta_rows.push(std::mem::take(&mut cur_meta));
+            cur_u = 0.0;
+            if expanded[i].display == " " {
+                i += 1;
                 continue;
             }
+        }
+
+        for tok in &expanded[i..group_end] {
             let is_pos_badge = tok.is_pos && !tok.display.trim().is_empty();
-            let u = token_units(&tok.display)
-                + if is_pos_badge {
-                    0.85
-                } else if tok.is_highlight {
-                    0.25
-                } else {
-                    0.0
-                };
-            if !cur.is_empty() && cur_u + u > max_units {
-                rows.push(TokenRow {
-                    tokens: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
-                });
-                meta_rows.push(std::mem::take(&mut cur_meta));
-                cur_u = 0.0;
-                if tok.display == " " {
-                    continue;
-                }
-            }
+            let u = token_advance_units(tok);
             let idx = tokens_by_idx.len() as i32;
             let x_start = cur_u * font_px;
             let x_end = (cur_u + u) * font_px;
@@ -1440,7 +1507,7 @@ fn pack_raw_into_rows(
                 x_end,
             };
             cur.push(LookupToken {
-                display: tok.display.into(),
+                display: tok.display.clone().into(),
                 idx,
                 is_pos: is_pos_badge,
                 is_word: tok.is_word,
@@ -1450,6 +1517,7 @@ fn pack_raw_into_rows(
             tokens_by_idx.push(meta);
             cur_u += u;
         }
+        i = group_end;
     }
     if !cur.is_empty() {
         rows.push(TokenRow {
@@ -2451,5 +2519,72 @@ mod tests {
         ];
         let rows = pack_phonetics_into_rows(items, 262.0, 11.0);
         assert_eq!(rows.row_count(), 1, "US and UK phonetics should fit on 1 row");
+    }
+
+    #[test]
+    fn kinsoku_prevents_orphan_punctuation_while_keeping_tokens_independent() {
+        // Comma must not start the second line; `rollback` + `,` move together while staying separate tokens.
+        let s = "Upon transaction commit or rollback, the agent becomes idle";
+        let (rows, flow) = tokenize_text_to_rows(s, 17.5, 12.0);
+        assert!(rows.row_count() >= 2);
+        for r in 1..rows.row_count() {
+            let row = rows.row_data(r).unwrap();
+            let first = row.tokens.row_data(0).unwrap();
+            assert!(
+                !is_no_line_start(first.display.as_str()),
+                "line {r} must not start with punctuation {:?}",
+                first.display
+            );
+        }
+        // `rollback` remains an independent clickable word token (separate from `,`).
+        let rb = flow
+            .tokens_by_idx
+            .iter()
+            .find(|t| t.query == "rollback")
+            .expect("rollback word token");
+        assert!(rb.is_word);
+        assert_eq!(extract_flow_range_text(&flow, rb.idx, rb.idx), "rollback");
+
+        // Opening bracket must not be stranded at line end.
+        let (rows_open, _) = tokenize_text_to_rows("hello world (test)", 6.5, 12.0);
+        for r in 0..rows_open.row_count().saturating_sub(1) {
+            let row = rows_open.row_data(r).unwrap();
+            let last = row.tokens.row_data(row.tokens.row_count() - 1).unwrap();
+            assert!(
+                !is_no_line_end(last.display.as_str()),
+                "line {r} must not end with opening punctuation {:?}",
+                last.display
+            );
+        }
+
+        // Consecutive CJK punctuation `？！` stays attached to preceding char.
+        let (rows_cjk, _) = tokenize_text_to_rows("你好世界？！测试", 4.5, 12.0);
+        for r in 1..rows_cjk.row_count() {
+            let row = rows_cjk.row_data(r).unwrap();
+            let first = row.tokens.row_data(0).unwrap();
+            assert!(
+                !is_no_line_start(first.display.as_str()),
+                "CJK line {r} must not start with punctuation {:?}",
+                first.display
+            );
+        }
+    }
+
+    #[test]
+    fn example_highlight_matches_target_word_and_inflections() {
+        let terms = build_highlight_terms("rollback", &[]);
+        let (rows, _) = tokenize_text_to_rows_highlighted(
+            "The system rolled back after rollbacks failed.",
+            40.0,
+            12.0,
+            &terms,
+        );
+        let row = rows.row_data(0).unwrap();
+        let highlighted: Vec<String> = (0..row.tokens.row_count())
+            .filter_map(|i| row.tokens.row_data(i))
+            .filter(|t| t.is_highlight)
+            .map(|t| t.display.to_string())
+            .collect();
+        assert_eq!(highlighted, vec!["rollbacks".to_string()]);
     }
 }
