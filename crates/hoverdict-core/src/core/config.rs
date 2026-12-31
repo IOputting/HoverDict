@@ -607,9 +607,57 @@ pub struct RoutingConfig {
     pub overlay: ScenarioRoute,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct GameConfig {
+    pub enabled: bool,
+    pub processes: String,
+    pub fixed_region: bool,
+    pub subtitle_band: bool,
+}
+
+impl Default for GameConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            processes: "AI.exe".into(),
+            fixed_region: true,
+            subtitle_band: false,
+        }
+    }
+}
+
+impl GameConfig {
+    pub fn matches(&self, stem: &str) -> bool {
+        self.enabled && !stem.is_empty() && self.processes
+            .split([',', '，', ';', '；', '\n'])
+            .any(|name| {
+                let name = name.trim().to_lowercase();
+                name.strip_suffix(".exe").unwrap_or(&name) == stem.to_lowercase()
+            })
+    }
+}
+
+#[test]
+fn game_mode_is_opt_in_and_matches_exact_executable_names() {
+    let mut cfg: AppConfig = serde_json::from_str("{}").unwrap();
+    assert!(!cfg.game.matches("ai"));
+    cfg.game.enabled = true;
+    assert!(cfg.game.matches("ai"));
+    assert!(!cfg.game.matches("paint"));
+    cfg.game.processes = " DEMO.EXE；Other，test, ".into();
+    assert!(cfg.game.matches("demo"));
+    assert!(cfg.game.matches("other"));
+    assert!(!cfg.game.matches(""));
+    assert!(!cfg.game.matches("dem"));
+    let saved = serde_json::to_string(&cfg).unwrap();
+    assert_eq!(serde_json::from_str::<AppConfig>(&saved).unwrap().game, cfg.game);
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub game: GameConfig,
     pub theme: String, // "auto" | "dark" | "light"
     pub font_size: u32,
     pub auto_start: bool,
@@ -709,6 +757,7 @@ impl Default for AppConfig {
             auto_copy_translation: false,
             review_auto_speak: true,
             app_blacklist: Vec::new(),
+            game: GameConfig::default(),
             proxy_mode: "system".into(),
             proxy_url: String::new(),
             hotkeys: default_hotkeys(),

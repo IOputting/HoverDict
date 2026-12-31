@@ -1,6 +1,8 @@
 pub mod controller;
 pub mod core;
 pub mod flows;
+#[cfg(target_os = "windows")]
+pub mod game;
 pub mod geometry;
 pub mod platform;
 pub mod runtime;
