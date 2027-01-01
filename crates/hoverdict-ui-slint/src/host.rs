@@ -840,7 +840,10 @@ impl SlintUiRegistry {
                                 .map(|(_, ctrl)| ctrl.has_revealed_popover())
                                 .unwrap_or(false)
                         });
-                        if !ctx_c.state.overlay.pinned.load(Ordering::SeqCst) && !has_popover {
+                        if ctx_c.state.config_snapshot().overlay_hide_on_scroll
+                            && !ctx_c.state.overlay.pinned.load(Ordering::SeqCst)
+                            && !has_popover
+                        {
                             ctx_c.destroy_window(WindowId::Overlay);
                             return EventResult::PreventDefault;
                         }

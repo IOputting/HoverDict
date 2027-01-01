@@ -494,6 +494,7 @@ export component SettingsWindow inherits Window {
     in-out property <bool> ocr-overlay-replace: true;
     in-out property <bool> ocr-qr-detect: false;
     in-out property <bool> selection-overlay-replace: true;
+    in-out property <bool> overlay-hide-on-scroll: true;
     in-out property <[string]> running-apps: ["选择运行中的应用…"];
     in-out property <int> running-app-idx: 0;
     in-out property <string> blacklist-input: "";
@@ -1697,6 +1698,7 @@ export component SettingsWindow inherits Window {
                                 CheckRow { label: "OCR 截图翻译使用原地覆盖贴片"; checked <=> root.ocr-overlay-replace; toggled(_) => { root.capture-changed(); } }
                                 CheckRow { label: "OCR 截图时识别二维码并覆盖可点击链接"; checked <=> root.ocr-qr-detect; toggled(_) => { root.capture-changed(); } }
                                 CheckRow { label: "划词翻译使用原地覆盖贴片"; checked <=> root.selection-overlay-replace; toggled(_) => { root.capture-changed(); } }
+                                CheckRow { label: "滚动鼠标滚轮时自动隐藏覆盖翻译弹窗"; checked <=> root.overlay-hide-on-scroll; toggled(_) => { root.capture-changed(); } }
                             }
 
                             SectionCard {

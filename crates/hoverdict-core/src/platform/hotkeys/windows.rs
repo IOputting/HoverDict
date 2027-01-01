@@ -397,10 +397,15 @@ impl HookAdapter {
         // Precision touchpads may inject wheel messages. They can cancel an
         // existing physical Ctrl hold, but never synthesize a new trigger.
         if matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
-            if ms.mouseData >> 16 != 0 && self.sm.ctrl_held::<WinKeyMap>() {
-                let acts = self.sm.on_ctrl_scroll();
-                self.emit_all(acts);
-                self.sync_timer();
+            if ms.mouseData >> 16 != 0 {
+                if self.sm.ctrl_held::<WinKeyMap>() {
+                    let acts = self.sm.on_ctrl_scroll();
+                    self.emit_all(acts);
+                    self.sync_timer();
+                }
+                if !is_hotkey_recording() {
+                    (self.on_event)(InputAction::ScrollWheel);
+                }
             }
             return MouseHookOutcome::Pass;
         }

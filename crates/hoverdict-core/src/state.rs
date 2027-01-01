@@ -189,6 +189,7 @@ impl Default for HoverState {
 pub struct OverlayState {
     pub seq: AtomicU64,
     pub pinned: AtomicBool,
+    pub has_popover: AtomicBool,
     last_ocr_rect: Mutex<Option<[i32; 4]>>,
 }
 
@@ -197,6 +198,7 @@ impl OverlayState {
         Self {
             seq: AtomicU64::new(0),
             pinned: AtomicBool::new(false),
+            has_popover: AtomicBool::new(false),
             last_ocr_rect: Mutex::new(None),
         }
     }
@@ -211,6 +213,7 @@ impl OverlayState {
 
     pub fn reset(&self) {
         self.pinned.store(false, Ordering::SeqCst);
+        self.has_popover.store(false, Ordering::SeqCst);
     }
 }
 

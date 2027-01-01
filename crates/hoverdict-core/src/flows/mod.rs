@@ -472,6 +472,37 @@ pub fn handle_overlay_peek(ctx: Arc<AppContext>, peeking: bool) {
     }
 }
 
+pub fn handle_scroll_wheel(ctx: Arc<AppContext>) {
+    let st = &ctx.state;
+    #[cfg(target_os = "linux")]
+    {
+        let hover_editing = st.hover.editing.load(Ordering::SeqCst);
+        if !hover_editing {
+            st.hover.seq.fetch_add(1, Ordering::SeqCst);
+            st.hover.card_hovered.store(false, Ordering::SeqCst);
+        }
+        for id in [WindowId::Pop, WindowId::Hover] {
+            if id == WindowId::Hover && hover_editing {
+                continue;
+            }
+            if ctx.ui.is_window_visible(id) {
+                if id == WindowId::Hover {
+                    ctx.maybe_stop_tts();
+                }
+                ctx.ui.hide_window(id);
+            }
+        }
+    }
+    if ctx.ui.is_window_visible(WindowId::Overlay)
+        && st.config_snapshot().overlay_hide_on_scroll
+        && !st.overlay.pinned.load(Ordering::SeqCst)
+        && !st.overlay.has_popover.load(Ordering::SeqCst)
+    {
+        st.overlay.reset();
+        ctx.ui.destroy_window(WindowId::Overlay);
+    }
+}
+
 pub fn handle_dismiss(ctx: Arc<AppContext>) {
     let st = &ctx.state;
     let hover_editing = st.hover.editing.load(Ordering::SeqCst);

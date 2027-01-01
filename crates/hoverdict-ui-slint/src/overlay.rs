@@ -187,6 +187,7 @@ impl OverlayController {
         }
         {
             let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
             let model_c = model.clone();
             let weak = win.as_weak();
             win.on_toggle_preserved_block(move |block_idx| {
@@ -215,6 +216,8 @@ impl OverlayController {
                             (row_idx, built.item)
                         });
                     row.map(|(row_idx, item)| {
+                        let any_rev = g.blocks.iter().any(|e| e.preserved_original && e.revealed);
+                        controller::set_overlay_has_popover(&ctx_c, any_rev);
                         let (status, has_pres, all_rev) = compute_overlay_status(&g);
                         g.status_text = status.clone();
                         (row_idx, item, status, has_pres, all_rev)
@@ -233,6 +236,7 @@ impl OverlayController {
         }
         {
             let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
             let model_c = model.clone();
             let weak = win.as_weak();
             win.on_toggle_all_preserved(move || {
@@ -268,6 +272,8 @@ impl OverlayController {
                         entry.pop_rect = built.pop_rect;
                         out.push(built.item);
                     }
+                    let any_rev = g.blocks.iter().any(|e| e.preserved_original && e.revealed);
+                    controller::set_overlay_has_popover(&ctx_c, any_rev);
                     let (status, has_pres, all_rev) = compute_overlay_status(&g);
                     g.status_text = status.clone();
                     (out, status, has_pres, all_rev)

@@ -101,6 +101,7 @@ pub enum InputAction {
     OverlayPeek(bool),
     OutsideClick,
     Dismiss,
+    ScrollWheel,
     MouseGesture {
         action: String,
         start_pos: Option<(i32, i32)>,

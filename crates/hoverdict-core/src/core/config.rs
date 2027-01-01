@@ -648,6 +648,8 @@ pub struct AppConfig {
     pub ocr_qr_detect: bool,
     #[serde(default)]
     pub selection_overlay_replace: bool,
+    #[serde(default = "default_true")]
+    pub overlay_hide_on_scroll: bool,
     pub hide_failed_services: bool,
     pub prioritize_ready_results: bool,
     #[serde(default)]
@@ -705,6 +707,7 @@ impl Default for AppConfig {
             ocr_overlay_replace: true,
             ocr_qr_detect: false,
             selection_overlay_replace: true,
+            overlay_hide_on_scroll: true,
             hide_failed_services: false,
             prioritize_ready_results: false,
             auto_remove_line_breaks: false,

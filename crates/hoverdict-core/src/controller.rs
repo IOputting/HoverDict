@@ -465,6 +465,13 @@ pub fn set_overlay_pinned(ctx: &AppContext, pinned: bool) {
     ctx.state.overlay.pinned.store(pinned, Ordering::SeqCst);
 }
 
+pub fn set_overlay_has_popover(ctx: &AppContext, has_popover: bool) {
+    ctx.state
+        .overlay
+        .has_popover
+        .store(has_popover, Ordering::SeqCst);
+}
+
 pub fn refresh_last_ocr_region(ctx: &Arc<AppContext>) {
     crate::flows::refresh_last_ocr_region(Arc::clone(ctx));
 }
