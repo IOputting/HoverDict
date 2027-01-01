@@ -1313,7 +1313,6 @@ pub(super) fn group_around_regions(
                 let remaining_right = (b.right - last_line_right).max(0);
                 let next_first_word_chars = line
                     .text
-                    .trim_start()
                     .split_whitespace()
                     .next()
                     .map(|w| w.chars().count() as i32)
