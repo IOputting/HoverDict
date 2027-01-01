@@ -307,7 +307,7 @@ struct Session {
 impl Session {
     fn new(ctx: &AppContext, target: Target, game: &GameConfig) -> Option<Self> {
         let trace = Trace::new(game);
-        let Some(hud) = Hud::new() else {
+        let Some(mut hud) = Hud::new(target.hwnd, trace) else {
             trace.record("hud.failed");
             return None;
         };
@@ -336,7 +336,7 @@ impl Session {
             fixed: FixedRegion::default(),
             selecting: None,
             job: None,
-            until: Some(Instant::now() + Duration::from_secs(2)),
+            until: Some(Instant::now() + Duration::from_secs(4)),
         })
     }
 
@@ -376,10 +376,12 @@ impl Session {
                 }
                 let Some((x, y)) = query_pointer_fast() else {
                     self.trace.record("hover.no_cursor");
+                    self.feedback("无法定位鼠标，请用截图翻译");
                     return;
                 };
                 if !(b.x..b.x + b.w).contains(&x) || !(b.y..b.y + b.h).contains(&y) {
                     self.trace.record("hover.outside_game");
+                    self.feedback("请将鼠标移到游戏文字上再取词");
                     return;
                 }
                 if let Some(area) = b.region((x - 300, y - 70), (x + 300, y + 70)) {
@@ -400,6 +402,12 @@ impl Session {
                     self.until = Some(Instant::now() + Duration::from_secs(20));
                     self.hud
                         .caption(b, None, "游戏模式   ·   拖动左键框选   ·   Esc 取消");
+                    if !self.hud.ready() {
+                        // Never start intercepting clicks for an invisible prompt.
+                        self.trace.record("selection.no_prompt");
+                        self.clear();
+                        return;
+                    }
                     SELECTING.store(self.target.hwnd, Ordering::Release);
                 }
             }
@@ -422,6 +430,12 @@ impl Session {
                 }
             }
         }
+    }
+
+    fn feedback(&mut self, message: &str) {
+        self.clear();
+        self.hud.caption(self.target.bounds, None, message);
+        self.until = Some(Instant::now() + Duration::from_secs(4));
     }
 
     fn launch(&mut self, ctx: &AppContext, area: Area, pointer: Option<Point>, copy: bool) {

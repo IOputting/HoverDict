@@ -40,10 +40,13 @@ impl Request {
         }
         trace.record("capture.ok ocr.start");
         if let Some((x, y)) = self.pointer {
+            // A fixed 600 px game crop otherwise always selects the 100% hit tolerance.
+            let dpi =
+                unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.target.hwnd as _) };
             let hints = HoverOcrHints {
                 is_desktop: false,
                 uia_words: Vec::new(),
-                dpi_scale: 0.0,
+                dpi_scale: (dpi as f32 / 96.0).clamp(1.0, 3.0),
                 ocr_route: cfg.ocr.hover.clone(),
                 ocr_cpu_threads: cfg.ocr.cpu_threads,
             };
@@ -54,7 +57,7 @@ impl Request {
                 &hints,
                 None,
             )
-            .ok_or_else(|| "鼠标下未识别到单词".into());
+            .ok_or_else(|| "鼠标下未识别到单词，请对准文字或用截图翻译".into());
         }
         let route = if self.copy {
             &cfg.ocr.snip_text

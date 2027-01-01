@@ -1,6 +1,11 @@
 //! A non-interactive, click-through HUD owned by the game worker thread.
-use super::Area;
-use std::{cell::RefCell, mem::zeroed, ptr::null_mut};
+use super::{diagnostics::Trace, Area};
+use std::{
+    cell::RefCell,
+    mem::zeroed,
+    ptr::null_mut,
+    time::{Duration, Instant},
+};
 use windows_sys::{
     core::w,
     Win32::{
@@ -15,7 +20,10 @@ thread_local! {
     static CAPTION: RefCell<(Vec<u16>, i32)> = const { RefCell::new((Vec::new(), 0)) };
 }
 
-const STYLE: u32 = WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+const STYLE: u32 =
+    WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TOPMOST;
+const NO_FOCUS: u32 = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+const CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const FORMAT: u32 = DT_WORDBREAK | DT_NOPREFIX | DT_CENTER;
 
 unsafe fn draw(dc: HDC, rect: &mut RECT, text: &[u16], size: i32, flags: u32) {
@@ -74,10 +82,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 
-pub(super) struct Hud(HWND);
+pub(super) struct Hud {
+    hwnd: HWND,
+    game: HWND,
+    trace: Trace,
+    last_check: Instant,
+    above: Option<bool>,
+}
 
 impl Hud {
-    pub fn new() -> Option<Self> {
+    pub fn new(game: isize, trace: Trace) -> Option<Self> {
         // SAFETY: this worker alone owns and pumps the HWND until Drop.
         unsafe {
             let name = w!("HoverDict.GameHud");
@@ -101,11 +115,17 @@ impl Hud {
                 null_mut(),
                 null_mut(),
             );
-            (!hwnd.is_null()).then_some(Self(hwnd))
+            (!hwnd.is_null()).then_some(Self {
+                hwnd,
+                game: game as HWND,
+                trace,
+                last_check: Instant::now(),
+                above: None,
+            })
         }
     }
 
-    pub fn pump(&self) {
+    pub fn pump(&mut self) {
         unsafe {
             let mut msg: MSG = zeroed();
             while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
@@ -113,31 +133,103 @@ impl Hud {
                 DispatchMessageW(&msg);
             }
         }
-    }
-
-    pub fn hide(&self) {
-        unsafe { ShowWindow(self.0, SW_HIDE) };
-        CAPTION.with_borrow_mut(|(text, _)| text.clear());
-    }
-
-    fn show(&self, area: Area, alpha: u8) {
-        unsafe {
-            SetLayeredWindowAttributes(self.0, 0, alpha, LWA_ALPHA);
-            SetWindowPos(
-                self.0,
-                HWND_TOPMOST,
-                area.x,
-                area.y,
-                area.w,
-                area.h,
-                SWP_SHOWWINDOW | SWP_NOACTIVATE,
-            );
-            InvalidateRect(self.0, null_mut(), 0);
-            UpdateWindow(self.0);
+        if self.above.is_some() && self.last_check.elapsed() >= CHECK_INTERVAL {
+            self.check_layer();
         }
     }
 
-    pub fn selection(&self, bounds: Area, area: Area) {
+    pub fn hide(&mut self) {
+        self.above = None;
+        unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        CAPTION.with_borrow_mut(|(text, _)| text.clear());
+    }
+
+    pub fn ready(&self) -> bool {
+        self.above == Some(true)
+    }
+
+    // SetWindowPos can succeed without lifting a background app over the game.
+    // Check the actual order, bounding the walk in case windows change mid-query.
+    fn above_game(&self) -> bool {
+        unsafe {
+            if IsWindowVisible(self.hwnd) == 0
+                || GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0
+            {
+                return false;
+            }
+            let mut window = self.game;
+            for _ in 0..256 {
+                window = GetWindow(window, GW_HWNDPREV);
+                if window.is_null() {
+                    break;
+                }
+                if window == self.hwnd {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    fn check_layer(&mut self) {
+        self.last_check = Instant::now();
+        let mut above = self.above_game();
+        // Some desktops apply the topmost flag and the z-order in separate steps.
+        for _ in 0..2 {
+            if above {
+                break;
+            }
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    NO_FOCUS | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+            above = self.above_game();
+        }
+        if self.above != Some(above) {
+            self.trace.record(if above {
+                "hud.above_game"
+            } else {
+                "hud.obscured"
+            });
+            self.above = Some(above);
+        }
+    }
+
+    fn show(&mut self, area: Area, alpha: u8) {
+        // Create the HUD in the topmost band. Moving it (especially on every
+        // drag event) must not renegotiate the z-order or activate a window.
+        unsafe {
+            if SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA) == 0
+                || SetWindowPos(
+                    self.hwnd,
+                    null_mut(),
+                    area.x,
+                    area.y,
+                    area.w,
+                    area.h,
+                    SWP_SHOWWINDOW | SWP_NOZORDER | NO_FOCUS,
+                ) == 0
+            {
+                self.trace.record("hud.show_failed");
+                self.hide();
+                return;
+            }
+            InvalidateRect(self.hwnd, null_mut(), 0);
+            UpdateWindow(self.hwnd);
+        }
+        if self.above.is_none() || self.last_check.elapsed() >= CHECK_INTERVAL {
+            self.check_layer();
+        }
+    }
+
+    pub fn selection(&mut self, bounds: Area, area: Area) {
         CAPTION.with_borrow_mut(|(text, _)| text.clear());
         self.show(
             Area {
@@ -149,7 +241,7 @@ impl Hud {
         );
     }
 
-    pub fn caption(&self, bounds: Area, pointer: Option<(i32, i32)>, message: &str) {
+    pub fn caption(&mut self, bounds: Area, pointer: Option<(i32, i32)>, message: &str) {
         if bounds.w < 160 || bounds.h < 80 {
             return;
         }
@@ -165,9 +257,9 @@ impl Hud {
             bottom: 0,
         };
         unsafe {
-            let dc = GetDC(self.0);
+            let dc = GetDC(self.hwnd);
             draw(dc, &mut rect, &text, size, DT_CALCRECT);
-            ReleaseDC(self.0, dc);
+            ReleaseDC(self.hwnd, dc);
         }
         let w = rect.right.clamp(60, max_width) + 28;
         let h = rect.bottom.max(size).min(bounds.h / 2) + 18;
@@ -192,23 +284,78 @@ impl Hud {
 
 impl Drop for Hud {
     fn drop(&mut self) {
-        unsafe { DestroyWindow(self.0) };
+        unsafe { DestroyWindow(self.hwnd) };
     }
 }
 
 #[test]
 fn hud_is_never_activatable_or_interactive() {
-    let hud = Hud::new().expect("create a hidden Windows game caption");
-    let required = WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
-    let style = unsafe { GetWindowLongW(hud.0, GWL_EXSTYLE) } as u32;
+    let trace = Trace::new(&super::GameConfig::default());
+    let hud = Hud::new(0, trace).expect("create a hidden Windows game caption");
+    let required = WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST;
+    let style = unsafe { GetWindowLongW(hud.hwnd, GWL_EXSTYLE) } as u32;
     assert_eq!(style & required, required);
     assert_eq!(
-        unsafe { SendMessageW(hud.0, WM_MOUSEACTIVATE, 0, 0) },
+        unsafe { SendMessageW(hud.hwnd, WM_MOUSEACTIVATE, 0, 0) },
         MA_NOACTIVATE as isize
     );
     assert_eq!(
-        unsafe { SendMessageW(hud.0, WM_NCHITTEST, 0, 0) },
+        unsafe { SendMessageW(hud.hwnd, WM_NCHITTEST, 0, 0) },
         HTTRANSPARENT as isize
     );
-    assert_eq!(unsafe { IsWindowVisible(hud.0) }, 0);
+    assert_eq!(unsafe { IsWindowVisible(hud.hwnd) }, 0);
+}
+
+#[test]
+fn prompt_selection_and_result_stay_above_a_native_window_without_activation() {
+    let trace = Trace::new(&super::GameConfig::default());
+    // A second, hidden window stands in for the game. Only touch test-owned HWNDs.
+    let game = Hud::new(0, trace).unwrap();
+    let demote = |hwnd| unsafe {
+        assert_ne!(
+            SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                NO_FOCUS | SWP_NOMOVE | SWP_NOSIZE
+            ),
+            0
+        );
+    };
+    demote(game.hwnd);
+    let mut hud = Hud::new(game.hwnd as isize, trace).unwrap();
+    let bounds = Area {
+        x: 0,
+        y: 0,
+        w: 800,
+        h: 600,
+    };
+    hud.caption(bounds, None, "HoverDict");
+    assert!(hud.ready() && hud.above_game());
+    assert_ne!(unsafe { GetForegroundWindow() }, hud.hwnd);
+
+    demote(hud.hwnd);
+    assert!(!hud.above_game());
+    hud.last_check -= CHECK_INTERVAL;
+    hud.pump();
+    assert!(hud.ready() && hud.above_game());
+    hud.selection(
+        bounds,
+        Area {
+            x: 10,
+            y: 10,
+            w: 60,
+            h: 40,
+        },
+    );
+    assert!(hud.above_game());
+    hud.hide();
+    assert!(!hud.ready() && !hud.above_game());
+    hud.caption(bounds, Some((10, 10)), "Result");
+    assert!(hud.ready() && hud.above_game());
+    assert_ne!(unsafe { GetForegroundWindow() }, hud.hwnd);
+    hud.hide();
 }
