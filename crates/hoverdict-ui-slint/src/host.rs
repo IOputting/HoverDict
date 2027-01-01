@@ -314,6 +314,38 @@ fn platform_default_font() -> &'static str {
     }
 }
 
+fn release_hover_edit_modifiers(win: &slint::Window, include_shift: bool) {
+    use slint::platform::{Key, WindowEvent};
+    for key in [
+        Key::Control,
+        Key::ControlR,
+        Key::Alt,
+        Key::AltGr,
+        Key::Meta,
+        Key::MetaR,
+    ] {
+        win.dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+    }
+    if include_shift {
+        for key in [Key::Shift, Key::ShiftR] {
+            win.dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+        }
+    }
+}
+
+fn is_small_click_movement(press: Option<(f64, f64)>, release: Option<(f64, f64)>) -> bool {
+    match (press, release) {
+        (Some((x0, y0)), Some((x1, y1))) => (x1 - x0).hypot(y1 - y0) <= 6.0,
+        _ => true,
+    }
+}
+
+fn is_backspace_key(event: &winit::event::KeyEvent) -> bool {
+    event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Backspace)
+        || event.physical_key
+            == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Backspace)
+}
+
 impl SlintUiRegistry {
     fn apply_theme(&self, theme: &ThemeInfo) {
         let font = platform_default_font();
@@ -603,6 +635,10 @@ impl SlintUiRegistry {
             let weak = win.as_weak();
             let pointer = ctrl.clone();
             let native_configured = std::cell::Cell::new(false);
+            let last_cursor_pos: std::cell::Cell<Option<(f64, f64)>> = std::cell::Cell::new(None);
+            let edit_entry_press_pos: std::cell::Cell<Option<(f64, f64)>> =
+                std::cell::Cell::new(None);
+            let clear_sel_on_release = std::cell::Cell::new(false);
             win.window().on_winit_window_event(move |ww, ev| {
                 if !native_configured.replace(true) {
                     configure_popup_window(ww, false);
@@ -611,6 +647,9 @@ impl SlintUiRegistry {
                     winit::event::WindowEvent::CursorEntered { .. }
                     | winit::event::WindowEvent::CursorMoved { .. }
                     | winit::event::WindowEvent::CursorLeft { .. } => {
+                        if let winit::event::WindowEvent::CursorMoved { position, .. } = ev {
+                            last_cursor_pos.set(Some((position.x, position.y)));
+                        }
                         if cache_c.is_visible(WindowId::Hover) {
                             let inside = !matches!(ev, winit::event::WindowEvent::CursorLeft { .. });
                             pointer.set_hovered(&ctx_c, inside);
@@ -618,9 +657,64 @@ impl SlintUiRegistry {
                     }
                     winit::event::WindowEvent::MouseInput {
                         state: winit::event::ElementState::Pressed,
+                        button,
                         ..
                     } => {
                         ctx_c.state.mark_internal_click("hover");
+                        if *button == winit::event::MouseButton::Left
+                            && !ctx_c.state.hover.editing.load(Ordering::SeqCst)
+                        {
+                            // Clear any held/stale hover trigger modifiers (Ctrl/Alt/Shift/Meta)
+                            // before Slint handles PointerDown so clicking into `word-input` never
+                            // acts like Shift+Click (selecting 0..cursor).
+                            release_hover_edit_modifiers(ww, true);
+                            clear_sel_on_release.set(true);
+                            edit_entry_press_pos.set(last_cursor_pos.get());
+                        }
+                    }
+                    winit::event::WindowEvent::MouseInput {
+                        state: winit::event::ElementState::Released,
+                        button: winit::event::MouseButton::Left,
+                        ..
+                    } => {
+                        if clear_sel_on_release.replace(false)
+                            && ctx_c.state.hover.editing.load(Ordering::SeqCst)
+                            && is_small_click_movement(
+                                edit_entry_press_pos.replace(None),
+                                last_cursor_pos.get(),
+                            )
+                        {
+                            let weak_c = weak.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(w) = weak_c.upgrade() {
+                                    w.invoke_clear_word_selection();
+                                }
+                            });
+                        } else {
+                            edit_entry_press_pos.set(None);
+                        }
+                    }
+                    winit::event::WindowEvent::Focused(true) => {
+                        if ctx_c.state.hover.editing.load(Ordering::SeqCst) {
+                            release_hover_edit_modifiers(ww, true);
+                            if clear_sel_on_release.get() {
+                                if let Some(w) = weak.upgrade() {
+                                    w.invoke_clear_word_selection();
+                                }
+                            }
+                        }
+                    }
+                    winit::event::WindowEvent::KeyboardInput { event, .. }
+                        if event.state == winit::event::ElementState::Pressed
+                            && is_backspace_key(event)
+                            && ctx_c.state.hover.editing.load(Ordering::SeqCst) =>
+                    {
+                        // Hover lookup is typically triggered with Ctrl (or Alt/Meta on macOS),
+                        // and non-activatable popups can also retain stale modifier state across
+                        // activation. Clear word-delete modifiers before Backspace propagates so
+                        // pressing Backspace in `word-input` deletes one character instead of
+                        // wiping everything before the cursor.
+                        release_hover_edit_modifiers(ww, false);
                     }
                     winit::event::WindowEvent::Resized(_)
                     | winit::event::WindowEvent::ScaleFactorChanged { .. } => {
@@ -2178,4 +2272,17 @@ pub(crate) fn hide_all_snip_windows_now() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod hover_edit_tests {
+    use super::is_small_click_movement;
+
+    #[test]
+    fn small_click_movement_allows_minor_jitter_and_rejects_drag() {
+        assert!(is_small_click_movement(Some((10.0, 10.0)), Some((13.0, 14.0))));
+        assert!(is_small_click_movement(Some((10.0, 10.0)), Some((16.0, 10.0))));
+        assert!(!is_small_click_movement(Some((10.0, 10.0)), Some((17.0, 10.0))));
+        assert!(is_small_click_movement(None, Some((10.0, 10.0))));
+    }
 }
