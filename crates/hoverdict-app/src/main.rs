@@ -12,7 +12,7 @@ use hoverdict_core::core::cache::{
 use hoverdict_core::core::config::AppConfig;
 use hoverdict_core::flows::{
     handle_action, handle_dismiss, handle_hover_trigger, handle_mouse_gesture,
-    handle_outside_click, handle_overlay_peek, handle_selection_gesture,
+    handle_outside_click, handle_overlay_peek, handle_scroll_wheel, handle_selection_gesture,
     handle_selection_hotkey_tap,
 };
 #[cfg(target_os = "linux")]
@@ -147,6 +147,7 @@ fn spawn_input_listener(ctx: Arc<AppContext>, listener_cfg: Arc<Mutex<ListenerCo
             InputAction::OverlayPeek(peeking) => handle_overlay_peek(ctx_c, peeking),
             InputAction::OutsideClick => handle_outside_click(ctx_c),
             InputAction::Dismiss => handle_dismiss(ctx_c),
+            InputAction::ScrollWheel => handle_scroll_wheel(ctx_c),
             InputAction::MouseGesture { action, start_pos } => {
                 handle_mouse_gesture(ctx_c, action, start_pos)
             }

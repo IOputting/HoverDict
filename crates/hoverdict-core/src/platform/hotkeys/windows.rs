@@ -117,12 +117,13 @@ fn ctrl_zoom_hook_accepts_both_wheels_and_injected_touchpad_deltas() {
         mouse.mouseData = (delta as u32) << 16;
         mouse.flags = flags;
         adapter.on_mouse(msg, &mouse);
-        assert!(rx.try_recv().is_err());
+        assert_eq!(rx.try_recv().ok(), Some(InputAction::ScrollWheel));
         adapter.sm.on_key::<WinKeyMap>(VK_LCONTROL, true, now, false, |_| true, None, false);
         assert!(adapter.sm.needs_timer());
         adapter.on_mouse(msg, &mouse);
         assert!(!adapter.sm.needs_timer());
         assert!(adapter.sm.on_timer::<WinKeyMap>(now + Duration::from_secs(1), false).is_empty());
+        assert_eq!(rx.try_recv().ok(), Some(InputAction::ScrollWheel));
         assert!(rx.try_recv().is_err());
     }
 }
@@ -397,10 +398,15 @@ impl HookAdapter {
         // Precision touchpads may inject wheel messages. They can cancel an
         // existing physical Ctrl hold, but never synthesize a new trigger.
         if matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
-            if ms.mouseData >> 16 != 0 && self.sm.ctrl_held::<WinKeyMap>() {
-                let acts = self.sm.on_ctrl_scroll();
-                self.emit_all(acts);
-                self.sync_timer();
+            if ms.mouseData >> 16 != 0 {
+                if self.sm.ctrl_held::<WinKeyMap>() {
+                    let acts = self.sm.on_ctrl_scroll();
+                    self.emit_all(acts);
+                    self.sync_timer();
+                }
+                if !is_hotkey_recording() {
+                    let _ = self.tx.send(InputAction::ScrollWheel);
+                }
             }
             return MouseHookOutcome::Pass;
         }

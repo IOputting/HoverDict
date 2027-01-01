@@ -406,6 +406,15 @@ pub fn copy_text(text: String) {
     });
 }
 
+pub fn open_qr_url(url: String) {
+    crate::runtime::spawn_blocking(move || {
+        if let Err(e) = crate::platform::open_http_url(&url) {
+            crate::core::log::warn("ocr", &format!("open_qr_url failed: {e}"));
+            crate::platform::send_notification("HoverDict", &e);
+        }
+    });
+}
+
 pub async fn copy_text_async(text: String) -> bool {
     tokio::task::spawn_blocking(move || write_clipboard(&text))
         .await
@@ -454,6 +463,13 @@ pub fn set_mini_pinned(ctx: &AppContext, pinned: bool) {
 
 pub fn set_overlay_pinned(ctx: &AppContext, pinned: bool) {
     ctx.state.overlay.pinned.store(pinned, Ordering::SeqCst);
+}
+
+pub fn set_overlay_has_popover(ctx: &AppContext, has_popover: bool) {
+    ctx.state
+        .overlay
+        .has_popover
+        .store(has_popover, Ordering::SeqCst);
 }
 
 pub fn refresh_last_ocr_region(ctx: &Arc<AppContext>) {

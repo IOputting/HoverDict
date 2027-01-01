@@ -187,6 +187,7 @@ impl OverlayController {
         }
         {
             let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
             let model_c = model.clone();
             let weak = win.as_weak();
             win.on_toggle_preserved_block(move |block_idx| {
@@ -215,6 +216,8 @@ impl OverlayController {
                             (row_idx, built.item)
                         });
                     row.map(|(row_idx, item)| {
+                        let any_rev = g.blocks.iter().any(|e| e.preserved_original && e.revealed);
+                        controller::set_overlay_has_popover(&ctx_c, any_rev);
                         let (status, has_pres, all_rev) = compute_overlay_status(&g);
                         g.status_text = status.clone();
                         (row_idx, item, status, has_pres, all_rev)
@@ -233,6 +236,7 @@ impl OverlayController {
         }
         {
             let inner_c = Arc::clone(&inner);
+            let ctx_c = Arc::clone(&ctx);
             let model_c = model.clone();
             let weak = win.as_weak();
             win.on_toggle_all_preserved(move || {
@@ -268,6 +272,8 @@ impl OverlayController {
                         entry.pop_rect = built.pop_rect;
                         out.push(built.item);
                     }
+                    let any_rev = g.blocks.iter().any(|e| e.preserved_original && e.revealed);
+                    controller::set_overlay_has_popover(&ctx_c, any_rev);
                     let (status, has_pres, all_rev) = compute_overlay_status(&g);
                     g.status_text = status.clone();
                     (out, status, has_pres, all_rev)
@@ -277,6 +283,35 @@ impl OverlayController {
                 w.set_has_preserved_original(has_pres);
                 w.set_all_preserved_revealed(all_rev);
                 sync_overlay_region(&w, &inner_c);
+            });
+        }
+
+        {
+            let ctx_c = Arc::clone(&ctx);
+            win.on_open_qr_link(move |url| {
+                controller::open_qr_url(url.to_string());
+                controller::hide_window(&ctx_c, WindowId::Overlay);
+            });
+        }
+        {
+            let weak = win.as_weak();
+            win.on_copy_qr_text(move |text| {
+                let s = text.to_string();
+                if !s.trim().is_empty() {
+                    controller::copy_text(s);
+                    if let Some(w) = weak.upgrade() {
+                        w.set_copy_flashed(true);
+                        let weak_c = weak.clone();
+                        hoverdict_core::runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(900)).await;
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(w) = weak_c.upgrade() {
+                                    w.set_copy_flashed(false);
+                                }
+                            });
+                        });
+                    }
+                }
             });
         }
 
@@ -313,7 +348,7 @@ impl OverlayController {
             g.tools_pos = tools_pos;
             g.is_selection = payload.is_selection;
             g.truncated_blocks = payload.truncated_blocks;
-            g.pinned = false;
+            g.pinned = payload.pinned;
             #[cfg(target_os = "macos")]
             if !same_page {
                 g.macos_peeking = false;
@@ -343,7 +378,7 @@ impl OverlayController {
         win.global::<crate::Theme>().set_dark(payload.dark);
         win.set_space_peeking(false);
         win.set_eye_peeking(false);
-        win.set_pinned(false);
+        win.set_pinned(payload.pinned);
         win.set_has_preserved_original(false);
         win.set_all_preserved_revealed(false);
         win.set_is_selection(payload.is_selection);
@@ -924,12 +959,67 @@ fn avoid_popout_overlap(
     built.item.pop_y = py as f32;
 }
 
+fn format_qr_card_label(content: &str, url: Option<&str>) -> String {
+    let raw = url.unwrap_or(content).trim();
+    let stripped = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .unwrap_or(raw)
+        .trim_end_matches('/');
+    if stripped.is_empty() {
+        raw.to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
 fn build_block_item(
     b: &OverlayBlockData,
     err: Option<&str>,
     revealed: bool,
     geom: OverlayGeom,
 ) -> BuiltBlockItem {
+    if b.is_qr {
+        let eff_rect = (b.x, b.y, b.w, b.h);
+        let box_h_px = (b.h * geom.content_h).max(16.0);
+        let font_px = (box_h_px * 0.16).clamp(11.0, 14.0) as f32;
+        let display_label = format_qr_card_label(&b.text, b.link_url.as_deref());
+        let visible = b.w > 1e-4 && b.h > 1e-4 && !b.text.trim().is_empty();
+        return BuiltBlockItem {
+            item: OverlayBlockItem {
+                idx: b.idx as i32,
+                x_pct: eff_rect.0 as f32,
+                y_pct: eff_rect.1 as f32,
+                w_pct: eff_rect.2 as f32,
+                h_pct: eff_rect.3 as f32,
+                bg: Color::from_rgb_u8(255, 255, 255),
+                fg: Color::from_rgb_u8(33, 31, 28),
+                has_backdrop: false,
+                backdrop: slint::Image::default(),
+                text: b.text.clone().into(),
+                loading: false,
+                has_error: false,
+                font_size: font_px,
+                bold: false,
+                center_v: true,
+                visible,
+                compact: false,
+                preserved_original: false,
+                revealed: false,
+                pop_x: 0.0,
+                pop_y: 0.0,
+                pop_w: 0.0,
+                pop_h: 0.0,
+                pop_font_size: 12.0,
+                is_qr: true,
+                link_url: b.link_url.clone().unwrap_or_default().into(),
+                display_label: display_label.into(),
+            },
+            eff_rect,
+            pop_rect: (0.0, 0.0, 0.0, 0.0),
+        };
+    }
+
     let suppressed = b.w <= 1e-4 || b.h <= 1e-4;
     let has_error = err.is_some();
     let display_text = if has_error {
@@ -1014,6 +1104,9 @@ fn build_block_item(
             pop_w: pop_rect.2 as f32,
             pop_h: pop_rect.3 as f32,
             pop_font_size,
+            is_qr: false,
+            link_url: slint::SharedString::default(),
+            display_label: slint::SharedString::default(),
         },
         eff_rect,
         pop_rect,
@@ -1370,6 +1463,8 @@ mod tests {
             backdrop: None,
             text: "文件".into(),
             loading: false,
+            is_qr: false,
+            link_url: None,
         };
 
         // 19x17 File with 0 safe margin cannot fit "文件" -> stays hidden
@@ -1417,6 +1512,8 @@ mod tests {
             backdrop: None,
             text: "这是一段比选框更长的中文译文".into(),
             loading: false,
+            is_qr: false,
+            link_url: None,
         };
         let ocr_geom = OverlayGeom {
             content_x: 0.0,
@@ -1480,6 +1577,8 @@ mod tests {
                     backdrop: None,
                     text: text.into(),
                     loading: false,
+                    is_qr: false,
+                    link_url: None,
                 },
                 error: err.map(str::to_string),
                 visible_fit: vis,
@@ -1557,6 +1656,8 @@ mod tests {
             backdrop: None,
             text: "翻译超时".into(),
             loading: false,
+            is_qr: false,
+            link_url: None,
         };
         let built = build_block_item(&blk, Some("翻译超时"), false, ocr_geom);
         assert!(built.item.has_error);
@@ -1595,6 +1696,8 @@ mod tests {
             backdrop: None,
             text: "这是一段保留原图的完整译文".into(),
             loading: false,
+            is_qr: false,
+            link_url: None,
         };
         let mut b1 = build_block_item(&mk_blk(0, 0.2), None, true, geom);
         let mut b2 = build_block_item(&mk_blk(1, 0.22), None, true, geom);

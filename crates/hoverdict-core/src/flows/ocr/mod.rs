@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::geometry::monitor_scale_at;
 use crate::platform::clipboard::write_clipboard;
 use crate::platform::ocr::ppocr::formula::{self, Region};
+use crate::platform::ocr::qr::{self, QrDetection};
 use crate::platform::ocr::{
     capture_interactive_area, ocr_image_file_with_route, ocr_rgb_blocks_with_route,
     ocr_rgb_text_with_route, CapturedFileOwnership, OcrBlocksOutcome,
@@ -218,6 +219,7 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
         } else {
             cfg_snap.ocr.formula_snip.clone()
         };
+        let qr_detect = cfg_snap.ocr_qr_detect;
 
         if let Some([rx, ry, rw, rh]) = rect_opt.filter(|_| overlay_requested) {
             ctx.state.overlay.set_last_ocr_rect(Some([rx, ry, rw, rh]));
@@ -230,6 +232,8 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                 overlay_route,
                 formula_mode,
                 ocr_cpu_threads,
+                qr_detect,
+                false,
             )
             .await;
             return;
@@ -239,18 +243,33 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
             let p = path.clone();
             let route = snip_route.clone();
             move || {
-                if formula_mode != "off" {
+                if formula_mode != "off" || qr_detect {
                     let mut rgb = load_capture(rgb_opt, p)?;
+                    let qrs = if qr_detect {
+                        qr::detect_qr_codes(&rgb)
+                    } else {
+                        Vec::new()
+                    };
                     let regions = detect_regions(&rgb, &formula_mode, ocr_cpu_threads)?;
                     for &r in &regions {
                         r.mask(&mut rgb);
                     }
-                    if !regions.is_empty() && blank_after_mask(&rgb) {
-                        return Err("仅检测到公式，未更改剪贴板".into());
-                    }
-                    let text = ocr_rgb_text_with_route(&rgb, &route, ocr_cpu_threads)?;
-                    if !regions.is_empty() && text.trim().is_empty() {
-                        return Err("仅检测到公式，未更改剪贴板".into());
+                    let text = if !regions.is_empty() && blank_after_mask(&rgb) {
+                        String::new()
+                    } else {
+                        ocr_rgb_text_with_route(&rgb, &route, ocr_cpu_threads)?
+                    };
+                    if text.trim().is_empty() {
+                        if !qrs.is_empty() {
+                            return Ok(qrs
+                                .into_iter()
+                                .map(|q| q.content)
+                                .collect::<Vec<_>>()
+                                .join("\n"));
+                        }
+                        if !regions.is_empty() {
+                            return Err("仅检测到公式，未更改剪贴板".into());
+                        }
                     }
                     return Ok(text);
                 }
@@ -320,11 +339,16 @@ async fn run_overlay_ocr_on_capture(
     overlay_route: crate::core::config::OcrRouteConfig,
     formula_mode: String,
     ocr_cpu_threads: u32,
+    qr_detect: bool,
+    preserve_pinned: bool,
 ) {
     // Allocate overlay generation BEFORE OCR starts so a newer capture immediately
     // supersedes any older in-flight OCR/translation pass.
     let seq = ctx.state.overlay.seq.fetch_add(1, Ordering::SeqCst) + 1;
-    ctx.state.overlay.pinned.store(false, Ordering::SeqCst);
+    ctx.state
+        .overlay
+        .pinned
+        .store(preserve_pinned, Ordering::SeqCst);
 
     // Show immediate non-blocking status pill right after capture so the user
     // gets instant feedback (<50ms) while the original screen remains 100% readable.
@@ -347,6 +371,7 @@ async fn run_overlay_ocr_on_capture(
             content_h: layout.content_h,
             tools_pos: layout.tools_pos,
             is_selection: false,
+            pinned: preserve_pinned,
             truncated_blocks: 0,
             blocks: Vec::new(),
         });
@@ -363,19 +388,43 @@ async fn run_overlay_ocr_on_capture(
                 return Err("已取消".into());
             }
             let mut leaders = crate::platform::ocr::toc::LeaderCache::default();
-            let outcome = with_masked_capture(&mut rgb, &regions, |masked| {
-                if !regions.is_empty() && blank_after_mask(masked) {
-                    return Ok(OcrBlocksOutcome::Empty);
-                }
-                ocr_rgb_blocks_with_route(
-                    masked,
-                    &regions,
-                    &overlay_route,
-                    ocr_cpu_threads,
-                    &mut leaders,
-                )
-            })?;
-            Ok::<_, String>((outcome, rgb, regions, leaders))
+            // When formula masking is off, run optional QR detection in parallel with OCR
+            // over the shared immutable RGB buffer so it adds ~0 ms to wall-clock latency.
+            let (outcome, qrs): (OcrBlocksOutcome, Vec<QrDetection>) =
+                if qr_detect && regions.is_empty() {
+                    std::thread::scope(|s| {
+                        let qr_handle = s.spawn(|| qr::detect_qr_codes(&rgb));
+                        let ocr_res = ocr_rgb_blocks_with_route(
+                            &rgb,
+                            &regions,
+                            &overlay_route,
+                            ocr_cpu_threads,
+                            &mut leaders,
+                        );
+                        let qrs = qr_handle.join().unwrap_or_default();
+                        ocr_res.map(|o| (o, qrs))
+                    })?
+                } else {
+                    let qrs = if qr_detect {
+                        qr::detect_qr_codes(&rgb)
+                    } else {
+                        Vec::new()
+                    };
+                    let outcome = with_masked_capture(&mut rgb, &regions, |masked| {
+                        if !regions.is_empty() && blank_after_mask(masked) {
+                            return Ok(OcrBlocksOutcome::Empty);
+                        }
+                        ocr_rgb_blocks_with_route(
+                            masked,
+                            &regions,
+                            &overlay_route,
+                            ocr_cpu_threads,
+                            &mut leaders,
+                        )
+                    })?;
+                    (outcome, qrs)
+                };
+            Ok::<_, String>((outcome, rgb, regions, leaders, qrs))
         }
     })
     .await
@@ -391,19 +440,24 @@ async fn run_overlay_ocr_on_capture(
         Ok((
             OcrBlocksOutcome::Blocks {
                 full_text,
-                blocks,
+                mut blocks,
                 img_w,
                 img_h,
             },
             rgb,
             regions,
             leaders,
-        )) if !blocks.is_empty() => {
+            qrs,
+        )) if !blocks.is_empty() || !qrs.is_empty() => {
+            if !qrs.is_empty() {
+                blocks.retain(|b| !qr::overlaps_any_qr((b.x, b.y, b.w, b.h), &qrs));
+            }
             crate::core::log::info(
                 "ocr",
                 &format!(
-                    "interactive overlay blocks={} chars={}",
+                    "interactive overlay blocks={} qrs={} chars={}",
                     blocks.len(),
+                    qrs.len(),
                     full_text.chars().count()
                 ),
             );
@@ -412,6 +466,7 @@ async fn run_overlay_ocr_on_capture(
                 seq,
                 full_text,
                 blocks,
+                qrs,
                 img_w,
                 img_h,
                 rgb,
@@ -421,11 +476,32 @@ async fn run_overlay_ocr_on_capture(
             )
             .await;
         }
-        Ok((_, _, regions, _)) if !regions.is_empty() => {
+        Ok((_, rgb, regions, leaders, qrs)) if !qrs.is_empty() => {
+            let (img_w, img_h) = rgb.dimensions();
+            crate::core::log::info(
+                "ocr",
+                &format!("interactive overlay qr-only qrs={}", qrs.len()),
+            );
+            overlay::run_ocr_blocks_overlay(
+                &ctx,
+                seq,
+                String::new(),
+                Vec::new(),
+                qrs,
+                img_w,
+                img_h,
+                rgb,
+                leaders,
+                &regions,
+                [rx, ry, rw, rh],
+            )
+            .await;
+        }
+        Ok((_, _, regions, _, _)) if !regions.is_empty() => {
             ctx.destroy_window(crate::ui_host::WindowId::Overlay);
             send_notification("HoverDict OCR", "已保留公式，未检测到其他文字");
         }
-        Ok((OcrBlocksOutcome::FilteredGraphicOnly, _, _, _)) => {
+        Ok((OcrBlocksOutcome::FilteredGraphicOnly, _, _, _, _)) => {
             crate::core::log::info("ocr", "interactive overlay skipped pure-graphic region");
             if ctx.state.overlay.seq.load(Ordering::SeqCst) == seq {
                 ctx.destroy_window(crate::ui_host::WindowId::Overlay);
@@ -466,6 +542,8 @@ pub fn refresh_last_ocr_region(ctx: Arc<AppContext>) {
     {
         return;
     }
+
+    let was_pinned = ctx.state.overlay.pinned.load(Ordering::SeqCst);
 
     crate::runtime::spawn(async move {
         let _capture_guard = OcrCaptureGuard(Arc::clone(&ctx));
@@ -513,6 +591,8 @@ pub fn refresh_last_ocr_region(ctx: Arc<AppContext>) {
             cfg_snap.ocr.overlay.clone(),
             cfg_snap.ocr.formula_overlay.clone(),
             cfg_snap.ocr.cpu_threads,
+            cfg_snap.ocr_qr_detect,
+            was_pinned,
         )
         .await;
     });

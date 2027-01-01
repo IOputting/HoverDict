@@ -192,8 +192,13 @@ where
                 // A counter works with both the read-only tap and snapshot fallback.
                 let ctrl_down = mods.contains(&"ctrl");
                 let count = hd_scroll_count();
-                if scroll_count != count && (ctrl_down || ctrl_was_down) {
-                    emit_all(sm.on_ctrl_scroll());
+                if scroll_count != count {
+                    if ctrl_down || ctrl_was_down {
+                        emit_all(sm.on_ctrl_scroll());
+                    }
+                    if !recording {
+                        on_event(InputAction::ScrollWheel);
+                    }
                 }
                 scroll_count = count;
                 ctrl_was_down = ctrl_down;

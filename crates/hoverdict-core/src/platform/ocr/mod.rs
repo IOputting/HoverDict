@@ -8,6 +8,7 @@ mod linux;
 mod macos;
 pub mod ppocr;
 mod preprocess;
+pub(crate) mod qr;
 mod tesseract;
 mod text_score;
 pub(crate) mod toc;

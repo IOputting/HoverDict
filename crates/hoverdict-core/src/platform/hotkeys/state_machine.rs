@@ -1083,7 +1083,7 @@ impl InputStateMachine {
         if recording {
             Vec::new()
         } else {
-            vec![InputAction::Dismiss]
+            vec![InputAction::ScrollWheel]
         }
     }
 
@@ -1726,10 +1726,10 @@ mod tests {
         );
         assert!(matches!(pk.as_slice(), [InputAction::OverlayPeek(true)]));
 
-        // Scroll wheel dismisses
+        // Scroll wheel emits ScrollWheel
         assert!(matches!(
             sm.on_scroll_wheel(false).as_slice(),
-            [InputAction::Dismiss]
+            [InputAction::ScrollWheel]
         ));
 
         // Syncing empty pressed codes (after device disconnect/prune) clears stuck keys
