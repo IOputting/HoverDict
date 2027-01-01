@@ -2796,7 +2796,7 @@ export component SettingsWindow inherits Window {
                                     PillBtn { label: "刷新"; clicked => { root.refresh-running-apps(); } }
                                 }
                                 Text {
-                                    text: "可直接编辑进程名，用逗号分隔。建议游戏使用无边框全屏，独占全屏可能无法捕获或显示译文。";
+                                    text: "可用逗号分隔多个进程。建议先用窗口模式，独占全屏时可能看不到译文或导致游戏退出。";
                                     wrap: word-wrap;
                                     font-size: Theme.fs-xs;
                                     color: Theme.muted;
@@ -2835,10 +2835,15 @@ export component SettingsWindow inherits Window {
                                 }
                             }
                             SectionCard {
-                                title: "截图翻译区域";
+                                title: "截图翻译";
                                 badge: root.hk-ocr-translate;
+                                CheckRow {
+                                    label: "原地覆盖译文（与普通 OCR 共用）";
+                                    checked <=> root.ocr-overlay-replace;
+                                    toggled(_) => { root.capture-changed(); }
+                                }
                                 ThemedCombo {
-                                    model: ["每次手动框选", "记住首次框选区域", "画面底部字幕区（适合锁定鼠标的游戏）"];
+                                    model: ["每次重新框选", "记住选区，按键刷新", "底部字幕区（适合锁定鼠标的游戏）"];
                                     current-index <=> root.game-region-idx;
                                     selected(_) => { root.game-changed(); }
                                 }
@@ -2846,10 +2851,18 @@ export component SettingsWindow inherits Window {
                                     text: root.game-region-idx == 2
                                         ? "按截图翻译快捷键，直接识别画面下三分之一的中央区域，无需移动鼠标。"
                                         : root.game-region-idx == 1
-                                        ? "首次按截图翻译快捷键后拖动左键框选。再按一次翻译同一区域，间隔约半秒连按两次可重新框选。切出游戏后清除区域。"
-                                        : "每次按截图翻译快捷键后拖动左键框选，Esc 取消。游戏可能同时响应按键或鼠标。";
+                                        ? "首次拖动框选，之后按快捷键刷新同一区域。按 Esc 清除选区，再按快捷键即可重选。"
+                                        : "每次按快捷键都可以重新拖动框选。松开左键翻译，按 Esc 取消。";
                                     font-size: Theme.fs-sm;
                                     color: Theme.text;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: root.ocr-overlay-replace
+                                        ? "译文覆盖在原文上，12 秒后隐藏。按 Esc 可提前关闭。游戏仍可能响应这些按键。"
+                                        : "译文在游戏窗口下方显示 6 秒。游戏仍可能响应这些按键。";
+                                    font-size: Theme.fs-xs;
+                                    color: Theme.muted;
                                     wrap: word-wrap;
                                 }
                             }

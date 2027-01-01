@@ -1,6 +1,8 @@
 //! In-place OCR block overlay and selection replacement overlay flows.
 
 mod color;
+#[cfg(target_os = "windows")]
+pub(crate) mod game_overlay;
 mod context;
 mod layout;
 mod translate;

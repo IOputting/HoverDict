@@ -1,5 +1,8 @@
 //! A non-interactive, click-through HUD owned by the game worker thread.
+mod paint;
 use super::{diagnostics::Trace, Area};
+use crate::flows::game_overlay::Block;
+use paint::{Content, KEY};
 use std::{
     cell::RefCell,
     mem::zeroed,
@@ -17,37 +20,13 @@ use windows_sys::{
 
 thread_local! {
     // Keep translations out of the window title and never pass Rust pointers to Win32.
-    static CAPTION: RefCell<(Vec<u16>, i32)> = const { RefCell::new((Vec::new(), 0)) };
+    static CONTENT: RefCell<Content> = const { RefCell::new(Content::Empty) };
 }
 
 const STYLE: u32 =
     WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TOPMOST;
 const NO_FOCUS: u32 = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
 const CHECK_INTERVAL: Duration = Duration::from_millis(250);
-const FORMAT: u32 = DT_WORDBREAK | DT_NOPREFIX | DT_CENTER;
-
-unsafe fn draw(dc: HDC, rect: &mut RECT, text: &[u16], size: i32, flags: u32) {
-    let font = CreateFontW(
-        -size,
-        0,
-        0,
-        0,
-        FW_SEMIBOLD as i32,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        0,
-        0,
-        CLEARTYPE_QUALITY as u32,
-        0,
-        w!("Microsoft YaHei UI"),
-    );
-    let old = SelectObject(dc, font);
-    DrawTextW(dc, text.as_ptr(), text.len() as i32, rect, FORMAT | flags);
-    SelectObject(dc, old);
-    DeleteObject(font);
-}
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
@@ -58,23 +37,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let dc = BeginPaint(hwnd, &mut ps);
             let mut rect: RECT = zeroed();
             GetClientRect(hwnd, &mut rect);
-            CAPTION.with_borrow(|(text, size)| {
-                let brush = GetStockObject(DC_BRUSH);
-                if text.is_empty() {
-                    SetDCBrushColor(dc, 0x00ffd248);
-                    FillRect(dc, &rect, brush);
-                } else {
-                    SetDCBrushColor(dc, 0x00231912);
-                    FillRect(dc, &rect, brush);
-                    SetTextColor(dc, 0x00ffffff);
-                    SetBkMode(dc, TRANSPARENT as i32);
-                    rect.left += 14;
-                    rect.right -= 14;
-                    rect.top += 9;
-                    rect.bottom -= 9;
-                    draw(dc, &mut rect, text, *size, DT_END_ELLIPSIS);
-                }
-            });
+            CONTENT.with_borrow(|content| paint::render(dc, rect, content));
             EndPaint(hwnd, &ps);
             0
         }
@@ -88,6 +51,8 @@ pub(super) struct Hud {
     trace: Trace,
     last_check: Instant,
     above: Option<bool>,
+    dark: bool,
+    size: i32,
 }
 
 impl Hud {
@@ -121,8 +86,16 @@ impl Hud {
                 trace,
                 last_check: Instant::now(),
                 above: None,
+                dark: false,
+                size: 14,
             })
         }
+    }
+
+    pub fn set_theme(&mut self, dark: bool, font_size: u32) {
+        let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.game) };
+        self.dark = dark;
+        self.size = (font_size.clamp(12, 20) * dpi.clamp(96, 288) / 96) as i32;
     }
 
     pub fn pump(&mut self) {
@@ -141,7 +114,7 @@ impl Hud {
     pub fn hide(&mut self) {
         self.above = None;
         unsafe { ShowWindow(self.hwnd, SW_HIDE) };
-        CAPTION.with_borrow_mut(|(text, _)| text.clear());
+        CONTENT.set(Content::Empty);
     }
 
     pub fn ready(&self) -> bool {
@@ -202,11 +175,12 @@ impl Hud {
         }
     }
 
-    fn show(&mut self, area: Area, alpha: u8) {
+    fn show(&mut self, area: Area, content: Content) {
+        CONTENT.set(content);
         // Create the HUD in the topmost band. Moving it (especially on every
         // drag event) must not renegotiate the z-order or activate a window.
         unsafe {
-            if SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA) == 0
+            if SetLayeredWindowAttributes(self.hwnd, KEY, 255, LWA_COLORKEY) == 0
                 || SetWindowPos(
                     self.hwnd,
                     null_mut(),
@@ -230,14 +204,35 @@ impl Hud {
     }
 
     pub fn selection(&mut self, bounds: Area, area: Area) {
-        CAPTION.with_borrow_mut(|(text, _)| text.clear());
+        let size = self.size * 4 / 5;
+        let extra = if area.y >= size * 2 && area.w >= size * 8 {
+            size * 2
+        } else {
+            0
+        };
+        self.show(
+            Area {
+                x: bounds.x + area.x,
+                y: bounds.y + area.y - extra,
+                w: area.w,
+                h: area.h + extra,
+            },
+            Content::Selection { size, extra },
+        );
+    }
+
+    pub fn overlay(&mut self, bounds: Area, area: Area, blocks: Vec<Block>) {
+        if !area.fits(bounds.w, bounds.h) {
+            self.hide();
+            return;
+        }
         self.show(
             Area {
                 x: bounds.x + area.x,
                 y: bounds.y + area.y,
                 ..area
             },
-            82,
+            Content::Blocks(blocks),
         );
     }
 
@@ -245,31 +240,26 @@ impl Hud {
         if bounds.w < 160 || bounds.h < 80 {
             return;
         }
-        let size = (bounds.h / 45).clamp(18, 40);
-        let max_width = (bounds.w * 4 / 5).min(size * if pointer.is_some() { 19 } else { 38 });
+        let size = self.size.min(bounds.w / 9).min(bounds.h / 4);
+        let max_width = (bounds.w - 4 * size).min(size * if pointer.is_some() { 20 } else { 38 });
         let text: Vec<_> = crate::core::text::truncate_chars(message, 600)
             .encode_utf16()
             .collect();
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: max_width,
-            bottom: 0,
-        };
-        unsafe {
+        let (tw, th) = unsafe {
             let dc = GetDC(self.hwnd);
-            draw(dc, &mut rect, &text, size, DT_CALCRECT);
+            let measured = paint::measure(dc, &text, max_width, size, false);
             ReleaseDC(self.hwnd, dc);
-        }
-        let w = rect.right.clamp(60, max_width) + 28;
-        let h = rect.bottom.max(size).min(bounds.h / 2) + 18;
+            measured
+        };
+        let w = tw.clamp(size, max_width) + size * 4;
+        let h = th.max(size).min(bounds.h / 2) + size * 3 / 2;
         let (x, y) = match pointer {
             Some((px, py)) => (
-                (px + 16).clamp(bounds.x, bounds.x + bounds.w - w),
-                if py + 24 + h <= bounds.y + bounds.h {
-                    py + 24
+                (px + size).clamp(bounds.x, bounds.x + bounds.w - w),
+                if py + size + h <= bounds.y + bounds.h {
+                    py + size
                 } else {
-                    (py - h - 12).max(bounds.y)
+                    (py - h - size / 2).max(bounds.y)
                 },
             ),
             None => (
@@ -277,8 +267,14 @@ impl Hud {
                 bounds.y + bounds.h * 9 / 10 - h,
             ),
         };
-        CAPTION.with_borrow_mut(|slot| *slot = (text, size));
-        self.show(Area { x, y, w, h }, 232);
+        self.show(
+            Area { x, y, w, h },
+            Content::Caption {
+                text,
+                size,
+                dark: self.dark,
+            },
+        );
     }
 }
 
@@ -354,6 +350,37 @@ fn prompt_selection_and_result_stay_above_a_native_window_without_activation() {
     assert!(hud.above_game());
     hud.hide();
     assert!(!hud.ready() && !hud.above_game());
+    let crop = Area {
+        x: 30,
+        y: 40,
+        w: 225,
+        h: 92,
+    };
+    hud.overlay(
+        Area {
+            x: 102,
+            y: 76,
+            ..bounds
+        },
+        crop,
+        vec![Block {
+            rect: [5, 10, 100, 26],
+            line_height: 22,
+            bg: "#112233".into(),
+            fg: "#ffffff".into(),
+            bold: false,
+            text: "继续".into(),
+        }],
+    );
+    let mut actual: RECT = unsafe { zeroed() };
+    assert_ne!(unsafe { GetWindowRect(hud.hwnd, &mut actual) }, 0);
+    assert_eq!(
+        (actual.left, actual.top, actual.right, actual.bottom),
+        (132, 116, 357, 208)
+    );
+    assert!(hud.ready() && hud.above_game());
+    assert_ne!(unsafe { GetForegroundWindow() }, hud.hwnd);
+    hud.hide();
     hud.caption(bounds, Some((10, 10)), "Result");
     assert!(hud.ready() && hud.above_game());
     assert_ne!(unsafe { GetForegroundWindow() }, hud.hwnd);

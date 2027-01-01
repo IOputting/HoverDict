@@ -635,7 +635,7 @@ impl Default for GameConfig {
             capture: GameCapture::Dxgi,
             strict_ocr: true,
             diagnostics: true,
-            fixed_region: true,
+            fixed_region: false,
             subtitle_band: false,
         }
     }

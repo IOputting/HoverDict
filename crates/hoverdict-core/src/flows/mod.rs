@@ -1,5 +1,7 @@
 mod hover;
 mod ocr;
+#[cfg(target_os = "windows")]
+pub(crate) use ocr::game_overlay;
 mod selection;
 
 pub use hover::{

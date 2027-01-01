@@ -5,11 +5,22 @@ use crate::{
         lang::{detect_language, resolve_target_language},
         text::is_single_word_query,
     },
+    flows::game_overlay,
     platform::ocr::{ocr_rgb_text_with_route, ocr_word_at_crop_cancellable, HoverOcrHints},
     services::{select_hover_services, select_overlay_services},
     state::AppState,
 };
 use std::{sync::Arc, time::Duration};
+
+enum Recognized {
+    Text(String),
+    Page(game_overlay::Page),
+}
+
+pub(super) enum Output {
+    Text(String),
+    Overlay(Vec<game_overlay::Block>),
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Request {
@@ -24,7 +35,7 @@ impl Request {
         self,
         cfg: &AppConfig,
         captured: std::sync::mpsc::Sender<()>,
-    ) -> Result<String, String> {
+    ) -> Result<Recognized, String> {
         let trace = Trace::new(&cfg.game);
         if !cfg.game.enabled || !self.target.current() {
             return Err("游戏窗口已切换".into());
@@ -57,7 +68,11 @@ impl Request {
                 &hints,
                 None,
             )
+            .map(Recognized::Text)
             .ok_or_else(|| "鼠标下未识别到单词，请对准文字或用截图翻译".into());
+        }
+        if !self.copy && cfg.ocr_overlay_replace {
+            return game_overlay::recognize(&image, cfg).map(Recognized::Page);
         }
         let route = if self.copy {
             &cfg.ocr.snip_text
@@ -66,9 +81,9 @@ impl Request {
         };
         let text = ocr_rgb_text_with_route(&image, route, cfg.ocr.cpu_threads)?;
         if text.trim().is_empty() {
-            Err("未识别到文字，请检查区域或尝试无边框窗口模式".into())
+            Err("未识别到文字，请检查区域或使用窗口模式".into())
         } else {
-            Ok(text)
+            Ok(Recognized::Text(text))
         }
     }
 
@@ -76,7 +91,7 @@ impl Request {
         self,
         state: Arc<AppState>,
         captured: std::sync::mpsc::Sender<()>,
-    ) -> Result<String, String> {
+    ) -> Result<Output, String> {
         // Dropping a blocking JoinHandle cannot stop a driver call. Bound the number
         // of outstanding GPU readbacks even across rapid cancellation and re-entry.
         static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -92,9 +107,21 @@ impl Request {
         .map_err(|_| "游戏识别线程异常")?
         .inspect_err(|_| trace.record("recognition.failed"))?;
         trace.record("ocr.ok");
+        let text = match text {
+            Recognized::Page(page) => {
+                trace.record("translation.start");
+                return page
+                    .translate(&state, &cfg, || {
+                        self.target.current() && state.config_snapshot().game == cfg.game
+                    })
+                    .await
+                    .map(Output::Overlay);
+            }
+            Recognized::Text(text) => text,
+        };
         if self.copy {
             // The foreground worker checks ownership again before clipboard writes.
-            return Ok(text);
+            return Ok(Output::Text(text));
         }
         if text.chars().count() > crate::state::MAX_SELECTION_CHARS {
             return Err("文字过多，请缩小游戏识别区域".into());
@@ -137,11 +164,11 @@ impl Request {
                     .join("；");
             }
             if !translated.trim().is_empty() {
-                return Ok(if hover {
+                return Ok(Output::Text(if hover {
                     format!("{text}  ·  {translated}")
                 } else {
                     translated
-                });
+                }));
             }
         }
         Err("翻译失败，请检查网络和已启用的翻译服务".into())

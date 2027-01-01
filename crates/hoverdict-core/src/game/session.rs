@@ -1,6 +1,9 @@
 use super::{
-    diagnostics::Trace, foreground, guard, hud::Hud, lookup::Request, Area, GameCapture,
-    GameConfig, Target,
+    diagnostics::Trace,
+    foreground, guard,
+    hud::Hud,
+    lookup::{Output, Request},
+    Area, GameCapture, GameConfig, Target,
 };
 use crate::{
     platform::{clipboard::write_clipboard, cursor::query_pointer_fast, hotkeys::InputAction},
@@ -254,7 +257,7 @@ fn monitor(ctx: Arc<AppContext>, rx: mpsc::Receiver<Event>) {
 struct Job {
     request: Request,
     captured: mpsc::Receiver<()>,
-    task: tokio::task::JoinHandle<Result<String, String>>,
+    task: tokio::task::JoinHandle<Result<Output, String>>,
 }
 
 struct Selection {
@@ -312,6 +315,8 @@ impl Session {
             return None;
         };
         trace.record("session.enter");
+        let cfg = ctx.state.config_snapshot();
+        hud.set_theme(crate::ui_host::resolve_dark(&cfg), cfg.font_size);
         OWNER.store(target.hwnd, Ordering::Release);
         ctx.state.hover.seq.fetch_add(1, Ordering::SeqCst);
         let gesture = ctx.state.selection.begin_gesture();
@@ -325,8 +330,8 @@ impl Session {
             target.bounds,
             None,
             match game.capture {
-                GameCapture::Dxgi => "HoverDict   ·   游戏模式已接管   ·   DXGI",
-                GameCapture::Wgc => "HoverDict   ·   游戏模式已接管   ·   WGC",
+                GameCapture::Dxgi => "游戏模式已接管  ·  DXGI",
+                GameCapture::Wgc => "游戏模式已接管  ·  WGC",
             },
         );
         Some(Self {
@@ -355,7 +360,10 @@ impl Session {
     fn input(&mut self, ctx: &AppContext, game: &GameConfig, action: Action) {
         let b = self.target.bounds;
         match action {
-            Action::Cancel => self.clear(),
+            Action::Cancel => {
+                self.fixed = FixedRegion::default();
+                self.clear();
+            }
             Action::CancelHover => {
                 if self
                     .job
@@ -400,8 +408,12 @@ impl Session {
                         preview: None,
                     });
                     self.until = Some(Instant::now() + Duration::from_secs(20));
-                    self.hud
-                        .caption(b, None, "游戏模式   ·   拖动左键框选   ·   Esc 取消");
+                    let prompt = if game.fixed_region {
+                        "拖动框选  ·  Esc 清除选区"
+                    } else {
+                        "拖动框选  ·  Esc 取消"
+                    };
+                    self.hud.caption(b, None, prompt);
                     if !self.hud.ready() {
                         // Never start intercepting clicks for an invisible prompt.
                         self.trace.record("selection.no_prompt");
@@ -471,11 +483,8 @@ impl Session {
         // Only show progress after copying the frame, so DXGI cannot read our own text.
         if let Some(job) = &self.job {
             if job.captured.try_recv().is_ok() && !job.task.is_finished() {
-                self.hud.caption(
-                    self.target.bounds,
-                    job.request.pointer,
-                    "游戏模式   ·   正在识别…",
-                );
+                self.hud
+                    .caption(self.target.bounds, job.request.pointer, "正在识别…");
             }
         }
         if let Some(sel) = &mut self.selecting {
@@ -503,12 +512,25 @@ impl Session {
                 "result.failed"
             });
             let message = match result {
-                Ok(text) if job.request.copy => String::from(if write_clipboard(&text) {
-                    "已复制识别文字"
-                } else {
-                    "写入剪贴板失败"
-                }),
-                Ok(text) | Err(text) => text,
+                Ok(Output::Overlay(blocks)) => {
+                    self.hud
+                        .overlay(self.target.bounds, job.request.area, blocks);
+                    self.trace.record(if self.hud.ready() {
+                        "overlay.present"
+                    } else {
+                        "overlay.hidden"
+                    });
+                    self.until = Some(Instant::now() + Duration::from_secs(12));
+                    return;
+                }
+                Ok(Output::Text(text)) if job.request.copy => {
+                    String::from(if write_clipboard(&text) {
+                        "已复制识别文字"
+                    } else {
+                        "写入剪贴板失败"
+                    })
+                }
+                Ok(Output::Text(text)) | Err(text) => text,
             };
             self.hud
                 .caption(self.target.bounds, job.request.pointer, &message);
@@ -538,6 +560,8 @@ fn fixed_region_is_session_local_and_can_be_reselected() {
     let mut fixed = FixedRegion::default();
     assert_eq!(fixed.next(&cfg, bounds, now), None);
     fixed.area = bounds.region((300, 700), (1300, 990));
+    assert_eq!(fixed.next(&cfg, bounds, now + Duration::from_secs(2)), None);
+    cfg.fixed_region = true;
     assert_eq!(
         fixed.next(&cfg, bounds, now + Duration::from_secs(2)),
         fixed.area

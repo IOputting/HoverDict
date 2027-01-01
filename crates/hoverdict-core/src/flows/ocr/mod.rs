@@ -1,4 +1,6 @@
 mod overlay;
+#[cfg(target_os = "windows")]
+pub(crate) use overlay::game_overlay;
 #[cfg(target_os = "linux")]
 mod snip;
 
