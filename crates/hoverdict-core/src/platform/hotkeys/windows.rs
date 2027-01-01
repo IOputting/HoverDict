@@ -123,6 +123,7 @@ fn ctrl_zoom_hook_accepts_both_wheels_and_injected_touchpad_deltas() {
         adapter.on_mouse(msg, &mouse);
         assert!(!adapter.sm.needs_timer());
         assert!(adapter.sm.on_timer::<WinKeyMap>(now + Duration::from_secs(1), false).is_empty());
+        assert_eq!(rx.try_recv().ok(), Some(InputAction::ScrollWheel));
         assert!(rx.try_recv().is_err());
     }
 }
