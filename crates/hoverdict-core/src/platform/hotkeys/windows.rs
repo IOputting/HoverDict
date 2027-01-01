@@ -117,7 +117,7 @@ fn ctrl_zoom_hook_accepts_both_wheels_and_injected_touchpad_deltas() {
         mouse.mouseData = (delta as u32) << 16;
         mouse.flags = flags;
         adapter.on_mouse(msg, &mouse);
-        assert!(rx.try_recv().is_err());
+        assert_eq!(rx.try_recv().ok(), Some(InputAction::ScrollWheel));
         adapter.sm.on_key::<WinKeyMap>(VK_LCONTROL, true, now, false, |_| true, None, false);
         assert!(adapter.sm.needs_timer());
         adapter.on_mouse(msg, &mouse);
@@ -404,7 +404,7 @@ impl HookAdapter {
                     self.sync_timer();
                 }
                 if !is_hotkey_recording() {
-                    (self.on_event)(InputAction::ScrollWheel);
+                    let _ = self.tx.send(InputAction::ScrollWheel);
                 }
             }
             return MouseHookOutcome::Pass;
