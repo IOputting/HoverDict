@@ -273,7 +273,7 @@ pub async fn translate(
                 continue;
             }
             if let Some(txt) = data.pointer("/0/translations/0/text").and_then(|v| v.as_str()) {
-                res.translated_text = txt.trim().to_string();
+                res.translated_text = crate::core::text::decode_html_entities(txt.trim());
                 if let Some(det) = data
                     .pointer("/0/detectedLanguage/language")
                     .and_then(|v| v.as_str())

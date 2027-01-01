@@ -715,6 +715,51 @@ fn is_definition_bullet_line(s: &str) -> bool {
     head.contains(" — ") || head.contains(" – ") || head.contains("—")
 }
 
+/// Detect colon-labeled bullet/changelog items such as `"macOS Space peek: ..."`,
+/// `"Overlay popout layout: ..."`, or `"功能说明：..."` even when OCR drops the
+/// leading `"•"` dot glyph.
+fn is_colon_labeled_bullet_line(s: &str) -> bool {
+    let t = s.trim_start();
+    let Some(first) = t.chars().next() else {
+        return false;
+    };
+    let first_token = t.split_whitespace().next().unwrap_or("");
+    let starts_like_topic = first.is_ascii_uppercase()
+        || is_cjk(first)
+        || (first.is_ascii_lowercase()
+            && first_token.chars().skip(1).any(|c| c.is_ascii_uppercase()));
+    if !starts_like_topic {
+        return false;
+    }
+    let mut colon_byte: Option<(usize, usize)> = None;
+    for (char_idx, (byte_idx, ch)) in t.char_indices().enumerate() {
+        if char_idx > 48 {
+            break;
+        }
+        if ch == ':' && t[byte_idx + 1..].starts_with(' ') {
+            colon_byte = Some((byte_idx, 2));
+            break;
+        }
+        if ch == '：' {
+            colon_byte = Some((byte_idx, ch.len_utf8()));
+            break;
+        }
+    }
+    let Some((idx, sep_len)) = colon_byte else {
+        return false;
+    };
+    let label = t[..idx].trim();
+    let rest = t[idx + sep_len..].trim();
+    if label.chars().count() < 2 || rest.chars().count() < 2 {
+        return false;
+    }
+    if label.contains(['.', '!', '?', ';', ',', '。', '！', '？', '；', '，', '/', '(', ')']) {
+        return false;
+    }
+    let words = label.split_whitespace().count();
+    (1..=6).contains(&words)
+}
+
 fn is_task_list_item_start(text: &str) -> bool {
     let Some(ch) = text.trim_start().chars().next() else {
         return false;
@@ -1050,6 +1095,7 @@ pub(super) fn group_around_regions(
         right: i32,
         bottom: i32,
         sum_line_h: i32,
+        last_line_x: i32,
         last_line_y: i32,
         sum_y_step: i32,
         last_line_w: i32,
@@ -1121,7 +1167,10 @@ pub(super) fn group_around_regions(
                     }
                     continue;
                 }
-                let left_aligned = (line.x - b.x).abs() <= ((ref_h * 3) / 2).max(24);
+                let aligned_with_last_line =
+                    b.line_count >= 2 && (line.x - b.last_line_x).abs() <= (ref_h / 2).max(10);
+                let left_aligned =
+                    (line.x - b.x).abs() <= ((ref_h * 3) / 2).max(24) || aligned_with_last_line;
                 let right_aligned = (line_right - b.right).abs() <= ref_h.max(16);
                 let line_starts_lower = line
                     .text
@@ -1166,17 +1215,27 @@ pub(super) fn group_around_regions(
                     }
                     continue;
                 }
-                // Keep definition-style bullet items ("Better sleep — ...", "Reduced fatigue — ...")
+                // Keep definition-style bullet items ("Better sleep — ...", "macOS Space peek: ...")
                 // separate even when OCR misses the leading "•" dot glyph.
-                if is_definition_bullet_line(&line.text) {
+                if is_definition_bullet_line(&line.text)
+                    || (is_colon_labeled_bullet_line(&line.text)
+                        && !ends_mid_sentence_or_connector(&b.last_line_text))
+                {
                     if b.is_list_item {
                         break;
                     }
                     continue;
                 }
                 // Keep indented list blocks separate from the unindented heading/intro above,
-                // unless right-aligned (e.g. right-aligned multi-line table cells).
-                let indent_jump = line.x > b.x + ref_h && !right_aligned && !line_starts_lower;
+                // unless right-aligned (e.g. right-aligned multi-line table cells) or continuing
+                // a hanging-indent bullet item aligned with the previous line.
+                let list_hanging_indent =
+                    b.is_list_item && line.x >= b.x && line.x <= b.x + ref_h * 3;
+                let indent_jump = line.x > b.x + ref_h
+                    && !right_aligned
+                    && !line_starts_lower
+                    && !aligned_with_last_line
+                    && !list_hanging_indent;
                 if indent_jump {
                     if b.is_list_item {
                         break;
@@ -1239,14 +1298,36 @@ pub(super) fn group_around_regions(
                     }
                     continue;
                 }
-                // Respect paragraph breaks when the previous line clearly ended a sentence early
+                // Respect paragraph breaks when the previous line clearly ended a sentence early,
+                // OR when the previous line left so much right-side whitespace that the next line's
+                // first word would easily have fit on it (e.g. bullet items without trailing periods
+                // whose "•" dot was missed by OCR).
+                let block_w = (b.right - b.x).max(1);
                 let prev_ended_short = b.line_count >= 2
-                    && b.last_line_w * 100 < (b.right - b.x) * 72
+                    && b.last_line_w * 100 < block_w * 72
                     && b.text
                         .trim_end()
                         .ends_with(['.', '!', '?', '。', '！', '？'])
                     && gap_y > (ref_h * 25) / 100;
-                if prev_ended_short {
+                let last_line_right = b.last_line_x + b.last_line_w;
+                let remaining_right = (b.right - last_line_right).max(0);
+                let next_first_word_chars = line
+                    .text
+                    .trim_start()
+                    .split_whitespace()
+                    .next()
+                    .map(|w| w.chars().count() as i32)
+                    .unwrap_or(0);
+                let est_first_word_w = ((next_first_word_chars * ref_h) * 65) / 100;
+                let prev_line_impossible_wrap = b.line_count >= 2
+                    && block_w >= ref_h * 18
+                    && b.last_line_w * 100 < block_w * 65
+                    && remaining_right >= ref_h * 6
+                    && remaining_right > (est_first_word_w * 17) / 10 + ref_h * 2
+                    && line.w >= ref_h * 10
+                    && !ends_mid_sentence_or_connector(&b.last_line_text)
+                    && gap_y > (ref_h * 15) / 100;
+                if prev_ended_short || prev_line_impossible_wrap {
                     if b.is_list_item {
                         break;
                     }
@@ -1292,6 +1373,7 @@ pub(super) fn group_around_regions(
                     if y_step > 0 {
                         b.sum_y_step = b.sum_y_step.saturating_add(y_step);
                     }
+                    b.last_line_x = line.x;
                     b.last_line_y = line.y;
                     b.last_line_w = line.w;
                     b.last_line_text = trimmed_line.to_string();
@@ -1314,6 +1396,7 @@ pub(super) fn group_around_regions(
                 right: line_right,
                 bottom: line_bottom,
                 sum_line_h: line.h,
+                last_line_x: line.x,
                 last_line_y: line.y,
                 sum_y_step: 0,
                 last_line_w: line.w,
@@ -1798,5 +1881,128 @@ mod tests {
         let grouped = group_lines_into_blocks(table);
         assert!(grouped.iter().any(|b| b.text == "O"));
         assert!(grouped.iter().any(|b| b.text == "N"));
+    }
+
+    #[test]
+    fn release_note_bullets_stay_separated_and_keep_hanging_indent_tails() {
+        // Models a GitHub release-note bullet list where OCR omits "•" on some items
+        // (bullets 1, 2, 4, 5) and includes "•" on others (bullets 3, 6), with bullet 6's
+        // capitalized 3rd line aligned to the hanging-indent text column (x=58 vs "•" x=40).
+        let lines = vec![
+            OcrBlock {
+                text: "Squash and merge Great_alchemy into main for v0.5.7 release:".into(),
+                x: 24, y: 20, w: 460, h: 16, line_count: 1, avg_line_h: 16,
+            },
+            // Bullet 1 (OCR missed "•")
+            OcrBlock {
+                text: "macOS Space peek: unified external-space-peek + local winit Space handler toggling NSWindow.alphaValue idempotently".into(),
+                x: 58, y: 56, w: 860, h: 16, line_count: 1, avg_line_h: 16,
+            },
+            OcrBlock {
+                text: "(eliminates black flash on Space release)".into(),
+                x: 58, y: 78, w: 320, h: 16, line_count: 1, avg_line_h: 16,
+            },
+            // Bullet 2 (OCR missed "•")
+            OcrBlock {
+                text: "macOS collapsed overlay markers: expose only underline + corner dot in CAShapeLayer mask (eliminates solid black bars".into(),
+                x: 58, y: 104, w: 870, h: 16, line_count: 1, avg_line_h: 16,
+            },
+            OcrBlock {
+                text: "on softbuffer) + Retina-scaled region cache key".into(),
+                x: 58, y: 126, w: 370, h: 16, line_count: 1, avg_line_h: 16,
+            },
+            // Bullet 3 (OCR detected "•" at x=40)
+            OcrBlock {
+                text: "• Overlay popout layout: fix top-toolbar win_h +32px bound error and add vertical overlap avoidance for revealed cards".into(),
+                x: 40, y: 152, w: 880, h: 16, line_count: 1, avg_line_h: 16,
+            },
+            // Bullet 4 (OCR missed "•")
+            OcrBlock {
+                text: "macOS permissions: replace auto/negated TCC reset with explicit per-service selector, captured tccutil output, and".into(),
+                x: 58, y: 178, w: 850, h: 16, line_count: 1, avg_line_h: 16,
+            },
+            OcrBlock {
+                text: "decoupled startup check; remove auto-reset from install.sh".into(),
+                x: 58, y: 200, w: 430, h: 16, line_count: 1, avg_line_h: 16,
+            },
+            // Bullet 5 (OCR missed "•")
+            OcrBlock {
+                text: "macOS selection & listener: return real status from hd_enable_ax_manual, interior drag-retry point, shortcut reuse of recent".into(),
+                x: 58, y: 226, w: 870, h: 16, line_count: 1, avg_line_h: 16,
+            },
+            OcrBlock {
+                text: "gesture anchor, and CGEventTap listener refresh".into(),
+                x: 58, y: 248, w: 360, h: 16, line_count: 1, avg_line_h: 16,
+            },
+            // Bullet 6 (OCR detected "•" at x=40; lines 2 & 3 at hanging indent x=58)
+            OcrBlock {
+                text: "• Defaults & hardening: enable ocr_overlay_replace and selection_overlay_replace on fresh install (preserving existing".into(),
+                x: 40, y: 274, w: 880, h: 16, line_count: 1, avg_line_h: 16,
+            },
+            OcrBlock {
+                text: "configs), separate overlay errors from copied text, warn & skip auto-copy on >8000-char truncation, and poll-bounded".into(),
+                x: 58, y: 296, w: 860, h: 16, line_count: 1, avg_line_h: 16,
+            },
+            OcrBlock {
+                text: "Vision helper requests".into(),
+                x: 58, y: 318, w: 170, h: 16, line_count: 1, avg_line_h: 16,
+            },
+        ];
+        let grouped = group_lines_into_blocks(lines);
+        // 1 intro + 6 independent bullet blocks = 7 blocks total
+        assert_eq!(grouped.len(), 7, "got blocks: {grouped:#?}");
+        assert!(grouped[1].text.starts_with("macOS Space peek:"));
+        assert!(grouped[1].text.ends_with("(eliminates black flash on Space release)"));
+        assert!(grouped[2].text.starts_with("macOS collapsed overlay markers:"));
+        assert!(grouped[4].text.starts_with("macOS permissions:"));
+        assert!(grouped[5].text.starts_with("macOS selection & listener:"));
+        assert!(grouped[6].text.starts_with("• Defaults & hardening:"));
+        assert!(grouped[6].text.ends_with("Vision helper requests"));
+        assert_eq!(grouped[6].line_count, 3);
+    }
+
+    #[test]
+    fn unlabeled_multiline_bullets_split_on_impossible_wrap_while_long_url_stays_merged() {
+        // Two 2-line bullets without colons or trailing periods: short 2nd line cannot
+        // soft-wrap into the next bullet's short first word ("Add").
+        let bullets = vec![
+            OcrBlock {
+                text: "Unified external space peek and local handler toggling window alpha value idempotently".into(),
+                x: 58, y: 50, w: 840, h: 16, line_count: 1, avg_line_h: 16,
+            },
+            OcrBlock {
+                text: "(eliminates black flash on release)".into(),
+                x: 58, y: 72, w: 280, h: 16, line_count: 1, avg_line_h: 16,
+            },
+            OcrBlock {
+                text: "Add vertical overlap avoidance for revealed cards when the top toolbar expands".into(),
+                x: 58, y: 98, w: 820, h: 16, line_count: 1, avg_line_h: 16,
+            },
+            OcrBlock {
+                text: "across multiple monitors".into(),
+                x: 58, y: 120, w: 200, h: 16, line_count: 1, avg_line_h: 16,
+            },
+        ];
+        let grouped = group_lines_into_blocks(bullets);
+        assert_eq!(grouped.len(), 2);
+
+        // Normal paragraph whose 2nd line is short only because line 3 begins with a huge URL
+        // must remain 1 merged paragraph.
+        let with_url = vec![
+            OcrBlock {
+                text: "For complete installation instructions and troubleshooting notes across all supported platforms".into(),
+                x: 58, y: 50, w: 840, h: 16, line_count: 1, avg_line_h: 16,
+            },
+            OcrBlock {
+                text: "please refer directly to the repository page at".into(),
+                x: 58, y: 72, w: 410, h: 16, line_count: 1, avg_line_h: 16,
+            },
+            OcrBlock {
+                text: "https://github.com/example-organization/super-long-repository-documentation-url".into(),
+                x: 58, y: 94, w: 690, h: 16, line_count: 1, avg_line_h: 16,
+            },
+        ];
+        let grouped_url = group_lines_into_blocks(with_url);
+        assert_eq!(grouped_url.len(), 1);
     }
 }
