@@ -233,6 +233,7 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                 formula_mode,
                 ocr_cpu_threads,
                 qr_detect,
+                false,
             )
             .await;
             return;
@@ -339,11 +340,15 @@ async fn run_overlay_ocr_on_capture(
     formula_mode: String,
     ocr_cpu_threads: u32,
     qr_detect: bool,
+    preserve_pinned: bool,
 ) {
     // Allocate overlay generation BEFORE OCR starts so a newer capture immediately
     // supersedes any older in-flight OCR/translation pass.
     let seq = ctx.state.overlay.seq.fetch_add(1, Ordering::SeqCst) + 1;
-    ctx.state.overlay.pinned.store(false, Ordering::SeqCst);
+    ctx.state
+        .overlay
+        .pinned
+        .store(preserve_pinned, Ordering::SeqCst);
 
     // Show immediate non-blocking status pill right after capture so the user
     // gets instant feedback (<50ms) while the original screen remains 100% readable.
@@ -366,6 +371,7 @@ async fn run_overlay_ocr_on_capture(
             content_h: layout.content_h,
             tools_pos: layout.tools_pos,
             is_selection: false,
+            pinned: preserve_pinned,
             truncated_blocks: 0,
             blocks: Vec::new(),
         });
@@ -537,6 +543,8 @@ pub fn refresh_last_ocr_region(ctx: Arc<AppContext>) {
         return;
     }
 
+    let was_pinned = ctx.state.overlay.pinned.load(Ordering::SeqCst);
+
     crate::runtime::spawn(async move {
         let _capture_guard = OcrCaptureGuard(Arc::clone(&ctx));
         // Hide overlay & popups first and wait briefly so the OS compositor clears
@@ -584,6 +592,7 @@ pub fn refresh_last_ocr_region(ctx: Arc<AppContext>) {
             cfg_snap.ocr.formula_overlay.clone(),
             cfg_snap.ocr.cpu_threads,
             cfg_snap.ocr_qr_detect,
+            was_pinned,
         )
         .await;
     });

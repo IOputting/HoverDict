@@ -446,6 +446,7 @@ pub(super) async fn run_ocr_blocks_overlay(
     }
 
     let overall_dark = first_dark.unwrap_or(false);
+    let pinned = st.overlay.pinned.load(Ordering::SeqCst);
     let layout = ctx.ui.show_overlay_rect(rx, ry, rw, rh);
     ctx.emit_overlay_state(OverlayStatePayload {
         seq,
@@ -458,6 +459,7 @@ pub(super) async fn run_ocr_blocks_overlay(
         content_h: layout.content_h,
         tools_pos: layout.tools_pos,
         is_selection: false,
+        pinned,
         truncated_blocks,
         blocks: styled_blocks,
     });
@@ -826,6 +828,7 @@ pub async fn show_selection_overlay(
         content_h: layout.content_h,
         tools_pos: layout.tools_pos,
         is_selection: true,
+        pinned: false,
         truncated_blocks: 0,
         blocks: vec![OverlayBlockData {
             idx: 0,

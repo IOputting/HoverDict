@@ -110,6 +110,7 @@ pub struct OverlayStatePayload {
     pub content_h: f64,
     pub tools_pos: &'static str,
     pub is_selection: bool,
+    pub pinned: bool,
     pub truncated_blocks: usize,
     pub blocks: Vec<OverlayBlockData>,
 }

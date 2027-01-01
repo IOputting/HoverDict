@@ -342,7 +342,7 @@ impl OverlayController {
             g.tools_pos = tools_pos;
             g.is_selection = payload.is_selection;
             g.truncated_blocks = payload.truncated_blocks;
-            g.pinned = false;
+            g.pinned = payload.pinned;
             #[cfg(target_os = "macos")]
             if !same_page {
                 g.macos_peeking = false;
@@ -372,7 +372,7 @@ impl OverlayController {
         win.global::<crate::Theme>().set_dark(payload.dark);
         win.set_space_peeking(false);
         win.set_eye_peeking(false);
-        win.set_pinned(false);
+        win.set_pinned(payload.pinned);
         win.set_has_preserved_original(false);
         win.set_all_preserved_revealed(false);
         win.set_is_selection(payload.is_selection);
