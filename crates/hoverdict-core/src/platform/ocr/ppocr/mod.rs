@@ -18,7 +18,7 @@ pub use manager::{
     delete_component, download_component, get_storage_status, has_active_downloads, is_pair_ready,
     OcrComponentStatus, OcrStorageStatus, COMP_MFD, COMP_ORT_RUNTIME,
 };
-pub use runtime::{unload_all_sessions, unload_if_idle};
+pub use runtime::{has_loaded_sessions, set_immediate_unload, unload_all_sessions, unload_if_idle};
 
 /// Run PP-OCRv6 detection + recognition on an in-memory screenshot and return line blocks
 /// compatible with `group_lines_into_blocks`.

@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use super::{empty_result, sanitize_reqwest_error, TranslationResult};
 use crate::core::config::ServiceConfig;
-use crate::core::text::truncate_chars;
 
 fn map_deepl_lang(code: &str, is_target: bool) -> &'static str {
     match code {
@@ -91,16 +90,15 @@ pub async fn translate(
     };
     if !resp.status().is_success() {
         let code = resp.status();
-        let err_body = resp.text().await.unwrap_or_default();
-        let brief = truncate_chars(&err_body, 120);
+        let brief = super::read_error_snippet(resp, super::MAX_ERROR_BODY_BYTES, 120).await;
         res.error = Some(format!("HTTP {code}: {brief}"));
         return res;
     }
 
-    let data: Value = match resp.json().await {
+    let data: Value = match super::read_bounded_json(resp, super::MAX_JSON_BODY_BYTES).await {
         Ok(v) => v,
         Err(e) => {
-            res.error = Some(sanitize_reqwest_error(e));
+            res.error = Some(e);
             return res;
         }
     };

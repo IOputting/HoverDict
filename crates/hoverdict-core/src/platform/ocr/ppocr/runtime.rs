@@ -4,6 +4,7 @@
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use std::collections::HashMap;
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -136,6 +137,25 @@ impl SessionStore {
 }
 
 static STORE: LazyLock<Mutex<SessionStore>> = LazyLock::new(|| Mutex::new(SessionStore::new()));
+static IMMEDIATE_UNLOAD: AtomicBool = AtomicBool::new(false);
+
+pub fn set_immediate_unload(enabled: bool) {
+    IMMEDIATE_UNLOAD.store(enabled, Ordering::Relaxed);
+}
+
+pub(super) fn is_immediate_unload() -> bool {
+    IMMEDIATE_UNLOAD.load(Ordering::Relaxed)
+}
+
+pub fn has_loaded_sessions() -> bool {
+    if super::formula::has_loaded_session() {
+        return true;
+    }
+    STORE
+        .try_lock()
+        .map(|s| !s.det_sessions.is_empty() || !s.rec_sessions.is_empty())
+        .unwrap_or(false)
+}
 
 pub(super) fn with_session_pair<T, F>(
     det_model: &str,
@@ -147,8 +167,17 @@ where
     F: FnOnce(&mut DetEntry, &mut RecEntry) -> Result<T, String>,
 {
     let mut store = STORE.lock_safe();
-    let (det, rec) = store.ensure_pair(det_model, rec_model, cpu_threads)?;
-    f(det, rec)
+    let res = match store.ensure_pair(det_model, rec_model, cpu_threads) {
+        Ok((det, rec)) => f(det, rec),
+        Err(e) => Err(e),
+    };
+    if is_immediate_unload() {
+        store.det_sessions.clear();
+        store.rec_sessions.clear();
+    } else {
+        store.last_used = Instant::now();
+    }
+    res
 }
 
 pub(super) fn resolve_cpu_threads(configured: u32) -> usize {

@@ -15,6 +15,10 @@ struct Detector {
 
 static DETECTOR: Mutex<Option<Detector>> = Mutex::new(None);
 
+pub fn has_loaded_session() -> bool {
+    DETECTOR.try_lock().map(|g| g.is_some()).unwrap_or(false)
+}
+
 pub fn unload(idle_secs: u64) {
     let mut slot = DETECTOR.lock_safe();
     if slot
@@ -230,7 +234,11 @@ pub(crate) fn detect(rgb: &RgbImage, threads: u32, inline: bool) -> Result<Vec<R
     }
     let regions = layout.decode(raw, shape[2] as usize, inline);
     drop(outputs);
-    detector.used = Instant::now();
+    if super::runtime::is_immediate_unload() {
+        *slot = None;
+    } else if let Some(d) = slot.as_mut() {
+        d.used = Instant::now();
+    }
     drop(slot);
     crate::core::log::info(
         "mfd",

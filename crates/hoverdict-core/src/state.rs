@@ -65,10 +65,11 @@ pub struct MiniState {
     pub pinned: AtomicBool,
     shown_at_ms: AtomicU64,
     geom_at_ms: AtomicU64,
-    pub geom_save_gen: AtomicU64,
+    pub geom_save_scheduled: AtomicBool,
+    pub geom_save_deadline: Mutex<Option<Instant>>,
     pub query_seq: AtomicU64,
     attempt_seq: AtomicU64,
-    active_query_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    active_query_tasks: Mutex<HashMap<String, (u64, tokio::task::JoinHandle<()>)>>,
 }
 
 impl MiniState {
@@ -77,7 +78,8 @@ impl MiniState {
             pinned: AtomicBool::new(false),
             shown_at_ms: AtomicU64::new(0),
             geom_at_ms: AtomicU64::new(0),
-            geom_save_gen: AtomicU64::new(0),
+            geom_save_scheduled: AtomicBool::new(false),
+            geom_save_deadline: Mutex::new(None),
             query_seq: AtomicU64::new(0),
             attempt_seq: AtomicU64::new(0),
             active_query_tasks: Mutex::new(HashMap::new()),
@@ -109,20 +111,42 @@ impl MiniState {
             let mut guard = self.active_query_tasks.lock_safe();
             std::mem::take(&mut *guard)
         };
-        for (_, h) in tasks {
+        for (_, (_, h)) in tasks {
             h.abort();
         }
     }
 
     /// Replace the active translation task for a single `service_id`, aborting only
     /// that card's previous in-flight task while leaving all other service cards untouched.
-    pub fn replace_service_task(&self, service_id: String, handle: tokio::task::JoinHandle<()>) {
-        let prev = self
-            .active_query_tasks
-            .lock_safe()
-            .insert(service_id, handle);
-        if let Some(old) = prev {
+    /// If `query_id` is already stale when inserting, the new handle is aborted immediately.
+    pub fn replace_service_task(
+        &self,
+        query_id: u64,
+        attempt_id: u64,
+        service_id: String,
+        handle: tokio::task::JoinHandle<()>,
+    ) {
+        let mut guard = self.active_query_tasks.lock_safe();
+        if self.query_seq.load(Ordering::SeqCst) != query_id {
+            drop(guard);
+            handle.abort();
+            return;
+        }
+        let prev = guard.insert(service_id, (attempt_id, handle));
+        drop(guard);
+        if let Some((_, old)) = prev {
             old.abort();
+        }
+    }
+
+    /// Remove a finished task handle only if its `attempt_id` is still the active one.
+    pub fn finish_service_task(&self, service_id: &str, attempt_id: u64) {
+        let mut guard = self.active_query_tasks.lock_safe();
+        if guard
+            .get(service_id)
+            .is_some_and(|(active_attempt, _)| *active_attempt == attempt_id)
+        {
+            guard.remove(service_id);
         }
     }
 }

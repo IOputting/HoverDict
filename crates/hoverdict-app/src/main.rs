@@ -240,12 +240,6 @@ fn spawn_background_prewarm(ctx: Arc<AppContext>) {
             }
         }
         let cfg_warm = ctx.state.config_snapshot();
-        if cfg_warm.keep_hover_cache {
-            let _ = tokio::task::spawn_blocking(
-                hoverdict_core::core::cache::prewarm_hover_word_cache,
-            )
-            .await;
-        }
         #[cfg(target_os = "macos")]
         {
             // Schedule independently of OCR prewarm so a stalled Vision helper never blocks startup permission checks.
@@ -297,11 +291,18 @@ fn check_macos_post_update_permissions() {
 
 fn spawn_periodic_janitor(ctx: Arc<AppContext>) {
     let state = Arc::clone(&ctx.state);
+    hoverdict_core::platform::ocr::ppocr::set_immediate_unload(
+        state.config_snapshot().ocr.idle_unload_secs
+            == hoverdict_core::core::config::OCR_IDLE_UNLOAD_IMMEDIATE,
+    );
     hoverdict_core::runtime::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
             let secs = state.config_snapshot().ocr.idle_unload_secs;
-            if secs != 0 {
+            hoverdict_core::platform::ocr::ppocr::set_immediate_unload(
+                secs == hoverdict_core::core::config::OCR_IDLE_UNLOAD_IMMEDIATE,
+            );
+            if secs != 0 && hoverdict_core::platform::ocr::ppocr::has_loaded_sessions() {
                 let _ = tokio::task::spawn_blocking(move || {
                     hoverdict_core::platform::ocr::ppocr::unload_if_idle(secs);
                 })
@@ -320,7 +321,13 @@ fn spawn_periodic_janitor(ctx: Arc<AppContext>) {
             ctx.state.capturer.purge_stale_frame();
             ctx.state.purge_expired_internal_clicks(INTERNAL_CLICK_TTL);
             ctx.state.selection.purge_expired_pending();
+            let keep_hover = ctx.state.config_snapshot().keep_hover_cache;
             let _ = tokio::task::spawn_blocking(move || {
+                if keep_hover {
+                    hoverdict_core::core::cache::purge_expired_hover_cache();
+                } else {
+                    hoverdict_core::core::cache::unload_hover_word_cache();
+                }
                 purge_tts_disk_cache();
                 purge_temp_files();
                 hoverdict_ui_slint::trim_process_working_set();

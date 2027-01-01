@@ -23,7 +23,16 @@ static ICON_CUSTOM: &[u8] = include_bytes!("../ui/icons/CustomOpenAI.png");
 const MAX_ICON_PX: u32 = 48;
 
 thread_local! {
-    static ICON_CACHE: RefCell<HashMap<String, Image>> = RefCell::new(HashMap::new());
+    static ICON_CACHE: RefCell<HashMap<(u64, usize), Image>> = RefCell::new(HashMap::new());
+}
+
+fn icon_cache_key(icon_ref: &str) -> (u64, usize) {
+    let mut h: u64 = 14695981039346656037;
+    for b in icon_ref.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(1099598103934665603u64 | 1);
+    }
+    (h, icon_ref.len())
 }
 
 fn decode_image_bytes(bytes: &[u8]) -> Option<Image> {
@@ -63,8 +72,9 @@ fn decode_app_icon_sized(max_px: u32) -> Option<(Vec<u8>, u32, u32)> {
 }
 
 pub fn load_service_icon(icon_ref: &str) -> Image {
+    let key = icon_cache_key(icon_ref);
     ICON_CACHE.with(|cell| {
-        if let Some(cached) = cell.borrow().get(icon_ref) {
+        if let Some(cached) = cell.borrow().get(&key) {
             return cached.clone();
         }
         let decoded = decode_uncached(icon_ref);
@@ -72,7 +82,7 @@ pub fn load_service_icon(icon_ref: &str) -> Image {
         if map.len() > 64 {
             map.clear();
         }
-        map.insert(icon_ref.to_string(), decoded.clone());
+        map.insert(key, decoded.clone());
         decoded
     })
 }

@@ -266,11 +266,13 @@ pub struct OcrConfig {
     pub formula_snip: String,
     /// ONNX Runtime CPU intra-op threads (0 = auto)
     pub cpu_threads: u32,
-    /// Auto-unload loaded ONNX sessions after idle seconds (0 = disable)
+    /// Auto-unload loaded ONNX sessions after idle seconds (0 = disable, 1 = immediate after recognition)
     pub idle_unload_secs: u64,
     /// Model download mirror: "hf_mirror" | "huggingface"
     pub download_mirror: String,
 }
+
+pub const OCR_IDLE_UNLOAD_IMMEDIATE: u64 = 1;
 
 impl Default for OcrConfig {
     fn default() -> Self {
@@ -621,6 +623,8 @@ pub struct AppConfig {
     pub selection_trigger_mode: String, // "hotkey" | "popup" | "both" | "none"
     pub enable_hover_lookup: bool,
     pub hover_auto_speak: bool,
+    #[serde(default)]
+    pub hover_auto_favorite: bool,
     pub hover_service: String, // "auto" or any service_id in `services`
     pub stop_tts_on_hide: bool,
     #[serde(default)]
@@ -689,6 +693,7 @@ impl Default for AppConfig {
             selection_trigger_mode: "both".into(),
             enable_hover_lookup: true,
             hover_auto_speak: true,
+            hover_auto_favorite: false,
             hover_service: "auto".into(),
             stop_tts_on_hide: true,
             tts_mode: "auto".into(),

@@ -259,47 +259,60 @@ pub fn capture_area() -> Option<(RgbImage, [i32; 4])> {
             && BitBlt(orig_dc, 0, 0, vw, vh, hdc_screen, vx, vy, SRCCOPY) != 0;
         let detached = captured && !SelectObject(orig_dc, old_orig).is_null();
 
+        // Dim in horizontal strips (<= 256 scanlines at a time) so we never allocate a
+        // full virtual-screen heap copy (33–66+ MiB on 4K / dual-4K displays).
         let mut bmi: BITMAPINFO = std::mem::zeroed();
         bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         bmi.bmiHeader.biWidth = vw;
-        bmi.bmiHeader.biHeight = -vh; // top-down DIB
+        bmi.bmiHeader.biHeight = vh; // bottom-up DIB matches GetDIBits/SetDIBits `start` symmetrically
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
 
-        let pixel_bytes = (vw as usize) * (vh as usize) * 4;
-        let mut dim_bgra = vec![0u8; pixel_bytes];
-        let ready = detached
-            && GetDIBits(
-                hdc_screen,
-                orig_bmp,
-                0,
-                vh as u32,
-                dim_bgra.as_mut_ptr() as *mut _,
-                &mut bmi,
-                DIB_RGB_COLORS,
-            ) == vh;
-
-        let dimmed = if ready {
-            for px in dim_bgra.as_chunks_mut::<4>().0 {
-                px[0] = ((px[0] as u16 * 165) >> 8) as u8;
-                px[1] = ((px[1] as u16 * 165) >> 8) as u8;
-                px[2] = ((px[2] as u16 * 165) >> 8) as u8;
+        const STRIP_LINES: i32 = 256;
+        let strip_h = vh.min(STRIP_LINES);
+        let mut strip_bgra = vec![0u8; (vw as usize) * (strip_h as usize) * 4];
+        let mut dimmed = detached;
+        if dimmed {
+            let mut y = 0;
+            while y < vh {
+                let lines = (vh - y).min(strip_h);
+                let byte_len = (vw as usize) * (lines as usize) * 4;
+                let got = GetDIBits(
+                    hdc_screen,
+                    orig_bmp,
+                    y as u32,
+                    lines as u32,
+                    strip_bgra.as_mut_ptr() as *mut _,
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                );
+                if got != lines {
+                    dimmed = false;
+                    break;
+                }
+                for px in strip_bgra[..byte_len].as_chunks_mut::<4>().0 {
+                    px[0] = ((px[0] as u16 * 165) >> 8) as u8;
+                    px[1] = ((px[1] as u16 * 165) >> 8) as u8;
+                    px[2] = ((px[2] as u16 * 165) >> 8) as u8;
+                }
+                let set = SetDIBits(
+                    hdc_screen,
+                    dim_bmp,
+                    y as u32,
+                    lines as u32,
+                    strip_bgra.as_ptr() as *const _,
+                    &bmi,
+                    DIB_RGB_COLORS,
+                );
+                if set != lines {
+                    dimmed = false;
+                    break;
+                }
+                y += lines;
             }
-            SetDIBits(
-                hdc_screen,
-                dim_bmp,
-                0,
-                vh as u32,
-                dim_bgra.as_ptr() as *const _,
-                &bmi,
-                DIB_RGB_COLORS,
-            ) == vh
-        } else {
-            false
-        };
-        // Release full-screen heap buffer before entering the modal message loop.
-        drop(dim_bgra);
+        }
+        drop(strip_bgra);
 
         let mut state = SnipState {
             vw,
@@ -315,10 +328,13 @@ pub fn capture_area() -> Option<(RgbImage, [i32; 4])> {
             selected: None,
         };
 
+        let old_orig_disp = SelectObject(orig_dc, orig_bmp as _);
+        let old_dim_disp = SelectObject(dim_dc, dim_bmp as _);
+        let old_back_disp = SelectObject(back_dc, back_bmp as _);
         let display_ready = dimmed
-            && !SelectObject(orig_dc, orig_bmp as _).is_null()
-            && !SelectObject(dim_dc, dim_bmp as _).is_null()
-            && !SelectObject(back_dc, back_bmp as _).is_null();
+            && !old_orig_disp.is_null()
+            && !old_dim_disp.is_null()
+            && !old_back_disp.is_null();
         if display_ready {
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -351,7 +367,13 @@ pub fn capture_area() -> Option<(RgbImage, [i32; 4])> {
             }
         }
 
-        // Destroying the memory DC deselects the bitmap before DeleteObject.
+        // Restore stock bitmaps before deleting memory DCs and GDI bitmaps.
+        if !old_dim_disp.is_null() {
+            SelectObject(dim_dc, old_dim_disp);
+        }
+        if !old_back_disp.is_null() {
+            SelectObject(back_dc, old_back_disp);
+        }
         DeleteDC(dim_dc);
         DeleteDC(back_dc);
         DeleteObject(dim_bmp as _);
@@ -376,8 +398,12 @@ pub fn capture_area() -> Option<(RgbImage, [i32; 4])> {
                 }
                 return None;
             }
-            let copied = !SelectObject(crop_dc, crop_bmp as _).is_null()
+            let old_crop = SelectObject(crop_dc, crop_bmp as _);
+            let copied = !old_crop.is_null()
                 && BitBlt(crop_dc, 0, 0, cw_i, ch_i, orig_dc, x0, y0, SRCCOPY) != 0;
+            if !old_crop.is_null() {
+                SelectObject(crop_dc, old_crop);
+            }
             DeleteDC(crop_dc);
             if !copied {
                 DeleteObject(crop_bmp as _);
@@ -414,6 +440,9 @@ pub fn capture_area() -> Option<(RgbImage, [i32; 4])> {
             Some((img, [vx + x0, vy + y0, cw_i, ch_i]))
         });
 
+        if !old_orig_disp.is_null() {
+            SelectObject(orig_dc, old_orig_disp);
+        }
         DeleteDC(orig_dc);
         DeleteObject(orig_bmp as _);
         ReleaseDC(std::ptr::null_mut(), hdc_screen);

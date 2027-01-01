@@ -74,7 +74,7 @@ pub async fn translate(
         return res;
     }
 
-    let val: Value = match resp.json().await {
+    let val: Value = match super::read_bounded_json(resp, super::MAX_JSON_BODY_BYTES).await {
         Ok(v) => v,
         Err(e) => {
             res.error = Some(format!("解析彩云返回失败: {e}"));

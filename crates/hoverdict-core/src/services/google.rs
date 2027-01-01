@@ -49,10 +49,10 @@ pub async fn translate(
         return res;
     }
 
-    let data: Value = match resp.json().await {
+    let data: Value = match super::read_bounded_json(resp, super::MAX_JSON_BODY_BYTES).await {
         Ok(v) => v,
         Err(e) => {
-            res.error = Some(sanitize_reqwest_error(e));
+            res.error = Some(e);
             return res;
         }
     };
@@ -120,7 +120,7 @@ async fn translate_web_fallback(
         res.error = Some(format!("HTTP {}", resp.status()));
         return res;
     }
-    if let Ok(data) = resp.json::<Value>().await {
+    if let Ok(data) = super::read_bounded_json(resp, super::MAX_JSON_BODY_BYTES).await {
         if let Some(s) = data
             .pointer("/0/0")
             .and_then(|v| v.as_str())

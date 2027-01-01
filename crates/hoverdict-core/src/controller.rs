@@ -202,6 +202,18 @@ pub async fn test_service(
         .await
 }
 
+struct ServiceTaskGuard {
+    state: Arc<crate::state::AppState>,
+    sid: String,
+    attempt_id: u64,
+}
+
+impl Drop for ServiceTaskGuard {
+    fn drop(&mut self) {
+        self.state.mini.finish_service_task(&self.sid, self.attempt_id);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_service_translation(
     ctx: Arc<AppContext>,
@@ -216,6 +228,11 @@ fn spawn_service_translation(
     bypass_cache: bool,
 ) -> tokio::task::JoinHandle<()> {
     crate::runtime::spawn(async move {
+        let _guard = ServiceTaskGuard {
+            state: Arc::clone(&ctx.state),
+            sid: sid.clone(),
+            attempt_id,
+        };
         let mut res = engine
             .translate_one(
                 query_id,
@@ -314,9 +331,12 @@ pub fn start_translate(
             resolved_to.clone(),
             bypass_cache,
         );
-        ctx.state
-            .mini
-            .replace_service_task(init.service_id.clone(), handle);
+        ctx.state.mini.replace_service_task(
+            query_id,
+            init.attempt_id,
+            init.service_id.clone(),
+            handle,
+        );
     }
 
     Ok(QueryMeta {
@@ -375,7 +395,9 @@ pub fn translate_single_service(
         resolved_to,
         bypass_cache,
     );
-    ctx.state.mini.replace_service_task(service_id, handle);
+    ctx.state
+        .mini
+        .replace_service_task(query_id, attempt_id, service_id, handle);
     Ok(attempt_id)
 }
 
@@ -630,6 +652,33 @@ pub async fn is_vocab_saved(word: String) -> bool {
     tokio::task::spawn_blocking(move || crate::core::vocab::is_saved(&word))
         .await
         .unwrap_or(false)
+}
+
+pub async fn add_vocab_if_missing(
+    ctx: &AppContext,
+    word: String,
+    phonetic: String,
+    meaning: String,
+    lang: String,
+    tags: Option<Vec<String>>,
+) -> bool {
+    let added = tokio::task::spawn_blocking(move || {
+        crate::core::vocab::add_vocab_if_missing(
+            &word,
+            &phonetic,
+            &meaning,
+            &lang,
+            tags.unwrap_or_default(),
+        )
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(false);
+    if added {
+        ctx.ui.emit(UiEvent::VocabUpdated);
+    }
+    added
 }
 
 pub async fn toggle_vocab(

@@ -127,7 +127,7 @@ async fn translate_mobile_web(
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    let html = resp.text().await.map_err(sanitize_reqwest_error)?;
+    let html = super::read_bounded_text(resp, super::MAX_HTML_BODY_BYTES).await?;
     parse_mobile_translate_html(&html).ok_or_else(|| "有道翻译未返回有效译文".to_string())
 }
 
@@ -354,7 +354,9 @@ pub async fn translate(
                 .await
             {
                 if resp.status().is_success() {
-                    if let Ok(data) = resp.json::<Value>().await {
+                    if let Ok(data) =
+                        super::read_bounded_json(resp, super::MAX_JSON_BODY_BYTES).await
+                    {
                         if response_matches_query(&data, q) {
                             if let Some(tran) = data.pointer("/fanyi/tran").and_then(|v| v.as_str())
                             {
@@ -393,7 +395,9 @@ pub async fn translate(
         .await
     {
         if resp.status().is_success() {
-            if let Ok(data) = resp.json::<Value>().await {
+            if let Ok(data) =
+                super::read_bounded_json(resp, super::MAX_JSON_BODY_BYTES).await
+            {
                 if response_matches_query(&data, q) {
                     parse_dict_json(&data, q, &mut res);
                     if !res.translated_text.is_empty() || !res.parts.is_empty() {

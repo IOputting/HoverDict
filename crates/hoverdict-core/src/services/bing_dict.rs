@@ -106,10 +106,9 @@ pub async fn translate(
                 return Err(format!("{host} HTTP {}", resp.status()));
             }
             let resolved_host = resp.url().host_str().unwrap_or(host).to_string();
-            let body = resp
-                .text()
+            let body = super::read_bounded_text(resp, super::MAX_HTML_BODY_BYTES)
                 .await
-                .map_err(|e| format!("{host}: {}", sanitize_reqwest_error(e)))?;
+                .map_err(|e| format!("{host}: {e}"))?;
             Ok((resolved_host, body))
         };
 

@@ -608,6 +608,27 @@ pub fn position_popup_window(
     });
 }
 
+pub fn is_window_iconic(win: &slint::Window) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if win.is_minimized() {
+            return true;
+        }
+        let mut iconic = false;
+        let _ = win.with_winit_window(|w| {
+            if let Some(raw) = win32_hwnd(w) {
+                use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+                iconic = unsafe { IsIconic(raw) != 0 };
+            }
+        });
+        iconic
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        win.is_minimized()
+    }
+}
+
 pub fn force_activate_overlay(win: &slint::Window) {
     let _ = win.with_winit_window(|w| {
         #[cfg(target_os = "windows")]

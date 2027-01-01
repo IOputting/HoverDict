@@ -963,6 +963,7 @@ impl SettingsController {
                         g.cfg.hover_auto_hide_ms = ms.clamp(800, 30_000);
                     }
                     g.cfg.hover_auto_speak = w.get_hover_auto_speak();
+                    g.cfg.hover_auto_favorite = w.get_hover_auto_favorite();
                     g.cfg.hover_hide_on_move = w.get_hover_hide_on_move();
                     g.cfg.keep_hover_cache = w.get_keep_hover_cache();
                     g.cfg.hover_spell_suggest = w.get_hover_spell_suggest();
@@ -1894,12 +1895,31 @@ impl SettingsController {
                         4 => 8,
                         _ => 0,
                     };
-                    g.cfg.ocr.idle_unload_secs = match w.get_ocr_idle_unload_idx() {
-                        1 => 600,
-                        2 => 120,
-                        3 => 0,
+                    let next_idle_secs = match w.get_ocr_idle_unload_idx() {
+                        0 => hoverdict_core::core::config::OCR_IDLE_UNLOAD_IMMEDIATE,
+                        1 => 15,
+                        2 => 30,
+                        3 => 60,
+                        4 => 120,
+                        6 => 600,
+                        7 => 0,
                         _ => 300,
                     };
+                    let immediate = next_idle_secs
+                        == hoverdict_core::core::config::OCR_IDLE_UNLOAD_IMMEDIATE;
+                    hoverdict_core::platform::ocr::ppocr::set_immediate_unload(immediate);
+                    if immediate
+                        && g.cfg.ocr.idle_unload_secs
+                            != hoverdict_core::core::config::OCR_IDLE_UNLOAD_IMMEDIATE
+                    {
+                        hoverdict_core::runtime::spawn(async {
+                            let _ = tokio::task::spawn_blocking(
+                                hoverdict_core::platform::ocr::ppocr::unload_all_sessions,
+                            )
+                            .await;
+                        });
+                    }
+                    g.cfg.ocr.idle_unload_secs = next_idle_secs;
                     g.cfg.ocr.download_mirror = if w.get_ocr_mirror_idx() == 1 {
                         "huggingface".into()
                     } else {
@@ -2490,6 +2510,7 @@ fn sync_all_config_to_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>
         win.set_hover_delay_str(c.hover_lookup_delay_ms.to_string().into());
         win.set_hover_auto_hide_str(c.hover_auto_hide_ms.to_string().into());
         win.set_hover_auto_speak(c.hover_auto_speak);
+        win.set_hover_auto_favorite(c.hover_auto_favorite);
         win.set_hover_hide_on_move(c.hover_hide_on_move);
         win.set_keep_hover_cache(c.keep_hover_cache);
         win.set_hover_spell_suggest(c.hover_spell_suggest);
@@ -3264,10 +3285,14 @@ fn sync_ocr_config_to_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>
         _ => 0,
     });
     win.set_ocr_idle_unload_idx(match o.idle_unload_secs {
-        600 => 1,
-        120 => 2,
-        0 => 3,
-        _ => 0,
+        hoverdict_core::core::config::OCR_IDLE_UNLOAD_IMMEDIATE => 0,
+        15 => 1,
+        30 => 2,
+        60 => 3,
+        120 => 4,
+        600 => 6,
+        0 => 7,
+        _ => 5,
     });
     win.set_ocr_mirror_idx(if o.download_mirror == "huggingface" { 1 } else { 0 });
 }

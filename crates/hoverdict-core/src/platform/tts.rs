@@ -15,10 +15,26 @@ struct ActivePlayback {
 }
 
 static PLAYER: OnceLock<Mutex<Option<ActivePlayback>>> = OnceLock::new();
+static DOWNLOAD_TASK: OnceLock<Mutex<Option<tokio::task::AbortHandle>>> = OnceLock::new();
 static PLAY_GEN: AtomicU64 = AtomicU64::new(0);
+const MAX_TTS_AUDIO_BYTES: usize = 4 * 1024 * 1024;
 
 fn player_slot() -> &'static Mutex<Option<ActivePlayback>> {
     PLAYER.get_or_init(|| Mutex::new(None))
+}
+
+fn download_slot() -> &'static Mutex<Option<tokio::task::AbortHandle>> {
+    DOWNLOAD_TASK.get_or_init(|| Mutex::new(None))
+}
+
+fn abort_active_download() {
+    if let Some(h) = download_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        h.abort();
+    }
 }
 
 fn replace_active_child(child: Child, key: String) {
@@ -38,6 +54,7 @@ fn replace_active_child(child: Child, key: String) {
 /// Returns the new playback generation token.
 fn stop_current_async() -> u64 {
     let gen = PLAY_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    abort_active_download();
     #[cfg(target_os = "windows")]
     win_mci::stop_async();
 
@@ -125,7 +142,28 @@ mod win_mci {
                 .name("hoverdict-win-mci".into())
                 .spawn(move || {
                     let mut current_key = String::new();
-                    while let Ok(req) = rx.recv() {
+                    let mut is_open = false;
+                    loop {
+                        let req = if is_open {
+                            match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                                Ok(r) => r,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    let (code, mode) = send_mci("status hoverdict_tts mode");
+                                    if code != 0 || mode != "playing" {
+                                        let _ = send_mci("close hoverdict_tts");
+                                        current_key.clear();
+                                        is_open = false;
+                                    }
+                                    continue;
+                                }
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        } else {
+                            match rx.recv() {
+                                Ok(r) => r,
+                                Err(_) => break,
+                            }
+                        };
                         match req {
                             MciReq::Stop { same_key, reply } => {
                                 let (code, mode) = send_mci("status hoverdict_tts mode");
@@ -134,16 +172,19 @@ mod win_mci {
                                 let _ = send_mci("stop hoverdict_tts");
                                 let _ = send_mci("close hoverdict_tts");
                                 current_key.clear();
+                                is_open = false;
                                 let _ = reply.send(matched);
                             }
                             MciReq::StopAsync => {
                                 let _ = send_mci("stop hoverdict_tts");
                                 let _ = send_mci("close hoverdict_tts");
                                 current_key.clear();
+                                is_open = false;
                             }
                             MciReq::Play { path, key, reply } => {
                                 let _ = send_mci("stop hoverdict_tts");
                                 let _ = send_mci("close hoverdict_tts");
+                                is_open = false;
                                 let p = path.to_string_lossy().replace('"', "");
                                 let open_cmd =
                                     format!("open \"{p}\" type mpegvideo alias hoverdict_tts");
@@ -152,6 +193,7 @@ mod win_mci {
                                     let (c2, _) = send_mci("play hoverdict_tts");
                                     if c2 == 0 {
                                         current_key = key;
+                                        is_open = true;
                                         true
                                     } else {
                                         let _ = send_mci("close hoverdict_tts");
@@ -395,7 +437,7 @@ fn speak_impl(
         0
     };
 
-    crate::runtime::spawn(async move {
+    let handle = crate::runtime::spawn(async move {
         let active_gen = if toggle {
             let k_cmp = key.clone();
             let (toggled_off, new_gen) =
@@ -464,29 +506,43 @@ fn speak_impl(
         });
 
         if !exists {
-            if let Ok(resp) = http
+            if let Ok(mut resp) = http
                 .get(&url)
                 .timeout(std::time::Duration::from_secs(20))
                 .send()
                 .await
             {
-                if resp.status().is_success() {
-                    if let Ok(bytes) = resp.bytes().await {
-                        if !bytes.is_empty() {
-                            let target_c = target.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let part = tts_dir.join(format!(
-                                    "{h:016x}.{}.part",
-                                    uuid::Uuid::new_v4().simple()
-                                ));
-                                if std::fs::write(&part, &bytes).is_ok()
-                                    && std::fs::rename(&part, &target_c).is_err()
-                                {
-                                    let _ = std::fs::remove_file(&part);
-                                }
-                            })
-                            .await;
+                let within_cap = resp
+                    .content_length()
+                    .is_none_or(|len| len <= MAX_TTS_AUDIO_BYTES as u64);
+                if resp.status().is_success() && within_cap {
+                    let mut bytes = Vec::new();
+                    let mut ok = true;
+                    while let Ok(Some(chunk)) = resp.chunk().await {
+                        if PLAY_GEN.load(Ordering::SeqCst) != active_gen {
+                            ok = false;
+                            break;
                         }
+                        if chunk.len() > MAX_TTS_AUDIO_BYTES.saturating_sub(bytes.len()) {
+                            ok = false;
+                            break;
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    if ok && !bytes.is_empty() && PLAY_GEN.load(Ordering::SeqCst) == active_gen {
+                        let target_c = target.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let part = tts_dir.join(format!(
+                                "{h:016x}.{}.part",
+                                uuid::Uuid::new_v4().simple()
+                            ));
+                            if std::fs::write(&part, &bytes).is_ok()
+                                && std::fs::rename(&part, &target_c).is_err()
+                            {
+                                let _ = std::fs::remove_file(&part);
+                            }
+                        })
+                        .await;
                     }
                 }
             }
@@ -502,4 +558,11 @@ fn speak_impl(
         })
         .await;
     });
+    if let Some(prev) = download_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(handle.abort_handle())
+    {
+        prev.abort();
+    }
 }

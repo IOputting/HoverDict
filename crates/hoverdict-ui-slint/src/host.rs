@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use hoverdict_core::geometry::{
     persist_window_geom, place_avoiding_cursor, resolve_saved_geometry, MonitorRect,
 };
 use hoverdict_core::platform::cursor::probe_exact_cursor;
+use hoverdict_core::services::TranslationResult;
 use hoverdict_core::state::ThemeInfo;
 use hoverdict_core::ui_host::{
     compute_overlay_layout, resolve_dark, AppContext, OverlayLayout, UiEvent, UiHost, WindowId,
@@ -27,7 +28,7 @@ use crate::settings::SettingsController;
 use crate::win_native::{
     apply_native_win_icon, apply_rounded_region, apply_rounded_region_phys,
     apply_window_titlebar_theme, configure_popup_window, configure_toast_window,
-    enumerate_monitors_os, force_activate_overlay, position_popup_window,
+    enumerate_monitors_os, force_activate_overlay, is_window_iconic, position_popup_window,
     read_available_monitors, read_window_inner_geom, read_window_outer_rect,
     set_window_logical_size, set_window_pos_and_size_phys, trim_process_working_set,
 };
@@ -110,6 +111,7 @@ struct WindowSnap {
 struct WindowCache {
     snaps: Mutex<HashMap<WindowId, WindowSnap>>,
     monitors: Mutex<Vec<MonitorRect>>,
+    mini_show_gen: AtomicU64,
     #[cfg(target_os = "macos")]
     last_display_probe: Mutex<Option<std::time::Instant>>,
 }
@@ -119,9 +121,18 @@ impl WindowCache {
         Self {
             snaps: Mutex::new(HashMap::new()),
             monitors: Mutex::new(Vec::new()),
+            mini_show_gen: AtomicU64::new(0),
             #[cfg(target_os = "macos")]
             last_display_probe: Mutex::new(None),
         }
+    }
+
+    fn bump_mini_show_gen(&self) -> u64 {
+        self.mini_show_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn mini_show_gen(&self) -> u64 {
+        self.mini_show_gen.load(Ordering::SeqCst)
     }
 
     fn set_visible(&self, id: WindowId, visible: bool) {
@@ -199,9 +210,63 @@ thread_local! {
     static UI_REG: RefCell<Option<SlintUiRegistry>> = const { RefCell::new(None) };
 }
 
+struct PendingTranslateResults {
+    by_service: Mutex<HashMap<String, TranslationResult>>,
+    drain_scheduled: AtomicBool,
+}
+
+impl PendingTranslateResults {
+    fn new() -> Self {
+        Self {
+            by_service: Mutex::new(HashMap::new()),
+            drain_scheduled: AtomicBool::new(false),
+        }
+    }
+
+    /// Coalesce latest streaming/final result per service. Returns `true` if the
+    /// caller should schedule a UI-thread drain.
+    fn enqueue(&self, res: TranslationResult) -> bool {
+        if let Ok(mut map) = self.by_service.lock() {
+            let should_insert = match map.get(&res.service_id) {
+                None => true,
+                Some(existing) => {
+                    if res.query_id > existing.query_id {
+                        true
+                    } else if res.query_id < existing.query_id {
+                        false
+                    } else if res.attempt_id > existing.attempt_id {
+                        true
+                    } else if res.attempt_id < existing.attempt_id {
+                        false
+                    } else {
+                        let existing_final = existing.is_finished && !existing.is_streaming;
+                        let incoming_final = res.is_finished && !res.is_streaming;
+                        !existing_final || incoming_final
+                    }
+                }
+            };
+            if should_insert {
+                map.insert(res.service_id.clone(), res);
+            }
+        }
+        self.drain_scheduled
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    fn drain(&self) -> Vec<TranslationResult> {
+        self.drain_scheduled.store(false, Ordering::SeqCst);
+        self.by_service
+            .lock()
+            .map(|mut map| map.drain().map(|(_, v)| v).collect())
+            .unwrap_or_default()
+    }
+}
+
 pub struct SlintHost {
     cache: Arc<WindowCache>,
     ctx_slot: OnceLock<std::sync::Weak<AppContext>>,
+    pending_results: Arc<PendingTranslateResults>,
 }
 
 impl SlintHost {
@@ -209,6 +274,7 @@ impl SlintHost {
         Arc::new(Self {
             cache: Arc::new(WindowCache::new()),
             ctx_slot: OnceLock::new(),
+            pending_results: Arc::new(PendingTranslateResults::new()),
         })
     }
 
@@ -396,17 +462,24 @@ impl SlintUiRegistry {
         let ctrl = MiniController::attach(&win, Arc::clone(&self.ctx));
 
         {
-            let ctx_c = Arc::clone(&self.ctx);
-            let cache_c = Arc::clone(&self.cache);
-            let weak = win.as_weak();
             win.window().on_close_requested(move || {
-                if let Some(w) = weak.upgrade() {
-                    if let Some(geom) = read_window_inner_geom(w.window()) {
-                        persist_window_geom(Arc::clone(&ctx_c.state), MINI_GEOMETRY, geom, true);
+                let handled = UI_REG.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(reg) = guard.as_mut() {
+                            reg.hide_mini_now();
+                            return true;
+                        }
                     }
-                    ctx_c.maybe_stop_tts();
-                    let _ = w.hide();
-                    cache_c.set_visible(WindowId::Mini, false);
+                    false
+                });
+                if !handled {
+                    let _ = slint::invoke_from_event_loop(|| {
+                        UI_REG.with(|cell| {
+                            if let Some(reg) = cell.borrow_mut().as_mut() {
+                                reg.hide_mini_now();
+                            }
+                        });
+                    });
                 }
                 CloseRequestResponse::KeepWindowShown
             });
@@ -420,7 +493,8 @@ impl SlintUiRegistry {
             let dpi_state = std::cell::Cell::new((440.0f64, 380.0f64, 0.0f64));
             let last_layout_lw = std::cell::Cell::new(0.0f64);
             let dpi_guard_until = std::cell::Cell::new(None::<std::time::Instant>);
-            let dpi_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let dpi_gen = Arc::new(AtomicU64::new(0));
+            let blur_gen = Arc::new(AtomicU64::new(0));
             let chrome_applied = std::cell::Cell::new(false);
             win.window().on_winit_window_event(move |ww, ev| {
                 if !chrome_applied.replace(true) {
@@ -467,38 +541,67 @@ impl SlintUiRegistry {
                     }
                     winit::event::WindowEvent::Moved(_)
                     | winit::event::WindowEvent::Resized(_) => {
-                        let is_min = ww.is_minimized();
+                        let was_min = cache_c.is_minimized(WindowId::Mini);
+                        let is_min = is_window_iconic(ww);
                         cache_c.set_minimized(WindowId::Mini, is_min);
                         if !is_min {
+                            let mut restored_from_min = false;
                             let in_dpi_guard = dpi_guard_until
                                 .get()
                                 .map(|t| std::time::Instant::now() < t)
                                 .unwrap_or(false);
                             if let winit::event::WindowEvent::Resized(new_sz) = ev {
-                                if !in_dpi_guard && new_sz.width > 0 && new_sz.height > 0 {
-                                    let cur_sf = (ww.scale_factor() as f64).max(0.5);
-                                    let (_, _, last_sf) = dpi_state.get();
-                                    if last_sf <= 0.1 || (cur_sf - last_sf).abs() < 0.01 {
-                                        let next_lw =
-                                            (new_sz.width as f64 / cur_sf).clamp(280.0, 1920.0);
-                                        dpi_state.set((
-                                            next_lw,
-                                            (new_sz.height as f64 / cur_sf).clamp(190.0, 1200.0),
-                                            cur_sf,
-                                        ));
-                                        let prev_layout_lw = last_layout_lw.get();
-                                        if (next_lw - prev_layout_lw).abs() >= 10.0 {
-                                            last_layout_lw.set(next_lw);
+                                if new_sz.width > 0 && new_sz.height > 0 {
+                                    if was_min {
+                                        restored_from_min = true;
+                                        cache_c.set_visible(WindowId::Mini, true);
+                                    }
+                                    if !in_dpi_guard {
+                                        let cur_sf = (ww.scale_factor() as f64).max(0.5);
+                                        let (_, _, last_sf) = dpi_state.get();
+                                        if last_sf <= 0.1 || (cur_sf - last_sf).abs() < 0.01 {
+                                            let next_lw = (new_sz.width as f64 / cur_sf)
+                                                .clamp(280.0, 1920.0);
+                                            dpi_state.set((
+                                                next_lw,
+                                                (new_sz.height as f64 / cur_sf)
+                                                    .clamp(190.0, 1200.0),
+                                                cur_sf,
+                                            ));
+                                            let prev_layout_lw = last_layout_lw.get();
+                                            if restored_from_min
+                                                || (next_lw - prev_layout_lw).abs() >= 10.0
+                                            {
+                                                last_layout_lw.set(next_lw);
+                                                let _ = slint::invoke_from_event_loop(move || {
+                                                    UI_REG.with(|cell| {
+                                                        if let Some(reg) = cell.borrow().as_ref() {
+                                                            if let Some((w, ctrl)) = &reg.mini {
+                                                                if restored_from_min {
+                                                                    ctrl.sync_on_show(w, &reg.ctx);
+                                                                }
+                                                                ctrl.on_resized(w, &reg.ctx);
+                                                                w.window().request_redraw();
+                                                            }
+                                                        }
+                                                    });
+                                                });
+                                            }
+                                        } else if restored_from_min {
                                             let _ = slint::invoke_from_event_loop(|| {
                                                 UI_REG.with(|cell| {
                                                     if let Some(reg) = cell.borrow().as_ref() {
                                                         if let Some((w, ctrl)) = &reg.mini {
+                                                            ctrl.sync_on_show(w, &reg.ctx);
                                                             ctrl.on_resized(w, &reg.ctx);
+                                                            w.window().request_redraw();
                                                         }
                                                     }
                                                 });
                                             });
                                         }
+                                    } else if restored_from_min {
+                                        ww.request_redraw();
                                     }
                                 }
                             }
@@ -532,7 +635,10 @@ impl SlintUiRegistry {
                     }
                     winit::event::WindowEvent::Focused(focused) => {
                         cache_c.set_focused(WindowId::Mini, *focused);
+                        let is_min = is_window_iconic(ww);
+                        cache_c.set_minimized(WindowId::Mini, is_min);
                         if *focused {
+                            blur_gen.fetch_add(1, Ordering::SeqCst);
                             if let Some(w) = weak.upgrade() {
                                 if w.get_query_text().trim().is_empty() {
                                     w.invoke_focus_input();
@@ -540,7 +646,7 @@ impl SlintUiRegistry {
                                     w.invoke_focus_root();
                                 }
                             }
-                        } else {
+                        } else if !is_min {
                             let pinned = ctx_c.state.mini.pinned.load(Ordering::SeqCst);
                             let shown_age = ctx_c.state.mini.shown_age();
                             let geom_age = ctx_c.state.mini.geom_age();
@@ -550,19 +656,51 @@ impl SlintUiRegistry {
                                 && shown_age > Duration::from_millis(650)
                                 && geom_age > Duration::from_millis(650)
                             {
-                                if let Some(w) = weak.upgrade() {
-                                    if let Some(geom) = read_window_inner_geom(w.window()) {
-                                        persist_window_geom(
-                                            Arc::clone(&ctx_c.state),
-                                            MINI_GEOMETRY,
-                                            geom,
-                                            true,
-                                        );
+                                // Defer blur-hide slightly so OS minimize transitions (which fire
+                                // Focused(false) right before WM_SIZE SIZE_MINIMIZED) are never
+                                // mistaken for a regular focus loss.
+                                let expected_show_gen = cache_c.mini_show_gen();
+                                let expected_blur_gen = blur_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                                let blur_gen_c = Arc::clone(&blur_gen);
+                                slint::Timer::single_shot(Duration::from_millis(80), move || {
+                                    if blur_gen_c.load(Ordering::SeqCst) != expected_blur_gen {
+                                        return;
                                     }
-                                    ctx_c.maybe_stop_tts();
-                                    let _ = w.hide();
-                                    cache_c.set_visible(WindowId::Mini, false);
-                                }
+                                    UI_REG.with(|cell| {
+                                        let Ok(mut guard) = cell.try_borrow_mut() else { return };
+                                        let Some(reg) = guard.as_mut() else { return };
+                                        if reg.cache.mini_show_gen() != expected_show_gen
+                                            || !reg.cache.is_visible(WindowId::Mini)
+                                            || reg.cache.is_minimized(WindowId::Mini)
+                                        {
+                                            return;
+                                        }
+                                        let focused_now = reg
+                                            .cache
+                                            .snaps
+                                            .lock()
+                                            .ok()
+                                            .and_then(|m| m.get(&WindowId::Mini).map(|s| s.focused))
+                                            .unwrap_or(false);
+                                        if focused_now {
+                                            return;
+                                        }
+                                        if let Some((win, _)) = &reg.mini {
+                                            if is_window_iconic(win.window()) {
+                                                reg.cache.set_minimized(WindowId::Mini, true);
+                                                return;
+                                            }
+                                        }
+                                        let st = &reg.ctx.state;
+                                        if st.config_snapshot().mini_auto_hide
+                                            && !st.mini.pinned.load(Ordering::SeqCst)
+                                            && st.mini.shown_age() > Duration::from_millis(650)
+                                            && st.mini.geom_age() > Duration::from_millis(650)
+                                        {
+                                            reg.hide_mini_now();
+                                        }
+                                    });
+                                });
                             }
                         }
                     }
@@ -1155,6 +1293,7 @@ impl SlintUiRegistry {
         match id {
             WindowId::Mini => {
                 self.ensure_mini();
+                self.cache.bump_mini_show_gen();
                 let saved = {
                     self.ctx.state.mini.mark_shown();
                     self.ctx.state.mini.mark_geom_changed();
@@ -1165,12 +1304,13 @@ impl SlintUiRegistry {
                         .get(MINI_GEOMETRY)
                         .copied()
                 };
-                if let Some((win, _)) = &self.mini {
+                if let Some((win, ctrl)) = &self.mini {
                     let dark = resolve_dark(&self.ctx.state.config_snapshot());
                     #[cfg(target_os = "macos")]
                     {
                         crate::win_native::configure_macos_mini_window(win.window());
                     }
+                    ctrl.sync_on_show(win, &self.ctx);
                     let _ = win.show();
                     apply_native_win_icon(win.window());
                     apply_window_titlebar_theme(win.window(), dark);
@@ -1249,15 +1389,20 @@ impl SlintUiRegistry {
     }
 
     fn hide_mini_now(&mut self) {
+        self.cache.bump_mini_show_gen();
         if let Some((win, mini)) = &self.mini {
-            mini.cancel_on_hide(win, &self.ctx);
-            if let Some(geom) = read_window_inner_geom(win.window()) {
-                persist_window_geom(Arc::clone(&self.ctx.state), MINI_GEOMETRY, geom, true);
+            if !is_window_iconic(win.window()) {
+                if let Some(geom) = read_window_inner_geom(win.window()) {
+                    persist_window_geom(Arc::clone(&self.ctx.state), MINI_GEOMETRY, geom, true);
+                }
             }
+            mini.cancel_on_hide(win, &self.ctx);
             self.ctx.maybe_stop_tts();
             let _ = win.hide();
         }
         self.cache.set_visible(WindowId::Mini, false);
+        self.cache.set_minimized(WindowId::Mini, false);
+        trim_process_working_set();
     }
 
     fn hide_window_now(&mut self, id: WindowId) {
@@ -1975,6 +2120,9 @@ impl SlintUiRegistry {
 
 impl UiHost for SlintHost {
     fn show_managed_window(&self, id: WindowId) {
+        if id == WindowId::Mini {
+            self.cache.bump_mini_show_gen();
+        }
         let cursor_opt = if id == WindowId::Mini {
             if let Some(ctx) = self.ctx_slot.get().and_then(std::sync::Weak::upgrade) {
                 ctx.state.mark_internal_click("mini");
@@ -2010,11 +2158,14 @@ impl UiHost for SlintHost {
     }
 
     fn hide_mini(&self) {
+        let expected_gen = self.cache.mini_show_gen();
         self.cache.set_visible(WindowId::Mini, false);
-        let _ = slint::invoke_from_event_loop(|| {
+        let _ = slint::invoke_from_event_loop(move || {
             UI_REG.with(|cell| {
                 if let Some(reg) = cell.borrow_mut().as_mut() {
-                    reg.hide_mini_now();
+                    if reg.cache.mini_show_gen() == expected_gen {
+                        reg.hide_mini_now();
+                    }
                 }
             });
         });
@@ -2057,6 +2208,10 @@ impl UiHost for SlintHost {
             .ok()
             .and_then(|m| m.get(&id).map(|s| s.focused))
             .unwrap_or(false)
+    }
+
+    fn is_window_minimized(&self, id: WindowId) -> bool {
+        self.cache.is_minimized(id)
     }
 
     fn window_outer_rect(&self, id: WindowId) -> Option<(i32, i32, i32, i32, f64)> {
@@ -2242,6 +2397,25 @@ impl UiHost for SlintHost {
     }
 
     fn emit(&self, event: UiEvent) {
+        if let UiEvent::TranslateResult(res) = event {
+            if self.pending_results.enqueue(res) {
+                let pending = Arc::clone(&self.pending_results);
+                let _ = slint::invoke_from_event_loop(move || {
+                    let batch = pending.drain();
+                    if batch.is_empty() {
+                        return;
+                    }
+                    UI_REG.with(|cell| {
+                        if let Some(reg) = cell.borrow_mut().as_mut() {
+                            for res in batch {
+                                reg.handle_event(UiEvent::TranslateResult(res));
+                            }
+                        }
+                    });
+                });
+            }
+            return;
+        }
         let _ = slint::invoke_from_event_loop(move || {
             UI_REG.with(|cell| {
                 if let Some(reg) = cell.borrow_mut().as_mut() {
@@ -2279,7 +2453,8 @@ pub(crate) fn hide_all_snip_windows_now() {
 
 #[cfg(test)]
 mod hover_edit_tests {
-    use super::is_small_click_movement;
+    use super::{is_small_click_movement, PendingTranslateResults};
+    use hoverdict_core::services::empty_result;
 
     #[test]
     fn small_click_movement_allows_minor_jitter_and_rejects_drag() {
@@ -2287,5 +2462,43 @@ mod hover_edit_tests {
         assert!(is_small_click_movement(Some((10.0, 10.0)), Some((16.0, 10.0))));
         assert!(!is_small_click_movement(Some((10.0, 10.0)), Some((17.0, 10.0))));
         assert!(is_small_click_movement(None, Some((10.0, 10.0))));
+    }
+
+    #[test]
+    fn translate_result_coalescer_prefers_latest_and_preserves_final() {
+        let q = PendingTranslateResults::new();
+        let mut p1 = empty_result("openai", "hello", "zh-CN");
+        p1.query_id = 1;
+        p1.attempt_id = 1;
+        p1.is_streaming = true;
+        p1.translated_text = "hel".into();
+        assert!(q.enqueue(p1));
+
+        let mut p2 = empty_result("openai", "hello", "zh-CN");
+        p2.query_id = 1;
+        p2.attempt_id = 1;
+        p2.is_streaming = true;
+        p2.translated_text = "hello".into();
+        assert!(!q.enqueue(p2));
+
+        let mut fin = empty_result("openai", "hello", "zh-CN");
+        fin.query_id = 1;
+        fin.attempt_id = 1;
+        fin.is_finished = true;
+        fin.translated_text = "hello world".into();
+        assert!(!q.enqueue(fin));
+
+        // Stale streaming frame for same attempt must not clobber finished result
+        let mut late = empty_result("openai", "hello", "zh-CN");
+        late.query_id = 1;
+        late.attempt_id = 1;
+        late.is_streaming = true;
+        late.translated_text = "hello wor".into();
+        assert!(!q.enqueue(late));
+
+        let batch = q.drain();
+        assert_eq!(batch.len(), 1);
+        assert!(batch[0].is_finished);
+        assert_eq!(batch[0].translated_text, "hello world");
     }
 }

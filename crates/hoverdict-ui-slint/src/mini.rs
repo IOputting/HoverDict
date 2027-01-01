@@ -80,7 +80,7 @@ struct FlowTokenMeta {
 #[derive(Clone, Default)]
 pub(crate) struct FlowMeta {
     source_text: String,
-    rows: Vec<Vec<FlowTokenMeta>>,
+    rows: Vec<std::ops::Range<usize>>,
     tokens_by_idx: Vec<FlowTokenMeta>,
 }
 
@@ -900,6 +900,7 @@ impl MiniController {
     }
 
     /// Retain finished cards for reopening, revoke pending work and copy rights.
+    /// Drops Slint card models and hit-test flow tables while hidden; rebuilt on show.
     pub fn cancel_on_hide(&self, win: &MiniWindow, ctx: &Arc<AppContext>) {
         let id = controller::cancel_mini_query(ctx);
         if let Ok(mut g) = self.inner.lock() {
@@ -907,6 +908,8 @@ impl MiniController {
             g.auto_copied_qid = id;
             g.pending.clear();
             g.pending_service = None;
+            g.flows.clear();
+            g.sel.clear_all();
             for card in &mut g.cards {
                 card.copy_flashed = false;
                 if !card.result.as_ref().is_some_and(|r| r.is_finished && !r.is_streaming) {
@@ -916,7 +919,19 @@ impl MiniController {
                 }
             }
         }
-        sync_cards_to_ui(win, ctx, &self.inner);
+        clear_selection_ui(win);
+        win.set_cards(ModelRc::from(Rc::new(VecModel::<ServiceCardItem>::default())));
+    }
+
+    pub fn sync_on_show(&self, win: &MiniWindow, ctx: &Arc<AppContext>) {
+        let needs_rebuild = self
+            .inner
+            .lock()
+            .map(|g| !g.cards.is_empty() && win.get_cards().row_count() == 0)
+            .unwrap_or(false);
+        if needs_rebuild {
+            sync_cards_to_ui(win, ctx, &self.inner);
+        }
     }
 
     pub fn set_query(&self, win: &MiniWindow, ctx: &Arc<AppContext>, text: String) {
@@ -1128,7 +1143,7 @@ fn hit_test_flow(flow: &FlowMeta, x: f64, y: f64, flow_h: f64, strict: bool) -> 
         return None;
     }
     let row_idx = raw_row.clamp(0, flow.rows.len() as isize - 1) as usize;
-    let row = &flow.rows[row_idx];
+    let row = &flow.tokens_by_idx[flow.rows[row_idx].clone()];
     let first_selectable = row.iter().find(|t| !t.is_pos)?;
     let last_selectable = row.iter().rev().find(|t| !t.is_pos)?;
 
@@ -1420,7 +1435,7 @@ fn pack_raw_into_rows(
     font_px: f64,
 ) -> (ModelRc<TokenRow>, FlowMeta) {
     let mut rows: Vec<TokenRow> = Vec::new();
-    let mut meta_rows: Vec<Vec<FlowTokenMeta>> = Vec::new();
+    let mut meta_rows: Vec<std::ops::Range<usize>> = Vec::new();
     let mut tokens_by_idx: Vec<FlowTokenMeta> = Vec::new();
 
     let mut expanded: Vec<RawToken> = Vec::with_capacity(raw_tokens.len());
@@ -1433,7 +1448,7 @@ fn pack_raw_into_rows(
     }
 
     let mut cur: Vec<LookupToken> = Vec::new();
-    let mut cur_meta: Vec<FlowTokenMeta> = Vec::new();
+    let mut cur_row_start: usize = 0;
     let mut cur_u = 0.0f64;
 
     let mut i = 0;
@@ -1443,7 +1458,8 @@ fn pack_raw_into_rows(
                 rows.push(TokenRow {
                     tokens: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
                 });
-                meta_rows.push(std::mem::take(&mut cur_meta));
+                meta_rows.push(cur_row_start..tokens_by_idx.len());
+                cur_row_start = tokens_by_idx.len();
                 cur_u = 0.0;
             }
             i += 1;
@@ -1480,7 +1496,8 @@ fn pack_raw_into_rows(
             rows.push(TokenRow {
                 tokens: ModelRc::from(Rc::new(VecModel::from(std::mem::take(&mut cur)))),
             });
-            meta_rows.push(std::mem::take(&mut cur_meta));
+            meta_rows.push(cur_row_start..tokens_by_idx.len());
+            cur_row_start = tokens_by_idx.len();
             cur_u = 0.0;
             if expanded[i].display == " " {
                 i += 1;
@@ -1511,7 +1528,6 @@ fn pack_raw_into_rows(
                 is_word: tok.is_word,
                 is_highlight: tok.is_highlight,
             });
-            cur_meta.push(meta.clone());
             tokens_by_idx.push(meta);
             cur_u += u;
         }
@@ -1521,7 +1537,7 @@ fn pack_raw_into_rows(
         rows.push(TokenRow {
             tokens: ModelRc::from(Rc::new(VecModel::from(cur))),
         });
-        meta_rows.push(cur_meta);
+        meta_rows.push(cur_row_start..tokens_by_idx.len());
     }
     (
         ModelRc::from(Rc::new(VecModel::from(rows))),

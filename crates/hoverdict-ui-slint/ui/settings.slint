@@ -484,6 +484,7 @@ export component SettingsWindow inherits Window {
     in-out property <string> hover-delay-str: "350";
     in-out property <string> hover-auto-hide-str: "3500";
     in-out property <bool> hover-auto-speak: true;
+    in-out property <bool> hover-auto-favorite: false;
     in-out property <bool> hover-hide-on-move: false;
     in-out property <bool> keep-hover-cache: false;
     in-out property <bool> hover-spell-suggest: false;
@@ -518,7 +519,7 @@ export component SettingsWindow inherits Window {
     in-out property <bool> formula-ready: false;
     in-out property <bool> ocr-hover-ready: true;
     in-out property <int> ocr-cpu-threads-idx: 0; // 0=auto, 1=2, 2=4, 3=6, 4=8
-    in-out property <int> ocr-idle-unload-idx: 0; // 0=5m, 1=10m, 2=2m, 3=never
+    in-out property <int> ocr-idle-unload-idx: 5; // 0=immediate, 1=15s, 2=30s, 3=1m, 4=2m, 5=5m, 6=10m, 7=never
     in-out property <int> ocr-mirror-idx: 0; // 0=hf_mirror, 1=huggingface
     in-out property <string> ocr-total-size-label: "未下载";
     in-out property <string> ocr-storage-dir: "";
@@ -1634,6 +1635,7 @@ export component SettingsWindow inherits Window {
                                 }
 
                                 CheckRow { label: "悬停取词时自动朗读识别到的单词"; enabled: root.enable-hover-lookup; checked <=> root.hover-auto-speak; toggled(_) => { root.capture-changed(); } }
+                                CheckRow { label: "悬停查词时自动收藏单词到生词本"; enabled: root.enable-hover-lookup; checked <=> root.hover-auto-favorite; toggled(_) => { root.capture-changed(); } }
                                 CheckRow { label: "鼠标移开立即隐藏悬停卡片"; enabled: root.enable-hover-lookup; checked <=> root.hover-hide-on-move; toggled(_) => { root.capture-changed(); } }
                                 CheckRow { label: "持久化悬停查词本地缓存"; enabled: root.enable-hover-lookup; checked <=> root.keep-hover-cache; toggled(_) => { root.capture-changed(); } }
                                 CheckRow { label: "悬停英文拼写纠错（联网查询第三方，实验性）"; enabled: root.enable-hover-lookup; checked <=> root.hover-spell-suggest; toggled(_) => { root.capture-changed(); } }
@@ -2023,7 +2025,16 @@ export component SettingsWindow inherits Window {
                                     Text { text: "闲置自动释放"; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(106px, Theme.font-size * 7.2); }
                                     ThemedCombo {
                                         horizontal-stretch: 1;
-                                        model: ["5 分钟后释放（推荐）", "10 分钟后释放", "2 分钟后释放", "不自动释放"];
+                                        model: [
+                                            "识别完成后立即释放（最低内存）",
+                                            "15 秒后释放",
+                                            "30 秒后释放",
+                                            "1 分钟后释放",
+                                            "2 分钟后释放",
+                                            "5 分钟后释放（推荐）",
+                                            "10 分钟后释放",
+                                            "不自动释放",
+                                        ];
                                         current-index <=> root.ocr-idle-unload-idx;
                                         selected(_) => { root.ocr-config-changed(); }
                                     }

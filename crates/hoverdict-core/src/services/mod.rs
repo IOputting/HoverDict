@@ -391,6 +391,65 @@ pub async fn fetch_service_icon(
     None
 }
 
+pub(crate) const MAX_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_HTML_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+pub(crate) async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err("服务响应体积过大".into());
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(sanitize_reqwest_error)? {
+        if chunk.len() > max_bytes.saturating_sub(buf.len()) {
+            return Err("服务响应体积过大".into());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+pub(crate) async fn read_bounded_text(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let bytes = read_bounded_bytes(resp, max_bytes).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) async fn read_bounded_json(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<serde_json::Value, String> {
+    let bytes = read_bounded_bytes(resp, max_bytes).await?;
+    serde_json::from_slice(&bytes).map_err(|_| "响应 JSON 解析失败".to_string())
+}
+
+pub(crate) async fn read_error_snippet(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    max_chars: usize,
+) -> String {
+    let mut buf = Vec::new();
+    while let Some(Ok(chunk)) = resp.chunk().await.transpose() {
+        let take = chunk.len().min(max_bytes.saturating_sub(buf.len()));
+        if take == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    crate::core::text::truncate_chars(&text, max_chars)
+}
+
 /// Strip URLs (which may contain query text or credentials) from reqwest errors before
 /// surfacing them to the UI or writing them to debug logs.
 pub(crate) fn sanitize_reqwest_error(e: reqwest::Error) -> String {

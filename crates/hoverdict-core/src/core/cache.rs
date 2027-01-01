@@ -220,20 +220,20 @@ struct HoverEntry {
 
 #[derive(Default)]
 struct HoverShard {
-    entries: HashMap<String, HoverEntry>,
-    order: std::collections::BTreeSet<(u64, String)>,
+    entries: HashMap<Arc<str>, HoverEntry>,
+    order: std::collections::BTreeSet<(u64, Arc<str>)>,
     seq: u64,
     bytes: usize,
     dirty: bool,
 }
 
-type Snapshot = Vec<(String, u64, u64, Arc<TranslationResult>)>;
+type Snapshot = Vec<(Arc<str>, u64, u64, Arc<TranslationResult>)>;
 type DiskRow = (String, u64, u64, TranslationResult);
 
 impl HoverShard {
     fn remove(&mut self, key: &str) {
-        if let Some(old) = self.entries.remove(key) {
-            self.order.remove(&(old.rank, key.to_owned()));
+        if let Some((stored_key, old)) = self.entries.remove_entry(key) {
+            self.order.remove(&(old.rank, stored_key));
             self.bytes -= old.bytes;
             self.dirty = true;
         }
@@ -247,26 +247,48 @@ impl HoverShard {
             self.remove(&oldest);
         }
         self.seq += 1;
-        self.order.insert((self.seq, key.clone()));
-        self.entries.insert(key, HoverEntry { value: Arc::new(value), rank: self.seq, created, bytes });
+        let arc_key: Arc<str> = Arc::from(key);
+        self.order.insert((self.seq, Arc::clone(&arc_key)));
+        self.entries.insert(arc_key, HoverEntry { value: Arc::new(value), rank: self.seq, created, bytes });
         self.bytes += bytes;
         self.dirty = true;
     }
 
     fn touch(&mut self, key: &str) -> Option<Arc<TranslationResult>> {
-        let entry = self.entries.get_mut(key)?;
-        self.order.remove(&(entry.rank, key.to_owned()));
+        let (stored_key, entry) = self.entries.get_key_value(key)?;
+        let stored_key = Arc::clone(stored_key);
+        let old_rank = entry.rank;
+        self.order.remove(&(old_rank, Arc::clone(&stored_key)));
         self.seq += 1;
-        entry.rank = self.seq;
-        self.order.insert((entry.rank, key.to_owned()));
-        self.dirty = true;
-        Some(Arc::clone(&entry.value))
+        let new_rank = self.seq;
+        let entry_mut = self.entries.get_mut(key)?;
+        entry_mut.rank = new_rank;
+        let val = Arc::clone(&entry_mut.value);
+        self.order.insert((new_rank, stored_key));
+        // Do not mark dirty on read-only LRU hits; rank is persisted on the next write.
+        Some(val)
+    }
+
+    fn purge_expired(&mut self, now: u64) -> bool {
+        let expired_keys: Vec<Arc<str>> = self
+            .entries
+            .iter()
+            .filter(|(_, row)| now.saturating_sub(row.created) >= HOVER_TTL)
+            .map(|(k, _)| Arc::clone(k))
+            .collect();
+        if expired_keys.is_empty() {
+            return false;
+        }
+        for key in expired_keys {
+            self.remove(&key);
+        }
+        true
     }
 
     fn snapshot(&mut self) -> Option<Snapshot> {
         if !std::mem::take(&mut self.dirty) { return None; }
         Some(self.entries.iter().map(|(key, row)| {
-            (key.clone(), row.rank, row.created, Arc::clone(&row.value))
+            (Arc::clone(key), row.rank, row.created, Arc::clone(&row.value))
         }).collect())
     }
 
@@ -281,24 +303,59 @@ impl HoverShard {
     }
 }
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn entry_size(key: &str, value: &TranslationResult) -> usize {
-    // Include separators and the maximum decimal width of both counters.
-    serde_json::to_vec(&(key, u64::MAX, u64::MAX, value))
-        .map_or(usize::MAX, |json| json.len() + 1)
+    // Include separators and the maximum decimal width of both counters without allocating.
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, &(key, u64::MAX, u64::MAX, value))
+        .map_or(usize::MAX, |()| counter.0.saturating_add(1))
 }
 
 fn encode_snapshot(rows: &Snapshot) -> Option<Vec<u8>> {
-    let refs: Vec<_> = rows.iter().map(|(k, r, t, v)| (k, r, t, v.as_ref())).collect();
+    let refs: Vec<_> = rows.iter().map(|(k, r, t, v)| (k.as_ref(), r, t, v.as_ref())).collect();
     serde_json::to_vec(&refs).ok().filter(|b| b.len() <= SHARD_BYTES)
 }
 
-#[derive(Default)]
 struct HoverWordStore {
-    shards: [HoverShard; SHARDS],
+    shards: [Option<HoverShard>; SHARDS],
+}
+
+impl Default for HoverWordStore {
+    fn default() -> Self {
+        Self {
+            shards: [const { None }; SHARDS],
+        }
+    }
 }
 
 impl HoverWordStore {
-    fn dirty(&self) -> bool { self.shards.iter().any(|s| s.dirty) }
+    fn dirty(&self) -> bool {
+        self.shards.iter().any(|s| s.as_ref().is_some_and(|sh| sh.dirty))
+    }
+
+    fn shard_mut(&mut self, index: usize) -> &mut HoverShard {
+        if self.shards[index].is_none() {
+            let mut shard = HoverShard::default();
+            if let Some(rows) = read_bounded(&shard_path(index), SHARD_BYTES)
+                .and_then(|raw| serde_json::from_slice::<Vec<DiskRow>>(&raw).ok())
+            {
+                shard.restore(rows, index, now_secs());
+            }
+            self.shards[index] = Some(shard);
+        }
+        self.shards[index].as_mut().unwrap()
+    }
 }
 
 
@@ -335,22 +392,20 @@ fn read_bounded(path: &std::path::Path, max: usize) -> Option<Vec<u8>> {
 fn hover_word_store() -> &'static Mutex<HoverWordStore> {
     HOVER_WORD_CACHE.get_or_init(|| {
         let mut store = HoverWordStore::default();
-        let now = now_secs();
-        if (0..SHARDS).any(|i| shard_path(i).exists()) {
-            for (index, shard) in store.shards.iter_mut().enumerate() {
-                if let Some(rows) = read_bounded(&shard_path(index), SHARD_BYTES)
-                    .and_then(|raw| serde_json::from_slice::<Vec<DiskRow>>(&raw).ok())
-                {
-                    shard.restore(rows, index, now);
+        // Only migrate legacy single-file cache if no v2 shards exist yet.
+        // Otherwise v2 shards are loaded lazily per-shard on first access.
+        if !(0..SHARDS).any(|i| shard_path(i).exists()) {
+            if let Some(legacy) = read_bounded(&hover_cache_path(), SHARDS * SHARD_BYTES)
+                .and_then(|raw| serde_json::from_slice::<HashMap<String, TranslationResult>>(&raw).ok())
+            {
+                let now = now_secs();
+                for (key, value) in legacy {
+                    let bytes = entry_size(&key, &value);
+                    let idx = shard_id(&key);
+                    store.shards[idx]
+                        .get_or_insert_default()
+                        .insert(key, value, now, bytes);
                 }
-            }
-        } else if let Some(legacy) = read_bounded(&hover_cache_path(), SHARDS * SHARD_BYTES)
-            .and_then(|raw| serde_json::from_slice::<HashMap<String, TranslationResult>>(&raw).ok())
-        {
-            // Legacy entries lack timestamps. Preserve the old file for rollback.
-            for (key, value) in legacy {
-                let bytes = entry_size(&key, &value);
-                store.shards[shard_id(&key)].insert(key, value, now, bytes);
             }
         }
         Mutex::new(store)
@@ -364,22 +419,58 @@ pub fn get_hover_word_cache(
     word: &str,
 ) -> Option<TranslationResult> {
     let key = hover_cache_key(service_id, config_fp, target_lang, word);
+    let mut needs_flush = false;
     let value = {
         let mut guard = hover_word_store().lock_safe();
-        let shard = &mut guard.shards[shard_id(&key)];
-        let row = shard.entries.get(&key)?;
+        let shard = guard.shard_mut(shard_id(&key));
+        let row = shard.entries.get(key.as_str())?;
         if now_secs().saturating_sub(row.created) >= HOVER_TTL
             || row.value.service_id != service_id
             || !hover_result_has_valid_meaning(word, target_lang, &row.value)
         {
             shard.remove(&key);
+            needs_flush = true;
             None
         } else {
             shard.touch(&key)
         }
     };
-    schedule_hover_cache_flush();
+    if needs_flush {
+        schedule_hover_cache_flush();
+    }
     value.as_deref().cloned()
+}
+
+pub fn purge_expired_hover_cache() {
+    let Some(store) = HOVER_WORD_CACHE.get() else {
+        return;
+    };
+    let now = now_secs();
+    let mut any_dirty = false;
+    {
+        let mut guard = store.lock_safe();
+        for shard in guard.shards.iter_mut().flatten() {
+            if shard.purge_expired(now) {
+                any_dirty = true;
+            }
+        }
+    }
+    if any_dirty {
+        schedule_hover_cache_flush();
+    }
+}
+
+pub fn unload_hover_word_cache() {
+    let Some(store) = HOVER_WORD_CACHE.get() else {
+        return;
+    };
+    flush_hover_word_cache();
+    let mut guard = store.lock_safe();
+    for slot in &mut guard.shards {
+        if slot.as_ref().is_some_and(|s| !s.dirty) {
+            *slot = None;
+        }
+    }
 }
 
 static HOVER_FLUSH_LOCK: Mutex<()> = Mutex::new(());
@@ -390,12 +481,23 @@ pub fn flush_hover_word_cache() {
     };
     let _flush_guard = HOVER_FLUSH_LOCK.lock_safe();
     for index in 0..SHARDS {
-        let Some(rows) = store.lock_safe().shards[index].snapshot() else { continue };
+        let Some(rows) = store
+            .lock_safe()
+            .shards[index]
+            .as_mut()
+            .and_then(|s| s.snapshot())
+        else {
+            continue;
+        };
         let ok = encode_snapshot(&rows).is_some_and(|json| {
             crate::core::config::atomic_write_bytes(&shard_path(index), &json, false).is_ok()
         });
         // A concurrent mutation sets dirty again, even if this write succeeds.
-        if !ok { store.lock_safe().shards[index].dirty = true; }
+        if !ok {
+            if let Some(shard) = store.lock_safe().shards[index].as_mut() {
+                shard.dirty = true;
+            }
+        }
     }
 }
 
@@ -447,7 +549,10 @@ pub fn put_hover_word_cache(
     stored.is_streaming = false;
     stored.is_finished = true;
     let bytes = entry_size(&key, &stored);
-    hover_word_store().lock_safe().shards[shard_id(&key)].insert(key, stored, now_secs(), bytes);
+    hover_word_store()
+        .lock_safe()
+        .shard_mut(shard_id(&key))
+        .insert(key, stored, now_secs(), bytes);
     schedule_hover_cache_flush();
 }
 
@@ -466,8 +571,8 @@ fn hover_shards_restore_heat_expire_and_bound_writes() {
     let mut loaded = HoverShard::default();
     loaded.restore(serde_json::from_slice(&bytes).unwrap(), 0, 11);
     loaded.insert(keys[SHARD_CAP].clone(), value.clone(), 11, entry_size(&keys[SHARD_CAP], &value));
-    assert!(loaded.entries.contains_key(&keys[0]));
-    assert!(!loaded.entries.contains_key(&keys[1]));
+    assert!(loaded.entries.contains_key(keys[0].as_str()));
+    assert!(!loaded.entries.contains_key(keys[1].as_str()));
     loaded.insert("huge".into(), value, 11, SHARD_BYTES);
     assert!(!loaded.entries.contains_key("huge"));
     let mut expired = HoverShard::default();

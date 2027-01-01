@@ -437,6 +437,7 @@ pub fn handle_outside_click(ctx: Arc<AppContext>) {
             && mini_age > Duration::from_millis(650)
             && ctx.ui.is_window_visible(WindowId::Mini)
             && !ctx.ui.is_window_focused(WindowId::Mini)
+            && !ctx.ui.is_window_minimized(WindowId::Mini)
         {
             let inside_frame = match (ctx.ui.window_outer_rect(WindowId::Mini), ptr_pos) {
                 (Some((wx, wy, ww, wh, _)), Some((cx, cy))) => {

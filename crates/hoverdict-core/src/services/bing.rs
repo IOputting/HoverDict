@@ -1,5 +1,4 @@
 use regex::Regex;
-use serde_json::Value;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
@@ -152,10 +151,15 @@ async fn fetch_creds(http: &reqwest::Client, endpoint: &str) -> Result<BingCreds
             .host_str()
             .unwrap_or(host)
             .to_string();
-        let html = match tokio::time::timeout(per_host_timeout, resp.text()).await {
+        let html = match tokio::time::timeout(
+            per_host_timeout,
+            super::read_bounded_text(resp, super::MAX_HTML_BODY_BYTES),
+        )
+        .await
+        {
             Ok(Ok(t)) => t,
             Ok(Err(e)) => {
-                last_err = format!("{host}: {}", sanitize_reqwest_error(e));
+                last_err = format!("{host}: {e}");
                 continue;
             }
             Err(_) => {
@@ -268,7 +272,7 @@ pub async fn translate(
             }
         };
 
-        if let Ok(data) = resp.json::<Value>().await {
+        if let Ok(data) = super::read_bounded_json(resp, super::MAX_JSON_BODY_BYTES).await {
             if data.get("statusCode").is_some() && attempt == 0 {
                 continue;
             }

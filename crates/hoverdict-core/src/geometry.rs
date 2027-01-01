@@ -140,19 +140,75 @@ pub fn persist_window_geom(state: Arc<AppState>, key: &str, geom: [i32; 4], imme
     if !changed {
         return;
     }
-    let gen = state.mini.geom_save_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    if immediate {
-        crate::runtime::spawn(async move {
-            let _ = state.persist_current_config_serialized().await;
-        });
+    let now = std::time::Instant::now();
+    let target = if immediate {
+        now
     } else {
-        crate::runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            if state.mini.geom_save_gen.load(Ordering::SeqCst) == gen {
-                let _ = state.persist_current_config_serialized().await;
-            }
-        });
+        now + Duration::from_millis(300)
+    };
+    {
+        let mut deadline = state
+            .mini
+            .geom_save_deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *deadline = Some(target);
     }
+    if state
+        .mini
+        .geom_save_scheduled
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    crate::runtime::spawn(async move {
+        loop {
+            let sleep_dur = {
+                let mut deadline = state
+                    .mini
+                    .geom_save_deadline
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match *deadline {
+                    Some(t) => {
+                        let now = std::time::Instant::now();
+                        if t > now {
+                            Some(t - now)
+                        } else {
+                            *deadline = None;
+                            None
+                        }
+                    }
+                    None => {
+                        state.mini.geom_save_scheduled.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                }
+            };
+            if let Some(dur) = sleep_dur {
+                tokio::time::sleep(dur).await;
+                continue;
+            }
+            let _ = state.persist_current_config_serialized().await;
+            let more_pending = {
+                let deadline = state
+                    .mini
+                    .geom_save_deadline
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if deadline.is_none() {
+                    state.mini.geom_save_scheduled.store(false, Ordering::SeqCst);
+                    false
+                } else {
+                    true
+                }
+            };
+            if !more_pending {
+                return;
+            }
+        }
+    });
 }
 
 /// Place a popup/window of logical size `(w, h)` near cursor `(cx, cy)` without occluding

@@ -271,6 +271,55 @@ pub fn is_saved(word: &str) -> bool {
     vocab_store().lock_safe().keys.contains(&key)
 }
 
+pub fn add_vocab_if_missing(
+    word: &str,
+    phonetic: &str,
+    meaning: &str,
+    lang: &str,
+    tags: Vec<String>,
+) -> Result<bool, String> {
+    let w = word.trim();
+    if w.is_empty() {
+        return Ok(false);
+    }
+    let key = norm_key(w);
+    {
+        let guard = vocab_store().lock_safe();
+        if guard.keys.contains(&key) {
+            return Ok(false);
+        }
+    }
+    commit_vocab(move |guard| {
+        if guard.keys.contains(&key) {
+            return false;
+        }
+        let now = now_unix_secs();
+        guard.entries.insert(
+            0,
+            VocabEntry {
+                word: w.to_string(),
+                phonetic: phonetic.trim().to_string(),
+                meaning: meaning.trim().to_string(),
+                lang: if lang.trim().is_empty() {
+                    "auto".into()
+                } else {
+                    lang.trim().to_string()
+                },
+                tags: tags
+                    .into_iter()
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect(),
+                review_count: 0,
+                created_at: now,
+                updated_at: now,
+            },
+        );
+        guard.keys.insert(key);
+        true
+    })
+}
+
 pub fn toggle_vocab(
     word: &str,
     phonetic: &str,

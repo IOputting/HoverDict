@@ -5,7 +5,10 @@ use crate::core::config::ServiceConfig;
 use crate::core::lang::lang_label;
 use crate::core::text::truncate_chars;
 
-use super::{empty_result, sanitize_reqwest_error, TranslationResult};
+use super::{
+    empty_result, read_error_snippet, sanitize_reqwest_error, TranslationResult,
+    MAX_ERROR_BODY_BYTES,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FinishReason {
@@ -30,33 +33,37 @@ struct SseLineParser {
 
 const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
 const MAX_FALLBACK_BODY_BYTES: usize = 512 * 1024;
+const MAX_STREAM_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STREAM_TEXT_BYTES: usize = 256 * 1024;
 
 impl SseLineParser {
     fn feed(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
-        self.buf.extend_from_slice(bytes);
         let mut events = Vec::new();
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let raw_line: Vec<u8> = self.buf.drain(..=pos).collect();
-            let line_bytes = &raw_line[..pos];
-            let line = String::from_utf8_lossy(line_bytes).trim().to_string();
-            let parsed = Self::parse_line(&line);
-            let mut hit_done = false;
-            for ev in parsed {
-                if ev == SseEvent::Done {
-                    hit_done = true;
+        for part in bytes.split_inclusive(|&b| b == b'\n') {
+            if part.len() > MAX_SSE_LINE_BYTES.saturating_sub(self.buf.len()) {
+                self.buf.clear();
+                events.push(SseEvent::Error("流式响应单行过长".into()));
+                return events;
+            }
+            self.buf.extend_from_slice(part);
+            if self.buf.ends_with(b"\n") {
+                let raw_line = std::mem::take(&mut self.buf);
+                let line = String::from_utf8_lossy(&raw_line).trim().to_string();
+                let parsed = Self::parse_line(&line);
+                let mut hit_done = false;
+                for ev in parsed {
+                    if ev == SseEvent::Done {
+                        hit_done = true;
+                    }
+                    events.push(ev);
+                    if hit_done {
+                        break;
+                    }
                 }
-                events.push(ev);
                 if hit_done {
                     break;
                 }
             }
-            if hit_done {
-                break;
-            }
-        }
-        if self.buf.len() > MAX_SSE_LINE_BYTES {
-            self.buf.clear();
-            events.push(SseEvent::Error("流式响应单行过长".into()));
         }
         events
     }
@@ -231,6 +238,7 @@ where
 
     let mut req = http
         .post(endpoint)
+        .timeout(std::time::Duration::from_secs(90))
         .header("Content-Type", "application/json")
         .json(&payload);
     if !scfg.api_key.trim().is_empty() {
@@ -247,14 +255,15 @@ where
 
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        res.error = Some(format!("HTTP {status}: {}", truncate_chars(&body, 200)));
+        let body = read_error_snippet(resp, MAX_ERROR_BODY_BYTES, 200).await;
+        res.error = Some(format!("HTTP {status}: {body}"));
         return res;
     }
 
     let mut stream = resp.bytes_stream();
     let mut parser = SseLineParser::default();
     let mut acc = String::new();
+    let mut total_bytes: usize = 0;
     let mut raw_sample: Vec<u8> = Vec::new();
     let mut stream_error: Option<String> = None;
 
@@ -296,6 +305,11 @@ where
                 return res;
             }
         };
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > MAX_STREAM_BODY_BYTES {
+            stream_error = Some("流式响应体积过大，已中止接收".into());
+            break 'outer;
+        }
         if acc.is_empty() && !saw_sse_event && raw_sample.len() < MAX_FALLBACK_BODY_BYTES {
             let take = (MAX_FALLBACK_BODY_BYTES - raw_sample.len()).min(bytes.len());
             raw_sample.extend_from_slice(&bytes[..take]);
@@ -316,6 +330,10 @@ where
                     break 'outer;
                 }
                 SseEvent::Delta(delta) => {
+                    if acc.len().saturating_add(delta.len()) > MAX_STREAM_TEXT_BYTES {
+                        stream_error = Some("流式译文超出长度上限，已中止接收".into());
+                        break 'outer;
+                    }
                     acc.push_str(&delta);
                     got_delta = true;
                 }
@@ -331,8 +349,11 @@ where
         for ev in parser.finish() {
             match ev {
                 SseEvent::Delta(delta) => {
+                    if acc.len().saturating_add(delta.len()) > MAX_STREAM_TEXT_BYTES {
+                        stream_error = Some("流式译文超出长度上限，已中止接收".into());
+                        break;
+                    }
                     acc.push_str(&delta);
-                    emit_delta(&acc);
                 }
                 SseEvent::Finish(reason) => {
                     finish_reason = Some(reason);

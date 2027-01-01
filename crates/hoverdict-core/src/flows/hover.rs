@@ -20,7 +20,12 @@ use crate::ui_host::{AppContext, HoverStatePayload, UiEvent, WindowId};
 /// When `hover_service == "auto"`, a service in cooldown (2+ consecutive failures within 30s)
 /// is temporarily demoted behind a healthy fallback so hover doesn't stall on every word.
 static HOVER_FAIL_STATE: OnceLock<Mutex<HashMap<String, (u32, Instant)>>> = OnceLock::new();
+static HOVER_OCR_SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
 const HOVER_COOLDOWN_SECS: u64 = 30;
+
+fn hover_ocr_semaphore() -> &'static tokio::sync::Semaphore {
+    HOVER_OCR_SEM.get_or_init(|| tokio::sync::Semaphore::new(1))
+}
 
 fn hover_fail_map() -> &'static Mutex<HashMap<String, (u32, Instant)>> {
     HOVER_FAIL_STATE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -123,7 +128,11 @@ fn spawn_hover_move_watcher(
                             .flatten()
                     }
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(target_os = "windows")]
+                {
+                    query_pointer_fast()
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                 {
                     tokio::task::spawn_blocking(query_pointer_fast)
                         .await
@@ -350,7 +359,11 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
         let (hx, hy) = place_avoiding_cursor(ctx.ui.as_ref(), x, y, 320, 180, sw, sh);
         let dpi_scale = monitor_scale_at(ctx.ui.as_ref(), x, y) as f32;
 
+        let st_uia = Arc::clone(&ctx.state);
         let (uia_res, is_desktop) = tokio::task::spawn_blocking(move || {
+            if st_uia.hover.seq.load(Ordering::SeqCst) != gen {
+                return Default::default();
+            }
             (selection::read_hover_uia(x, y), selection::is_desktop_point(x, y))
         })
         .await
@@ -456,6 +469,12 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
             };
             match crop_opt {
                 Some((crop, ax, ay, sx, sy)) => {
+                    let Ok(_ocr_permit) = hover_ocr_semaphore().acquire().await else {
+                        return;
+                    };
+                    if st.hover.seq.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
                     let rx = ((x - ax) as f32 * sx).round() as i32;
                     let ry = ((y - ay) as f32 * sy).round() as i32;
                     let st_ocr = Arc::clone(&ctx.state);
@@ -468,11 +487,10 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
                             Some((&st_ocr.hover.seq, gen)),
                         )
                     });
-                    #[cfg(target_os = "macos")]
                     match tokio::time::timeout(Duration::from_secs(6), task).await {
                         Ok(result) => result.ok().flatten(),
                         Err(_) => {
-                            // Invalidate the blocking worker too, so it stops its Vision child.
+                            // Invalidate the blocking worker too so it cancels at the next checkpoint.
                             let next = gen.wrapping_add(1);
                             if st.hover.seq.compare_exchange(
                                 gen, next, Ordering::SeqCst, Ordering::SeqCst,
@@ -483,10 +501,6 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
                             }
                             return;
                         }
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        task.await.ok().flatten()
                     }
                 }
                 None => None,
@@ -1118,6 +1132,30 @@ async fn lookup_and_emit_hover(
             cfg.effective_tts_policy(),
         );
     }
+    if cfg.hover_auto_favorite
+        && !hover_result_lacks_meaning(&word, &target, &res)
+        && crate::core::text::is_single_word_query(&word)
+    {
+        let (phonetic, meaning) = format_hover_vocab_fields(&res);
+        let lang = if res.detected_lang.trim().is_empty() {
+            detected.to_string()
+        } else {
+            res.detected_lang.clone()
+        };
+        let ctx_fav = Arc::clone(ctx);
+        let word_fav = word.clone();
+        crate::runtime::spawn(async move {
+            let _ = crate::controller::add_vocab_if_missing(
+                &ctx_fav,
+                word_fav,
+                phonetic,
+                meaning,
+                lang,
+                None,
+            )
+            .await;
+        });
+    }
     ctx.emit_hover_state(
         gen,
         HoverStatePayload::Result {
@@ -1131,6 +1169,42 @@ async fn lookup_and_emit_hover(
             spawn_hover_move_watcher(Arc::clone(ctx), gen, orig, pop);
         }
     }
+}
+
+fn format_hover_vocab_fields(res: &crate::services::TranslationResult) -> (String, String) {
+    let phonetic = res
+        .phonetics
+        .iter()
+        .take(2)
+        .map(|p| {
+            if p.accent.is_empty() {
+                p.text.clone()
+            } else {
+                format!("{} {}", p.accent, p.text)
+            }
+        })
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("  ");
+    let meaning = if !res.translated_text.trim().is_empty() {
+        res.translated_text.trim().to_string()
+    } else {
+        res.parts
+            .iter()
+            .filter_map(|p| {
+                let m = p.means.join("；");
+                if m.is_empty() {
+                    None
+                } else if p.pos.is_empty() {
+                    Some(m)
+                } else {
+                    Some(format!("{} {m}", p.pos))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    (phonetic, meaning)
 }
 
 #[cfg(test)]

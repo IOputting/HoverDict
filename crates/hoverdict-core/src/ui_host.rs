@@ -155,6 +155,7 @@ pub trait UiHost: Send + Sync + 'static {
     fn destroy_window(&self, id: WindowId);
     fn is_window_visible(&self, id: WindowId) -> bool;
     fn is_window_focused(&self, id: WindowId) -> bool;
+    fn is_window_minimized(&self, id: WindowId) -> bool;
     /// Returns `(outer_x, outer_y, outer_w, outer_h, scale_factor)` in physical pixels (or logical points on macOS).
     fn window_outer_rect(&self, id: WindowId) -> Option<(i32, i32, i32, i32, f64)>;
     fn show_popup_at(&self, id: WindowId, px: i32, py: i32);
