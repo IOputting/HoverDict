@@ -38,6 +38,8 @@ export component OverlayWindow inherits Window {
     callback refresh-region-clicked();
     callback toggle-preserved-block(int);
     callback toggle-all-preserved();
+    callback open-qr-link(string);
+    callback copy-qr-text(string);
 
     public function focus-root() {
         ov-focus.focus();
@@ -96,19 +98,23 @@ export component OverlayWindow inherits Window {
                 y: blk.y-pct * parent.height;
                 width: blk.w-pct * parent.width;
                 height: blk.h-pct * parent.height;
-                background: blk.has-backdrop ? transparent : blk.bg;
-                border-radius: blk.has-backdrop ? 0px : (blk.compact ? 2px : 4px);
+                background: blk.is-qr
+                    ? Theme.popup
+                    : (blk.has-backdrop ? transparent : blk.bg);
+                border-radius: blk.is-qr ? 8px : (blk.has-backdrop ? 0px : (blk.compact ? 2px : 4px));
+                border-width: blk.is-qr ? 1.5px : 0px;
+                border-color: blk.is-qr ? Theme.accent : transparent;
                 clip: true;
                 visible: blk.visible && !blk.loading;
 
-                if blk.has-backdrop: Image {
+                if !blk.is-qr && blk.has-backdrop: Image {
                     width: 100%;
                     height: 100%;
                     source: blk.backdrop;
                     image-fit: fill;
                 }
 
-                TextInput {
+                if !blk.is-qr: TextInput {
                     x: blk.compact ? 2px : 4px;
                     y: blk.compact ? 0px : 1px;
                     width: parent.width - (blk.compact ? 4px : 8px);
@@ -123,6 +129,58 @@ export component OverlayWindow inherits Window {
                     single-line: false;
                     wrap: word-wrap;
                     vertical-alignment: blk.center-v ? center : top;
+                }
+
+                if blk.is-qr: Rectangle {
+                    width: 100%;
+                    height: 100%;
+                    background: qr-ta.has-hover ? Theme.surface-alt : Theme.popup;
+
+                    qr-ta := TouchArea {
+                        width: max(0px, parent.width - 28px);
+                        height: 100%;
+                        mouse-cursor: pointer;
+                        clicked => {
+                            if (blk.link-url != "") {
+                                root.open-qr-link(blk.link-url);
+                            } else {
+                                root.copy-qr-text(blk.text);
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        x: 6px;
+                        y: 4px;
+                        width: max(0px, parent.width - 34px);
+                        height: max(0px, parent.height - 8px);
+                        alignment: center;
+                        spacing: 2px;
+
+                        Text {
+                            text: blk.link-url != "" ? "QR · 点击打开链接" : "QR · 点击复制内容";
+                            color: Theme.accent;
+                            font-size: 10px;
+                            font-weight: 700;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: blk.display-label;
+                            color: Theme.text;
+                            font-size: blk.font-size;
+                            wrap: word-wrap;
+                            overflow: elide;
+                        }
+                    }
+
+                    IconBtn {
+                        x: max(2px, parent.width - 26px);
+                        y: (parent.height - 22px) / 2;
+                        icon: @image-url("icons/ui/copy.svg");
+                        btn-size: 22px;
+                        clicked => { root.copy-qr-text(blk.text); }
+                    }
                 }
             }
 

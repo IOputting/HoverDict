@@ -91,6 +91,11 @@ pub struct OverlayBlockData {
     pub backdrop: Option<OverlayBackdrop>,
     pub text: String,
     pub loading: bool,
+    /// When `true`, this block represents a detected QR code overlay card rather than
+    /// translated OCR text.
+    pub is_qr: bool,
+    /// Validated `http://` or `https://` target URL for clickable QR cards.
+    pub link_url: Option<String>,
 }
 
 #[derive(Clone, Debug)]

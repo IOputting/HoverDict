@@ -492,6 +492,7 @@ export component SettingsWindow inherits Window {
     in-out property <string> reauth-status: "";
     in-out property <int> reauth-status-kind: 0; // 0=muted, 1=success, 2=danger
     in-out property <bool> ocr-overlay-replace: true;
+    in-out property <bool> ocr-qr-detect: false;
     in-out property <bool> selection-overlay-replace: true;
     in-out property <[string]> running-apps: ["选择运行中的应用…"];
     in-out property <int> running-app-idx: 0;
@@ -1694,6 +1695,7 @@ export component SettingsWindow inherits Window {
                             SectionCard {
                                 title: "原地覆盖翻译";
                                 CheckRow { label: "OCR 截图翻译使用原地覆盖贴片"; checked <=> root.ocr-overlay-replace; toggled(_) => { root.capture-changed(); } }
+                                CheckRow { label: "OCR 截图时识别二维码并覆盖可点击链接"; checked <=> root.ocr-qr-detect; toggled(_) => { root.capture-changed(); } }
                                 CheckRow { label: "划词翻译使用原地覆盖贴片"; checked <=> root.selection-overlay-replace; toggled(_) => { root.capture-changed(); } }
                             }
 

@@ -645,6 +645,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub ocr_overlay_replace: bool,
     #[serde(default)]
+    pub ocr_qr_detect: bool,
+    #[serde(default)]
     pub selection_overlay_replace: bool,
     pub hide_failed_services: bool,
     pub prioritize_ready_results: bool,
@@ -701,6 +703,7 @@ impl Default for AppConfig {
             mini_auto_hide: true,
             mini_follow_cursor: false,
             ocr_overlay_replace: true,
+            ocr_qr_detect: false,
             selection_overlay_replace: true,
             hide_failed_services: false,
             prioritize_ready_results: false,

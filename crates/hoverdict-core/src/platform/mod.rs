@@ -750,6 +750,70 @@ pub fn list_running_apps() -> Vec<String> {
     set.into_iter().collect()
 }
 
+/// Validate that `raw` is a safe `http://` or `https://` URL before launching a browser.
+pub fn validate_http_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|_| "无效的链接格式".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("仅支持打开 http/https 链接".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("链接缺少有效域名".to_string());
+    }
+    Ok(parsed.into())
+}
+
+/// Open an `http://` or `https://` URL in the system default browser without invoking a shell.
+pub fn open_http_url(raw: &str) -> Result<(), String> {
+    let safe_url = validate_http_url(raw)?;
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = safe_url.encode_utf16().chain(std::iter::once(0)).collect();
+        let ret = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if ret <= 32 {
+            return Err(format!("打开浏览器失败（错误码 {ret}）"));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&safe_url)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败：{e}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&safe_url)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败：{e}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = safe_url;
+        Err("当前平台不支持打开链接".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,5 +831,17 @@ mod tests {
         assert_eq!(buf2[3], 0);
         assert_eq!(String::from_utf16_lossy(&buf2[..2]), "ab");
         assert_eq!(buf2[2], 0);
+    }
+
+    #[test]
+    fn test_validate_http_url_only_allows_http_and_https() {
+        assert_eq!(
+            validate_http_url("https://github.com/IOputting/HoverDict").unwrap(),
+            "https://github.com/IOputting/HoverDict"
+        );
+        assert!(validate_http_url("http://example.com/a?b=1").is_ok());
+        assert!(validate_http_url("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(validate_http_url("javascript:alert(1)").is_err());
+        assert!(validate_http_url("not a url").is_err());
     }
 }

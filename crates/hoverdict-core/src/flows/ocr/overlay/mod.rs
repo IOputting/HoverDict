@@ -12,6 +12,7 @@ use std::sync::Arc;
 use crate::core::lang::{detect_language, resolve_target_language};
 use crate::core::text::remove_pdf_line_breaks;
 use crate::platform::clipboard::write_clipboard;
+use crate::platform::ocr::qr::QrDetection;
 use crate::platform::ocr::{toc, OcrBlock};
 use crate::platform::send_notification;
 use crate::ui_host::{
@@ -148,8 +149,9 @@ fn is_suspicious_batch_echo(src: &str, translated: &str, from_lang: &str, target
 pub(super) async fn run_ocr_blocks_overlay(
     ctx: &Arc<AppContext>,
     seq: u64,
-    full_original: String,
+    mut full_original: String,
     blocks: Vec<OcrBlock>,
+    qrs: Vec<QrDetection>,
     img_w: u32,
     img_h: u32,
     rgb: image::RgbImage,
@@ -167,6 +169,15 @@ pub(super) async fn run_ocr_blocks_overlay(
     let page_is_mostly_english = total_latin >= 12 && total_latin * 2 >= total_cjk * 3;
     let auto_remove_line_breaks = cfg.auto_remove_line_breaks;
     let regions_owned = regions.to_vec();
+
+    if !qrs.is_empty() {
+        for q in &qrs {
+            if !full_original.is_empty() {
+                full_original.push('\n');
+            }
+            full_original.push_str(&q.content);
+        }
+    }
 
     // Run CPU-intensive pixel color sampling, obstacle-free margin scanning, and adaptive
     // backdrop synthesis on the blocking pool so the 2-thread Tokio runtime stays responsive.
@@ -259,19 +270,51 @@ pub(super) async fn run_ocr_blocks_overlay(
                 );
             }
 
-            if work_items.is_empty() {
+            if work_items.is_empty() && qrs.is_empty() {
                 return (Vec::new(), work_items, text_rects, first_dark, truncated_blocks);
             }
 
             clamp_overlay_rects(&mut raw_rects, &orig_rects);
+
+            // Build ready-to-render QR link overlay blocks before dropping `rgb`.
+            let iw = img_w.max(1) as f64;
+            let ih = img_h.max(1) as f64;
+            let mut qr_blocks: Vec<OverlayBlockData> = Vec::with_capacity(qrs.len());
+            for (qi, q) in qrs.into_iter().enumerate() {
+                let style = sample_block_style(&rgb, q.x, q.y, q.w, q.h, 16.0);
+                if first_dark.is_none() {
+                    first_dark = Some(style.dark);
+                }
+                let nx = (q.x as f64 / iw).clamp(0.0, 1.0);
+                let ny = (q.y as f64 / ih).clamp(0.0, 1.0);
+                let nw = (q.w as f64 / iw).clamp(0.0, (1.0 - nx).max(0.0));
+                let nh = (q.h as f64 / ih).clamp(0.0, (1.0 - ny).max(0.0));
+                qr_blocks.push(OverlayBlockData {
+                    idx: work_items.len() + qi,
+                    x: nx,
+                    y: ny,
+                    w: nw,
+                    h: nh,
+                    safe_expand: [0.0; 4],
+                    lines: 1,
+                    line_h_norm: 0.0,
+                    bg: style.bg,
+                    fg: style.fg,
+                    dark: style.dark,
+                    bold: false,
+                    backdrop: None,
+                    text: q.content,
+                    loading: false,
+                    is_qr: true,
+                    link_url: q.url,
+                });
+            }
 
             drop(rgb);
             drop(leaders);
 
             // Compute normalized safe expansion margins relative to each clamped padded rect,
             // further bounded by midpoints to any neighboring block so translations never collide.
-            let iw = img_w.max(1) as f64;
-            let ih = img_h.max(1) as f64;
             let safe_expands: Vec<[f64; 4]> = (0..raw_rects.len())
                 .map(|i| {
                     let (rx_n, ry_n, rw_n, rh_n) = raw_rects[i];
@@ -366,8 +409,11 @@ pub(super) async fn run_ocr_blocks_overlay(
                         backdrop: None,
                         text: String::new(),
                         loading: true,
+                        is_qr: false,
+                        link_url: None,
                     },
                 )
+                .chain(qr_blocks)
                 .collect();
 
             (
@@ -383,7 +429,7 @@ pub(super) async fn run_ocr_blocks_overlay(
         return;
     };
 
-    if work_items.is_empty() {
+    if styled_blocks.is_empty() {
         if st.overlay.seq.load(Ordering::SeqCst) == seq {
             ctx.destroy_window(WindowId::Overlay);
         }
@@ -415,6 +461,10 @@ pub(super) async fn run_ocr_blocks_overlay(
         truncated_blocks,
         blocks: styled_blocks,
     });
+
+    if work_items.is_empty() {
+        return;
+    }
 
     // Deduplicate identical (text, from_lang, target) blocks within the same overlay page
     // so repeated labels/headers are translated once and fanned out to every matching block.
@@ -793,6 +843,8 @@ pub async fn show_selection_overlay(
             backdrop: None,
             text: String::new(),
             loading: true,
+            is_qr: false,
+            link_url: None,
         }],
     });
 

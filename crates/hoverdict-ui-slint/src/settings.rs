@@ -967,6 +967,7 @@ impl SettingsController {
                     g.cfg.keep_hover_cache = w.get_keep_hover_cache();
                     g.cfg.hover_spell_suggest = w.get_hover_spell_suggest();
                     g.cfg.ocr_overlay_replace = w.get_ocr_overlay_replace();
+                    g.cfg.ocr_qr_detect = w.get_ocr_qr_detect();
                     g.cfg.selection_overlay_replace = w.get_selection_overlay_replace();
                 }
                 sync_hover_service_list(&w, &inner_c);
@@ -2492,6 +2493,7 @@ fn sync_all_config_to_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>
         win.set_keep_hover_cache(c.keep_hover_cache);
         win.set_hover_spell_suggest(c.hover_spell_suggest);
         win.set_ocr_overlay_replace(c.ocr_overlay_replace);
+        win.set_ocr_qr_detect(c.ocr_qr_detect);
         win.set_selection_overlay_replace(c.selection_overlay_replace);
 
         win.set_review_auto_speak(c.review_auto_speak);
