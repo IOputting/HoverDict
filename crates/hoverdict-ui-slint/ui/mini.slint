@@ -303,6 +303,7 @@ component QueryInputBox inherits Rectangle {
     border-radius: 12px;
     border-width: src-edit.has-focus ? 1.5px : 1px;
     border-color: src-edit.has-focus ? Theme.primary-pressed : Theme.border;
+    clip: true;
     animate border-color { duration: 120ms; }
 
     VerticalLayout {
@@ -349,6 +350,7 @@ component QueryInputBox inherits Rectangle {
 
         Rectangle {
             vertical-stretch: 1;
+            min-height: max(28px, Theme.font-size * 2.0);
             clip: true;
 
             TouchArea {
@@ -371,6 +373,7 @@ component QueryInputBox inherits Rectangle {
             src-sv := ScrollView {
                 width: 100%;
                 height: 100%;
+                min-height: 0px;
                 content-width: self.visible-width;
 
                 src-edit := TextInput {
@@ -498,7 +501,9 @@ export component MiniWindow inherits Window {
     in-out property <bool> reset-scroll;
     in-out property <string> reveal-service;
     in-out property <[ServiceCardItem]> cards: [];
-    in-out property <length> input-pane-height: 96px;
+    private property <length> min-input-pane-height: max(100px, Theme.font-size * 4.0 + 46px);
+    private property <length> drawer-extra-h: root.drawer-open ? max(40px, Theme.font-size + 24px) : 0px;
+    in-out property <length> input-pane-height: 108px;
     in-out property <int> selected-flow-id: -1;
     in-out property <int> selection-start: -1;
     in-out property <int> selection-end: -1;
@@ -678,9 +683,10 @@ export component MiniWindow inherits Window {
                 spacing: 0px;
 
                 QueryInputBox {
-                    height: min(
-                        root.drawer-open ? root.input-pane-height + 42px : root.input-pane-height,
-                        max(96px, root.height - 96px)
+                    height: clamp(
+                        root.input-pane-height + root.drawer-extra-h,
+                        root.min-input-pane-height + root.drawer-extra-h,
+                        max(root.min-input-pane-height + root.drawer-extra-h, root.height - 96px)
                     );
                     query-text <=> root.query-text;
                     drawer-open <=> root.drawer-open;
@@ -733,8 +739,8 @@ export component MiniWindow inherits Window {
                             if (self.pressed) {
                                 root.input-pane-height = clamp(
                                     self.drag-start-h + (self.mouse-y - self.pressed-y),
-                                    max(86px, Theme.font-size * 6.0),
-                                    max(110px, root.height - 140px)
+                                    root.min-input-pane-height,
+                                    max(root.min-input-pane-height, root.height - 140px - root.drawer-extra-h)
                                 );
                             }
                         }

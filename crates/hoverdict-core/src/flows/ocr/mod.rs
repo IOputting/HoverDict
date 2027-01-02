@@ -15,10 +15,16 @@ use crate::platform::ocr::{
     ocr_rgb_blocks_with_route_cancellable, ocr_rgb_text_with_route_cancellable,
     CapturedFileOwnership, OcrBlocksOutcome,
 };
-use crate::platform::send_notification;
-use crate::ui_host::AppContext;
+use crate::ui_host::{AppContext, UiEvent};
 
 pub use overlay::{reset_overlay_service_stats, show_selection_overlay};
+
+fn show_ocr_toast(ctx: &AppContext, message: impl Into<String>, active: bool) {
+    ctx.ui.emit(UiEvent::ShowToast {
+        message: message.into(),
+        active,
+    });
+}
 
 struct OwnedTempGuard(Option<std::path::PathBuf>);
 impl OwnedTempGuard {
@@ -178,7 +184,7 @@ pub fn run_screenshot_copy_flow(ctx: Arc<AppContext>) {
         .is_err()
     {
         #[cfg(target_os = "macos")]
-        send_notification("HoverDict 截图", "截图正在进行，请先完成框选或按 Esc 取消");
+        show_ocr_toast(&ctx, "截图正在进行，请先完成框选或按 Esc 取消", false);
         return;
     }
 
@@ -219,9 +225,9 @@ pub fn run_screenshot_copy_flow(ctx: Arc<AppContext>) {
         .unwrap_or(false);
 
         if copied {
-            send_notification("HoverDict 截图", "已复制截图到剪贴板");
+            show_ocr_toast(&ctx, "已复制截图到剪贴板", true);
         } else {
-            send_notification("HoverDict 截图", "复制截图到剪贴板失败");
+            show_ocr_toast(&ctx, "复制截图到剪贴板失败", false);
         }
     });
 }
@@ -235,7 +241,7 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
         .is_err()
     {
         #[cfg(target_os = "macos")]
-        send_notification("HoverDict OCR", "截图正在进行，请先完成框选或按 Esc 取消");
+        show_ocr_toast(&ctx, "截图正在进行，请先完成框选或按 Esc 取消", false);
         return;
     }
 
@@ -392,10 +398,10 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
             Ok(SnipTextOutcome::QrOnly(qr_text)) if !qr_text.trim().is_empty() => {
                 // Never auto-transmit QR payloads to online translation services; copy locally only.
                 if !write_clipboard(&qr_text) {
-                    send_notification("HoverDict OCR", "二维码内容写入剪贴板失败");
+                    show_ocr_toast(&ctx, "二维码内容写入剪贴板失败", false);
                     return;
                 }
-                send_notification("HoverDict OCR", "已复制二维码内容到剪贴板");
+                show_ocr_toast(&ctx, "已复制二维码内容到剪贴板", true);
             }
             Ok(SnipTextOutcome::Text(text)) if !text.trim().is_empty() => {
                 crate::core::log::info(
@@ -407,29 +413,30 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                 );
                 if silent {
                     if !write_clipboard(&text) {
-                        send_notification("HoverDict OCR", "写入剪贴板失败");
+                        show_ocr_toast(&ctx, "写入剪贴板失败", false);
                         return;
                     }
                     let chars = text.chars().count();
-                    send_notification("HoverDict OCR", &format!("已复制识别文字（{chars} 字）"));
+                    show_ocr_toast(&ctx, format!("已复制识别文字（{chars} 字）"), true);
                 } else {
                     if overlay_requested && rect_opt.is_none() {
                         crate::core::log::info(
                             "ocr",
                             "overlay degraded to mini window: capture tool did not provide screen coordinates",
                         );
-                        send_notification(
-                            "HoverDict OCR",
+                        show_ocr_toast(
+                            &ctx,
                             "当前截图方式未返回屏幕坐标，已降级到迷你窗口显示翻译",
+                            false,
                         );
                     }
                     ctx.query_in_mini(&text);
                 }
             }
-            Ok(_) => send_notification("HoverDict OCR", "未识别到文字"),
+            Ok(_) => show_ocr_toast(&ctx, "未识别到文字", false),
             Err(e) => {
                 crate::core::log::warn("ocr", &e);
-                send_notification("HoverDict OCR", &e);
+                show_ocr_toast(&ctx, e, false);
             }
         }
     });
@@ -632,27 +639,27 @@ async fn run_overlay_ocr_on_capture(
         }
         Ok((_, _, regions, _, _)) if !regions.is_empty() => {
             ctx.destroy_window(crate::ui_host::WindowId::Overlay);
-            send_notification("HoverDict OCR", "已保留公式，未检测到其他文字");
+            show_ocr_toast(&ctx, "已保留公式，未检测到其他文字", false);
         }
         Ok((OcrBlocksOutcome::FilteredGraphicOnly, _, _, _, _)) => {
             crate::core::log::info("ocr", "interactive overlay skipped pure-graphic region");
             if ctx.state.overlay.seq.load(Ordering::SeqCst) == seq {
                 ctx.destroy_window(crate::ui_host::WindowId::Overlay);
             }
-            send_notification("HoverDict OCR", "仅检测到图形，已保留原图");
+            show_ocr_toast(&ctx, "仅检测到图形，已保留原图", false);
         }
         Ok(_) => {
             if ctx.state.overlay.seq.load(Ordering::SeqCst) == seq {
                 ctx.destroy_window(crate::ui_host::WindowId::Overlay);
             }
-            send_notification("HoverDict OCR", "未识别到文字");
+            show_ocr_toast(&ctx, "未识别到文字", false);
         }
         Err(e) => {
             crate::core::log::warn("ocr", &e);
             if ctx.state.overlay.seq.load(Ordering::SeqCst) == seq {
                 ctx.destroy_window(crate::ui_host::WindowId::Overlay);
             }
-            send_notification("HoverDict OCR", &e);
+            show_ocr_toast(&ctx, e, false);
         }
     }
 }
@@ -707,7 +714,7 @@ pub fn refresh_last_ocr_region(ctx: Arc<AppContext>) {
         drop(_capture_guard);
 
         let Some((rgb, ax, ay, _, _)) = cap else {
-            send_notification("HoverDict OCR", "无法直接刷新原选区，请重新框选");
+            show_ocr_toast(&ctx, "无法直接刷新原选区，请重新框选", false);
             return;
         };
 

@@ -15,10 +15,10 @@ use crate::core::text::remove_pdf_line_breaks;
 use crate::platform::clipboard::write_clipboard;
 use crate::platform::ocr::qr::QrDetection;
 use crate::platform::ocr::{toc, OcrBlock};
-use crate::platform::send_notification;
 use crate::services::OverlayCandidate;
 use crate::ui_host::{
-    resolve_dark, AppContext, OverlayBlockData, OverlayBlockUpdate, OverlayStatePayload, WindowId,
+    resolve_dark, AppContext, OverlayBlockData, OverlayBlockUpdate, OverlayStatePayload, UiEvent,
+    WindowId,
 };
 
 use color::{compute_safe_clear_margins, sample_block_style, sample_selection_border_color, BlockStyle};
@@ -496,9 +496,15 @@ pub(super) async fn run_ocr_blocks_overlay(
             ctx.destroy_window(WindowId::Overlay);
         }
         if regions.is_empty() {
-            send_notification("HoverDict OCR", "未检测到可翻译文字");
+            ctx.ui.emit(UiEvent::ShowToast {
+                message: "未检测到可翻译文字".into(),
+                active: false,
+            });
         } else {
-            send_notification("HoverDict OCR", "已保留公式，未找到可安全覆盖的正文");
+            ctx.ui.emit(UiEvent::ShowToast {
+                message: "已保留公式，未找到可安全覆盖的正文".into(),
+                active: false,
+            });
         }
         return;
     }
@@ -842,7 +848,10 @@ pub(super) async fn run_ocr_blocks_overlay(
     if cfg.auto_copy_translation && st.overlay.seq.load(Ordering::SeqCst) == seq {
         match complete_page(done, expected_blocks, truncated_blocks) {
             Some(text) => copy_if_current(ctx, seq, text),
-            None => send_notification("HoverDict OCR", "译文不完整，已跳过自动复制"),
+            None => ctx.ui.emit(UiEvent::ShowToast {
+                message: "译文不完整，已跳过自动复制".into(),
+                active: false,
+            }),
         }
     }
 }
@@ -862,7 +871,10 @@ fn copy_if_current(ctx: &Arc<AppContext>, seq: u64, text: String) {
     let ctx = Arc::clone(ctx);
     drop(tokio::task::spawn_blocking(move || {
         if ctx.state.overlay.seq.load(Ordering::SeqCst) == seq && !write_clipboard(&text) {
-            send_notification("HoverDict OCR", "复制失败，请手动重试");
+            ctx.ui.emit(UiEvent::ShowToast {
+                message: "复制失败，请手动重试".into(),
+                active: false,
+            });
         }
     }));
 }
@@ -1028,7 +1040,10 @@ pub async fn show_selection_overlay(
         && !outcome.text.is_empty()
     {
         if truncated {
-            send_notification("HoverDict", "译文已被截断，已跳过自动复制");
+            ctx.ui.emit(UiEvent::ShowToast {
+                message: "译文已被截断，已跳过自动复制".into(),
+                active: false,
+            });
         } else {
             copy_if_current(ctx, seq, outcome.text.clone());
         }

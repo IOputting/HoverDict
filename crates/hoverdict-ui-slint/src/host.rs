@@ -2154,7 +2154,7 @@ impl SlintUiRegistry {
             .chars()
             .map(|c| if c.is_ascii() { 0.62 } else { 1.05 })
             .sum();
-        let log_w = (units * 13.0 + 48.0).ceil().clamp(160.0, 340.0);
+        let log_w = (units * 13.0 + 48.0).ceil().clamp(160.0, 420.0);
         let log_h = 36.0;
 
         let mons = self.ctx.ui.available_monitors();
