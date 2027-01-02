@@ -353,9 +353,15 @@ mod tests {
             for r in &regions {
                 r.mask(&mut page);
             }
-            let lines = super::super::recognize_protected_lines(
-                &page, PPOCR_DET_SMALL, PPOCR_REC_SMALL, 2, &regions,
-            ).unwrap();
+            let lines = super::super::recognize_protected_lines_cancellable(
+                &page,
+                PPOCR_DET_SMALL,
+                PPOCR_REC_SMALL,
+                2,
+                &regions,
+                &|| false,
+            )
+            .unwrap();
             println!("MFD text: {lines:?}");
             let readable = lines.iter().filter(|b| {
                 !regions.iter().any(|r| r.intersects(b.x, b.y, b.w, b.h))

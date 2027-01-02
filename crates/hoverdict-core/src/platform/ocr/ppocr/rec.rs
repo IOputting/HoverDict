@@ -98,7 +98,7 @@ pub(super) fn run_rec_batch_cancellable(
             let ch = (y1 - y0).max(1);
             max_w = max_w.max(target_w);
             let sub = imageops::crop_imm(rgb, x0, y0, cw, ch);
-            let resized = imageops::resize(&sub, target_w, REC_IMG_H, imageops::FilterType::Triangle);
+            let resized = imageops::resize(&*sub, target_w, REC_IMG_H, imageops::FilterType::Triangle);
             crops.push((orig_idx, resized, target_w));
         }
 

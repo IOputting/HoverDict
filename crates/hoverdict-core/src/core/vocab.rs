@@ -74,7 +74,7 @@ fn history_path() -> PathBuf {
     config_dir().join("history.json")
 }
 
-fn atomic_write_json<T: Serialize>(path: &Path, data: &T) -> std::io::Result<()> {
+fn atomic_write_json<T: Serialize + ?Sized>(path: &Path, data: &T) -> std::io::Result<()> {
     let raw = serde_json::to_string_pretty(data).map_err(std::io::Error::other)?;
     crate::core::config::atomic_write_bytes(path, raw.as_bytes(), false)
 }

@@ -275,7 +275,7 @@ pub(super) async fn run_ocr_blocks_overlay(
             }
 
             if work_items.is_empty() && qrs.is_empty() {
-                return (Vec::new(), work_items, text_rects, first_dark, truncated_blocks);
+                return Some((Vec::new(), work_items, text_rects, first_dark, truncated_blocks));
             }
 
             clamp_overlay_rects(&mut raw_rects, &orig_rects);
