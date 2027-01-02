@@ -46,6 +46,13 @@ fn parse_uia_hover_name(raw: &str) -> HoverUiaResult {
         return HoverUiaResult::default();
     }
 
+    if let Some(tech) = crate::core::text::preserve_tech_token(trimmed) {
+        return HoverUiaResult {
+            direct_word: Some(tech.clone()),
+            context_words: vec![tech],
+        };
+    }
+
     let is_sep = |c: char| {
         c.is_whitespace()
             || matches!(
@@ -80,9 +87,21 @@ fn parse_uia_hover_name(raw: &str) -> HoverUiaResult {
     };
 
     let mut words: Vec<String> = Vec::new();
+    for tok in trimmed.split_whitespace() {
+        if let Some(tech) = crate::core::text::preserve_tech_token(tok) {
+            if !words.iter().any(|w| w.eq_ignore_ascii_case(&tech)) {
+                words.push(tech);
+            }
+        }
+    }
+    let mut raw_non_empty_segs = 0usize;
     for seg in trimmed.split(is_sep) {
         let s = seg.trim();
-        if s.is_empty() || s.chars().count() > 40 {
+        if s.is_empty() {
+            continue;
+        }
+        raw_non_empty_segs += 1;
+        if s.chars().count() > 40 {
             continue;
         }
         let valid = s.chars().any(is_cjk_char)
@@ -96,10 +115,12 @@ fn parse_uia_hover_name(raw: &str) -> HoverUiaResult {
         return HoverUiaResult::default();
     }
 
-    // Direct hit only when the entire label is a single clean word (no spaces or compound separators)
-    // and not a long CJK sentence.
-    let single_clean = words.len() == 1
-        && !trimmed.chars().any(|c| c.is_whitespace())
+    // Direct hit ONLY when the entire label is a single unmodified word (no separators,
+    // dropped digits/extensions, or deduplicated repeated compound tokens like "foo_foo").
+    let single_clean = raw_non_empty_segs == 1
+        && words.len() == 1
+        && !trimmed.chars().any(is_sep)
+        && trimmed == words[0]
         && (!words[0].chars().any(is_cjk_char) || words[0].chars().count() <= 6);
 
     HoverUiaResult {
@@ -548,5 +569,24 @@ mod tests {
 
         let long_doc = "a ".repeat(80);
         assert_eq!(parse_uia_hover_name(&long_doc), HoverUiaResult::default());
+    }
+
+    #[test]
+    fn parse_uia_hover_rejects_compound_deduped_and_preserves_tech_tokens() {
+        // Repeated/compound labels must NOT direct-hit and skip OCR (H04).
+        for compound in ["foo_foo", "File-2", "main.c", "1.Settings", "build(2)"] {
+            let r = parse_uia_hover_name(compound);
+            assert_eq!(
+                r.direct_word, None,
+                "compound label {compound:?} must not direct-hit"
+            );
+            assert!(!r.context_words.is_empty());
+        }
+        // Known tech tokens stay intact as direct_word instead of losing punctuation.
+        for tech in [".NET", "C++", "C#", "F#", "g++"] {
+            let r = parse_uia_hover_name(tech);
+            assert_eq!(r.direct_word.as_deref(), Some(tech));
+            assert_eq!(r.context_words, vec![tech]);
+        }
     }
 }

@@ -31,7 +31,10 @@ use blocks::group_lines_into_blocks;
 use blocks::group_around_regions;
 use ppocr::formula::Region;
 #[cfg(test)]
-use hover::{crop_hover_fingerprint, hover_crop_cache_get, hover_crop_cache_put};
+use hover::{
+    crop_hover_fingerprint, crop_hover_fingerprint_with_opts, hover_crop_cache_get,
+    hover_crop_cache_put,
+};
 #[cfg(target_os = "macos")]
 use macos::{prewarm_daemon, run_macos_ocr, run_macos_ocr_lines};
 #[cfg(test)]

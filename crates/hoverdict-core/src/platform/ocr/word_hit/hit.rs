@@ -5,8 +5,8 @@ use super::vote::{HitCandidate, HitTier};
 #[cfg(any(target_os = "windows", test))]
 use super::{has_embedded_digit_anomaly, has_suspicious_internal_i};
 use super::{
-    clean_word_token, is_cjk, is_cjk_period_misread, is_punct_only, is_strong_hit, refine_word,
-    refine_word_with_span, split_mixed_script_boxes, OcrBox,
+    clean_word_token, is_cjk, is_cjk_period_misread, is_cjk_punct_char, is_punct_only,
+    is_strong_hit, refine_word, refine_word_with_span, split_mixed_script_boxes, OcrBox,
 };
 
 fn is_common_short_en_word(s: &str) -> bool {
@@ -79,35 +79,7 @@ fn is_adjacent_to_latin(target: &OcrBox, boxes: &[OcrBox]) -> bool {
 
 fn is_cjk_punct_box(text: &str) -> bool {
     let t = text.trim();
-    !t.is_empty()
-        && t.chars().all(|c| {
-            matches!(
-                c,
-                '，' | '。'
-                    | '、'
-                    | '；'
-                    | '：'
-                    | '！'
-                    | '？'
-                    | '「'
-                    | '」'
-                    | '『'
-                    | '』'
-                    | '【'
-                    | '】'
-                    | '（'
-                    | '）'
-                    | '《'
-                    | '》'
-                    | '〈'
-                    | '〉'
-                    | '…'
-                    | '—'
-                    | '～'
-                    | '·'
-                    | '．'
-            )
-        })
+    !t.is_empty() && t.chars().all(is_cjk_punct_char)
 }
 
 fn is_boundary_box(b: &OcrBox, boxes: &[OcrBox]) -> bool {
@@ -206,11 +178,16 @@ pub fn merge_tight_fragments(boxes: &[OcrBox]) -> Vec<OcrBox> {
                     (min_h / 10).clamp(1, 3)
                 };
                 let min_gap = -(min_h / 4).max(2);
-                both_latin
-                    && has_tiny_frag
-                    && !looks_like_separate_short_word
-                    && overlap * 2 >= min_h
-                    && (min_gap..=max_gap).contains(&gap)
+                let forms_tech_token = overlap * 2 >= min_h
+                    && (-2..=2).contains(&gap)
+                    && prev.text.len() + b.text.len() <= 6
+                    && crate::core::text::is_known_tech_token(&format!("{}{}", prev.text, b.text));
+                forms_tech_token
+                    || (both_latin
+                        && has_tiny_frag
+                        && !looks_like_separate_short_word
+                        && overlap * 2 >= min_h
+                        && (min_gap..=max_gap).contains(&gap))
             } else {
                 false
             };
@@ -671,8 +648,12 @@ pub fn find_mixed_latin_reocr_rects(
                 continue;
             }
 
-            let has_cjk_flank = left_cjk_end.is_some() || right_cjk_start.is_some();
-            let has_both_cjk = left_cjk_end.is_some() && right_cjk_start.is_some();
+            let cluster_left = cluster.first().map(|b| b.x).unwrap_or(bound_l);
+            let cluster_right = cluster.last().map(|b| b.x + b.w).unwrap_or(bound_r);
+            let near_left_cjk = left_cjk_end.is_some_and(|lc| cluster_left - lc <= 40);
+            let near_right_cjk = right_cjk_start.is_some_and(|rc| rc - cluster_right <= 40);
+            let has_near_cjk_flank = near_left_cjk || near_right_cjk;
+            let has_both_cjk = near_left_cjk && near_right_cjk;
             let has_glitch_box = cluster.iter().any(|b| {
                 b.text.trim() == "丨"
                     || is_cjk_period_misread(&b.text)
@@ -681,19 +662,20 @@ pub fn find_mixed_latin_reocr_rects(
             let cursor_in_gap = !cluster
                 .iter()
                 .any(|b| rel_x >= b.x && rel_x <= b.x + b.w && b.text.trim() != "丨" && !is_real_cjk(b));
-            let cluster_left = cluster.first().map(|b| b.x).unwrap_or(bound_l);
-            let cluster_right = cluster.last().map(|b| b.x + b.w).unwrap_or(bound_r);
 
             let single_box_anomaly = cluster.len() == 1
-                && has_cjk_flank
+                && has_near_cjk_flank
                 && (has_suspicious_internal_i(&cluster[0].text)
                     || has_embedded_digit_anomaly(&cluster[0].text)
                     || (cluster[0].text.chars().count() <= 6
-                        && (left_cjk_end.map(|lc| cluster_left - lc >= 4).unwrap_or(false)
-                            || right_cjk_start.map(|rc| rc - cluster_right >= 4).unwrap_or(false))));
+                        && (left_cjk_end
+                            .is_some_and(|lc| cluster_left - lc >= 4 && cluster_left - lc <= 40)
+                            || right_cjk_start
+                                .is_some_and(|rc| rc - cluster_right >= 4 && rc - cluster_right <= 40))));
 
-            let suspicious =
-                cluster.len() >= 2 || has_glitch_box || cursor_in_gap || single_box_anomaly;
+            let suspicious = has_glitch_box
+                || single_box_anomaly
+                || (has_near_cjk_flank && (cluster.len() >= 2 || cursor_in_gap));
             if !suspicious {
                 continue;
             }
@@ -723,7 +705,7 @@ pub fn find_mixed_latin_reocr_rects(
             // Rank by boundary stability (bilateral CJK bounds > single-sided), NOT chaotic fragment count.
             let mut score = if has_both_cjk {
                 25
-            } else if has_cjk_flank {
+            } else if has_near_cjk_flank {
                 12
             } else {
                 4

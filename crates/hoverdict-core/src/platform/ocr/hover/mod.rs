@@ -18,10 +18,11 @@ use tesseract_passes::run_tesseract_hover_passes;
 #[cfg(target_os = "windows")]
 use windows_passes::run_windows_hover_passes;
 
+use super::looks_garbled_latin;
 use super::tesseract::tesseract_available;
 use super::word_hit::{
-    has_consensus_early_return, hit_test_candidate, select_best_candidate, HitCandidate, HitTier,
-    HoverOcrHints,
+    has_consensus_early_return, hit_test_candidate, is_strong_hit, select_best_candidate,
+    HitCandidate, HitTier, HoverOcrHints,
 };
 const HOVER_CROP_CACHE_CAP: usize = 16;
 const HOVER_CROP_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -33,16 +34,25 @@ static HOVER_CROP_CACHE: LazyLock<Mutex<VecDeque<HoverCropCacheEntry>>> =
 
 /// Fast FNV-1a spatial fingerprint around `(rel_x, rel_y)` so repeated hovers on the exact
 /// same static region hit memory in <1ms without spawning OCR subprocesses.
-pub(super) fn crop_hover_fingerprint(
+/// Scales window & stride by DPI and extends downward on desktop icons to cover icon labels.
+pub(super) fn crop_hover_fingerprint_with_opts(
     crop: &RgbImage,
     rel_x: i32,
     rel_y: i32,
     dpi_scale: f32,
+    is_desktop: bool,
 ) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     let mut mix = |v: u64| {
         h ^= v;
         h = h.wrapping_mul(0x100000001b3);
+    };
+    let eff_dpi = if dpi_scale > 0.5 {
+        dpi_scale.clamp(1.0, 3.0)
+    } else if crop.width() >= 640 {
+        2.0
+    } else {
+        1.0
     };
     let qx = (rel_x / 3) * 3;
     let qy = (rel_y / 3) * 3;
@@ -50,14 +60,22 @@ pub(super) fn crop_hover_fingerprint(
     mix(crop.height() as u64);
     mix(qx as u64);
     mix(qy as u64);
-    mix((dpi_scale * 10.0).round() as u64);
+    mix((eff_dpi * 10.0).round() as u64);
+    mix(u64::from(is_desktop));
 
-    let x0 = (qx - 80).max(0) as u32;
-    let x1 = (qx + 80).clamp(0, crop.width() as i32) as u32;
-    let y0 = (qy - 28).max(0) as u32;
-    let y1 = (qy + 28).clamp(0, crop.height() as i32) as u32;
-    let step_x = 4u32;
-    let step_y = 2u32;
+    let half_x = (160.0 * eff_dpi).round() as i32;
+    let half_y_up = (28.0 * eff_dpi).round() as i32;
+    let half_y_down = if is_desktop {
+        (76.0 * eff_dpi).round() as i32
+    } else {
+        (28.0 * eff_dpi).round() as i32
+    };
+    let x0 = (qx - half_x).max(0) as u32;
+    let x1 = (qx + half_x).clamp(0, crop.width() as i32) as u32;
+    let y0 = (qy - half_y_up).max(0) as u32;
+    let y1 = (qy + half_y_down).clamp(0, crop.height() as i32) as u32;
+    let step_x = (4.0 * eff_dpi).round().max(4.0) as u32;
+    let step_y = (2.0 * eff_dpi).round().max(2.0) as u32;
 
     let mut y = y0;
     while y < y1 {
@@ -71,6 +89,16 @@ pub(super) fn crop_hover_fingerprint(
         y += step_y;
     }
     h
+}
+
+#[cfg(test)]
+pub(super) fn crop_hover_fingerprint(
+    crop: &RgbImage,
+    rel_x: i32,
+    rel_y: i32,
+    dpi_scale: f32,
+) -> u64 {
+    crop_hover_fingerprint_with_opts(crop, rel_x, rel_y, dpi_scale, false)
 }
 
 pub(super) fn hover_crop_cache_get(fp: u64) -> Option<Option<String>> {
@@ -110,7 +138,15 @@ pub fn ocr_word_at_crop_cancellable(
     }
 
     let cache_fp = if hints.uia_words.is_empty() {
-        let mut fp = crop_hover_fingerprint(crop, rel_x, rel_y, hints.dpi_scale);
+        let mut fp = crop_hover_fingerprint_with_opts(
+            crop,
+            rel_x,
+            rel_y,
+            hints.dpi_scale,
+            hints.is_desktop,
+        );
+        fp ^= u64::from(hints.ocr_route.uses_ppocr());
+        fp = fp.wrapping_mul(0x100000001b3);
         if hints.ocr_route.uses_ppocr() {
             for b in hints
                 .ocr_route
@@ -133,7 +169,9 @@ pub fn ocr_word_at_crop_cancellable(
 
     let result = ocr_word_at_crop_inner(crop, rel_x, rel_y, hints, &is_cancelled);
     if let Some(fp) = cache_fp {
-        if !is_cancelled() {
+        // Cache only confirmed non-empty hits so transient OCR misses/timeouts never poison
+        // retries for 15 seconds.
+        if result.is_some() && !is_cancelled() {
             hover_crop_cache_put(fp, result.clone());
         }
     }
@@ -227,19 +265,35 @@ fn ocr_word_at_crop_inner(
             &hints.ocr_route.rec_model,
             hints.ocr_cpu_threads,
         ) {
-            Ok(boxes) => {
+            Ok(pp) => {
                 if let Some(mut cand) =
-                    hit_test_candidate(&boxes, rel_x, rel_y, tuning.full_hit_tol, 24)
+                    hit_test_candidate(&pp.boxes, rel_x, rel_y, tuning.full_hit_tol, 24)
                 {
-                    cand.pass_id = 90;
-                    if cand.tier == HitTier::Inside {
+                    let tol = tuning.full_hit_tol;
+                    let hit_conf = pp
+                        .line_confs
+                        .iter()
+                        .filter(|&&(lx, ly, lw, lh, _)| {
+                            rel_x >= lx - tol
+                                && rel_x <= lx + lw + tol
+                                && rel_y >= ly - tol
+                                && rel_y <= ly + lh + tol
+                        })
+                        .map(|&(_, _, _, _, conf)| conf)
+                        .fold(0.0f32, f32::max);
+                    cand.pass_id = 20;
+                    if cand.tier == HitTier::Inside
+                        && is_strong_hit(&cand.word)
+                        && !looks_garbled_latin(&cand.word)
+                        && hit_conf >= 0.70
+                    {
                         candidates.push(cand);
                         return select_best_candidate(&candidates, hints);
                     }
+                    // Weak, boundary (`Near`/`SameLine`), garbled, or low-confidence PP-OCR hits
+                    // stay in the candidate pool and let system OCR verify & vote alongside them.
+                    cand.weight = if hit_conf < 0.70 { 14 } else { 20 };
                     candidates.push(cand);
-                }
-                if !candidates.is_empty() {
-                    return select_best_candidate(&candidates, hints);
                 }
             }
             Err(e) => {

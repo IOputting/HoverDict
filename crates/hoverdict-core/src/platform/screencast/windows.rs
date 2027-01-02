@@ -28,6 +28,21 @@ impl SilentCapturer {
     pub async fn start_portal_session(&self) -> Result<String, String> {
         Ok(String::new())
     }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn capture_region_anchored(
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        _anchor_x: i32,
+        _anchor_y: i32,
+        sw: i32,
+        sh: i32,
+    ) -> Option<(RgbImage, i32, i32, f32, f32)> {
+        self.capture_region(x, y, w, h, sw, sh).await
+    }
+
     pub async fn capture_region(
         &self,
         x: i32,

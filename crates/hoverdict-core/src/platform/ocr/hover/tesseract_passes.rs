@@ -40,7 +40,7 @@ pub(super) fn run_tesseract_hover_passes(
         let ty2 = ((rel_y + tuning.tight_half_h).max(0) as u32).min(crop.height());
         if tx2 > tx1 + 20 && ty2 > ty1 + 10 {
             let sub = imageops::crop_imm(crop, tx1, ty1, tx2 - tx1, ty2 - ty1).to_image();
-            Some((sub, rel_x - tx1 as i32, rel_y - ty1 as i32))
+            Some((sub, tx1 as i32, rel_x - tx1 as i32, rel_y - ty1 as i32))
         } else {
             None
         }
@@ -50,9 +50,9 @@ pub(super) fn run_tesseract_hover_passes(
     let tess_scale_i = tess_scale as i32;
 
     // Pre-encode tight & strip PGMs once (zero PNG compression overhead).
-    let tight_pgm: Option<(Vec<u8>, i32, i32)> = tight_opt.as_ref().map(|(sub, rx, ry)| {
+    let tight_pgm: Option<(Vec<u8>, i32, i32)> = tight_opt.as_ref().map(|(sub, tx1, rx, ry)| {
         let proc_img = pad_white(&preprocess_crop_around(sub, tess_scale, *rx, *ry), pad);
-        (encode_pgm(&proc_img), *rx, *ry)
+        (encode_pgm(&proc_img), *tx1, *ry)
     });
     let strip_pgm: Option<(Vec<u8>, i32)> = strip_opt.map(|(strip, sry)| {
         let proc2 = pad_white(&preprocess_crop_around(strip, tess_scale, rel_x, *sry), pad);
@@ -63,10 +63,13 @@ pub(super) fn run_tesseract_hover_passes(
     // On normal legible UI/web text both agree and trigger immediate consensus early return.
     std::thread::scope(|s| {
         let h_tight = s.spawn(|| {
-            let (pgm, rx, ry) = tight_pgm.as_ref()?;
+            let (pgm, tx1, ry) = tight_pgm.as_ref()?;
             let tsv = run_hover_tsv(pgm, def_lang, "7")?;
-            let boxes = parse_tsv(&tsv, tess_scale_i, pad as i32, def_min_conf);
-            hit_test_candidate(&boxes, *rx, *ry, tess_tol, 24).map(|mut c| {
+            let mut boxes = parse_tsv(&tsv, tess_scale_i, pad as i32, def_min_conf);
+            for b in &mut boxes {
+                b.x += *tx1;
+            }
+            hit_test_candidate(&boxes, rel_x, *ry, tess_tol, 24).map(|mut c| {
                 c.pass_id = 1;
                 c
             })
@@ -107,10 +110,13 @@ pub(super) fn run_tesseract_hover_passes(
             if def_lang == "eng" {
                 return None;
             }
-            let (pgm, rx, ry) = tight_pgm.as_ref()?;
+            let (pgm, tx1, ry) = tight_pgm.as_ref()?;
             let tsv = run_hover_tsv(pgm, "eng", "7")?;
-            let boxes = parse_tsv(&tsv, tess_scale_i, pad as i32, tuning.tess_eng_min_conf);
-            hit_test_candidate(&boxes, *rx, *ry, tess_tol, 20).map(|mut c| {
+            let mut boxes = parse_tsv(&tsv, tess_scale_i, pad as i32, tuning.tess_eng_min_conf);
+            for b in &mut boxes {
+                b.x += *tx1;
+            }
+            hit_test_candidate(&boxes, rel_x, *ry, tess_tol, 20).map(|mut c| {
                 c.pass_id = 1;
                 c
             })

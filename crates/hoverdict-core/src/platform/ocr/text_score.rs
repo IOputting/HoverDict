@@ -69,6 +69,9 @@ pub(super) fn score_ocr_text(text: &str) -> i32 {
     if trimmed.is_empty() {
         return i32::MIN / 4;
     }
+    if crate::core::text::is_known_tech_token(trimmed) {
+        return (trimmed.chars().count() as i32) * 2;
+    }
     let cjk_count = trimmed.chars().filter(|&c| is_cjk(c)).count();
     let ascii_alpha_count = trimmed.chars().filter(|c| c.is_ascii_alphabetic()).count();
     // When a predominantly English paragraph has a handful of stray CJK characters
@@ -107,7 +110,10 @@ pub(super) fn score_ocr_text(text: &str) -> i32 {
     // Penalize mixed digit/letter/symbol soup tokens and classic zh-Hans English OCR artifacts
     // (e.g. "tO", "dO", "Of", "nOt", "t0", "0f", stray single-letter fragments "m", "n", "h").
     for raw_tok in trimmed.split_whitespace() {
-        let tok = raw_tok.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '"' | '\'' | '(' | ')' | '[' | ']'));
+        if crate::core::text::preserve_tech_token(raw_tok).is_some() {
+            continue;
+        }
+        let tok = raw_tok.trim_matches(['.', ',', '!', '?', ';', ':', '"', '\'', '(', ')', '[', ']']);
         if tok.is_empty() {
             continue;
         }
@@ -151,6 +157,9 @@ pub(super) fn looks_garbled_latin(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return true;
+    }
+    if crate::core::text::is_known_tech_token(trimmed) {
+        return false;
     }
     let total = trimmed.chars().filter(|c| !c.is_whitespace()).count().max(1);
     let weird = trimmed

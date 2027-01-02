@@ -418,7 +418,7 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
             let capture_start = Instant::now();
             let crop_opt = st
                 .capturer
-                .capture_region(x - cap_ox, y - cap_oy, cap_w, cap_h, sw, sh)
+                .capture_region_anchored(x - cap_ox, y - cap_oy, cap_w, cap_h, x, y, sw, sh)
                 .await;
             if st.hover.seq.load(Ordering::SeqCst) != gen {
                 return;
@@ -578,41 +578,13 @@ pub fn handle_hover_manual_lookup(ctx: Arc<AppContext>, raw_word: String) {
 
 fn clean_selection_for_lookup(raw: &str) -> String {
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trimmed = collapsed.trim_matches(|c: char| {
-        matches!(
-            c,
-            '"' | '\''
-                | '`'
-                | '('
-                | ')'
-                | '['
-                | ']'
-                | '{'
-                | '}'
-                | ','
-                | '.'
-                | ';'
-                | ':'
-                | '!'
-                | '?'
-                | '，'
-                | '。'
-                | '；'
-                | '：'
-                | '！'
-                | '？'
-                | '“'
-                | '”'
-                | '‘'
-                | '’'
-                | '（'
-                | '）'
-                | '【'
-                | '】'
-                | '《'
-                | '》'
-        )
-    });
+    if let Some(tech) = crate::core::text::preserve_tech_token(&collapsed) {
+        return tech;
+    }
+    let trimmed = collapsed.trim_matches([
+        '"', '\'', '`', '(', ')', '[', ']', '{', '}', ',', '.', ';', ':', '!', '?', '，', '。',
+        '；', '：', '！', '？', '“', '”', '‘', '’', '（', '）', '【', '】', '《', '》',
+    ]);
     truncate_chars(trimmed.trim(), 120)
 }
 

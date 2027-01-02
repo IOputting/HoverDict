@@ -1390,3 +1390,172 @@ fn preprocess_crop_around_handles_bright_backgrounds_without_overflow_or_blackou
         }
     }
 }
+
+#[test]
+fn pure_english_adjacent_words_do_not_trigger_mixed_script_reocr() {
+    // H02: Two ordinary space-separated English words with no nearby CJK must not trigger re-OCR.
+    let pure_en = vec![
+        OcrBox { text: "Hello".into(), x: 100, y: 20, w: 40, h: 16 },
+        OcrBox { text: "world".into(), x: 148, y: 20, w: 40, h: 16 },
+    ];
+    let rects = find_mixed_latin_reocr_rects(&[pure_en], 120, 28, 480, 60);
+    assert!(
+        rects.is_empty(),
+        "pure English adjacent words should not trigger mixed-script re-OCR: {rects:?}"
+    );
+}
+
+#[test]
+fn tech_tokens_survive_splitting_scoring_voting_and_word_routing() {
+    // H03: C++, C#, F#, g++, .NET must not be penalized as garbled or split apart.
+    for tok in ["C++", "C#", "F#", "g++", ".NET"] {
+        assert!(!looks_garbled_latin(tok), "{tok} flagged as garbled");
+        assert!(score_ocr_text(tok) > 0, "{tok} had non-positive score");
+        assert!(is_strong_hit(tok), "{tok} not strong hit");
+        assert!(
+            crate::core::text::is_single_word_query(tok),
+            "{tok} not routed as single word"
+        );
+    }
+
+    // Two independent Inside votes for "C++" must beat a single Near vote for "Beta".
+    let cands = vec![
+        HitCandidate {
+            word: "C++".into(),
+            direct: true,
+            tier: HitTier::Inside,
+            x_range: Some((100, 128)),
+            weight: 18,
+            pass_id: 1,
+        },
+        HitCandidate {
+            word: "C++".into(),
+            direct: true,
+            tier: HitTier::Inside,
+            x_range: Some((100, 128)),
+            weight: 18,
+            pass_id: 2,
+        },
+        HitCandidate {
+            word: "Beta".into(),
+            direct: true,
+            tier: HitTier::Near,
+            x_range: Some((140, 175)),
+            weight: 24,
+            pass_id: 3,
+        },
+    ];
+    assert_eq!(
+        select_best_candidate(&cands, &HoverOcrHints::default()).as_deref(),
+        Some("C++")
+    );
+    assert_eq!(
+        has_consensus_early_return(&cands).as_deref(),
+        Some("C++")
+    );
+
+    // Mixed CJK + tech token box keeps "C++" and ".NET" intact under cursor.
+    let mixed_cpp = vec![OcrBox {
+        text: "学习C++编程".into(),
+        x: 0,
+        y: 20,
+        w: 94,
+        h: 18,
+    }];
+    assert_eq!(hit_test(&mixed_cpp, 47, 29, 6).as_deref(), Some("C++"));
+
+    let mixed_dotnet = vec![OcrBox {
+        text: "安装.NET框架".into(),
+        x: 0,
+        y: 20,
+        w: 104,
+        h: 18,
+    }];
+    assert_eq!(hit_test(&mixed_dotnet, 52, 29, 6).as_deref(), Some(".NET"));
+}
+
+#[test]
+fn ambiguous_uia_fuzzy_tie_does_not_rewrite_ocr_word() {
+    // H04: "cast" is distance 1 from both "Cart" and "Cost"; must NOT arbitrarily pick first.
+    let cand = vec![HitCandidate {
+        word: "cast".into(),
+        direct: true,
+        tier: HitTier::Inside,
+        x_range: Some((100, 130)),
+        weight: 24,
+        pass_id: 1,
+    }];
+    let hints1 = HoverOcrHints {
+        uia_words: vec!["Cart".into(), "Cost".into()],
+        ..Default::default()
+    };
+    let hints2 = HoverOcrHints {
+        uia_words: vec!["Cost".into(), "Cart".into()],
+        ..Default::default()
+    };
+    assert_eq!(select_best_candidate(&cand, &hints1).as_deref(), Some("cast"));
+    assert_eq!(select_best_candidate(&cand, &hints2).as_deref(), Some("cast"));
+}
+
+#[test]
+fn single_box_cjk_punctuation_preserves_non_clickable_boundary() {
+    // H06: "保存，取消" at x=[0,90) -> comma occupies [36,54), center x=45 must return None,
+    // while left hits "保存" and right hits "取消".
+    let single = vec![OcrBox {
+        text: "保存，取消".into(),
+        x: 0,
+        y: 20,
+        w: 90,
+        h: 18,
+    }];
+    assert_eq!(hit_test(&single, 45, 29, 6), None);
+    let left = hit_test(&single, 18, 29, 6);
+    assert!(
+        left.as_deref().is_some_and(|w| w.contains('保') || w.contains('存')),
+        "expected left CJK word, got {left:?}"
+    );
+    let right = hit_test(&single, 72, 29, 6);
+    assert!(
+        right.as_deref().is_some_and(|w| w.contains('取') || w.contains('消')),
+        "expected right CJK word, got {right:?}"
+    );
+}
+
+#[test]
+fn hover_fingerprint_distinguishes_desktop_icon_label_and_long_word_suffix() {
+    use image::Rgb;
+
+    // H07: Two crops identical around cursor (200, 60) but differing at y+50 (desktop label)
+    // and at x+110 (long word suffix) must produce distinct fingerprints.
+    let img_a = RgbImage::from_pixel(480, 160, Rgb([240, 240, 240]));
+    let mut img_b = img_a.clone();
+    for y in 106..118 {
+        for x in 180..220 {
+            img_b.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+    }
+    let fp_desk_a = crop_hover_fingerprint_with_opts(&img_a, 200, 60, 1.0, true);
+    let fp_desk_b = crop_hover_fingerprint_with_opts(&img_b, 200, 60, 1.0, true);
+    assert_ne!(
+        fp_desk_a, fp_desk_b,
+        "desktop fingerprint must capture icon label at y+50"
+    );
+
+    // Same pixels, different is_desktop mode must differ.
+    let fp_norm_a = crop_hover_fingerprint_with_opts(&img_a, 200, 60, 1.0, false);
+    assert_ne!(fp_desk_a, fp_norm_a);
+
+    // Long word suffix difference at x+110 (outside old +-80 window).
+    let mut img_c = img_a.clone();
+    for y in 52..68 {
+        for x in 305..330 {
+            img_c.put_pixel(x, y, Rgb([10, 10, 10]));
+        }
+    }
+    let fp_suf_a = crop_hover_fingerprint_with_opts(&img_a, 200, 60, 1.0, false);
+    let fp_suf_c = crop_hover_fingerprint_with_opts(&img_c, 200, 60, 1.0, false);
+    assert_ne!(
+        fp_suf_a, fp_suf_c,
+        "fingerprint must detect long word suffix changes beyond +-80px"
+    );
+}

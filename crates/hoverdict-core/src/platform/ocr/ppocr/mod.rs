@@ -11,7 +11,7 @@ mod runtime;
 use image::RgbImage;
 
 use super::blocks::OcrBlock;
-use super::word_hit::{is_cjk, split_mixed_script_boxes, OcrBox};
+use super::word_hit::{is_cjk, is_cjk_punct_char, split_mixed_script_boxes, OcrBox};
 
 pub use manager::{
     cancel_active_download, cancel_component_download, cleanup_pending_deletes, delete_all_ppocr,
@@ -383,6 +383,13 @@ pub fn recognize_text(
         .join("\n"))
 }
 
+pub(super) struct PpocrHoverResult {
+    pub boxes: Vec<OcrBox>,
+    /// Refined `(x, y, w, h, conf)` per recognized line so hover hit-testing can gate
+    /// early return on recognition confidence.
+    pub line_confs: Vec<(i32, i32, i32, i32, f32)>,
+}
+
 /// Run PP-OCRv6 on a small hover crop and split recognized lines into word-level `OcrBox`es
 /// suitable for HoverDict's cursor hit-test pipeline.
 pub(super) fn recognize_hover_boxes(
@@ -390,30 +397,53 @@ pub(super) fn recognize_hover_boxes(
     det_model: &str,
     rec_model: &str,
     cpu_threads: u32,
-) -> Result<Vec<OcrBox>, String> {
+) -> Result<PpocrHoverResult, String> {
     let (ow, oh) = rgb.dimensions();
     if ow == 0 || oh == 0 {
-        return Ok(Vec::new());
+        return Ok(PpocrHoverResult {
+            boxes: Vec::new(),
+            line_confs: Vec::new(),
+        });
     }
     runtime::with_session_pair(det_model, rec_model, cpu_threads, |det_entry, rec_entry| {
         let boxes = det::run_det(det_entry, rgb, 640)?;
         if boxes.is_empty() {
-            return Ok(Vec::new());
+            return Ok(PpocrHoverResult {
+                boxes: Vec::new(),
+                line_confs: Vec::new(),
+            });
         }
         let lines = rec::run_rec_batch(rec_entry, rgb, &boxes)?;
+        let refined = refine_ppocr_line_boxes(rgb, &lines);
         let mut word_boxes: Vec<OcrBox> = Vec::with_capacity(lines.len() * 3);
-        for (b, text, _) in lines {
-            split_line_to_word_boxes(&text, b.x0, b.y0, b.width().max(1), b.height().max(1), &mut word_boxes);
+        let mut line_confs: Vec<(i32, i32, i32, i32, f32)> = Vec::with_capacity(lines.len());
+        for ((_, text, conf), (rx, ry, rw, rh)) in lines.into_iter().zip(refined) {
+            let rw = rw.max(1);
+            let rh = rh.max(1);
+            line_confs.push((rx, ry, rw, rh, conf));
+            split_line_to_word_boxes(&text, rx, ry, rw, rh, &mut word_boxes);
         }
-        Ok(split_mixed_script_boxes(&word_boxes))
+        Ok(PpocrHoverResult {
+            boxes: split_mixed_script_boxes(&word_boxes),
+            line_confs,
+        })
     })
 }
 
 fn char_display_weight(c: char) -> f32 {
-    if is_cjk(c) {
+    if is_cjk(c) || is_cjk_punct_char(c) {
         1.8
     } else if c.is_whitespace() {
         0.55
+    } else if matches!(
+        c,
+        'i' | 'l' | 'I' | '1' | 'j' | 't' | 'f' | 'r' | '.' | ',' | ':' | ';' | '!' | '|' | '\''
+    ) {
+        0.55
+    } else if matches!(c, 'm' | 'w' | 'M' | 'W' | '@' | '%') {
+        1.35
+    } else if c.is_ascii_uppercase() {
+        1.15
     } else {
         1.0
     }

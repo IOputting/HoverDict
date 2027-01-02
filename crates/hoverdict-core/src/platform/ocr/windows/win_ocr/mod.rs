@@ -309,6 +309,11 @@ fn recognize_all_langs_gray(gray: &image::GrayImage) -> Vec<(OcrResult, bool)> {
     recognize_all_langs_bitmap(&bitmap)
 }
 
+pub fn has_english_engine() -> bool {
+    let engines = get_engines();
+    engines.english.is_some() || engines.primary_is_english
+}
+
 fn recognize_en_only_rgb(rgb: &image::RgbImage) -> Option<OcrResult> {
     let engines = get_engines();
     let en_eng = engines.english.as_ref().or(if engines.primary_is_english {

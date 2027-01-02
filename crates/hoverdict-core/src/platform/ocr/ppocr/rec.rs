@@ -110,9 +110,14 @@ pub(super) fn run_rec_batch(
             continue;
         }
 
-        for (bi, &(orig_idx, _, _)) in crops.iter().enumerate() {
+        for (bi, &(orig_idx, _, rw)) in crops.iter().enumerate() {
             let slice = &probs[bi * item_stride..(bi + 1) * item_stride];
-            let (text, conf) = ctc_greedy_decode(slice, seq_len, num_classes, &rec.config.charset);
+            // Bound CTC decoding to the sample's non-padded image width so right-padding
+            // shared with a much wider line in the same batch cannot emit trailing artifacts.
+            let valid_steps =
+                (((rw as f32 / max_w.max(1) as f32) * seq_len as f32).ceil() as usize + 2)
+                    .clamp(1, seq_len);
+            let (text, conf) = ctc_greedy_decode(slice, valid_steps, num_classes, &rec.config.charset);
             let trimmed = text.trim();
             if !trimmed.is_empty() && conf >= REC_MIN_CONFIDENCE {
                 decoded[orig_idx] = Some((trimmed.to_string(), conf));

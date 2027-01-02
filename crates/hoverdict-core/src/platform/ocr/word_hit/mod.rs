@@ -13,6 +13,8 @@ pub(super) use hit::find_mixed_latin_reocr_rect;
 pub(super) use hit::hit_test_candidate;
 pub(super) use vote::{has_consensus_early_return, select_best_candidate, HitCandidate, HitTier};
 
+use crate::core::text::{is_known_tech_token, preserve_tech_token};
+
 const PUNCT_STRIP: &[char] = &[
     ' ', '\t', '\r', '\n', '.', ',', ';', ':', '!', '?', '"', '\'', '(', ')', '[', ']', '{', '}',
     '<', '>', '«', '»', '‹', '›', '“', '”', '‘', '’', '/', '\\', '|', '`', '~', '@', '#', '$', '%',
@@ -21,19 +23,61 @@ const PUNCT_STRIP: &[char] = &[
     '×', '≡', '「', '」', '『', '』', '【', '】', '《', '》', '、', '，', '。', '；', '：', '！', '？',
 ];
 
-fn preserve_tech_token(raw: &str) -> Option<String> {
-    let t = raw.trim().trim_matches(|c: char| {
-        matches!(
-            c,
-            ' ' | '\t' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '，'
-                | '。' | '；' | '：' | '（' | '）' | '【' | '】'
-        )
-    });
-    if matches!(
-        t.to_ascii_lowercase().as_str(),
-        "c++" | "c#" | "f#" | "g++" | ".net"
-    ) {
-        return Some(t.to_string());
+pub(super) fn is_cjk_punct_char(c: char) -> bool {
+    matches!(
+        c,
+        '，' | '。'
+            | '、'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '「'
+            | '」'
+            | '『'
+            | '』'
+            | '【'
+            | '】'
+            | '（'
+            | '）'
+            | '《'
+            | '》'
+            | '〈'
+            | '〉'
+            | '…'
+            | '—'
+            | '～'
+            | '·'
+            | '．'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+    )
+}
+
+/// Match a known technical identifier (`C++`, `g++`, `C#`, `F#`, `.NET`) starting at `idx`
+/// with clean non-alphanumeric boundaries so mixed-script and compound splitting keep it intact.
+fn match_tech_token_at(chars: &[char], idx: usize) -> Option<usize> {
+    if idx > 0 && chars[idx - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    const TECHS: &[&[u8]] = &[b".net", b"c++", b"g++", b"c#", b"f#"];
+    for pat in TECHS {
+        let end = idx + pat.len();
+        if end > chars.len() {
+            continue;
+        }
+        let matches_pat = pat.iter().enumerate().all(|(k, &b)| {
+            chars[idx + k].is_ascii() && chars[idx + k].to_ascii_lowercase() as u8 == b
+        });
+        if !matches_pat {
+            continue;
+        }
+        let next_is_alnum = chars.get(end).is_some_and(|c| c.is_ascii_alphanumeric());
+        if !next_is_alnum {
+            return Some(end);
+        }
     }
     None
 }
@@ -134,19 +178,23 @@ pub(super) fn is_cjk(ch: char) -> bool {
 }
 
 fn visual_char_weight(ch: char) -> i32 {
-    if is_cjk(ch) { 16 } else { 10 }
+    if is_cjk(ch) || is_cjk_punct_char(ch) {
+        16
+    } else {
+        10
+    }
 }
 
-/// Split OCR boxes that mix CJK and ASCII-Latin characters without spaces
-/// (e.g. "点击Download下载" or "rt你") into separate script-pure boxes with proportional
-/// horizontal bounds, so fragment merging and CJK-overlap filtering operate accurately.
+/// Split OCR boxes that mix CJK with Latin, technical tokens (`C++`, `.NET`), digits, or
+/// punctuation (e.g. `"点击Download下载"`, `"学习C++编程"`, `"保存，取消"`) into separate
+/// script-pure / punctuation-boundary boxes with proportional horizontal bounds.
 pub(super) fn split_mixed_script_boxes(boxes: &[OcrBox]) -> Vec<OcrBox> {
     let mut out = Vec::with_capacity(boxes.len());
     for b in boxes {
         let chars: Vec<char> = b.text.chars().collect();
         let has_cjk = chars.iter().any(|&c| is_cjk(c));
-        let has_latin = chars.iter().any(|c| c.is_ascii_alphabetic());
-        if !(has_cjk && has_latin) {
+        let has_non_cjk = chars.iter().any(|&c| !is_cjk(c));
+        if !(has_cjk && has_non_cjk) {
             out.push(b.clone());
             continue;
         }
@@ -158,6 +206,18 @@ pub(super) fn split_mixed_script_boxes(boxes: &[OcrBox]) -> Vec<OcrBox> {
             prefix_w.push(acc);
         }
         let total_w = acc.max(1) as f32;
+        let emit = |out: &mut Vec<OcrBox>, start: usize, end: usize| {
+            let sub_text: String = chars[start..end].iter().collect();
+            let sx = b.x + ((prefix_w[start] as f32 / total_w) * b.w as f32).round() as i32;
+            let ex = b.x + ((prefix_w[end] as f32 / total_w) * b.w as f32).round() as i32;
+            out.push(OcrBox {
+                text: sub_text,
+                x: sx,
+                y: b.y,
+                w: (ex - sx).max(1),
+                h: b.h,
+            });
+        };
         let mut i = 0;
         let mut pushed_any = false;
         while i < chars.len() {
@@ -166,16 +226,11 @@ pub(super) fn split_mixed_script_boxes(boxes: &[OcrBox]) -> Vec<OcrBox> {
                 while i < chars.len() && is_cjk(chars[i]) {
                     i += 1;
                 }
-                let sub_text: String = chars[start..i].iter().collect();
-                let sx = b.x + ((prefix_w[start] as f32 / total_w) * b.w as f32).round() as i32;
-                let ex = b.x + ((prefix_w[i] as f32 / total_w) * b.w as f32).round() as i32;
-                out.push(OcrBox {
-                    text: sub_text,
-                    x: sx,
-                    y: b.y,
-                    w: (ex - sx).max(1),
-                    h: b.h,
-                });
+                emit(&mut out, start, i);
+                pushed_any = true;
+            } else if let Some(end) = match_tech_token_at(&chars, i) {
+                emit(&mut out, i, end);
+                i = end;
                 pushed_any = true;
             } else if chars[i].is_ascii_alphanumeric() {
                 let start = i;
@@ -185,16 +240,27 @@ pub(super) fn split_mixed_script_boxes(boxes: &[OcrBox]) -> Vec<OcrBox> {
                 {
                     i += 1;
                 }
-                let sub_text: String = chars[start..i].iter().collect();
-                let sx = b.x + ((prefix_w[start] as f32 / total_w) * b.w as f32).round() as i32;
-                let ex = b.x + ((prefix_w[i] as f32 / total_w) * b.w as f32).round() as i32;
-                out.push(OcrBox {
-                    text: sub_text,
-                    x: sx,
-                    y: b.y,
-                    w: (ex - sx).max(1),
-                    h: b.h,
-                });
+                emit(&mut out, start, i);
+                pushed_any = true;
+            } else if is_cjk_punct_char(chars[i]) {
+                let start = i;
+                while i < chars.len() && is_cjk_punct_char(chars[i]) {
+                    i += 1;
+                }
+                emit(&mut out, start, i);
+                pushed_any = true;
+            } else if !chars[i].is_whitespace() {
+                let start = i;
+                while i < chars.len()
+                    && !chars[i].is_whitespace()
+                    && !is_cjk(chars[i])
+                    && !is_cjk_punct_char(chars[i])
+                    && !chars[i].is_ascii_alphanumeric()
+                    && match_tech_token_at(&chars, i).is_none()
+                {
+                    i += 1;
+                }
+                emit(&mut out, start, i);
                 pushed_any = true;
             } else {
                 i += 1;
@@ -322,7 +388,7 @@ pub(super) fn refine_word_with_span(b: &OcrBox, rel_x: i32) -> RefinedWord {
         };
     }
 
-    // 0. Mixed CJK + ASCII-Latin token (e.g. "点击Download下载", "打开Settings页面"):
+    // 0. Mixed CJK + ASCII-Latin token (e.g. "点击Download下载", "学习C++编程"):
     //    segment into contiguous script runs and refine the exact run under rel_x.
     let has_cjk = chars.iter().any(|&c| is_cjk(c));
     let has_latin = chars.iter().any(|c| c.is_ascii_alphabetic());
@@ -336,6 +402,9 @@ pub(super) fn refine_word_with_span(b: &OcrBox, rel_x: i32) -> RefinedWord {
                     i += 1;
                 }
                 runs.push((start, i, true));
+            } else if let Some(end) = match_tech_token_at(&chars, i) {
+                runs.push((i, end, false));
+                i = end;
             } else if chars[i].is_ascii_alphanumeric() {
                 let start = i;
                 while i < chars.len()
@@ -352,6 +421,12 @@ pub(super) fn refine_word_with_span(b: &OcrBox, rel_x: i32) -> RefinedWord {
         if !runs.is_empty() {
             let ratio = ((rel_x - b.x) as f32 / b.w.max(1) as f32).clamp(0.0, 0.999);
             let target_idx = (ratio * chars.len() as f32) as usize;
+            if is_cjk_punct_char(chars[target_idx]) {
+                return RefinedWord {
+                    word: String::new(),
+                    x_range: full_range,
+                };
+            }
             if let Some(&(s, e, _)) = runs
                 .iter()
                 .find(|&&(s, e, _)| target_idx >= s && target_idx < e)
@@ -378,10 +453,16 @@ pub(super) fn refine_word_with_span(b: &OcrBox, rel_x: i32) -> RefinedWord {
 
     // 1. Multi-char CJK box: segment the CJK run into words and pick the exact span under rel_x.
     if chars.len() > 2 && has_cjk && !has_latin {
+        let ratio = ((rel_x - b.x) as f32 / b.w.max(1) as f32).clamp(0.0, 0.999);
+        let idx = (ratio * chars.len() as f32) as usize;
+        if !is_cjk(chars[idx]) {
+            return RefinedWord {
+                word: String::new(),
+                x_range: full_range,
+            };
+        }
         let spans = cjk_seg::segment_cjk_spans(&b.text);
         if !spans.is_empty() {
-            let ratio = ((rel_x - b.x) as f32 / b.w.max(1) as f32).clamp(0.0, 0.999);
-            let idx = (ratio * chars.len() as f32) as usize;
             if let Some(&(s, e)) = spans
                 .iter()
                 .find(|&&(s, e)| idx >= s && idx < e)
@@ -422,8 +503,15 @@ pub(super) fn refine_word_with_span(b: &OcrBox, rel_x: i32) -> RefinedWord {
         let mut segs: Vec<(usize, usize, String)> = Vec::new();
         let mut i = 0;
         while i < chars.len() {
-            while i < chars.len() && is_sep(chars[i]) {
+            if let Some(end) = match_tech_token_at(&chars, i) {
+                let s: String = chars[i..end].iter().collect();
+                segs.push((i, end, s));
+                i = end;
+                continue;
+            }
+            if is_sep(chars[i]) {
                 i += 1;
+                continue;
             }
             let start = i;
             while i < chars.len() && !is_sep(chars[i]) {
@@ -529,7 +617,7 @@ pub(super) fn is_strong_hit(word: &str) -> bool {
     if word.chars().any(is_cjk) {
         return true;
     }
-    if preserve_tech_token(word).is_some() {
+    if is_known_tech_token(word) || preserve_tech_token(word).is_some() {
         return true;
     }
     word.chars().filter(|c| c.is_alphabetic()).count() >= 2

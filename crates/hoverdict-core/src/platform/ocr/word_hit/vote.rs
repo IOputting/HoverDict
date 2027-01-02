@@ -197,7 +197,9 @@ pub fn has_consensus_early_return(candidates: &[HitCandidate]) -> Option<String>
         .max_by_key(|(_, g)| (g.best_tier, g.distinct_passes.count_ones(), g.votes, g.total_weight))?;
     let best_dp = best.distinct_passes.count_ones();
     let char_len = best.rep.chars().count();
-    let substantial = best.rep.chars().any(is_cjk) || char_len >= 3;
+    let substantial = best.rep.chars().any(is_cjk)
+        || char_len >= 3
+        || crate::core::text::is_known_tech_token(&best.rep);
     if best_dp < 2
         || best.best_tier != HitTier::Inside
         || !substantial
@@ -274,7 +276,8 @@ pub fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOcrHints)
         // (e.g. "Ve" vs "convert", "nternet" vs "Internet"), penalize the fragment and boost the full word.
         // Never let a candidate with digits/diacritics/symbols (e.g. "Forbric0F" or "fié5modloader...")
         // suppress a clean pure-alphabetic word ("Forbric", "modloader").
-        let g_pure_alpha = g.rep.chars().all(|c| c.is_ascii_alphabetic());
+        let g_pure_alpha = g.rep.chars().all(|c| c.is_ascii_alphabetic())
+            || crate::core::text::is_known_tech_token(&g.rep);
         let mut is_fragment = false;
         let mut is_spatially_covered_fragment = false;
         let mut absorbs_fragment = false;
@@ -283,7 +286,8 @@ pub fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOcrHints)
             if i == j || !ranges_overlap(g.x_range, other.x_range) {
                 continue;
             }
-            let other_pure_alpha = other.rep.chars().all(|c| c.is_ascii_alphabetic());
+            let other_pure_alpha = other.rep.chars().all(|c| c.is_ascii_alphabetic())
+                || crate::core::text::is_known_tech_token(&other.rep);
             if g.key.len() < other.key.len()
                 && g.key.len() >= 2
                 && other.key.contains(&g.key)
@@ -340,22 +344,35 @@ pub fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOcrHints)
                 final_word = exact.clone();
             } else if g.rep.is_ascii() && g.rep.len() >= 4 {
                 let mut best_uia: Option<(usize, &String)> = None;
+                let mut ambiguous_uia = false;
                 for u in &hints.uia_words {
                     if !u.is_ascii() || u.len() < 4 {
                         continue;
                     }
                     let dist = levenshtein_ascii_ci(&g.rep, u);
                     let max_len = g.rep.len().max(u.len());
-                    if dist <= 2
-                        && dist * 3 <= max_len
-                        && best_uia.map(|(bd, _)| dist < bd).unwrap_or(true)
-                    {
-                        best_uia = Some((dist, u));
+                    if dist <= 2 && dist * 3 <= max_len {
+                        match best_uia {
+                            None => {
+                                best_uia = Some((dist, u));
+                                ambiguous_uia = false;
+                            }
+                            Some((bd, _)) if dist < bd => {
+                                best_uia = Some((dist, u));
+                                ambiguous_uia = false;
+                            }
+                            Some((bd, bu)) if dist == bd && !u.eq_ignore_ascii_case(bu) => {
+                                ambiguous_uia = true;
+                            }
+                            _ => {}
+                        }
                     }
                 }
-                if let Some((dist, u)) = best_uia {
-                    sc += if dist == 1 { 140 } else { 110 };
-                    final_word = u.clone();
+                if !ambiguous_uia {
+                    if let Some((dist, u)) = best_uia {
+                        sc += if dist == 1 { 140 } else { 110 };
+                        final_word = u.clone();
+                    }
                 }
             }
         }

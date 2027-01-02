@@ -97,8 +97,24 @@ impl SilentCapturer {
     ) -> Option<(RgbImage, i32, i32, f32, f32)> {
         let rw = rw.max(16);
         let rh = rh.max(12);
-        let cx = rx + rw / 2;
-        let cy = ry + rh / 2;
+        self.capture_region_anchored(rx, ry, rw, rh, rx + rw / 2, ry + rh / 2, screen_w, screen_h)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn capture_region_anchored(
+        &self,
+        rx: i32,
+        ry: i32,
+        rw: i32,
+        rh: i32,
+        anchor_x: i32,
+        anchor_y: i32,
+        screen_w: i32,
+        screen_h: i32,
+    ) -> Option<(RgbImage, i32, i32, f32, f32)> {
+        let rw = rw.max(16);
+        let rh = rh.max(12);
 
         // 1. wlroots (Sway / Hyprland) — grim natively supports negative multi-monitor coordinates
         if is_wayland() && matches!(desktop_env().as_str(), "sway" | "hyprland") && which("grim") {
@@ -122,10 +138,14 @@ impl SilentCapturer {
             }
         }
 
-        // 2. GNOME / KDE Wayland via on-demand PipeWire ScreenCast (multi-monitor aware)
+        // 2. GNOME / KDE Wayland via on-demand PipeWire ScreenCast (multi-monitor aware).
+        // Select monitor stream using the true cursor anchor `(anchor_x, anchor_y)` instead of
+        // the asymmetric crop center so hovering near the bottom edge never picks the wrong monitor.
         if is_wayland() {
             self.ensure_session_started().await?;
-            let (frame, mx, my, mw, mh) = self.grab_stream_for_point(cx, cy, screen_w, screen_h).await?;
+            let (frame, mx, my, mw, mh) = self
+                .grab_stream_for_point(anchor_x, anchor_y, screen_w, screen_h)
+                .await?;
             let fw = frame.width() as i32;
             let fh = frame.height() as i32;
             let sx = if mw > 0 { fw as f32 / mw as f32 } else { 1.0 };

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 
-use super::word_hit::{clean_word_token, OcrBox};
+use super::word_hit::{clean_word_token, is_cjk, OcrBox};
 use super::OcrBlock;
 
 const MACOS_OCR_HELPER_BYTES: &[u8] =
@@ -337,10 +337,16 @@ pub(super) fn run_macos_ocr_boxes(
         if cols.len() < 5 {
             continue;
         }
-        let text = clean_word_token(cols[4]);
-        if text.is_empty() {
+        let raw_trimmed = cols[4].trim();
+        if raw_trimmed.is_empty() {
             continue;
         }
+        let cleaned = clean_word_token(raw_trimmed);
+        let text = if cleaned.is_empty() || raw_trimmed.chars().any(is_cjk) {
+            raw_trimmed.to_string()
+        } else {
+            cleaned
+        };
         let x: i32 = cols[0].parse().unwrap_or(0);
         let y: i32 = cols[1].parse().unwrap_or(0);
         let w: i32 = cols[2].parse().unwrap_or(0);
@@ -354,7 +360,7 @@ pub(super) fn run_macos_ocr_boxes(
             continue;
         }
         boxes.push(OcrBox {
-            text: text.to_string(),
+            text,
             x: x / scale,
             y: y / scale,
             w: rw,

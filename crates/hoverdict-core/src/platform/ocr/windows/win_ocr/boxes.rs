@@ -462,9 +462,10 @@ fn extract_boxes(res: &OcrResult, scale: i32, pad_px: u32) -> Option<Vec<OcrBox>
                 continue;
             }
             let cleaned = clean_word_token(&raw_trimmed);
-            // Keep punctuation-only boxes intact so hit-testing sees geometric word boundaries
-            // (e.g. "保存，取消" must not pair "存" and "取" across the comma).
-            let stored_text = if cleaned.is_empty() {
+            // Keep punctuation-only boxes AND CJK boxes containing punctuation intact so
+            // `split_mixed_script_boxes` preserves exact geometric punctuation boundaries
+            // (e.g. "保存，" or "保存，取消" must not stretch CJK across the comma).
+            let stored_text = if cleaned.is_empty() || raw_trimmed.chars().any(is_cjk) {
                 raw_trimmed
             } else {
                 cleaned

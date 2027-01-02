@@ -7,6 +7,7 @@ use super::super::preprocess::{
 };
 use super::super::windows::{
     run_windows_ocr_boxes_gray, run_windows_ocr_boxes_rgb, run_windows_ocr_boxes_rgb_en,
+    windows_has_english_engine,
 };
 use super::super::word_hit::{
     find_mixed_latin_reocr_rects, has_consensus_early_return, hit_test_below_icon,
@@ -258,13 +259,17 @@ fn run_windows_normal_phase2(
     if is_cancelled() {
         return None;
     }
-    let rects = find_mixed_latin_reocr_rects(
-        strip_box_sets,
-        rel_x,
-        sry,
-        strip.width() as i32,
-        strip.height() as i32,
-    );
+    let rects = if windows_has_english_engine() {
+        find_mixed_latin_reocr_rects(
+            strip_box_sets,
+            rel_x,
+            sry,
+            strip.width() as i32,
+            strip.height() as i32,
+        )
+    } else {
+        Vec::new()
+    };
     if !reocr.succeeded {
         for rect in &rects {
             if reocr.can_try(*rect, win_p2_scale) {
@@ -497,38 +502,40 @@ pub(super) fn run_windows_hover_passes(
 
         let mut reocr = ReocrState::default();
         let mut p1_suspicious = false;
-        if let Some((strip, sry)) = strip_opt {
-            let rects = find_mixed_latin_reocr_rects(
-                &strip_box_sets,
-                rel_x,
-                *sry,
-                strip.width() as i32,
-                strip.height() as i32,
-            );
-            p1_suspicious = !rects.is_empty();
-            // Method D first pass: try the continuous CJK boundary (B) at 2x scale.
-            // If it returns WeakOrEmpty, leave the 2nd budget slot for Phase 2's 3x boundary (C).
-            let p1_reocr_scale = win_p1_scale.max(2);
-            if let Some(&first_rect) = rects.first() {
-                if reocr.can_try(first_rect, p1_reocr_scale) {
-                    let outcome = try_local_en_reocr_rect(
-                        strip,
-                        first_rect,
-                        rel_x,
-                        *sry,
-                        tuning.strip_hit_tol,
-                        p1_reocr_scale,
-                        11,
-                        candidates,
-                    );
-                    reocr.record(first_rect, p1_reocr_scale, outcome);
+        if windows_has_english_engine() {
+            if let Some((strip, sry)) = strip_opt {
+                let rects = find_mixed_latin_reocr_rects(
+                    &strip_box_sets,
+                    rel_x,
+                    *sry,
+                    strip.width() as i32,
+                    strip.height() as i32,
+                );
+                p1_suspicious = !rects.is_empty();
+                // Method D first pass: try the continuous CJK boundary (B) at 2x scale.
+                // If it returns WeakOrEmpty, leave the 2nd budget slot for Phase 2's 3x boundary (C).
+                let p1_reocr_scale = win_p1_scale.max(2);
+                if let Some(&first_rect) = rects.first() {
+                    if reocr.can_try(first_rect, p1_reocr_scale) {
+                        let outcome = try_local_en_reocr_rect(
+                            strip,
+                            first_rect,
+                            rel_x,
+                            *sry,
+                            tuning.strip_hit_tol,
+                            p1_reocr_scale,
+                            11,
+                            candidates,
+                        );
+                        reocr.record(first_rect, p1_reocr_scale, outcome);
+                    }
                 }
             }
         }
 
-        // Only allow Phase 1 early return when no suspicious mixed-script fragmentation was detected
-        // (or if local EN re-OCR already yielded a trusted full word, wait for final scoring only if needed).
-        if !p1_suspicious {
+        // Allow Phase 1 early return when no suspicious mixed-script fragmentation was detected
+        // or local EN re-OCR already resolved it cleanly.
+        if !p1_suspicious || reocr.succeeded {
             if let Some(early) = has_consensus_early_return(candidates) {
                 return select_best_candidate(candidates, hints).or(Some(early));
             }

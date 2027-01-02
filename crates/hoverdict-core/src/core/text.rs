@@ -209,12 +209,39 @@ pub fn split_code_identifier(text: &str) -> Option<String> {
     }
 }
 
+/// Exact technical identifiers containing punctuation that must stay intact through
+/// OCR splitting, scoring, word/sentence routing, and selection cleanup.
+pub fn is_known_tech_token(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "c++" | "c#" | "f#" | "g++" | ".net"
+    )
+}
+
+/// Strip outer sentence/bracket punctuation without harming known technical identifiers
+/// (`C++`, `C#`, `F#`, `g++`, `.NET`).
+pub fn preserve_tech_token(raw: &str) -> Option<String> {
+    let t = raw.trim().trim_matches([
+        ' ', '\t', ',', ';', ':', '!', '?', '(', ')', '[', ']', '{', '}', '"', '\'', '，', '。',
+        '；', '：', '！', '？', '、', '（', '）', '【', '】', '「', '」', '《', '》', '“', '”',
+        '‘', '’',
+    ]);
+    let t = t.trim_end_matches('.');
+    if is_known_tech_token(t) {
+        return Some(t.to_string());
+    }
+    None
+}
+
 /// Heuristic: returns true when `text` looks like a single word or short dictionary headword
 /// rather than a multi-word sentence/paragraph.
 pub fn is_single_word_query(text: &str) -> bool {
     let s = text.trim();
     if s.is_empty() || s.contains('\n') {
         return false;
+    }
+    if is_known_tech_token(s) {
+        return true;
     }
     let words: Vec<&str> = s.split_whitespace().collect();
     if words.len() > 2 {

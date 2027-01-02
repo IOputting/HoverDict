@@ -100,14 +100,12 @@ impl SilentCapturer {
                     return None;
                 }
                 g.last_used = Instant::now();
-                let exact_idx = g.streams.iter().position(|s| {
-                    s.mon_w > 0
-                        && s.mon_h > 0
-                        && cx >= s.mon_x
-                        && cx < s.mon_x + s.mon_w
-                        && cy >= s.mon_y
-                        && cy < s.mon_y + s.mon_h
-                });
+                let geoms: Vec<(i32, i32, i32, i32)> = g
+                    .streams
+                    .iter()
+                    .map(|s| (s.mon_x, s.mon_y, s.mon_w, s.mon_h))
+                    .collect();
+                let exact_idx = select_stream_index(&geoms, cx, cy);
                 let picked_idx = if let Some(idx) = exact_idx {
                     g.missing_monitor_auth = false;
                     idx
@@ -316,5 +314,33 @@ impl SilentCapturer {
             self.schedule_idle_stop();
         }
         res
+    }
+}
+
+fn select_stream_index(geoms: &[(i32, i32, i32, i32)], px: i32, py: i32) -> Option<usize> {
+    geoms.iter().position(|&(mx, my, mw, mh)| {
+        mw > 0 && mh > 0 && px >= mx && px < mx + mw && py >= my && py < my + mh
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_stream_index;
+
+    #[test]
+    fn select_stream_index_uses_cursor_anchor_near_bottom_edge_and_stacked_monitors() {
+        let single = [(0, 0, 1920, 1080)];
+        // Cursor near bottom edge y=1074 stays inside [0, 1080) even though crop center y+15=1089 would miss.
+        assert_eq!(select_stream_index(&single, 500, 1074), Some(0));
+        assert_eq!(select_stream_index(&single, 500, 1089), None);
+
+        // Vertically stacked monitors: anchor at y=1074 selects upper monitor (0), not lower (1).
+        let stacked = [(0, 0, 1920, 1080), (0, 1080, 1920, 1080)];
+        assert_eq!(select_stream_index(&stacked, 500, 1074), Some(0));
+        assert_eq!(select_stream_index(&stacked, 500, 1080), Some(1));
+
+        // Negative left-side monitor.
+        let neg = [(-1920, 0, 1920, 1080), (0, 0, 1920, 1080)];
+        assert_eq!(select_stream_index(&neg, -10, 500), Some(0));
     }
 }

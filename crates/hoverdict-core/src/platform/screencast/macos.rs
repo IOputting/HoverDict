@@ -90,6 +90,22 @@ impl SilentCapturer {
         y: i32,
         w: i32,
         h: i32,
+        sw: i32,
+        sh: i32,
+    ) -> Option<(RgbImage, i32, i32, f32, f32)> {
+        self.capture_region_anchored(x, y, w, h, x + w / 2, y + h / 2, sw, sh)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn capture_region_anchored(
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        anchor_x: i32,
+        anchor_y: i32,
         _sw: i32,
         _sh: i32,
     ) -> Option<(RgbImage, i32, i32, f32, f32)> {
@@ -97,7 +113,7 @@ impl SilentCapturer {
             return None;
         }
         // Global CoreGraphics points, including negative display origins.
-        let [left, top, width, height] = crate::platform::apple::display(x + w / 2, y + h / 2)?;
+        let [left, top, width, height] = crate::platform::apple::display(anchor_x, anchor_y)?;
         let ax = x.max(left);
         let ay = y.max(top);
         let x2 = (x + w).min(left + width);

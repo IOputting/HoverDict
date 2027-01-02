@@ -25,6 +25,10 @@ pub(super) fn run_windows_ocr_boxes_rgb(rgb: &RgbImage, scale: u32) -> Vec<Vec<O
     win_ocr::ocr_boxes_from_rgb(rgb, scale)
 }
 
+pub(super) fn windows_has_english_engine() -> bool {
+    win_ocr::has_english_engine()
+}
+
 pub(super) fn run_windows_ocr_boxes_rgb_en(rgb: &RgbImage, scale: u32) -> Vec<OcrBox> {
     win_ocr::ocr_boxes_from_rgb_en(rgb, scale)
 }
