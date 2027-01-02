@@ -272,7 +272,7 @@ pub(super) fn extract_white_text_mask(rgb: &RgbImage, scale: u32) -> GrayImage {
     let mut min_lum = 255u8;
     let mut max_lum = 0u8;
     let raw = rgb.as_raw();
-    for (idx, px) in raw.chunks_exact(3).enumerate() {
+    for (idx, px) in raw.as_chunks::<3>().0.iter().enumerate() {
         let r = px[0] as u32;
         let g = px[1] as u32;
         let b = px[2] as u32;

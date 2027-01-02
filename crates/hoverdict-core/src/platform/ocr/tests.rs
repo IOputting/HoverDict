@@ -1562,77 +1562,82 @@ fn hover_fingerprint_distinguishes_desktop_icon_label_and_long_word_suffix() {
 
 #[test]
 fn extract_white_text_mask_matches_reference_implementation() {
-    use image::Rgb;
+    use image::{imageops, GrayImage, Luma, Rgb};
 
-    fn reference_white_text_mask(rgb: &RgbImage, scale: u32) -> image::GrayImage {
-        let (w, h) = rgb.dimensions();
-        let mut luma: Vec<u32> = Vec::with_capacity((w * h) as usize);
-        for p in rgb.pixels() {
-            let l = (77 * p[0] as u32 + 150 * p[1] as u32 + 29 * p[2] as u32) >> 8;
-            luma.push(l);
+    fn reference_white_text_mask(rgb: &RgbImage, scale: u32) -> GrayImage {
+        let (ow, oh) = rgb.dimensions();
+        if ow == 0 || oh == 0 {
+            return GrayImage::new(0, 0);
         }
-        let mut sorted = luma.clone();
+        let scale_u = scale.max(1);
+        let ow_u = ow as usize;
+        let oh_u = oh as usize;
+        let mut lum_orig = vec![0u32; ow_u * oh_u];
+        for (x, y, px) in rgb.enumerate_pixels() {
+            let r = px.0[0] as u32;
+            let g = px.0[1] as u32;
+            let b = px.0[2] as u32;
+            lum_orig[y as usize * ow_u + x as usize] = (r * 299 + g * 587 + b * 114) / 1000;
+        }
+        let mut sorted = lum_orig.clone();
         sorted.sort_unstable();
-        let median = sorted[sorted.len() / 2];
+        let bg_lum = sorted[sorted.len() / 2];
+        let lum_low = (bg_lum + 16).clamp(170, 214);
+        let lum_high = (lum_low + 26).min(242);
 
-        let mut is_dark = vec![false; (w * h) as usize];
-        let dark_thresh = median.min(110);
-        for i in 0..luma.len() {
-            if luma[i] <= dark_thresh {
-                is_dark[i] = true;
-            }
-        }
-        let w_i = w as i32;
-        let h_i = h as i32;
-        let mut near_dark = vec![false; (w * h) as usize];
-        for y in 0..h_i {
-            for x in 0..w_i {
-                let mut found = false;
-                'search: for dy in -3..=3 {
-                    let ny = y + dy;
-                    if ny < 0 || ny >= h_i {
-                        continue;
-                    }
-                    for dx in -3..=3 {
-                        let nx = x + dx;
-                        if nx < 0 || nx >= w_i {
-                            continue;
-                        }
-                        if is_dark[(ny * w_i + nx) as usize] {
-                            found = true;
-                            break 'search;
-                        }
+        let mut has_dark_halo = vec![false; ow_u * oh_u];
+        for y in 0..oh_u {
+            let y0 = y.saturating_sub(3);
+            let y1 = (y + 3).min(oh_u - 1);
+            for x in 0..ow_u {
+                let cur = lum_orig[y * ow_u + x];
+                if cur <= 150 {
+                    continue;
+                }
+                let x0 = x.saturating_sub(3);
+                let x1 = (x + 3).min(ow_u - 1);
+                let mut min_nb = 255u32;
+                for ny in y0..=y1 {
+                    for nx in x0..=x1 {
+                        min_nb = min_nb.min(lum_orig[ny * ow_u + nx]);
                     }
                 }
-                near_dark[(y * w_i + x) as usize] = found;
-            }
-        }
-
-        let mut mask = image::GrayImage::from_pixel(w, h, image::Luma([255u8]));
-        let bright_thresh = (median + 55).clamp(175, 225);
-        for y in 0..h {
-            for x in 0..w {
-                let idx = (y * w + x) as usize;
-                let p = rgb.get_pixel(x, y);
-                let l = luma[idx];
-                let maxc = p[0].max(p[1]).max(p[2]);
-                let minc = p[0].min(p[1]).min(p[2]);
-                let sat = (maxc - minc) as u32;
-                if l >= bright_thresh && sat <= 45 && near_dark[idx] {
-                    mask.put_pixel(x, y, image::Luma([0u8]));
+                if min_nb + 45 < cur {
+                    has_dark_halo[y * ow_u + x] = true;
                 }
             }
         }
-        if scale > 1 {
-            image::imageops::resize(
-                &mask,
-                w * scale,
-                h * scale,
-                image::imageops::FilterType::CatmullRom,
-            )
+
+        let owned;
+        let scaled = if scale_u > 1 {
+            owned = imageops::resize(rgb, ow * scale_u, oh * scale_u, imageops::FilterType::Triangle);
+            &owned
         } else {
-            mask
+            rgb
+        };
+        let (w, h) = scaled.dimensions();
+        let mut out = GrayImage::new(w, h);
+        for (x, y, px) in scaled.enumerate_pixels() {
+            let r = px.0[0] as u32;
+            let g = px.0[1] as u32;
+            let b = px.0[2] as u32;
+            let lum = (r * 299 + g * 587 + b * 114) / 1000;
+            let sat = r.max(g).max(b) - r.min(g).min(b);
+            let ox = ((x / scale_u) as usize).min(ow_u - 1);
+            let oy = ((y / scale_u) as usize).min(oh_u - 1);
+            let px_v = if sat < 65 && has_dark_halo[oy * ow_u + ox] && lum > lum_low {
+                if lum >= lum_high {
+                    0u8
+                } else {
+                    let span = (lum_high - lum_low).max(1);
+                    (((lum_high - lum) * 255) / span) as u8
+                }
+            } else {
+                255u8
+            };
+            out.put_pixel(x, y, Luma([px_v]));
         }
+        out
     }
 
     // 1. White text with dark halo on mixed mid-tone background
@@ -1647,29 +1652,30 @@ fn extract_white_text_mask_matches_reference_implementation() {
             mixed.put_pixel(x, y, Rgb([245, 248, 250]));
         }
     }
-    // Also add a saturated bright pixel that should be excluded by sat <= 45
+    // Also add an anti-aliased edge pixel and a saturated bright pixel (sat >= 65)
+    mixed.put_pixel(9, 9, Rgb([195, 195, 195]));
     mixed.put_pixel(10, 10, Rgb([255, 255, 100]));
 
     assert_eq!(
-        preprocess::extract_white_text_mask(&mixed, 1).as_raw(),
+        extract_white_text_mask(&mixed, 1).as_raw(),
         reference_white_text_mask(&mixed, 1).as_raw()
     );
     assert_eq!(
-        preprocess::extract_white_text_mask(&mixed, 2).as_raw(),
+        extract_white_text_mask(&mixed, 2).as_raw(),
         reference_white_text_mask(&mixed, 2).as_raw()
     );
 
     // 2. Uniform bright page (early-exit fast path)
     let bright = RgbImage::from_pixel(24, 16, Rgb([245, 245, 245]));
     assert_eq!(
-        preprocess::extract_white_text_mask(&bright, 2).as_raw(),
+        extract_white_text_mask(&bright, 2).as_raw(),
         reference_white_text_mask(&bright, 2).as_raw()
     );
 
     // 3. Dark-only low-contrast image (no bright pixels -> early exit)
     let dark = RgbImage::from_pixel(24, 16, Rgb([40, 42, 44]));
     assert_eq!(
-        preprocess::extract_white_text_mask(&dark, 1).as_raw(),
+        extract_white_text_mask(&dark, 1).as_raw(),
         reference_white_text_mask(&dark, 1).as_raw()
     );
 }
