@@ -1478,37 +1478,51 @@ impl SettingsController {
                 let ctx_run = Arc::clone(&ctx_c);
                 let inner_r = Arc::clone(&inner_c);
                 let weak_c = weak.clone();
+                let word_s = word.to_string();
                 hoverdict_core::runtime::spawn(async move {
-                    let list = controller::bump_vocab_review(&ctx_run, word.to_string()).await;
+                    let Some((cnt, ts)) =
+                        controller::bump_vocab_review(&ctx_run, word_s.clone()).await
+                    else {
+                        return;
+                    };
+                    let key = word_s.trim().to_lowercase();
+                    let mut touched_review = false;
                     if let Ok(mut g) = inner_r.lock() {
-                        g.vocab = list;
+                        if let Some(e) = g.vocab.iter_mut().find(|v| v.word.trim().to_lowercase() == key) {
+                            e.review_count = cnt;
+                            e.updated_at = ts;
+                        }
+                        if let Some(e) = g
+                            .review
+                            .queue
+                            .iter_mut()
+                            .find(|v| v.word.trim().to_lowercase() == key)
+                        {
+                            e.review_count = cnt;
+                            e.updated_at = ts;
+                            touched_review = true;
+                        }
                     }
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_c.upgrade() {
-                            sync_vocab_and_history_ui(&w, &inner_r);
+                            sync_vocab_ui(&w, &inner_r);
+                            if touched_review {
+                                sync_review_ui(&w, &inner_r);
+                            }
                         }
                     });
                 });
             });
         }
         {
-            let inner_c = Arc::clone(&inner);
             let ctx_c = Arc::clone(&ctx);
-            let weak = win.as_weak();
             win.on_vocab_delete(move |word| {
                 let ctx_run = Arc::clone(&ctx_c);
-                let inner_r = Arc::clone(&inner_c);
-                let weak_c = weak.clone();
+                let word_s = word.to_string();
                 hoverdict_core::runtime::spawn(async move {
-                    let list = controller::delete_vocab(&ctx_run, word.to_string()).await;
-                    if let Ok(mut g) = inner_r.lock() {
-                        g.vocab = list;
-                    }
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(w) = weak_c.upgrade() {
-                            sync_vocab_and_history_ui(&w, &inner_r);
-                        }
-                    });
+                    // `controller::delete_vocab` emits `UiEvent::VocabUpdated` on commit,
+                    // which calls `SettingsController::refresh_vocab` once (avoiding double refresh).
+                    let _ = controller::delete_vocab(&ctx_run, word_s).await;
                 });
             });
         }
@@ -1770,7 +1784,7 @@ impl SettingsController {
             let ctx_c = Arc::clone(&ctx);
             let weak = win.as_weak();
             win.on_review_know(move || {
-                let word_opt = inner_c.lock().ok().and_then(|mut g| {
+                let popped = inner_c.lock().ok().and_then(|mut g| {
                     if g.review.queue.is_empty() {
                         return None;
                     }
@@ -1780,25 +1794,50 @@ impl SettingsController {
                     if g.review.queue.is_empty() {
                         g.review.done = true;
                     }
-                    Some(card.word)
+                    Some(card)
                 });
                 if let Some(w) = weak.upgrade() {
                     sync_review_ui(&w, &inner_c);
                 }
-                if let Some(word) = word_opt {
+                if let Some(card) = popped {
                     let ctx_run = Arc::clone(&ctx_c);
                     let inner_r = Arc::clone(&inner_c);
                     let weak_c = weak.clone();
                     hoverdict_core::runtime::spawn(async move {
-                        let list = controller::bump_vocab_review(&ctx_run, word).await;
-                        if let Ok(mut g) = inner_r.lock() {
-                            g.vocab = list;
-                        }
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = weak_c.upgrade() {
-                                sync_vocab_and_history_ui(&w, &inner_r);
+                        let res = controller::bump_vocab_review(&ctx_run, card.word.clone()).await;
+                        match res {
+                            Some((cnt, ts)) => {
+                                let key = card.word.trim().to_lowercase();
+                                if let Ok(mut g) = inner_r.lock() {
+                                    if let Some(e) = g
+                                        .vocab
+                                        .iter_mut()
+                                        .find(|v| v.word.trim().to_lowercase() == key)
+                                    {
+                                        e.review_count = cnt;
+                                        e.updated_at = ts;
+                                    }
+                                }
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(w) = weak_c.upgrade() {
+                                        sync_vocab_ui(&w, &inner_r);
+                                    }
+                                });
                             }
-                        });
+                            None => {
+                                // Disk write failed: roll back the optimistic review advance.
+                                if let Ok(mut g) = inner_r.lock() {
+                                    g.review.queue.insert(0, card);
+                                    g.review.mastered = g.review.mastered.saturating_sub(1);
+                                    g.review.done = false;
+                                }
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(w) = weak_c.upgrade() {
+                                        sync_review_ui(&w, &inner_r);
+                                    }
+                                });
+                            }
+                        }
                     });
                 }
             });
@@ -2272,8 +2311,12 @@ impl SettingsController {
         );
     }
 
-    pub fn refresh_vocab_and_history(&self, win: &SettingsWindow) {
-        refresh_vocab_history_async(win, Arc::clone(&self.inner));
+    pub fn refresh_vocab(&self, win: &SettingsWindow) {
+        refresh_vocab_async(win, Arc::clone(&self.inner));
+    }
+
+    pub fn refresh_history(&self, win: &SettingsWindow) {
+        refresh_history_async(win, Arc::clone(&self.inner));
     }
 
     pub fn sync_external_hover_config(&self, win: &SettingsWindow, ctx: &Arc<AppContext>) {
@@ -3025,41 +3068,81 @@ fn sync_gesture_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
     win.set_gesture_act_dr(gesture_action_to_idx(get("DR")));
 }
 
+fn apply_refreshed_vocab(g: &mut SettingsInner, vocab: Vec<VocabEntry>) {
+    if g.review.total > 0 {
+        let vocab_map: HashMap<&str, &VocabEntry> =
+            vocab.iter().map(|v| (v.word.as_str(), v)).collect();
+        let prev_front = g.review.queue.first().map(|c| c.word.clone());
+        g.review.queue.retain_mut(|card| {
+            if let Some(fresh) = vocab_map.get(card.word.as_str()).copied() {
+                *card = fresh.clone();
+                true
+            } else {
+                false
+            }
+        });
+        g.review.weak_set.retain(|w| vocab_map.contains_key(w.as_str()));
+        g.review.total = g.review.mastered + g.review.queue.len();
+        let new_front = g.review.queue.first().map(|c| c.word.as_str());
+        if new_front != prev_front.as_deref() {
+            g.review.revealed = false;
+        }
+        if g.review.queue.is_empty() {
+            if g.review.mastered > 0 {
+                g.review.done = true;
+            } else {
+                g.review.total = 0;
+                g.review.done = false;
+            }
+        }
+    }
+    g.vocab = vocab;
+}
+
+fn refresh_vocab_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsInner>>) {
+    let weak = win.as_weak();
+    hoverdict_core::runtime::spawn(async move {
+        let vocab = controller::get_vocab().await;
+        if let Ok(mut g) = inner.lock() {
+            apply_refreshed_vocab(&mut g, vocab);
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = weak.upgrade() {
+                sync_vocab_ui(&w, &inner);
+                sync_review_ui(&w, &inner);
+            }
+        });
+    });
+}
+
+fn refresh_history_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsInner>>) {
+    let weak = win.as_weak();
+    hoverdict_core::runtime::spawn(async move {
+        let epoch = controller::history_epoch();
+        let history = controller::get_query_history().await;
+        if let Ok(mut g) = inner.lock() {
+            if epoch == controller::history_epoch() {
+                g.history = history;
+            }
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = weak.upgrade() {
+                sync_history_ui(&w, &inner);
+            }
+        });
+    });
+}
+
 fn refresh_vocab_history_async(win: &SettingsWindow, inner: Arc<Mutex<SettingsInner>>) {
     let weak = win.as_weak();
     hoverdict_core::runtime::spawn(async move {
         let epoch = controller::history_epoch();
         let (vocab, history) = tokio::join!(controller::get_vocab(), controller::get_query_history());
         if let Ok(mut g) = inner.lock() {
-            if g.review.total > 0 {
-                let vocab_map: HashMap<&str, &VocabEntry> =
-                    vocab.iter().map(|v| (v.word.as_str(), v)).collect();
-                let prev_front = g.review.queue.first().map(|c| c.word.clone());
-                g.review.queue.retain_mut(|card| {
-                    if let Some(fresh) = vocab_map.get(card.word.as_str()).copied() {
-                        *card = fresh.clone();
-                        true
-                    } else {
-                        false
-                    }
-                });
-                g.review.weak_set.retain(|w| vocab_map.contains_key(w.as_str()));
-                g.review.total = g.review.mastered + g.review.queue.len();
-                let new_front = g.review.queue.first().map(|c| c.word.as_str());
-                if new_front != prev_front.as_deref() {
-                    g.review.revealed = false;
-                }
-                if g.review.queue.is_empty() {
-                    if g.review.mastered > 0 {
-                        g.review.done = true;
-                    } else {
-                        g.review.total = 0;
-                        g.review.done = false;
-                    }
-                }
+            apply_refreshed_vocab(&mut g, vocab);
+            if epoch == controller::history_epoch() {
+                g.history = history;
             }
-            g.vocab = vocab;
-            if epoch == controller::history_epoch() { g.history = history; }
         }
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = weak.upgrade() {

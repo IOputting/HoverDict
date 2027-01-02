@@ -42,18 +42,19 @@ pub(super) struct RecConfig {
 pub(super) struct DetEntry {
     pub session: Session,
     pub config: DetConfig,
+    pub last_used: Instant,
 }
 
 pub(super) struct RecEntry {
     pub session: Session,
     pub config: RecConfig,
+    pub last_used: Instant,
 }
 
 pub(super) struct SessionStore {
     configured_threads: usize,
     det_sessions: HashMap<String, DetEntry>,
     rec_sessions: HashMap<String, RecEntry>,
-    last_used: Instant,
 }
 
 impl SessionStore {
@@ -62,12 +63,7 @@ impl SessionStore {
             configured_threads: 0,
             det_sessions: HashMap::new(),
             rec_sessions: HashMap::new(),
-            last_used: Instant::now(),
         }
-    }
-
-    pub(super) fn touch(&mut self) {
-        self.last_used = Instant::now();
     }
 
     pub(super) fn ensure_ort_initialized() -> Result<(), String> {
@@ -101,6 +97,7 @@ impl SessionStore {
             self.configured_threads = threads;
         }
 
+        let now = Instant::now();
         if !self.det_sessions.contains_key(det_model) {
             let (onnx_path, yml_path) = model_paths(det_model)
                 .ok_or_else(|| format!("PP-OCRv6 检测模型 {det_model} 未下载"))?;
@@ -108,8 +105,14 @@ impl SessionStore {
                 .map_err(|e| format!("读取检测配置失败: {e}"))?;
             let config = parse_det_yml(&yml_raw);
             let session = build_cpu_session(&onnx_path, threads)?;
-            self.det_sessions
-                .insert(det_model.to_string(), DetEntry { session, config });
+            self.det_sessions.insert(
+                det_model.to_string(),
+                DetEntry {
+                    session,
+                    config,
+                    last_used: now,
+                },
+            );
         }
 
         if !self.rec_sessions.contains_key(rec_model) {
@@ -119,19 +122,26 @@ impl SessionStore {
                 .map_err(|e| format!("读取识别配置失败: {e}"))?;
             let config = parse_rec_yml(&yml_raw)?;
             let session = build_cpu_session(&onnx_path, threads)?;
-            self.rec_sessions
-                .insert(rec_model.to_string(), RecEntry { session, config });
+            self.rec_sessions.insert(
+                rec_model.to_string(),
+                RecEntry {
+                    session,
+                    config,
+                    last_used: now,
+                },
+            );
         }
 
-        self.touch();
         let det = self
             .det_sessions
             .get_mut(det_model)
             .ok_or_else(|| "检测模型未就绪".to_string())?;
+        det.last_used = now;
         let rec = self
             .rec_sessions
             .get_mut(rec_model)
             .ok_or_else(|| "识别模型未就绪".to_string())?;
+        rec.last_used = now;
         Ok((det, rec))
     }
 }
@@ -157,26 +167,50 @@ pub fn has_loaded_sessions() -> bool {
         .unwrap_or(false)
 }
 
-pub(super) fn with_session_pair<T, F>(
+pub(super) fn with_session_pair_cancellable<T, F>(
     det_model: &str,
     rec_model: &str,
     cpu_threads: u32,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
     f: F,
 ) -> Result<T, String>
 where
     F: FnOnce(&mut DetEntry, &mut RecEntry) -> Result<T, String>,
 {
+    if is_cancelled() {
+        return Err("已取消".into());
+    }
     let mut store = STORE.lock_safe();
+    if is_cancelled() {
+        return Err("已取消".into());
+    }
     let res = match store.ensure_pair(det_model, rec_model, cpu_threads) {
-        Ok((det, rec)) => f(det, rec),
+        Ok((det, rec)) => {
+            if is_cancelled() {
+                Err("已取消".into())
+            } else {
+                f(det, rec)
+            }
+        }
         Err(e) => Err(e),
     };
+    let mut dropped_det = Vec::new();
+    let mut dropped_rec = Vec::new();
     if is_immediate_unload() {
-        store.det_sessions.clear();
-        store.rec_sessions.clear();
+        dropped_det.extend(store.det_sessions.drain());
+        dropped_rec.extend(store.rec_sessions.drain());
     } else {
-        store.last_used = Instant::now();
+        let now = Instant::now();
+        if let Some(d) = store.det_sessions.get_mut(det_model) {
+            d.last_used = now;
+        }
+        if let Some(r) = store.rec_sessions.get_mut(rec_model) {
+            r.last_used = now;
+        }
     }
+    drop(store);
+    drop(dropped_det);
+    drop(dropped_rec);
     res
 }
 
@@ -218,21 +252,61 @@ pub(super) fn unload_text_sessions() {
     }
 }
 
-/// Drop loaded ONNX sessions if idle for at least `idle_secs` (called from periodic janitor).
-pub fn unload_if_idle(idle_secs: u64) {
+fn take_idle_entries<V>(
+    map: &mut HashMap<String, V>,
+    cutoff: Duration,
+    last_used: impl Fn(&V) -> Instant,
+) -> (Vec<String>, Vec<V>) {
+    let expired_keys: Vec<String> = map
+        .iter()
+        .filter(|(_, e)| last_used(e).elapsed() >= cutoff)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut evicted = Vec::with_capacity(expired_keys.len());
+    for k in &expired_keys {
+        if let Some(v) = map.remove(k) {
+            evicted.push(v);
+        }
+    }
+    (expired_keys, evicted)
+}
+
+/// Drop individual ONNX sessions whose own `last_used` has been idle for at least `idle_secs`.
+/// Uses non-blocking `try_lock` so the periodic janitor never stalls a worker thread while
+/// inference is active, and drops evicted ONNX sessions outside the lock.
+/// Returns `true` if at least one session was unloaded.
+pub fn unload_if_idle(idle_secs: u64) -> bool {
     if idle_secs == 0 {
-        return;
+        return false;
     }
-    super::formula::unload(idle_secs);
-    let mut store = STORE.lock_safe();
-    if (store.det_sessions.is_empty() && store.rec_sessions.is_empty())
-        || store.last_used.elapsed() < Duration::from_secs(idle_secs)
-    {
-        return;
+    let mut dropped = super::formula::unload(idle_secs);
+    let cutoff = Duration::from_secs(idle_secs);
+    let mut store = match STORE.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return dropped,
+    };
+    if store.det_sessions.is_empty() && store.rec_sessions.is_empty() {
+        return dropped;
     }
-    store.det_sessions.clear();
-    store.rec_sessions.clear();
-    crate::core::log::info("ppocr", "unloaded idle ONNX sessions");
+    let (expired_det_keys, evicted_det) =
+        take_idle_entries(&mut store.det_sessions, cutoff, |e| e.last_used);
+    let (expired_rec_keys, evicted_rec) =
+        take_idle_entries(&mut store.rec_sessions, cutoff, |e| e.last_used);
+    drop(store);
+    if !evicted_det.is_empty() || !evicted_rec.is_empty() {
+        dropped = true;
+        crate::core::log::info(
+            "ppocr",
+            &format!(
+                "unloaded idle ONNX sessions det={:?} rec={:?}",
+                expired_det_keys, expired_rec_keys
+            ),
+        );
+    }
+    drop(evicted_det);
+    drop(evicted_rec);
+    dropped
 }
 
 pub(super) fn parse_det_yml(raw: &str) -> DetConfig {
@@ -428,5 +502,23 @@ PostProcess:
 "#;
         let rec = parse_rec_yml(sample).unwrap();
         assert_eq!(rec.charset, vec!["!", "\"", "'", "a\\b", "中", "ｋ", " "]);
+    }
+
+    #[test]
+    fn take_idle_entries_evicts_only_individually_expired_models() {
+        let now = Instant::now();
+        let old = now.checked_sub(Duration::from_secs(600)).unwrap_or(now);
+        let fresh = now;
+        let mut map = HashMap::new();
+        map.insert("stale_lang".to_string(), old);
+        map.insert("active_lang".to_string(), fresh);
+
+        let (keys, vals) = take_idle_entries(&mut map, Duration::from_secs(300), |&t| t);
+        if old < fresh {
+            assert_eq!(keys, vec!["stale_lang".to_string()]);
+            assert_eq!(vals.len(), 1);
+            assert!(map.contains_key("active_lang"));
+            assert!(!map.contains_key("stale_lang"));
+        }
     }
 }

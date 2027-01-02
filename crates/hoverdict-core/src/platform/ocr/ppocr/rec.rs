@@ -9,41 +9,60 @@ use super::runtime::RecEntry;
 const REC_IMG_H: u32 = 48;
 const REC_MAX_W: u32 = 2048;
 const REC_BATCH_SIZE: usize = 8;
+const REC_BATCH_MAX_TOTAL_W: usize = 2048;
+const REC_BATCH_MAX_WIDTH_RATIO: f32 = 1.65;
 const REC_MIN_CONFIDENCE: f32 = 0.35;
 
-pub(super) fn run_rec_batch(
+/// Group width-sorted `(orig_idx, target_w)` items into dynamic mini-batches that cap both
+/// aspect-ratio padding waste and peak `batch * max_w` tensor/CTC-logit memory.
+fn partition_rec_batches(sorted_items: &[(usize, u32)]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let n = sorted_items.len();
+    let mut start = 0usize;
+    while start < n {
+        let first_w = sorted_items[start].1.max(8);
+        let max_ratio_w = ((first_w as f32) * REC_BATCH_MAX_WIDTH_RATIO).ceil() as u32;
+        let mut end = start + 1;
+        while end < n && (end - start) < REC_BATCH_SIZE {
+            let next_w = sorted_items[end].1.max(8);
+            if next_w > max_ratio_w && next_w.saturating_sub(first_w) > 64 {
+                break;
+            }
+            let batch_len = end - start + 1;
+            let padded_w = next_w.max(32) as usize;
+            if batch_len * padded_w > REC_BATCH_MAX_TOTAL_W {
+                break;
+            }
+            end += 1;
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
+
+pub(super) fn run_rec_batch_cancellable(
     rec: &mut RecEntry,
     rgb: &RgbImage,
     boxes: &[DetBox],
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<(DetBox, String, f32)>, String> {
     if boxes.is_empty() {
         return Ok(Vec::new());
+    }
+    if is_cancelled() {
+        return Err("已取消".into());
     }
     let (img_w, img_h) = rgb.dimensions();
     if img_w == 0 || img_h == 0 {
         return Ok(Vec::new());
     }
 
-    // Sort crop indices by aspect ratio so mini-batches have minimal right-padding waste.
-    let mut order: Vec<(usize, f32)> = boxes
+    // Sort crop indices by target width so mini-batches have minimal right-padding waste.
+    let mut order: Vec<(usize, u32)> = boxes
         .iter()
         .enumerate()
         .map(|(i, b)| {
-            let ratio = b.width().max(1) as f32 / b.height().max(1) as f32;
-            (i, ratio)
-        })
-        .collect();
-    order.sort_by(|a, b| a.1.total_cmp(&b.1));
-
-    let mut decoded: Vec<Option<(String, f32)>> = vec![None; boxes.len()];
-
-    for chunk in order.chunks(REC_BATCH_SIZE) {
-        let batch_n = chunk.len();
-        let mut crops: Vec<(usize, RgbImage, u32)> = Vec::with_capacity(batch_n);
-        let mut max_w = 32u32;
-
-        for &(orig_idx, _) in chunk {
-            let b = boxes[orig_idx];
             let x0 = b.x0.clamp(0, img_w as i32 - 1) as u32;
             let y0 = b.y0.clamp(0, img_h as i32 - 1) as u32;
             let x1 = b.x1.clamp(x0 as i32 + 1, img_w as i32) as u32;
@@ -52,8 +71,33 @@ pub(super) fn run_rec_batch(
             let ch = (y1 - y0).max(1);
             let target_w = (((cw as f32 / ch as f32) * REC_IMG_H as f32).ceil() as u32)
                 .clamp(8, REC_MAX_W);
+            (i, target_w)
+        })
+        .collect();
+    order.sort_by_key(|&(_, w)| w);
+
+    let mut decoded: Vec<Option<(String, f32)>> = vec![None; boxes.len()];
+    let batches = partition_rec_batches(&order);
+
+    for range in batches {
+        if is_cancelled() {
+            return Err("已取消".into());
+        }
+        let chunk = &order[range];
+        let batch_n = chunk.len();
+        let mut crops: Vec<(usize, RgbImage, u32)> = Vec::with_capacity(batch_n);
+        let mut max_w = 32u32;
+
+        for &(orig_idx, target_w) in chunk {
+            let b = boxes[orig_idx];
+            let x0 = b.x0.clamp(0, img_w as i32 - 1) as u32;
+            let y0 = b.y0.clamp(0, img_h as i32 - 1) as u32;
+            let x1 = b.x1.clamp(x0 as i32 + 1, img_w as i32) as u32;
+            let y1 = b.y1.clamp(y0 as i32 + 1, img_h as i32) as u32;
+            let cw = (x1 - x0).max(1);
+            let ch = (y1 - y0).max(1);
             max_w = max_w.max(target_w);
-            let sub = imageops::crop_imm(rgb, x0, y0, cw, ch).to_image();
+            let sub = imageops::crop_imm(rgb, x0, y0, cw, ch);
             let resized = imageops::resize(&sub, target_w, REC_IMG_H, imageops::FilterType::Triangle);
             crops.push((orig_idx, resized, target_w));
         }
@@ -193,5 +237,23 @@ mod tests {
         let (text, conf) = ctc_greedy_decode(&logits, 5, 4, &charset);
         assert_eq!(text, "Hi");
         assert!((conf - 0.91).abs() < 1e-4);
+    }
+
+    #[test]
+    fn partition_rec_batches_splits_wide_outliers_and_caps_padded_area() {
+        // 4 short boxes + 1 very wide outlier: outlier must not pad the short boxes.
+        let items = vec![(0, 80), (1, 96), (2, 110), (3, 120), (4, 1200)];
+        let ranges = partition_rec_batches(&items);
+        assert_eq!(ranges, vec![0..4, 4..5]);
+
+        // 4 wide lines of width 1000: capped by REC_BATCH_MAX_TOTAL_W=2048 -> batches of 2.
+        let wide = vec![(0, 1000), (1, 1000), (2, 1000), (3, 1000)];
+        let wide_ranges = partition_rec_batches(&wide);
+        assert_eq!(wide_ranges, vec![0..2, 2..4]);
+
+        // 10 medium boxes of width 200: capped by REC_BATCH_SIZE=8 -> [0..8, 8..10].
+        let med: Vec<(usize, u32)> = (0..10).map(|i| (i, 200)).collect();
+        let med_ranges = partition_rec_batches(&med);
+        assert_eq!(med_ranges, vec![0..8, 8..10]);
     }
 }

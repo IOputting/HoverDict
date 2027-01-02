@@ -236,6 +236,7 @@ impl OverlayState {
     }
 
     pub fn reset(&self) {
+        self.seq.fetch_add(1, Ordering::SeqCst);
         self.pinned.store(false, Ordering::SeqCst);
         self.has_popover.store(false, Ordering::SeqCst);
     }

@@ -1055,38 +1055,35 @@ pub(super) fn group_around_regions(
     entries.sort_by_key(|e| (e.block.y, e.block.x));
     mark_unmarked_vertical_lists(&mut entries);
 
-    // Count nearby horizontal sibling columns on the same y-band for each line so
-    // real multi-column table rows stay separated while far-away sidebars (e.g. 680px
-    // across a Wiki page) never interfere with body paragraphs.
-    let sibling_counts: Vec<usize> = (0..entries.len())
-        .map(|i| {
-            let a = &entries[i].block;
-            let a_bot = a.y + a.h;
-            let a_right = a.x + a.w;
-            entries
-                .iter()
-                .enumerate()
-                .filter(|&(j, eb)| {
-                    if i == j {
-                        return false;
-                    }
-                    let b = &eb.block;
-                    let y_ov = a_bot.min(b.y + b.h) - a.y.max(b.y);
-                    let min_h = a.h.min(b.h).max(1);
-                    if y_ov * 100 < min_h * 50 {
-                        return false;
-                    }
-                    let x_ov = a_right.min(b.x + b.w) - a.x.max(b.x);
-                    if x_ov > 0 {
-                        return false;
-                    }
-                    let gap_x = (-x_ov).max(0);
-                    let max_table_gap = (min_h * 18).max(260);
-                    gap_x <= max_table_gap
-                })
-                .count()
-        })
-        .collect();
+    // Count nearby horizontal sibling columns on the same y-band for each line using an
+    // exact symmetric forward sweep on y-sorted entries (O(N * K_band) instead of O(N^2)).
+    let mut sibling_counts = vec![0usize; entries.len()];
+    for i in 0..entries.len() {
+        let a = &entries[i].block;
+        let a_bot = a.y + a.h;
+        let a_right = a.x + a.w;
+        for j in (i + 1)..entries.len() {
+            let b = &entries[j].block;
+            if b.y >= a_bot {
+                break;
+            }
+            let y_ov = a_bot.min(b.y + b.h) - a.y.max(b.y);
+            let min_h = a.h.min(b.h).max(1);
+            if y_ov * 100 < min_h * 50 {
+                continue;
+            }
+            let x_ov = a_right.min(b.x + b.w) - a.x.max(b.x);
+            if x_ov > 0 {
+                continue;
+            }
+            let gap_x = (-x_ov).max(0);
+            let max_table_gap = (min_h * 18).max(260);
+            if gap_x <= max_table_gap {
+                sibling_counts[i] += 1;
+                sibling_counts[j] += 1;
+            }
+        }
+    }
 
     struct AccBlock {
         text: String,
@@ -1105,7 +1102,17 @@ pub(super) fn group_around_regions(
         is_list_item: bool,
     }
 
+    // Precompute suffix max line height so `active_accs` can safely retire blocks that are
+    // strictly too far above the current and all remaining y-sorted lines to ever merge again.
+    let mut suffix_max_h = vec![12i32; entries.len()];
+    let mut running_max_h = 12i32;
+    for i in (0..entries.len()).rev() {
+        running_max_h = running_max_h.max(entries[i].block.h);
+        suffix_max_h[i] = running_max_h;
+    }
+
     let mut accs: Vec<AccBlock> = Vec::new();
+    let mut active_accs: Vec<usize> = Vec::new();
     for (idx, entry) in entries.into_iter().enumerate() {
         let line = entry.block;
         let line_right = line.x + line.w;
@@ -1114,13 +1121,21 @@ pub(super) fn group_around_regions(
         let line_is_confirmed_list_start = entry.is_list_start;
         let line_is_list = starts_with_list_marker(&line.text);
         let line_is_unit_cont = starts_with_unit_sentence_break(&line.text);
+        let max_rem_h = suffix_max_h[idx];
+        active_accs.retain(|&acc_idx| {
+            let b = &accs[acc_idx];
+            let avg_h = (b.sum_line_h / (b.line_count.max(1) as i32)).max(12);
+            let max_ref_h = avg_h.max(max_rem_h).max(12);
+            line.y - b.bottom <= (max_ref_h * 120) / 100
+        });
         let mut merged = false;
 
         // Confirmed list-item starts (paired marker or unmarked vertical list) always begin
         // a new block instead of merging into the item above.
         if !line_is_confirmed_list_start {
-            // Try to attach to the most recent compatible block above
-            for b in accs.iter_mut().rev() {
+            // Try to attach to the most recent compatible active block above
+            for &acc_idx in active_accs.iter().rev() {
+                let b = &mut accs[acc_idx];
                 let x = b.x.min(line.x);
                 let y = b.y.min(line.y);
                 if regions.iter().any(|r| r.intersects(
@@ -1404,6 +1419,7 @@ pub(super) fn group_around_regions(
                 line_count: 1,
                 is_list_item: line_is_confirmed_list_start || (line_is_list && !line_is_unit_cont),
             });
+            active_accs.push(accs.len() - 1);
         }
     }
 

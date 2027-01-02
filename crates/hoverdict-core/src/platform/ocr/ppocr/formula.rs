@@ -19,14 +19,22 @@ pub fn has_loaded_session() -> bool {
     DETECTOR.try_lock().map(|g| g.is_some()).unwrap_or(false)
 }
 
-pub fn unload(idle_secs: u64) {
-    let mut slot = DETECTOR.lock_safe();
-    if slot
+pub fn unload(idle_secs: u64) -> bool {
+    let mut slot = if idle_secs == 0 {
+        DETECTOR.lock_safe()
+    } else {
+        match DETECTOR.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        }
+    };
+    let expired = slot
         .as_ref()
-        .is_some_and(|d| d.used.elapsed().as_secs() >= idle_secs)
-    {
-        *slot = None;
-    }
+        .is_some_and(|d| d.used.elapsed().as_secs() >= idle_secs);
+    let evicted = if expired { slot.take() } else { None };
+    drop(slot);
+    evicted.is_some()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

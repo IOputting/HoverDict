@@ -13,6 +13,7 @@ const TESSERACT_REGION_TIMEOUT: Duration = Duration::from_millis(15000);
 pub(super) enum TesseractError {
     NotInstalled,
     SpawnFailed(String),
+    Cancelled,
     TimedOut,
     Failed(String),
 }
@@ -22,6 +23,7 @@ impl TesseractError {
         match self {
             Self::NotInstalled => "未检测到 tesseract-ocr，请先安装 tesseract-ocr".into(),
             Self::SpawnFailed(e) => format!("无法启动 Tesseract OCR：{e}"),
+            Self::Cancelled => "已取消".into(),
             Self::TimedOut => "Tesseract OCR 识别超时，请尝试缩小截屏区域".into(),
             Self::Failed(detail) if !detail.is_empty() => {
                 format!("Tesseract OCR 执行失败：{detail}")
@@ -84,7 +86,11 @@ pub(super) fn run_tesseract_lang_timeout_res(
     psm: &str,
     tsv: bool,
     timeout: Duration,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<String, TesseractError> {
+    if is_cancelled() {
+        return Err(TesseractError::Cancelled);
+    }
     if !tesseract_available() {
         return Err(TesseractError::NotInstalled);
     }
@@ -133,7 +139,14 @@ pub(super) fn run_tesseract_lang_timeout_res(
         }
     });
     let mut timed_out = false;
+    let mut cancelled = false;
     let status = loop {
+        if is_cancelled() {
+            cancelled = true;
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
@@ -155,6 +168,9 @@ pub(super) fn run_tesseract_lang_timeout_res(
     let _ = writer.join();
     let buf = reader.join().unwrap_or_default();
     let err_buf = err_reader.join().unwrap_or_default();
+    if cancelled {
+        return Err(TesseractError::Cancelled);
+    }
     if timed_out {
         crate::core::log::warn(
             "ocr",
@@ -180,15 +196,28 @@ pub(super) fn run_tesseract_lang_timeout_res(
     }
 }
 
-pub(super) fn run_hover_tsv(image: &[u8], lang: &str, psm: &str) -> Option<String> {
-    run_tesseract_lang_timeout_res(Cow::Borrowed(image), lang, psm, true, TESSERACT_HOVER_TIMEOUT)
-        .ok()
+pub(super) fn run_hover_tsv(
+    image: &[u8],
+    lang: &str,
+    psm: &str,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<String> {
+    run_tesseract_lang_timeout_res(
+        Cow::Borrowed(image),
+        lang,
+        psm,
+        true,
+        TESSERACT_HOVER_TIMEOUT,
+        is_cancelled,
+    )
+    .ok()
 }
 
 pub(super) fn run_tesseract_region_res(
     png_bytes: &[u8],
     psm: &str,
     tsv: bool,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<String, TesseractError> {
     run_tesseract_lang_timeout_res(
         Cow::Borrowed(png_bytes),
@@ -196,6 +225,7 @@ pub(super) fn run_tesseract_region_res(
         psm,
         tsv,
         TESSERACT_REGION_TIMEOUT,
+        is_cancelled,
     )
 }
 

@@ -4,7 +4,7 @@ mod boxes;
 mod screenshot;
 
 pub use boxes::{
-    ocr_boxes_from_gray, ocr_boxes_from_rgb, ocr_boxes_from_rgb_en, ocr_rgb_lines,
+    ocr_boxes_from_gray, ocr_boxes_from_rgb, ocr_boxes_from_rgb_en, ocr_rgb_lines_cancellable,
     WinOcrLinesOutcome,
 };
 
@@ -14,7 +14,7 @@ use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBit
 use windows::Media::Ocr::{OcrEngine, OcrResult};
 use windows::Storage::Streams::DataWriter;
 
-use super::super::preprocess::{binarize_crop_adaptive, extract_white_text_mask};
+use super::super::preprocess::{binarize_crop_adaptive, extract_white_text_mask, gray_has_ink};
 use super::super::{looks_garbled_latin, score_ocr_text};
 
 struct CachedEngines {
@@ -209,7 +209,13 @@ fn recognize_gray(gray: &image::GrayImage) -> Option<OcrResult> {
     recognize_bitmap(&bitmap)
 }
 
-pub fn ocr_rgb(rgb_in: &image::RgbImage) -> Option<String> {
+pub fn ocr_rgb_cancellable(
+    rgb_in: &image::RgbImage,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<String> {
+    if is_cancelled() {
+        return None;
+    }
     let _com = crate::platform::ComApartment::enter()?;
     let (w, h) = rgb_in.dimensions();
     if w == 0 || h == 0 {
@@ -240,19 +246,21 @@ pub fn ocr_rgb(rgb_in: &image::RgbImage) -> Option<String> {
         rgb_in
     };
 
+    if is_cancelled() {
+        return None;
+    }
     let mut best_text = recognize_rgb(rgb)
         .map(|r| ocr_result_text(&r))
         .unwrap_or_default();
     let mut best_score = score_ocr_text(&best_text);
 
     // If raw screenshot OCR failed or looks garbled (e.g. white text over busy photo),
-    // retry with white-text mask and adaptive binarization and keep the best result.
-    if best_text.is_empty() || looks_garbled_latin(&best_text) {
-        for candidate_gray in [
-            extract_white_text_mask(rgb, 1),
-            binarize_crop_adaptive(rgb, 1),
-        ] {
-            if let Some(res) = recognize_gray(&candidate_gray) {
+    // lazily try white-text mask first and only compute adaptive binarization if still needed.
+    // Skip blank masks and byte-identical duplicates to avoid redundant WinRT calls.
+    if (best_text.is_empty() || looks_garbled_latin(&best_text)) && !is_cancelled() {
+        let white_mask = extract_white_text_mask(rgb, 1);
+        if gray_has_ink(&white_mask) && !is_cancelled() {
+            if let Some(res) = recognize_gray(&white_mask) {
                 let txt = ocr_result_text(&res);
                 let sc = score_ocr_text(&txt);
                 if !txt.is_empty() && sc > best_score {
@@ -261,18 +269,36 @@ pub fn ocr_rgb(rgb_in: &image::RgbImage) -> Option<String> {
                 }
             }
         }
+        if (best_text.is_empty() || looks_garbled_latin(&best_text)) && !is_cancelled() {
+            let adapt = binarize_crop_adaptive(rgb, 1);
+            if gray_has_ink(&adapt) && adapt.as_raw() != white_mask.as_raw() && !is_cancelled() {
+                if let Some(res) = recognize_gray(&adapt) {
+                    let txt = ocr_result_text(&res);
+                    let sc = score_ocr_text(&txt);
+                    if !txt.is_empty() && sc > best_score {
+                        best_text = txt;
+                    }
+                }
+            }
+        }
     }
 
-    if best_text.is_empty() {
+    if is_cancelled() || best_text.is_empty() {
         None
     } else {
         Some(best_text)
     }
 }
 
-pub fn ocr_file(path: &PathBuf) -> Option<String> {
+pub fn ocr_file_cancellable(
+    path: &PathBuf,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<String> {
+    if is_cancelled() {
+        return None;
+    }
     let rgb = image::open(path).ok()?.to_rgb8();
-    ocr_rgb(&rgb)
+    ocr_rgb_cancellable(&rgb, is_cancelled)
 }
 
 fn recognize_all_langs_bitmap(bitmap: &SoftwareBitmap) -> Vec<(OcrResult, bool)> {

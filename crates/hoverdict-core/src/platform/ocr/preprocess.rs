@@ -247,63 +247,116 @@ pub(super) fn encode_png(gray: &GrayImage) -> Vec<u8> {
 /// Extract bright, low-saturation text (e.g. white desktop icon labels, subtitles,
 /// HUD overlays) on colored/textured photo wallpapers as crisp black ink on white.
 /// Requires nearby dark shadow/contrast pixels in the original image so large bright
+/// Fast check for whether a grayscale OCR candidate contains any dark ink pixels.
+#[cfg(target_os = "windows")]
+pub(super) fn gray_has_ink(gray: &GrayImage) -> bool {
+    gray.as_raw().iter().any(|&v| v < 250)
+}
+
 /// wallpaper patches (sky, clouds, sun glare) are rejected.
 pub(super) fn extract_white_text_mask(rgb: &RgbImage, scale: u32) -> GrayImage {
     let (ow, oh) = rgb.dimensions();
     if ow == 0 || oh == 0 {
         return GrayImage::new(0, 0);
     }
+    let scale_u = scale.max(1);
 
-    // Precompute luminance & dark-shadow halo support on the unscaled image.
-    // White UI text over wallpapers always has dark drop-shadow or dark background pixels
-    // within a 3px radius; flat bright wallpaper regions do not.
+    // Precompute luminance, 256-bin histogram (for O(W*H) exact median), and global
+    // contrast bounds in a single pass. On bright/uniform blank tiles, exit immediately
+    // without running the neighborhood scan or image resize.
     let ow_u = ow as usize;
     let oh_u = oh as usize;
-    let mut lum_orig = vec![0u16; ow_u * oh_u];
-    for (x, y, px) in rgb.enumerate_pixels() {
-        let r = px.0[0] as u32;
-        let g = px.0[1] as u32;
-        let b = px.0[2] as u32;
-        lum_orig[y as usize * ow_u + x as usize] = ((r * 299 + g * 587 + b * 114) / 1000) as u16;
-    }
-
-    let mut has_dark_halo = vec![false; ow_u * oh_u];
-    let rad: isize = 3;
-    for y in 0..oh_u {
-        let y0 = (y as isize - rad).max(0) as usize;
-        let y1 = (y as isize + rad).min(oh_u as isize - 1) as usize;
-        for x in 0..ow_u {
-            let cur_lum = lum_orig[y * ow_u + x];
-            if cur_lum <= 150 {
-                continue;
-            }
-            let x0 = (x as isize - rad).max(0) as usize;
-            let x1 = (x as isize + rad).min(ow_u as isize - 1) as usize;
-            let mut min_nb = 255u16;
-            'nb: for ny in y0..=y1 {
-                let row = ny * ow_u;
-                for nx in x0..=x1 {
-                    let v = lum_orig[row + nx];
-                    if v < min_nb {
-                        min_nb = v;
-                        if min_nb + 45 < cur_lum {
-                            break 'nb;
-                        }
-                    }
-                }
-            }
-            if min_nb + 45 < cur_lum {
-                has_dark_halo[y * ow_u + x] = true;
-            }
+    let total_px = ow_u * oh_u;
+    let mut lum_orig = vec![0u8; total_px];
+    let mut hist = [0usize; 256];
+    let mut min_lum = 255u8;
+    let mut max_lum = 0u8;
+    let raw = rgb.as_raw();
+    for (idx, px) in raw.chunks_exact(3).enumerate() {
+        let r = px[0] as u32;
+        let g = px[1] as u32;
+        let b = px[2] as u32;
+        let lum = ((r * 299 + g * 587 + b * 114) / 1000) as u8;
+        lum_orig[idx] = lum;
+        hist[lum as usize] += 1;
+        if lum < min_lum {
+            min_lum = lum;
+        }
+        if lum > max_lum {
+            max_lum = lum;
         }
     }
 
-    let mut sorted_lum = lum_orig.clone();
-    sorted_lum.sort_unstable();
-    let bg_lum = sorted_lum
-        .get(sorted_lum.len() / 2)
-        .copied()
-        .unwrap_or(0) as u32;
+    if max_lum <= 150 || min_lum.saturating_add(45) >= max_lum {
+        return GrayImage::from_pixel(ow * scale_u, oh * scale_u, Luma([255]));
+    }
+
+    // Separable 2-pass 1D radius-3 minimum (exact bit-identical equivalent of 7x7 box min,
+    // reducing 49 ops/pixel on bright areas to <= 14 ops/pixel).
+    let rad: usize = 3;
+    let mut hmin = vec![255u8; total_px];
+    for y in 0..oh_u {
+        let row = y * ow_u;
+        let src_row = &lum_orig[row..row + ow_u];
+        let dst_row = &mut hmin[row..row + ow_u];
+        for (x, out_v) in dst_row.iter_mut().enumerate() {
+            let x0 = x.saturating_sub(rad);
+            let x1 = (x + rad).min(ow_u - 1);
+            let mut m = 255u8;
+            for &v in &src_row[x0..=x1] {
+                if v < m {
+                    m = v;
+                }
+            }
+            *out_v = m;
+        }
+    }
+
+    let mut has_dark_halo = vec![false; total_px];
+    let mut any_halo = false;
+    for y in 0..oh_u {
+        let y0 = y.saturating_sub(rad);
+        let y1 = (y + rad).min(oh_u - 1);
+        let row = y * ow_u;
+        for x in 0..ow_u {
+            let cur_lum = lum_orig[row + x];
+            if cur_lum <= 150 {
+                continue;
+            }
+            let mut min_nb = 255u8;
+            for ny in y0..=y1 {
+                let v = hmin[ny * ow_u + x];
+                if v < min_nb {
+                    min_nb = v;
+                    if (min_nb as u16) + 45 < (cur_lum as u16) {
+                        break;
+                    }
+                }
+            }
+            if (min_nb as u16) + 45 < (cur_lum as u16) {
+                has_dark_halo[row + x] = true;
+                any_halo = true;
+            }
+        }
+    }
+    drop(hmin);
+    drop(lum_orig);
+
+    if !any_halo {
+        return GrayImage::from_pixel(ow * scale_u, oh * scale_u, Luma([255]));
+    }
+
+    // Exact median matching `sorted_lum[len / 2]` via 256-bin histogram (zero clone/sort).
+    let half = total_px / 2;
+    let mut cum = 0usize;
+    let mut bg_lum = 0u32;
+    for (v, &cnt) in hist.iter().enumerate() {
+        cum += cnt;
+        if cum > half {
+            bg_lum = v as u32;
+            break;
+        }
+    }
     // On light wallpapers (e.g. bg_lum ~ 180-200) with dark drop-shadowed white labels,
     // wallpaper pixels near the drop shadow also satisfy `has_dark_halo`. Raise the threshold
     // above `bg_lum + 16` (capped at 214) and use a smooth anti-aliased ink ramp so thin
@@ -311,7 +364,6 @@ pub(super) fn extract_white_text_mask(rgb: &RgbImage, scale: u32) -> GrayImage {
     let lum_low = (bg_lum + 16).clamp(170, 214);
     let lum_high = (lum_low + 26).min(242);
 
-    let scale_u = scale.max(1);
     let owned_scaled;
     let scaled: &RgbImage = if scale_u > 1 {
         owned_scaled = imageops::resize(

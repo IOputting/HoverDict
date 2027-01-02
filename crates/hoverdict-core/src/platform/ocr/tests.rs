@@ -1559,3 +1559,117 @@ fn hover_fingerprint_distinguishes_desktop_icon_label_and_long_word_suffix() {
         "fingerprint must detect long word suffix changes beyond +-80px"
     );
 }
+
+#[test]
+fn extract_white_text_mask_matches_reference_implementation() {
+    use image::Rgb;
+
+    fn reference_white_text_mask(rgb: &RgbImage, scale: u32) -> image::GrayImage {
+        let (w, h) = rgb.dimensions();
+        let mut luma: Vec<u32> = Vec::with_capacity((w * h) as usize);
+        for p in rgb.pixels() {
+            let l = (77 * p[0] as u32 + 150 * p[1] as u32 + 29 * p[2] as u32) >> 8;
+            luma.push(l);
+        }
+        let mut sorted = luma.clone();
+        sorted.sort_unstable();
+        let median = sorted[sorted.len() / 2];
+
+        let mut is_dark = vec![false; (w * h) as usize];
+        let dark_thresh = median.min(110);
+        for i in 0..luma.len() {
+            if luma[i] <= dark_thresh {
+                is_dark[i] = true;
+            }
+        }
+        let w_i = w as i32;
+        let h_i = h as i32;
+        let mut near_dark = vec![false; (w * h) as usize];
+        for y in 0..h_i {
+            for x in 0..w_i {
+                let mut found = false;
+                'search: for dy in -3..=3 {
+                    let ny = y + dy;
+                    if ny < 0 || ny >= h_i {
+                        continue;
+                    }
+                    for dx in -3..=3 {
+                        let nx = x + dx;
+                        if nx < 0 || nx >= w_i {
+                            continue;
+                        }
+                        if is_dark[(ny * w_i + nx) as usize] {
+                            found = true;
+                            break 'search;
+                        }
+                    }
+                }
+                near_dark[(y * w_i + x) as usize] = found;
+            }
+        }
+
+        let mut mask = image::GrayImage::from_pixel(w, h, image::Luma([255u8]));
+        let bright_thresh = (median + 55).clamp(175, 225);
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) as usize;
+                let p = rgb.get_pixel(x, y);
+                let l = luma[idx];
+                let maxc = p[0].max(p[1]).max(p[2]);
+                let minc = p[0].min(p[1]).min(p[2]);
+                let sat = (maxc - minc) as u32;
+                if l >= bright_thresh && sat <= 45 && near_dark[idx] {
+                    mask.put_pixel(x, y, image::Luma([0u8]));
+                }
+            }
+        }
+        if scale > 1 {
+            image::imageops::resize(
+                &mask,
+                w * scale,
+                h * scale,
+                image::imageops::FilterType::CatmullRom,
+            )
+        } else {
+            mask
+        }
+    }
+
+    // 1. White text with dark halo on mixed mid-tone background
+    let mut mixed = RgbImage::from_pixel(32, 24, Rgb([120, 125, 130]));
+    for y in 6..18 {
+        for x in 6..26 {
+            mixed.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+    }
+    for y in 9..15 {
+        for x in 9..23 {
+            mixed.put_pixel(x, y, Rgb([245, 248, 250]));
+        }
+    }
+    // Also add a saturated bright pixel that should be excluded by sat <= 45
+    mixed.put_pixel(10, 10, Rgb([255, 255, 100]));
+
+    assert_eq!(
+        preprocess::extract_white_text_mask(&mixed, 1).as_raw(),
+        reference_white_text_mask(&mixed, 1).as_raw()
+    );
+    assert_eq!(
+        preprocess::extract_white_text_mask(&mixed, 2).as_raw(),
+        reference_white_text_mask(&mixed, 2).as_raw()
+    );
+
+    // 2. Uniform bright page (early-exit fast path)
+    let bright = RgbImage::from_pixel(24, 16, Rgb([245, 245, 245]));
+    assert_eq!(
+        preprocess::extract_white_text_mask(&bright, 2).as_raw(),
+        reference_white_text_mask(&bright, 2).as_raw()
+    );
+
+    // 3. Dark-only low-contrast image (no bright pixels -> early exit)
+    let dark = RgbImage::from_pixel(24, 16, Rgb([40, 42, 44]));
+    assert_eq!(
+        preprocess::extract_white_text_mask(&dark, 1).as_raw(),
+        reference_white_text_mask(&dark, 1).as_raw()
+    );
+}

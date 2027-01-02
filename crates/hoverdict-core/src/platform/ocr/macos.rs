@@ -282,8 +282,16 @@ fn run_oneshot(
     }
 }
 
+#[cfg(test)]
 pub(super) fn run_macos_ocr(path: &std::path::Path) -> Result<String, String> {
-    run("text", path, &[])
+    run_macos_ocr_cancellable(path, &|| false)
+}
+
+pub(super) fn run_macos_ocr_cancellable(
+    path: &std::path::Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    run_cancellable("text", path, &[], cancelled)
 }
 
 pub(super) fn select_rect() -> Result<Option<[i32; 4]>, String> {
@@ -374,9 +382,15 @@ pub(super) fn run_macos_ocr_boxes(
     }
 }
 
-pub(super) fn run_macos_ocr_lines(path: &std::path::Path) -> Result<(Vec<OcrBlock>, u32, u32), String> {
+pub(super) fn run_macos_ocr_lines_cancellable(
+    path: &std::path::Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Vec<OcrBlock>, u32, u32), String> {
+    if cancelled() {
+        return Err("识别已取消".into());
+    }
     let (ow, oh) = image::image_dimensions(path).map_err(|_| "Vision 图片尺寸无效")?;
-    let raw = run("lines", path, &[])?;
+    let raw = run_cancellable("lines", path, &[], cancelled)?;
     let mut lines = Vec::new();
     for line in raw.lines() {
         let cols: Vec<&str> = line.splitn(5, '\t').collect();

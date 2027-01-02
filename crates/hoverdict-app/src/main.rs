@@ -298,8 +298,21 @@ fn check_macos_post_update_permissions() {
     let _ = std::fs::write(&stamp_path, &cur_build);
 }
 
+fn any_app_window_visible(ctx: &AppContext) -> bool {
+    [
+        WindowId::Mini,
+        WindowId::Settings,
+        WindowId::Overlay,
+        WindowId::Hover,
+        WindowId::Pop,
+    ]
+    .iter()
+    .any(|&id| ctx.ui.is_window_visible(id) && !ctx.ui.is_window_minimized(id))
+}
+
 fn spawn_periodic_janitor(ctx: Arc<AppContext>) {
     let state = Arc::clone(&ctx.state);
+    let ctx_onnx = Arc::clone(&ctx);
     hoverdict_core::platform::ocr::ppocr::set_immediate_unload(
         state.config_snapshot().ocr.idle_unload_secs
             == hoverdict_core::core::config::OCR_IDLE_UNLOAD_IMMEDIATE,
@@ -312,10 +325,14 @@ fn spawn_periodic_janitor(ctx: Arc<AppContext>) {
                 secs == hoverdict_core::core::config::OCR_IDLE_UNLOAD_IMMEDIATE,
             );
             if secs != 0 && hoverdict_core::platform::ocr::ppocr::has_loaded_sessions() {
-                let _ = tokio::task::spawn_blocking(move || {
-                    hoverdict_core::platform::ocr::ppocr::unload_if_idle(secs);
+                let unloaded = tokio::task::spawn_blocking(move || {
+                    hoverdict_core::platform::ocr::ppocr::unload_if_idle(secs)
                 })
-                .await;
+                .await
+                .unwrap_or(false);
+                if unloaded && !any_app_window_visible(&ctx_onnx) {
+                    let _ = tokio::task::spawn_blocking(hoverdict_ui_slint::trim_process_working_set).await;
+                }
             }
         }
     });
@@ -323,6 +340,7 @@ fn spawn_periodic_janitor(ctx: Arc<AppContext>) {
         tokio::time::sleep(JANITOR_INITIAL_DELAY).await;
         let mut ticker = tokio::time::interval(JANITOR_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut trimmed_while_idle = false;
         loop {
             ticker.tick().await;
             ctx.state.engine.purge_expired_cache();
@@ -331,6 +349,16 @@ fn spawn_periodic_janitor(ctx: Arc<AppContext>) {
             ctx.state.purge_expired_internal_clicks(INTERNAL_CLICK_TTL);
             ctx.state.selection.purge_expired_pending();
             let keep_hover = ctx.state.config_snapshot().keep_hover_cache;
+            let any_visible = any_app_window_visible(&ctx);
+            let should_trim = if any_visible {
+                trimmed_while_idle = false;
+                false
+            } else if !trimmed_while_idle {
+                trimmed_while_idle = true;
+                true
+            } else {
+                false
+            };
             let _ = tokio::task::spawn_blocking(move || {
                 if keep_hover {
                     hoverdict_core::core::cache::purge_expired_hover_cache();
@@ -339,7 +367,9 @@ fn spawn_periodic_janitor(ctx: Arc<AppContext>) {
                 }
                 purge_tts_disk_cache();
                 purge_temp_files();
-                hoverdict_ui_slint::trim_process_working_set();
+                if should_trim {
+                    hoverdict_ui_slint::trim_process_working_set();
+                }
             })
             .await;
         }

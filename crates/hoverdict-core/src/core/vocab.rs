@@ -120,7 +120,6 @@ fn load_json_store<T: for<'de> Deserialize<'de>>(path: &Path, label: &str) -> (V
     }
 }
 
-#[derive(Clone)]
 struct VocabStore {
     entries: Vec<VocabEntry>,
     keys: HashSet<String>,
@@ -163,19 +162,11 @@ fn history_store() -> &'static Mutex<HistoryStore> {
     })
 }
 
-// Called on the controller's blocking pool. Commit before publishing a change.
-// Writers serialize, so a failed edit never has to roll back a newer edit.
-fn commit_vocab<T>(edit: impl FnOnce(&mut VocabStore) -> T) -> Result<T, String> {
-    let mut current = vocab_store().lock_safe();
-    if current.write_blocked {
-        return Err("生词本只读，请先备份并检查文件权限，再重启重试".into());
-    }
-    let mut next = current.clone();
-    let result = edit(&mut next);
-    atomic_write_json(&vocab_path(), &next.entries)
-        .map_err(|e| format!("保存生词本失败，未应用更改：{e}"))?;
-    *current = next;
-    Ok(result)
+// Called on the controller's blocking pool. Writers serialize under `vocab_store()`,
+// mutate in place, and perform O(1) single-entry rollback if `atomic_write_json` fails.
+fn persist_vocab_entries(entries: &[VocabEntry]) -> Result<(), String> {
+    atomic_write_json(&vocab_path(), entries)
+        .map_err(|e| format!("保存生词本失败，未应用更改：{e}"))
 }
 
 fn flush_history_now_result() -> Result<(), String> {
@@ -271,6 +262,36 @@ pub fn is_saved(word: &str) -> bool {
     vocab_store().lock_safe().keys.contains(&key)
 }
 
+const VOCAB_READONLY_ERR: &str = "生词本只读，请先备份并检查文件权限，再重启重试";
+
+fn build_vocab_entry(
+    w: &str,
+    phonetic: &str,
+    meaning: &str,
+    lang: &str,
+    tags: Vec<String>,
+) -> VocabEntry {
+    let now = now_unix_secs();
+    VocabEntry {
+        word: w.to_string(),
+        phonetic: phonetic.trim().to_string(),
+        meaning: meaning.trim().to_string(),
+        lang: if lang.trim().is_empty() {
+            "auto".into()
+        } else {
+            lang.trim().to_string()
+        },
+        tags: tags
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
+        review_count: 0,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
 pub fn add_vocab_if_missing(
     word: &str,
     phonetic: &str,
@@ -283,41 +304,22 @@ pub fn add_vocab_if_missing(
         return Ok(false);
     }
     let key = norm_key(w);
-    {
-        let guard = vocab_store().lock_safe();
-        if guard.keys.contains(&key) {
-            return Ok(false);
-        }
+    let mut guard = vocab_store().lock_safe();
+    if guard.keys.contains(&key) {
+        return Ok(false);
     }
-    commit_vocab(move |guard| {
-        if guard.keys.contains(&key) {
-            return false;
-        }
-        let now = now_unix_secs();
-        guard.entries.insert(
-            0,
-            VocabEntry {
-                word: w.to_string(),
-                phonetic: phonetic.trim().to_string(),
-                meaning: meaning.trim().to_string(),
-                lang: if lang.trim().is_empty() {
-                    "auto".into()
-                } else {
-                    lang.trim().to_string()
-                },
-                tags: tags
-                    .into_iter()
-                    .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty())
-                    .collect(),
-                review_count: 0,
-                created_at: now,
-                updated_at: now,
-            },
-        );
-        guard.keys.insert(key);
-        true
-    })
+    if guard.write_blocked {
+        return Err(VOCAB_READONLY_ERR.into());
+    }
+    let entry = build_vocab_entry(w, phonetic, meaning, lang, tags);
+    guard.entries.insert(0, entry);
+    guard.keys.insert(key.clone());
+    if let Err(e) = persist_vocab_entries(&guard.entries) {
+        guard.entries.remove(0);
+        guard.keys.remove(&key);
+        return Err(e);
+    }
+    Ok(true)
 }
 
 pub fn toggle_vocab(
@@ -332,60 +334,84 @@ pub fn toggle_vocab(
         return Err("词条不能为空".into());
     }
     let key = norm_key(w);
-    commit_vocab(move |guard| {
-        if guard.keys.contains(&key) {
-            if let Some(pos) = guard.entries.iter().position(|e| norm_key(&e.word) == key) {
-                guard.entries.remove(pos);
-            }
-            guard.keys.remove(&key);
-            false
-        } else {
-            let now = now_unix_secs();
-            guard.entries.insert(
-                0,
-                VocabEntry {
-                    word: w.to_string(),
-                    phonetic: phonetic.trim().to_string(),
-                    meaning: meaning.trim().to_string(),
-                    lang: if lang.trim().is_empty() {
-                        "auto".into()
-                    } else {
-                        lang.trim().to_string()
-                    },
-                    tags: tags
-                        .into_iter()
-                        .map(|t| t.trim().to_string())
-                        .filter(|t| !t.is_empty())
-                        .collect(),
-                    review_count: 0,
-                    created_at: now,
-                    updated_at: now,
-                },
-            );
-            guard.keys.insert(key);
-            true
-        }
-    })
-}
-
-pub fn delete_vocab(word: &str) -> Result<Vec<VocabEntry>, String> {
-    let key = norm_key(word);
-    commit_vocab(|guard| {
-        guard.entries.retain(|e| norm_key(&e.word) != key);
+    let mut guard = vocab_store().lock_safe();
+    if guard.write_blocked {
+        return Err(VOCAB_READONLY_ERR.into());
+    }
+    if guard.keys.contains(&key) {
+        let pos = guard.entries.iter().position(|e| norm_key(&e.word) == key);
+        let removed = pos.map(|i| guard.entries.remove(i));
         guard.keys.remove(&key);
-        guard.entries.clone()
-    })
+        if let Err(e) = persist_vocab_entries(&guard.entries) {
+            if let (Some(i), Some(item)) = (pos, removed) {
+                guard.entries.insert(i, item);
+            }
+            guard.keys.insert(key);
+            return Err(e);
+        }
+        Ok(false)
+    } else {
+        let entry = build_vocab_entry(w, phonetic, meaning, lang, tags);
+        guard.entries.insert(0, entry);
+        guard.keys.insert(key.clone());
+        if let Err(e) = persist_vocab_entries(&guard.entries) {
+            guard.entries.remove(0);
+            guard.keys.remove(&key);
+            return Err(e);
+        }
+        Ok(true)
+    }
 }
 
-pub fn bump_review(word: &str) -> Result<Vec<VocabEntry>, String> {
+pub fn delete_vocab(word: &str) -> Result<bool, String> {
     let key = norm_key(word);
-    commit_vocab(|guard| {
-        if let Some(entry) = guard.entries.iter_mut().find(|e| norm_key(&e.word) == key) {
-            entry.review_count = entry.review_count.saturating_add(1);
-            entry.updated_at = now_unix_secs();
+    if key.is_empty() {
+        return Ok(false);
+    }
+    let mut guard = vocab_store().lock_safe();
+    if guard.write_blocked {
+        return Err(VOCAB_READONLY_ERR.into());
+    }
+    let Some(pos) = guard.entries.iter().position(|e| norm_key(&e.word) == key) else {
+        guard.keys.remove(&key);
+        return Ok(false);
+    };
+    let removed = guard.entries.remove(pos);
+    let had_key = guard.keys.remove(&key);
+    if let Err(e) = persist_vocab_entries(&guard.entries) {
+        guard.entries.insert(pos, removed);
+        if had_key {
+            guard.keys.insert(key);
         }
-        guard.entries.clone()
-    })
+        return Err(e);
+    }
+    Ok(true)
+}
+
+pub fn bump_review(word: &str) -> Result<Option<(u32, u64)>, String> {
+    let key = norm_key(word);
+    if key.is_empty() {
+        return Ok(None);
+    }
+    let mut guard = vocab_store().lock_safe();
+    if guard.write_blocked {
+        return Err(VOCAB_READONLY_ERR.into());
+    }
+    let Some(pos) = guard.entries.iter().position(|e| norm_key(&e.word) == key) else {
+        return Ok(None);
+    };
+    let prev_count = guard.entries[pos].review_count;
+    let prev_updated = guard.entries[pos].updated_at;
+    let next_count = prev_count.saturating_add(1);
+    let next_updated = now_unix_secs();
+    guard.entries[pos].review_count = next_count;
+    guard.entries[pos].updated_at = next_updated;
+    if let Err(e) = persist_vocab_entries(&guard.entries) {
+        guard.entries[pos].review_count = prev_count;
+        guard.entries[pos].updated_at = prev_updated;
+        return Err(e);
+    }
+    Ok(Some((next_count, next_updated)))
 }
 
 pub fn format_export(entries: &[VocabEntry], format: &str) -> String {

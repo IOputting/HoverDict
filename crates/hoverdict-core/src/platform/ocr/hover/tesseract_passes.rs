@@ -59,12 +59,18 @@ pub(super) fn run_tesseract_hover_passes(
         (encode_pgm(&proc2), *sry)
     });
 
+    if is_cancelled() {
+        return None;
+    }
     // Stage 1: run only 2 fast passes in parallel (tight --psm 7 + strip --psm 6).
     // On normal legible UI/web text both agree and trigger immediate consensus early return.
     std::thread::scope(|s| {
         let h_tight = s.spawn(|| {
+            if is_cancelled() {
+                return None;
+            }
             let (pgm, tx1, ry) = tight_pgm.as_ref()?;
-            let tsv = run_hover_tsv(pgm, def_lang, "7")?;
+            let tsv = run_hover_tsv(pgm, def_lang, "7", is_cancelled)?;
             let mut boxes = parse_tsv(&tsv, tess_scale_i, pad as i32, def_min_conf);
             for b in &mut boxes {
                 b.x += *tx1;
@@ -75,8 +81,11 @@ pub(super) fn run_tesseract_hover_passes(
             })
         });
         let h_strip = s.spawn(|| {
+            if is_cancelled() {
+                return None;
+            }
             let (pgm2, sry) = strip_pgm.as_ref()?;
-            let tsv2 = run_hover_tsv(pgm2, def_lang, "6")?;
+            let tsv2 = run_hover_tsv(pgm2, def_lang, "6", is_cancelled)?;
             let boxes2 = parse_tsv(&tsv2, tess_scale_i, pad as i32, def_min_conf);
             hit_test_candidate(&boxes2, rel_x, *sry, tess_tol, 22).map(|mut c| {
                 c.pass_id = 2;
@@ -107,11 +116,11 @@ pub(super) fn run_tesseract_hover_passes(
     ));
     std::thread::scope(|s| {
         let h_tight_eng = s.spawn(|| {
-            if def_lang == "eng" {
+            if def_lang == "eng" || is_cancelled() {
                 return None;
             }
             let (pgm, tx1, ry) = tight_pgm.as_ref()?;
-            let tsv = run_hover_tsv(pgm, "eng", "7")?;
+            let tsv = run_hover_tsv(pgm, "eng", "7", is_cancelled)?;
             let mut boxes = parse_tsv(&tsv, tess_scale_i, pad as i32, tuning.tess_eng_min_conf);
             for b in &mut boxes {
                 b.x += *tx1;
@@ -122,13 +131,16 @@ pub(super) fn run_tesseract_hover_passes(
             })
         });
         let h_cc = s.spawn(|| {
+            if is_cancelled() {
+                return None;
+            }
             let (strip, sry) = strip_opt?;
             let cc = pad_white(
                 &extract_color_contrast_crop(strip, tess_scale, rel_x, *sry),
                 pad,
             );
             let cc_pgm = encode_pgm(&cc);
-            let tsv_cc = run_hover_tsv(&cc_pgm, def_lang, "6")?;
+            let tsv_cc = run_hover_tsv(&cc_pgm, def_lang, "6", is_cancelled)?;
             let boxes_cc = parse_tsv(&tsv_cc, tess_scale_i, pad as i32, def_min_conf);
             hit_test_candidate(&boxes_cc, rel_x, *sry, tess_tol, 24).map(|mut c| {
                 c.pass_id = 3;
@@ -136,7 +148,10 @@ pub(super) fn run_tesseract_hover_passes(
             })
         });
         let h_full = s.spawn(|| {
-            let tsv = run_hover_tsv(&full_pgm, def_lang, "11")?;
+            if is_cancelled() {
+                return None;
+            }
+            let tsv = run_hover_tsv(&full_pgm, def_lang, "11", is_cancelled)?;
             let boxes = parse_tsv(&tsv, full_scale as i32, pad as i32, def_min_conf);
             hit_test_candidate(&boxes, rel_x, rel_y, full_tol, 20).map(|mut c| {
                 c.pass_id = 6;
@@ -160,13 +175,16 @@ pub(super) fn run_tesseract_hover_passes(
 
     // Stage 3: last-resort binarization & white-text mask only when zero candidates were found
     // (e.g. light wallpaper desktop icons or stylized UI badges).
-    if candidates.is_empty() {
+    if candidates.is_empty() && !is_cancelled() {
         std::thread::scope(|s| {
             let h_bin = s.spawn(|| {
+                if is_cancelled() {
+                    return None;
+                }
                 let (strip, sry) = strip_opt?;
                 let bin = pad_white(&binarize_crop_adaptive(strip, tess_scale), pad);
                 let bin_pgm = encode_pgm(&bin);
-                let tsv_bin = run_hover_tsv(&bin_pgm, def_lang, "6")?;
+                let tsv_bin = run_hover_tsv(&bin_pgm, def_lang, "6", is_cancelled)?;
                 let boxes_bin = parse_tsv(&tsv_bin, tess_scale_i, pad as i32, def_min_conf);
                 hit_test_candidate(&boxes_bin, rel_x, *sry, tess_tol, 20).map(|mut c| {
                     c.pass_id = 4;
@@ -174,10 +192,13 @@ pub(super) fn run_tesseract_hover_passes(
                 })
             });
             let h_wm = s.spawn(|| {
+                if is_cancelled() {
+                    return None;
+                }
                 let (strip, sry) = strip_opt?;
                 let wm2 = pad_white(&extract_white_text_mask(strip, tess_scale), pad);
                 let wm2_pgm = encode_pgm(&wm2);
-                let tsv_wm = run_hover_tsv(&wm2_pgm, def_lang, "6")?;
+                let tsv_wm = run_hover_tsv(&wm2_pgm, def_lang, "6", is_cancelled)?;
                 let boxes_wm = parse_tsv(&tsv_wm, tess_scale_i, pad as i32, def_min_conf);
                 hit_test_candidate(&boxes_wm, rel_x, *sry, tess_tol, 18).map(|mut c| {
                     c.pass_id = 5;

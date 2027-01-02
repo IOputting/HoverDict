@@ -418,19 +418,29 @@ impl OverlayController {
     }
 
     pub fn apply_block_update(&self, win: &OverlayWindow, upd: OverlayBlockUpdate) {
+        self.apply_block_updates(win, vec![upd]);
+    }
+
+    pub fn apply_block_updates(&self, win: &OverlayWindow, updates: Vec<OverlayBlockUpdate>) {
+        if updates.is_empty() {
+            return;
+        }
         let (win_w, win_h) = window_logical_size(win);
-        let updated: Option<(usize, OverlayBlockItem, String, bool, bool, bool)> = {
+        let applied: Option<(Vec<(usize, OverlayBlockItem)>, String, bool, bool, bool)> = {
             let Ok(mut g) = self.inner.lock() else { return };
-            if g.seq != upd.seq {
-                return;
-            }
             let ctx_geom = OverlayGeom::from_inner(&g, win_w, win_h);
-            let found = g
-                .blocks
-                .iter_mut()
-                .enumerate()
-                .find(|(_, e)| e.data.idx == upd.idx)
-                .map(|(row_idx, entry)| {
+            let mut changed = Vec::with_capacity(updates.len());
+            for upd in updates {
+                if g.seq != upd.seq {
+                    continue;
+                }
+                let row_idx_opt = if g.blocks.get(upd.idx).is_some_and(|e| e.data.idx == upd.idx) {
+                    Some(upd.idx)
+                } else {
+                    g.blocks.iter().position(|e| e.data.idx == upd.idx)
+                };
+                if let Some(row_idx) = row_idx_opt {
+                    let entry = &mut g.blocks[row_idx];
                     entry.data.loading = false;
                     entry.data.text = upd.text;
                     entry.error = upd.error;
@@ -444,9 +454,12 @@ impl OverlayController {
                     entry.preserved_original = built.item.preserved_original;
                     entry.eff_rect = built.eff_rect;
                     entry.pop_rect = built.pop_rect;
-                    (row_idx, built.item)
-                });
-            found.map(|(row_idx, item)| {
+                    changed.push((row_idx, built.item));
+                }
+            }
+            if changed.is_empty() {
+                None
+            } else {
                 let total = g.blocks.iter().filter(|e| !e.data.is_qr).count();
                 let done = g
                     .blocks
@@ -485,13 +498,16 @@ impl OverlayController {
                 }
                 let (next_status, has_pres, all_rev) = compute_overlay_status(&g);
                 g.status_text = next_status.clone();
-                let sync_now = done <= 1 || done == total;
-                (row_idx, item, next_status, has_pres, all_rev, sync_now)
-            })
+                let sync_now = done <= changed.len() || done == total;
+                Some((changed, next_status, has_pres, all_rev, sync_now))
+            }
         };
-        if let Some((row_idx, item, next_status, has_pres, all_rev, sync_now)) = updated {
-            if row_idx < self.model.row_count() {
-                self.model.set_row_data(row_idx, item);
+        if let Some((changed, next_status, has_pres, all_rev, sync_now)) = applied {
+            let row_count = self.model.row_count();
+            for (row_idx, item) in changed {
+                if row_idx < row_count {
+                    self.model.set_row_data(row_idx, item);
+                }
             }
             win.set_status_text(next_status.into());
             win.set_has_preserved_original(has_pres);

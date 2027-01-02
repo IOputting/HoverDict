@@ -72,6 +72,9 @@ fn run_windows_desktop_passes(
     }
     std::thread::scope(|s| {
         let h_full = s.spawn(|| {
+            if is_cancelled() {
+                return Vec::new();
+            }
             collect_win_hits(
                 run_windows_ocr_boxes_rgb(crop, win_p1_scale),
                 rel_x,
@@ -81,72 +84,109 @@ fn run_windows_desktop_passes(
                 1,
             )
         });
-        let h_wm3 = s.spawn(|| match strip_opt {
-            Some((strip, sry)) => {
-                let wm = extract_white_text_mask(strip, win_p2_scale);
-                collect_win_hits(
-                    run_windows_ocr_boxes_gray(&wm, win_p2_scale as i32),
+        let h_wm3 = s.spawn(|| {
+            if is_cancelled() {
+                return Vec::new();
+            }
+            match strip_opt {
+                Some((strip, sry)) => {
+                    let wm = extract_white_text_mask(strip, win_p2_scale);
+                    if is_cancelled() {
+                        return Vec::new();
+                    }
+                    collect_win_hits(
+                        run_windows_ocr_boxes_gray(&wm, win_p2_scale as i32),
+                        rel_x,
+                        *sry,
+                        tuning.strip_hit_tol,
+                        28,
+                        2,
+                    )
+                }
+                None => Vec::new(),
+            }
+        });
+        let h_wm2 = s.spawn(|| {
+            if is_cancelled() {
+                return Vec::new();
+            }
+            match strip_opt {
+                Some((strip, sry)) => {
+                    let wm = extract_white_text_mask(strip, win_p1_scale.max(1));
+                    if is_cancelled() {
+                        return Vec::new();
+                    }
+                    collect_win_hits(
+                        run_windows_ocr_boxes_gray(&wm, win_p1_scale.max(1) as i32),
+                        rel_x,
+                        *sry,
+                        tuning.strip_hit_tol,
+                        24,
+                        3,
+                    )
+                }
+                None => Vec::new(),
+            }
+        });
+        let h_bin = s.spawn(|| {
+            if is_cancelled() {
+                return Vec::new();
+            }
+            match strip_opt {
+                Some((strip, sry)) => {
+                    let bin = binarize_crop_adaptive(strip, win_p1_scale.max(1));
+                    if is_cancelled() {
+                        return Vec::new();
+                    }
+                    collect_win_hits(
+                        run_windows_ocr_boxes_gray(&bin, win_p1_scale.max(1) as i32),
+                        rel_x,
+                        *sry,
+                        tuning.strip_hit_tol,
+                        14,
+                        4,
+                    )
+                }
+                None => Vec::new(),
+            }
+        });
+        let h_strip_rgb = s.spawn(|| {
+            if is_cancelled() {
+                return Vec::new();
+            }
+            match strip_opt {
+                Some((strip, sry)) => collect_win_hits(
+                    run_windows_ocr_boxes_rgb(strip, win_p2_scale),
                     rel_x,
                     *sry,
                     tuning.strip_hit_tol,
-                    28,
-                    2,
-                )
+                    26,
+                    5,
+                ),
+                None => Vec::new(),
             }
-            None => Vec::new(),
         });
-        let h_wm2 = s.spawn(|| match strip_opt {
-            Some((strip, sry)) => {
-                let wm = extract_white_text_mask(strip, win_p1_scale.max(1));
-                collect_win_hits(
-                    run_windows_ocr_boxes_gray(&wm, win_p1_scale.max(1) as i32),
-                    rel_x,
-                    *sry,
-                    tuning.strip_hit_tol,
-                    24,
-                    3,
-                )
+        let h_cc = s.spawn(|| {
+            if is_cancelled() {
+                return Vec::new();
             }
-            None => Vec::new(),
-        });
-        let h_bin = s.spawn(|| match strip_opt {
-            Some((strip, sry)) => {
-                let bin = binarize_crop_adaptive(strip, win_p1_scale.max(1));
-                collect_win_hits(
-                    run_windows_ocr_boxes_gray(&bin, win_p1_scale.max(1) as i32),
-                    rel_x,
-                    *sry,
-                    tuning.strip_hit_tol,
-                    14,
-                    4,
-                )
+            match strip_opt {
+                Some((strip, sry)) => {
+                    let cc = extract_color_contrast_crop(strip, win_p2_scale, rel_x, *sry);
+                    if is_cancelled() {
+                        return Vec::new();
+                    }
+                    collect_win_hits(
+                        run_windows_ocr_boxes_gray(&cc, win_p2_scale as i32),
+                        rel_x,
+                        *sry,
+                        tuning.strip_hit_tol,
+                        24,
+                        6,
+                    )
+                }
+                None => Vec::new(),
             }
-            None => Vec::new(),
-        });
-        let h_strip_rgb = s.spawn(|| match strip_opt {
-            Some((strip, sry)) => collect_win_hits(
-                run_windows_ocr_boxes_rgb(strip, win_p2_scale),
-                rel_x,
-                *sry,
-                tuning.strip_hit_tol,
-                26,
-                5,
-            ),
-            None => Vec::new(),
-        });
-        let h_cc = s.spawn(|| match strip_opt {
-            Some((strip, sry)) => {
-                let cc = extract_color_contrast_crop(strip, win_p2_scale, rel_x, *sry);
-                collect_win_hits(
-                    run_windows_ocr_boxes_gray(&cc, win_p2_scale as i32),
-                    rel_x,
-                    *sry,
-                    tuning.strip_hit_tol,
-                    24,
-                    6,
-                )
-            }
-            None => Vec::new(),
         });
 
         for h in [h_wm3, h_wm2, h_strip_rgb, h_cc, h_bin, h_full] {
@@ -272,6 +312,9 @@ fn run_windows_normal_phase2(
     };
     if !reocr.succeeded {
         for rect in &rects {
+            if is_cancelled() {
+                return None;
+            }
             if reocr.can_try(*rect, win_p2_scale) {
                 let outcome = try_local_en_reocr_rect(
                     strip,
@@ -297,6 +340,9 @@ fn run_windows_normal_phase2(
     }
 
     // Phase 2B (fallback tier): oversized headings, white-text masks & adaptive binarization
+    if is_cancelled() {
+        return None;
+    }
     std::thread::scope(|s| {
         let h_full1 = s.spawn(|| {
             if is_cancelled() {
@@ -464,6 +510,9 @@ pub(super) fn run_windows_hover_passes(
         let mut strip_box_sets: Vec<Vec<OcrBox>> = Vec::new();
         std::thread::scope(|s| {
             let h_full = s.spawn(|| {
+                if is_cancelled() {
+                    return (Vec::new(), Vec::new());
+                }
                 collect_win_hits_and_boxes(
                     run_windows_ocr_boxes_rgb(crop, win_p1_scale),
                     rel_x,
@@ -473,16 +522,21 @@ pub(super) fn run_windows_hover_passes(
                     1,
                 )
             });
-            let h_strip = s.spawn(|| match strip_opt {
-                Some((strip, sry)) => collect_win_hits_and_boxes(
-                    run_windows_ocr_boxes_rgb(strip, win_p1_scale),
-                    rel_x,
-                    *sry,
-                    tuning.strip_hit_tol,
-                    18,
-                    2,
-                ),
-                None => (Vec::new(), Vec::new()),
+            let h_strip = s.spawn(|| {
+                if is_cancelled() {
+                    return (Vec::new(), Vec::new());
+                }
+                match strip_opt {
+                    Some((strip, sry)) => collect_win_hits_and_boxes(
+                        run_windows_ocr_boxes_rgb(strip, win_p1_scale),
+                        rel_x,
+                        *sry,
+                        tuning.strip_hit_tol,
+                        18,
+                        2,
+                    ),
+                    None => (Vec::new(), Vec::new()),
+                }
             });
             if let Ok((mut list, bsets)) = h_full.join() {
                 candidates.append(&mut list);
@@ -576,13 +630,22 @@ pub(super) fn run_windows_hover_passes(
             let lower = imageops::crop_imm(crop, 0, by1, crop.width(), by2 - by1).to_image();
             std::thread::scope(|s| {
                 let h_lwm = s.spawn(|| {
+                    if is_cancelled() {
+                        return Vec::new();
+                    }
                     let wm = extract_white_text_mask(&lower, win_p1_scale.max(1));
+                    if is_cancelled() {
+                        return Vec::new();
+                    }
                     run_windows_ocr_boxes_gray(&wm, win_p1_scale.max(1) as i32)
                         .into_iter()
                         .filter_map(|b| hit_test_below_icon(&b, rel_x, 16))
                         .collect::<Vec<_>>()
                 });
                 let h_lrgb = s.spawn(|| {
+                    if is_cancelled() {
+                        return Vec::new();
+                    }
                     run_windows_ocr_boxes_rgb(&lower, win_p1_scale)
                         .into_iter()
                         .filter_map(|b| hit_test_below_icon(&b, rel_x, 12))

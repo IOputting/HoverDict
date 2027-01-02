@@ -36,7 +36,7 @@ use hover::{
     hover_crop_cache_put,
 };
 #[cfg(target_os = "macos")]
-use macos::{prewarm_daemon, run_macos_ocr, run_macos_ocr_lines};
+use macos::{prewarm_daemon, run_macos_ocr_cancellable, run_macos_ocr_lines_cancellable};
 #[cfg(test)]
 use preprocess::{extract_color_contrast_crop, extract_white_text_mask, preprocess_crop_around};
 use preprocess::{encode_pgm, estimate_median_line_height, pad_white, preprocess_crop_f32};
@@ -46,8 +46,8 @@ use text_score::clean_cjk_punctuation_spaces;
 use text_score::{looks_garbled_latin, score_ocr_text};
 #[cfg(target_os = "windows")]
 use windows::{
-    run_windows_ocr, run_windows_ocr_rgb, run_windows_ocr_rgb_lines, win_ocr, win_snip,
-    WinOcrLinesOutcome,
+    run_windows_ocr_cancellable, run_windows_ocr_rgb_cancellable,
+    run_windows_ocr_rgb_lines_cancellable, win_ocr, win_snip, WinOcrLinesOutcome,
 };
 #[cfg(test)]
 use word_hit::{
@@ -294,7 +294,15 @@ fn refine_line_box_to_ink(rgb: &RgbImage, b: &mut OcrBlock) {
     }
 }
 
-fn ocr_rgb_tesseract_blocks(img: &RgbImage, regions: &[Region], leaders: &mut toc::LeaderCache) -> Result<OcrBlocksOutcome, String> {
+fn ocr_rgb_tesseract_blocks(
+    img: &RgbImage,
+    regions: &[Region],
+    leaders: &mut toc::LeaderCache,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<OcrBlocksOutcome, String> {
+    if is_cancelled() {
+        return Err("已取消".into());
+    }
     let (ow, oh) = img.dimensions();
     if ow == 0 || oh == 0 {
         return Ok(OcrBlocksOutcome::Empty);
@@ -310,17 +318,26 @@ fn ocr_rgb_tesseract_blocks(img: &RgbImage, regions: &[Region], leaders: &mut to
     drop(gray);
     // Prefer --psm 3 (automatic page segmentation) so multi-column layouts, tables, and
     // UI dialogs stay cleanly separated; fall back to --psm 6 if --psm 3 finds no lines.
-    let mut lines = match run_tesseract_region_res(&pgm, "3", true) {
+    let mut lines = match run_tesseract_region_res(&pgm, "3", true, is_cancelled) {
         Ok(tsv) => parse_tsv_lines(&tsv, scale, 12),
+        Err(tesseract::TesseractError::Cancelled) => {
+            return Err("已取消".into());
+        }
         Err(tesseract::TesseractError::NotInstalled) => {
             return Err(tesseract::TesseractError::NotInstalled.user_message());
         }
         Err(_) => Vec::new(),
     };
+    if is_cancelled() {
+        return Err("已取消".into());
+    }
     if lines.is_empty() {
-        let tsv = run_tesseract_region_res(&pgm, "6", true)
+        let tsv = run_tesseract_region_res(&pgm, "6", true, is_cancelled)
             .map_err(|e| e.user_message())?;
         lines = parse_tsv_lines(&tsv, scale, 12);
+    }
+    if is_cancelled() {
+        return Err("已取消".into());
     }
     if off_x != 0 || off_y != 0 {
         for l in &mut lines {
@@ -351,7 +368,13 @@ fn ocr_rgb_tesseract_blocks(img: &RgbImage, regions: &[Region], leaders: &mut to
     })
 }
 
-fn ocr_rgb_tesseract_text(img: &RgbImage) -> Result<String, String> {
+fn ocr_rgb_tesseract_text(
+    img: &RgbImage,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<String, String> {
+    if is_cancelled() {
+        return Err("已取消".into());
+    }
     let (ow, oh) = img.dimensions();
     if ow == 0 || oh == 0 {
         return Ok(String::new());
@@ -365,12 +388,21 @@ fn ocr_rgb_tesseract_text(img: &RgbImage) -> Result<String, String> {
     let gray = pad_white(&preprocess_crop_f32(work_img, scale), 12);
     let pgm = encode_pgm(&gray);
     drop(gray);
-    let raw = match run_tesseract_region_res(&pgm, "3", false) {
+    let raw = match run_tesseract_region_res(&pgm, "3", false, is_cancelled) {
         Ok(s) if !s.trim().is_empty() => s,
+        Err(tesseract::TesseractError::Cancelled) => {
+            return Err("已取消".into());
+        }
         Err(tesseract::TesseractError::NotInstalled) => {
             return Err(tesseract::TesseractError::NotInstalled.user_message());
         }
-        _ => run_tesseract_region_res(&pgm, "6", false).map_err(|e| e.user_message())?,
+        _ => {
+            if is_cancelled() {
+                return Err("已取消".into());
+            }
+            run_tesseract_region_res(&pgm, "6", false, is_cancelled)
+                .map_err(|e| e.user_message())?
+        }
     };
     Ok(clean_ocr_text(&raw))
 }
@@ -378,20 +410,32 @@ fn ocr_rgb_tesseract_text(img: &RgbImage) -> Result<String, String> {
 /// Perform OCR directly on an in-memory `RgbImage` (zero PNG encode/decode overhead),
 /// honoring the caller's per-scenario OCR routing (`system` or `ppocr_v6`, with automatic
 /// fallback to system OCR if PP-OCRv6 is not installed or fails).
-pub(crate) fn ocr_rgb_blocks_with_route(
+pub(crate) fn ocr_rgb_blocks_with_route_cancellable(
     rgb: &RgbImage,
     regions: &[Region],
     route: &crate::core::config::OcrRouteConfig,
     cpu_threads: u32,
     leaders: &mut toc::LeaderCache,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<OcrBlocksOutcome, String> {
+    if is_cancelled() {
+        return Err("已取消".into());
+    }
     if route.uses_ppocr() {
         let started = std::time::Instant::now();
         let (ow, oh) = rgb.dimensions();
-        match ppocr::recognize_protected_lines(
-            rgb, &route.det_model, &route.rec_model, cpu_threads, regions,
+        match ppocr::recognize_protected_lines_cancellable(
+            rgb,
+            &route.det_model,
+            &route.rec_model,
+            cpu_threads,
+            regions,
+            is_cancelled,
         ) {
             Ok(lines) => {
+                if is_cancelled() {
+                    return Err("已取消".into());
+                }
                 let raw_count = lines.len();
                 let blocks = toc::group(rgb, lines, regions, leaders);
                 crate::core::log::info(
@@ -418,6 +462,9 @@ pub(crate) fn ocr_rgb_blocks_with_route(
                 });
             }
             Err(e) => {
+                if is_cancelled() {
+                    return Err("已取消".into());
+                }
                 crate::core::log::warn(
                     "ocr",
                     &format!("ppocr overlay fallback to system OCR: {e}"),
@@ -425,21 +472,32 @@ pub(crate) fn ocr_rgb_blocks_with_route(
             }
         }
     }
-    system_blocks(rgb, regions, leaders)
+    system_blocks(rgb, regions, leaders, is_cancelled)
 }
 
 /// Perform OCR directly on an in-memory `RgbImage` (zero PNG encode/decode overhead).
 #[cfg(test)]
 pub(crate) fn ocr_rgb_blocks(rgb: &RgbImage) -> Result<OcrBlocksOutcome, String> {
-    system_blocks(rgb, &[], &mut toc::LeaderCache::default())
+    system_blocks(rgb, &[], &mut toc::LeaderCache::default(), &|| false)
 }
 
-fn system_blocks(rgb: &RgbImage, regions: &[Region], leaders: &mut toc::LeaderCache) -> Result<OcrBlocksOutcome, String> {
+fn system_blocks(
+    rgb: &RgbImage,
+    regions: &[Region],
+    leaders: &mut toc::LeaderCache,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<OcrBlocksOutcome, String> {
+    if is_cancelled() {
+        return Err("已取消".into());
+    }
     #[cfg(target_os = "windows")]
     {
         let started = std::time::Instant::now();
-        match run_windows_ocr_rgb_lines(rgb) {
+        match run_windows_ocr_rgb_lines_cancellable(rgb, is_cancelled) {
             WinOcrLinesOutcome::Lines(lines, w, h) => {
+                if is_cancelled() {
+                    return Err("已取消".into());
+                }
                 let lines = ppocr::native_fragments(rgb, lines, regions)?;
                 let raw_count = lines.len();
                 let blocks = toc::group(rgb, lines, regions, leaders);
@@ -468,23 +526,35 @@ fn system_blocks(rgb: &RgbImage, regions: &[Region], leaders: &mut toc::LeaderCa
             WinOcrLinesOutcome::FilteredGraphicOnly => {
                 return Ok(OcrBlocksOutcome::FilteredGraphicOnly);
             }
-            WinOcrLinesOutcome::Empty => {}
+            WinOcrLinesOutcome::Empty => {
+                if is_cancelled() {
+                    return Err("已取消".into());
+                }
+            }
         }
     }
 
     #[cfg(target_os = "macos")]
     if let Ok(tmp) = crate::core::cache::create_owned_temp_path("hd_macblk", "png") {
         let started = std::time::Instant::now();
-        let res = rgb.save(&tmp).map_err(|e| e.to_string()).and_then(|_| run_macos_ocr_lines(&tmp));
+        let res = rgb
+            .save(&tmp)
+            .map_err(|e| e.to_string())
+            .and_then(|_| run_macos_ocr_lines_cancellable(&tmp, is_cancelled));
         let _ = std::fs::remove_file(&tmp);
+        if is_cancelled() {
+            return Err("已取消".into());
+        }
         match res {
             Err(e) => {
                 crate::core::log::warn("ocr", &e);
-                return ocr_rgb_tesseract_blocks(rgb, regions, leaders)
+                return ocr_rgb_tesseract_blocks(rgb, regions, leaders, is_cancelled)
                     .map_err(|other| format!("{e} / {other}"));
             }
             Ok((lines, w, h)) => {
-                if lines.is_empty() { return Ok(OcrBlocksOutcome::Empty); }
+                if lines.is_empty() {
+                    return Ok(OcrBlocksOutcome::Empty);
+                }
                 let lines = ppocr::native_fragments(rgb, lines, regions)?;
                 let raw_count = lines.len();
                 let blocks = toc::group(rgb, lines, regions, leaders);
@@ -514,18 +584,31 @@ fn system_blocks(rgb: &RgbImage, regions: &[Region], leaders: &mut toc::LeaderCa
         }
     }
 
-    ocr_rgb_tesseract_blocks(rgb, regions, leaders)
+    ocr_rgb_tesseract_blocks(rgb, regions, leaders, is_cancelled)
 }
 
-pub fn ocr_rgb_text_with_route(
+pub fn ocr_rgb_text_with_route_cancellable(
     rgb: &RgbImage,
     route: &crate::core::config::OcrRouteConfig,
     cpu_threads: u32,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<String, String> {
+    if is_cancelled() {
+        return Err("已取消".into());
+    }
     if route.uses_ppocr() {
-        match ppocr::recognize_text(rgb, &route.det_model, &route.rec_model, cpu_threads) {
+        match ppocr::recognize_text_cancellable(
+            rgb,
+            &route.det_model,
+            &route.rec_model,
+            cpu_threads,
+            is_cancelled,
+        ) {
             Ok(raw) => return Ok(clean_ocr_text(&raw)),
             Err(e) => {
+                if is_cancelled() {
+                    return Err("已取消".into());
+                }
                 crate::core::log::warn(
                     "ocr",
                     &format!("ppocr text fallback to system OCR: {e}"),
@@ -533,38 +616,73 @@ pub fn ocr_rgb_text_with_route(
             }
         }
     }
-    ocr_rgb_text(rgb)
+    ocr_rgb_text_cancellable(rgb, is_cancelled)
 }
 
 pub fn ocr_rgb_text(rgb: &RgbImage) -> Result<String, String> {
+    ocr_rgb_text_cancellable(rgb, &|| false)
+}
+
+fn ocr_rgb_text_cancellable(
+    rgb: &RgbImage,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<String, String> {
+    if is_cancelled() {
+        return Err("已取消".into());
+    }
     #[cfg(target_os = "windows")]
-    if let Some(raw) = run_windows_ocr_rgb(rgb) {
-        return Ok(clean_ocr_text(&raw));
+    {
+        if let Some(raw) = run_windows_ocr_rgb_cancellable(rgb, is_cancelled) {
+            return Ok(clean_ocr_text(&raw));
+        }
+        if is_cancelled() {
+            return Err("已取消".into());
+        }
     }
 
     // Formula protection can turn a file capture into a masked RGB image.
     // Keep Vision available without ever handing it the unmasked source.
     #[cfg(target_os = "macos")]
     if let Ok(tmp) = crate::core::cache::create_owned_temp_path("hd_mactext", "png") {
-        let result = rgb.save(&tmp).map_err(|e| e.to_string()).and_then(|_| run_macos_ocr(&tmp));
+        let result = rgb
+            .save(&tmp)
+            .map_err(|e| e.to_string())
+            .and_then(|_| run_macos_ocr_cancellable(&tmp, is_cancelled));
         let _ = std::fs::remove_file(tmp);
-        return result.map(|raw| clean_ocr_text(&raw))
-            .or_else(|e| ocr_rgb_tesseract_text(rgb).map_err(|other| format!("{e} / {other}")));
+        if is_cancelled() {
+            return Err("已取消".into());
+        }
+        return result.map(|raw| clean_ocr_text(&raw)).or_else(|e| {
+            ocr_rgb_tesseract_text(rgb, is_cancelled).map_err(|other| format!("{e} / {other}"))
+        });
     }
-    ocr_rgb_tesseract_text(rgb)
+    ocr_rgb_tesseract_text(rgb, is_cancelled)
 }
 
-pub fn ocr_image_file_with_route(
+pub fn ocr_image_file_with_route_cancellable(
     path: &PathBuf,
     route: &crate::core::config::OcrRouteConfig,
     cpu_threads: u32,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<String, String> {
+    if is_cancelled() {
+        return Err("已取消".into());
+    }
     if route.uses_ppocr() {
         if let Ok(img) = image::open(path) {
             let rgb = img.to_rgb8();
-            match ppocr::recognize_text(&rgb, &route.det_model, &route.rec_model, cpu_threads) {
+            match ppocr::recognize_text_cancellable(
+                &rgb,
+                &route.det_model,
+                &route.rec_model,
+                cpu_threads,
+                is_cancelled,
+            ) {
                 Ok(raw) => return Ok(clean_ocr_text(&raw)),
                 Err(e) => {
+                    if is_cancelled() {
+                        return Err("已取消".into());
+                    }
                     crate::core::log::warn(
                         "ocr",
                         &format!("ppocr file fallback to system OCR: {e}"),
@@ -573,22 +691,40 @@ pub fn ocr_image_file_with_route(
             }
         }
     }
-    ocr_image_file(path)
+    ocr_image_file_cancellable(path, is_cancelled)
 }
 
-pub fn ocr_image_file(path: &PathBuf) -> Result<String, String> {
+fn ocr_image_file_cancellable(
+    path: &PathBuf,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<String, String> {
+    if is_cancelled() {
+        return Err("已取消".into());
+    }
     #[cfg(target_os = "windows")]
-    if let Some(raw) = run_windows_ocr(path) {
-        return Ok(clean_ocr_text(&raw));
+    {
+        if let Some(raw) = run_windows_ocr_cancellable(path, is_cancelled) {
+            return Ok(clean_ocr_text(&raw));
+        }
+        if is_cancelled() {
+            return Err("已取消".into());
+        }
     }
 
     let fallback = || {
+        if is_cancelled() {
+            return Err("已取消".into());
+        }
         let img = image::open(path).map_err(|e| e.to_string())?.to_rgb8();
-        ocr_rgb_tesseract_text(&img)
+        ocr_rgb_tesseract_text(&img, is_cancelled)
     };
     #[cfg(target_os = "macos")]
     {
-        run_macos_ocr(path).map(|raw| clean_ocr_text(&raw))
+        let res = run_macos_ocr_cancellable(path, is_cancelled);
+        if is_cancelled() {
+            return Err("已取消".into());
+        }
+        res.map(|raw| clean_ocr_text(&raw))
             .or_else(|e| fallback().map_err(|other| format!("{e} / {other}")))
     }
     #[cfg(not(target_os = "macos"))]

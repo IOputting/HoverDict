@@ -259,13 +259,20 @@ fn ocr_word_at_crop_inner(
     let mut candidates: Vec<HitCandidate> = Vec::new();
 
     if hints.ocr_route.uses_ppocr() {
+        if is_cancelled() {
+            return None;
+        }
         match super::ppocr::recognize_hover_boxes(
             crop,
             &hints.ocr_route.det_model,
             &hints.ocr_route.rec_model,
             hints.ocr_cpu_threads,
+            is_cancelled,
         ) {
             Ok(pp) => {
+                if is_cancelled() {
+                    return None;
+                }
                 if let Some(mut cand) =
                     hit_test_candidate(&pp.boxes, rel_x, rel_y, tuning.full_hit_tol, 24)
                 {
@@ -297,9 +304,15 @@ fn ocr_word_at_crop_inner(
                 }
             }
             Err(e) => {
+                if is_cancelled() {
+                    return None;
+                }
                 crate::core::log::warn("ocr", &format!("ppocr hover fallback to system OCR: {e}"));
             }
         }
+    }
+    if is_cancelled() {
+        return None;
     }
 
     #[cfg(target_os = "windows")]

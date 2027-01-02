@@ -20,11 +20,11 @@ use crate::ui_host::{AppContext, HoverStatePayload, UiEvent, WindowId};
 /// When `hover_service == "auto"`, a service in cooldown (2+ consecutive failures within 30s)
 /// is temporarily demoted behind a healthy fallback so hover doesn't stall on every word.
 static HOVER_FAIL_STATE: OnceLock<Mutex<HashMap<String, (u32, Instant)>>> = OnceLock::new();
-static HOVER_OCR_SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+static HOVER_OCR_SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 const HOVER_COOLDOWN_SECS: u64 = 30;
 
-fn hover_ocr_semaphore() -> &'static tokio::sync::Semaphore {
-    HOVER_OCR_SEM.get_or_init(|| tokio::sync::Semaphore::new(1))
+fn hover_ocr_semaphore() -> Arc<tokio::sync::Semaphore> {
+    Arc::clone(HOVER_OCR_SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1))))
 }
 
 fn hover_fail_map() -> &'static Mutex<HashMap<String, (u32, Instant)>> {
@@ -479,16 +479,45 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
             };
             match crop_opt {
                 Some((crop, ax, ay, sx, sy)) => {
-                    let Ok(_ocr_permit) = hover_ocr_semaphore().acquire().await else {
-                        return;
+                    let ocr_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+                    let ocr_permit = match tokio::time::timeout_at(
+                        ocr_deadline,
+                        hover_ocr_semaphore().acquire_owned(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(permit)) => permit,
+                        Ok(Err(_)) => return,
+                        Err(_) => {
+                            let next = gen.wrapping_add(1);
+                            if st
+                                .hover
+                                .seq
+                                .compare_exchange(gen, next, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                                && !is_none_mode
+                            {
+                                ctx.emit_hover_state(
+                                    next,
+                                    HoverStatePayload::Miss {
+                                        message: Some("取词超时，请重试".into()),
+                                    },
+                                );
+                            }
+                            return;
+                        }
                     };
                     if st.hover.seq.load(Ordering::SeqCst) != gen {
+                        drop(ocr_permit);
                         return;
                     }
                     let rx = ((x - ax) as f32 * sx).round() as i32;
                     let ry = ((y - ay) as f32 * sy).round() as i32;
                     let st_ocr = Arc::clone(&ctx.state);
+                    // Hold the owned semaphore permit inside the blocking worker so it is only
+                    // released once the worker actually exits (preventing pileups on timeout).
                     let task = tokio::task::spawn_blocking(move || {
+                        let _permit = ocr_permit;
                         ocr_word_at_crop_cancellable(
                             &crop,
                             rx,
@@ -497,7 +526,7 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
                             Some((&st_ocr.hover.seq, gen)),
                         )
                     });
-                    match tokio::time::timeout(Duration::from_secs(6), task).await {
+                    match tokio::time::timeout_at(ocr_deadline, task).await {
                         Ok(result) => result.ok().flatten(),
                         Err(_) => {
                             // Invalidate the blocking worker too so it cancels at the next checkpoint.
@@ -834,26 +863,28 @@ async fn lookup_and_emit_hover(
 
     let primary_svc = candidates[0].clone();
     let primary_fp = service_fp(&cfg, &primary_svc);
-    let primary_cached = if cfg.keep_hover_cache {
-        crate::core::cache::get_hover_word_cache(&primary_svc, primary_fp, &target, &word).map(
-            |mut c| {
-                c.query_id = gen;
-                c
-            },
+    let mut primary_cached = st
+        .engine
+        .lookup_cached_full(&primary_svc, &cfg, &word, "auto", &target)
+        .filter(|hit| !hover_result_lacks_meaning(&word, &target, hit))
+        .map(|mut c| {
+            c.query_id = gen;
+            c.timing_ms = 0;
+            c
+        });
+    if primary_cached.is_none() && cfg.keep_hover_cache {
+        primary_cached = crate::core::cache::get_hover_word_cache_async(
+            &primary_svc,
+            primary_fp,
+            &target,
+            &word,
         )
-    } else {
-        None
+        .await
+        .map(|mut c| {
+            c.query_id = gen;
+            c
+        });
     }
-    .or_else(|| {
-        st.engine
-            .lookup_cached_full(&primary_svc, &cfg, &word, "auto", &target)
-            .filter(|hit| !hover_result_lacks_meaning(&word, &target, hit))
-            .map(|mut c| {
-                c.query_id = gen;
-                c.timing_ms = 0;
-                c
-            })
-    });
 
     if st.hover.seq.load(Ordering::SeqCst) != gen {
         return;
@@ -883,11 +914,11 @@ async fn lookup_and_emit_hover(
                 if st_c.hover.seq.load(Ordering::SeqCst) != gen {
                     break;
                 }
-                // Check disk cache per candidate service
+                // Check disk cache per candidate service off the async runtime thread
                 if cfg_c.keep_hover_cache && !(idx == 0 && skip_primary_cache) {
                     let fp = service_fp(&cfg_c, svc_id);
                     if let Some(mut hit) =
-                        crate::core::cache::get_hover_word_cache(svc_id, fp, &tgt, &q)
+                        crate::core::cache::get_hover_word_cache_async(svc_id, fp, &tgt, &q).await
                     {
                         hit.query_id = gen;
                         if idx > 0 {

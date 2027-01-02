@@ -722,26 +722,40 @@ pub async fn toggle_vocab(
     }
 }
 
-pub async fn delete_vocab(ctx: &AppContext, word: String) -> Vec<VocabEntry> {
-    let list = tokio::task::spawn_blocking(move || crate::core::vocab::delete_vocab(&word))
+pub async fn delete_vocab(ctx: &AppContext, word: String) -> bool {
+    let res = tokio::task::spawn_blocking(move || crate::core::vocab::delete_vocab(&word))
         .await
-        .map_err(|e| format!("删除失败：{e}")).and_then(|r| r);
-    committed_vocab(ctx, list).await
-}
-
-pub async fn bump_vocab_review(ctx: &AppContext, word: String) -> Vec<VocabEntry> {
-    let list = tokio::task::spawn_blocking(move || crate::core::vocab::bump_review(&word))
-        .await
-        .map_err(|e| format!("复习记录保存失败：{e}")).and_then(|r| r);
-    committed_vocab(ctx, list).await
-}
-
-async fn committed_vocab(ctx: &AppContext, result: Result<Vec<VocabEntry>, String>) -> Vec<VocabEntry> {
-    match result {
-        Ok(list) => { ctx.ui.emit(UiEvent::VocabUpdated); list }
+        .map_err(|e| format!("删除失败：{e}"))
+        .and_then(|r| r);
+    match res {
+        Ok(true) => {
+            ctx.ui.emit(UiEvent::VocabUpdated);
+            true
+        }
+        Ok(false) => false,
         Err(message) => {
-            ctx.ui.emit(UiEvent::ShowToast { message, active: false });
-            get_vocab().await
+            ctx.ui.emit(UiEvent::ShowToast {
+                message,
+                active: false,
+            });
+            false
+        }
+    }
+}
+
+pub async fn bump_vocab_review(ctx: &AppContext, word: String) -> Option<(u32, u64)> {
+    let res = tokio::task::spawn_blocking(move || crate::core::vocab::bump_review(&word))
+        .await
+        .map_err(|e| format!("复习记录保存失败：{e}"))
+        .and_then(|r| r);
+    match res {
+        Ok(updated) => updated,
+        Err(message) => {
+            ctx.ui.emit(UiEvent::ShowToast {
+                message,
+                active: false,
+            });
+            None
         }
     }
 }

@@ -11,6 +11,7 @@ use crate::services::TranslationResult;
 /// Centralized cache TTL and capacity limits.
 pub const TRANSLATION_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 pub const TRANSLATION_CACHE_CAP: usize = 256;
+pub const TRANSLATION_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const TTS_CACHE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 pub const TTS_CACHE_MAX_BYTES: u64 = 50 * 1024 * 1024;
 pub const TEMP_FILE_MAX_AGE: Duration = Duration::from_secs(60 * 60);
@@ -25,28 +26,42 @@ pub const JANITOR_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 struct CacheEntry<V> {
     value: V,
+    bytes: usize,
     inserted_at: Instant,
     last_hit_at: Instant,
 }
 
-/// Bounded in-memory cache with per-entry TTL and LRU eviction.
+/// Bounded in-memory cache with per-entry TTL, item cap, optional total byte budget, and LRU eviction.
 pub struct TtlCache<K, V> {
     map: HashMap<K, CacheEntry<V>>,
     ttl: Duration,
     cap: usize,
+    max_bytes: usize,
+    total_bytes: usize,
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
     pub fn new(ttl: Duration, cap: usize) -> Self {
+        Self::with_max_bytes(ttl, cap, usize::MAX)
+    }
+
+    pub fn with_max_bytes(ttl: Duration, cap: usize, max_bytes: usize) -> Self {
         Self {
             map: HashMap::new(),
             ttl,
             cap: cap.max(1),
+            max_bytes: max_bytes.max(1),
+            total_bytes: 0,
         }
     }
 
     pub fn remove(&mut self, key: &K) -> bool {
-        self.map.remove(key).is_some()
+        if let Some(old) = self.map.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn get(&mut self, key: &K) -> Option<V> {
@@ -56,7 +71,9 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
             .get(key)
             .map(|e| now.duration_since(e.inserted_at) >= self.ttl)?;
         if expired {
-            self.map.remove(key);
+            if let Some(old) = self.map.remove(key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            }
             return None;
         }
         if let Some(entry) = self.map.get_mut(key) {
@@ -67,26 +84,43 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
     }
 
     pub fn insert(&mut self, key: K, value: V) {
+        self.insert_weighted(key, value, 0);
+    }
+
+    pub fn insert_weighted(&mut self, key: K, value: V, bytes: usize) {
+        if bytes > self.max_bytes {
+            return;
+        }
         let now = Instant::now();
-        if self.map.len() >= self.cap && !self.map.contains_key(&key) {
+        if let Some(old) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        if self.map.len() >= self.cap || self.total_bytes.saturating_add(bytes) > self.max_bytes {
             self.purge_expired();
-            while self.map.len() >= self.cap {
+            while !self.map.is_empty()
+                && (self.map.len() >= self.cap
+                    || self.total_bytes.saturating_add(bytes) > self.max_bytes)
+            {
                 let oldest_key = self
                     .map
                     .iter()
                     .min_by_key(|(_, e)| e.last_hit_at)
                     .map(|(k, _)| k.clone());
                 if let Some(k) = oldest_key {
-                    self.map.remove(&k);
+                    if let Some(old) = self.map.remove(&k) {
+                        self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+                    }
                 } else {
                     break;
                 }
             }
         }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.map.insert(
             key,
             CacheEntry {
                 value,
+                bytes,
                 inserted_at: now,
                 last_hit_at: now,
             },
@@ -96,13 +130,21 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
     pub fn purge_expired(&mut self) -> usize {
         let now = Instant::now();
         let before = self.map.len();
-        self.map
-            .retain(|_, e| now.duration_since(e.inserted_at) < self.ttl);
+        let mut removed_bytes = 0usize;
+        self.map.retain(|_, e| {
+            let keep = now.duration_since(e.inserted_at) < self.ttl;
+            if !keep {
+                removed_bytes = removed_bytes.saturating_add(e.bytes);
+            }
+            keep
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
         before - self.map.len()
     }
 
     pub fn clear(&mut self) {
         self.map.clear();
+        self.total_bytes = 0;
     }
 
     #[cfg(test)]
@@ -343,19 +385,26 @@ impl HoverWordStore {
     fn dirty(&self) -> bool {
         self.shards.iter().any(|s| s.as_ref().is_some_and(|sh| sh.dirty))
     }
+}
 
-    fn shard_mut(&mut self, index: usize) -> &mut HoverShard {
-        if self.shards[index].is_none() {
-            let mut shard = HoverShard::default();
-            if let Some(rows) = read_bounded(&shard_path(index), SHARD_BYTES)
-                .and_then(|raw| serde_json::from_slice::<Vec<DiskRow>>(&raw).ok())
-            {
-                shard.restore(rows, index, now_secs());
-            }
-            self.shards[index] = Some(shard);
-        }
-        self.shards[index].as_mut().unwrap()
+fn load_shard_from_disk(index: usize) -> HoverShard {
+    let mut shard = HoverShard::default();
+    if let Some(rows) = read_bounded(&shard_path(index), SHARD_BYTES)
+        .and_then(|raw| serde_json::from_slice::<Vec<DiskRow>>(&raw).ok())
+    {
+        shard.restore(rows, index, now_secs());
     }
+    shard
+}
+
+fn ensure_shard_loaded(store: &Mutex<HoverWordStore>, index: usize) {
+    let already_loaded = store.lock_safe().shards[index].is_some();
+    if already_loaded {
+        return;
+    }
+    let loaded = load_shard_from_disk(index);
+    let mut guard = store.lock_safe();
+    guard.shards[index].get_or_insert(loaded);
 }
 
 
@@ -412,6 +461,64 @@ fn hover_word_store() -> &'static Mutex<HoverWordStore> {
     })
 }
 
+/// Fast non-blocking probe for an already-loaded hover cache shard.
+/// Returns `None` if the store or target shard has not been loaded from disk yet.
+fn try_get_hover_word_cache_loaded(
+    service_id: &str,
+    config_fp: u64,
+    target_lang: &str,
+    word: &str,
+) -> Option<Option<TranslationResult>> {
+    let store = HOVER_WORD_CACHE.get()?;
+    let key = hover_cache_key(service_id, config_fp, target_lang, word);
+    let idx = shard_id(&key);
+    let mut needs_flush = false;
+    let value = {
+        let mut guard = store.lock_safe();
+        let shard = guard.shards[idx].as_mut()?;
+        match shard.entries.get(key.as_str()) {
+            None => None,
+            Some(row) => {
+                if now_secs().saturating_sub(row.created) >= HOVER_TTL
+                    || row.value.service_id != service_id
+                    || !hover_result_has_valid_meaning(word, target_lang, &row.value)
+                {
+                    shard.remove(&key);
+                    needs_flush = true;
+                    None
+                } else {
+                    shard.touch(&key)
+                }
+            }
+        }
+    };
+    if needs_flush {
+        schedule_hover_cache_flush();
+    }
+    Some(value.as_deref().cloned())
+}
+
+/// Async hover persistent cache lookup: hits warm in-memory shards directly with zero thread
+/// handoff, and offloads cold store/shard disk reads onto Tokio's blocking pool so worker
+/// threads never stall on JSON parsing or legacy cache migration.
+pub async fn get_hover_word_cache_async(
+    service_id: &str,
+    config_fp: u64,
+    target_lang: &str,
+    word: &str,
+) -> Option<TranslationResult> {
+    if let Some(hit) = try_get_hover_word_cache_loaded(service_id, config_fp, target_lang, word) {
+        return hit;
+    }
+    let sid = service_id.to_string();
+    let tgt = target_lang.to_string();
+    let w = word.to_string();
+    tokio::task::spawn_blocking(move || get_hover_word_cache(&sid, config_fp, &tgt, &w))
+        .await
+        .ok()
+        .flatten()
+}
+
 pub fn get_hover_word_cache(
     service_id: &str,
     config_fp: u64,
@@ -419,10 +526,13 @@ pub fn get_hover_word_cache(
     word: &str,
 ) -> Option<TranslationResult> {
     let key = hover_cache_key(service_id, config_fp, target_lang, word);
+    let idx = shard_id(&key);
+    let store = hover_word_store();
+    ensure_shard_loaded(store, idx);
     let mut needs_flush = false;
     let value = {
-        let mut guard = hover_word_store().lock_safe();
-        let shard = guard.shard_mut(shard_id(&key));
+        let mut guard = store.lock_safe();
+        let shard = guard.shards[idx].as_mut()?;
         let row = shard.entries.get(key.as_str())?;
         if now_secs().saturating_sub(row.created) >= HOVER_TTL
             || row.value.service_id != service_id
@@ -549,10 +659,12 @@ pub fn put_hover_word_cache(
     stored.is_streaming = false;
     stored.is_finished = true;
     let bytes = entry_size(&key, &stored);
-    hover_word_store()
-        .lock_safe()
-        .shard_mut(shard_id(&key))
-        .insert(key, stored, now_secs(), bytes);
+    let idx = shard_id(&key);
+    let store = hover_word_store();
+    ensure_shard_loaded(store, idx);
+    if let Some(shard) = store.lock_safe().shards[idx].as_mut() {
+        shard.insert(key, stored, now_secs(), bytes);
+    }
     schedule_hover_cache_flush();
 }
 
@@ -830,6 +942,25 @@ mod tests {
         c.insert("y".to_string(), 20);
         c.clear();
         assert_eq!(c.len(), 0);
+    }
+
+    #[test]
+    fn ttl_cache_respects_byte_budget_and_skips_oversized_entries() {
+        let mut c = TtlCache::with_max_bytes(Duration::from_secs(60), 16, 100);
+        c.insert_weighted("a".to_string(), 1, 60);
+        c.insert_weighted("b".to_string(), 2, 40);
+        assert_eq!(c.len(), 2);
+        // Oversized single entry must be skipped without evicting existing entries.
+        c.insert_weighted("huge".to_string(), 99, 150);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c.get(&"a".to_string()), Some(1));
+        // Inserting "c" (50B) evicts LRU ("b") so total_bytes stays <= 100.
+        std::thread::sleep(Duration::from_millis(2));
+        let _ = c.get(&"a".to_string());
+        c.insert_weighted("c".to_string(), 3, 40);
+        assert_eq!(c.get(&"a".to_string()), Some(1));
+        assert_eq!(c.get(&"b".to_string()), None);
+        assert_eq!(c.get(&"c".to_string()), Some(3));
     }
 
     #[test]

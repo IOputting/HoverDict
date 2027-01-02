@@ -424,22 +424,39 @@ where
     }
 }
 
-pub(super) fn recognize_lines_adaptive(rgb: &RgbImage, can_double: bool) -> (Vec<OcrBlock>, bool) {
+pub(super) fn recognize_lines_adaptive(
+    rgb: &RgbImage,
+    can_double: bool,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> (Vec<OcrBlock>, bool) {
+    if is_cancelled() {
+        return (Vec::new(), false);
+    }
     let (w, h) = rgb.dimensions();
     let doubled = can_double && needs_2x_upscale(rgb);
     let at_size = |rw: u32, rh: u32| {
+        if is_cancelled() {
+            return (Vec::new(), false);
+        }
         if (rw, rh) == (w, h) {
-            return recognize_tile_lines(rgb, 0, 0, 1.0, 1.0);
+            return recognize_tile_lines(rgb, 0, 0, 1.0, 1.0, is_cancelled);
         }
         let scaled = imageops::resize(rgb, rw, rh, imageops::FilterType::Lanczos3);
-        recognize_tile_lines(&scaled, 0, 0, rw as f32 / w as f32, rh as f32 / h as f32)
+        recognize_tile_lines(
+            &scaled,
+            0,
+            0,
+            rw as f32 / w as f32,
+            rh as f32 / h as f32,
+            is_cancelled,
+        )
     };
     let (mut lines, filtered) = if doubled {
         at_size(w * 2, h * 2)
     } else {
         at_size(w, h)
     };
-    if !filtered && w >= 16 && h >= 16 {
+    if !filtered && !is_cancelled() && w >= 16 && h >= 16 {
         let height = lines
             .iter()
             .filter(|b| is_retry_eligible_line(&b.text))
@@ -447,6 +464,9 @@ pub(super) fn recognize_lines_adaptive(rgb: &RgbImage, can_double: bool) -> (Vec
             .max()
             .unwrap_or(0);
         retry_once(&mut lines, || {
+            if is_cancelled() {
+                return Vec::new();
+            }
             if doubled {
                 at_size(w, h).0
             } else if height >= 48 {

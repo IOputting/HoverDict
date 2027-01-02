@@ -6,7 +6,7 @@ use super::super::super::blocks::{
     build_line_blocks_from_spans, filter_dense_graphic_words, WordSpan,
 };
 use super::super::super::preprocess::{
-    binarize_crop_adaptive, extract_white_text_mask, pad_border_rgb, pad_white,
+    binarize_crop_adaptive, extract_white_text_mask, gray_has_ink, pad_border_rgb, pad_white,
 };
 use super::super::super::word_hit::{
     clean_word_token, filter_en_boxes_overlapping_cjk, is_cjk, split_mixed_script_boxes, OcrBox,
@@ -73,28 +73,46 @@ fn recognize_tile_spans(
     oy: i32,
     sx: f32,
     sy: f32,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> (Vec<WordSpan>, bool) {
+    if is_cancelled() {
+        return (Vec::new(), false);
+    }
     let Some(_com) = crate::platform::ComApartment::enter() else {
         return (Vec::new(), false);
     };
     let mut best_res = recognize_rgb(rgb);
-    let best_text = best_res.as_ref().map(ocr_result_text).unwrap_or_default();
+    let mut best_text = best_res.as_ref().map(ocr_result_text).unwrap_or_default();
     let mut best_score = score_ocr_text(&best_text);
 
-    if best_text.is_empty() || looks_garbled_latin(&best_text) {
-        for candidate_gray in [
-            extract_white_text_mask(rgb, 1),
-            binarize_crop_adaptive(rgb, 1),
-        ] {
-            if let Some(res) = recognize_gray(&candidate_gray) {
+    if (best_text.is_empty() || looks_garbled_latin(&best_text)) && !is_cancelled() {
+        let white_mask = extract_white_text_mask(rgb, 1);
+        if gray_has_ink(&white_mask) && !is_cancelled() {
+            if let Some(res) = recognize_gray(&white_mask) {
                 let txt = ocr_result_text(&res);
                 let sc = score_ocr_text(&txt);
                 if !txt.is_empty() && sc > best_score {
                     best_score = sc;
+                    best_text = txt;
                     best_res = Some(res);
                 }
             }
         }
+        if (best_text.is_empty() || looks_garbled_latin(&best_text)) && !is_cancelled() {
+            let adapt = binarize_crop_adaptive(rgb, 1);
+            if gray_has_ink(&adapt) && adapt.as_raw() != white_mask.as_raw() && !is_cancelled() {
+                if let Some(res) = recognize_gray(&adapt) {
+                    let txt = ocr_result_text(&res);
+                    let sc = score_ocr_text(&txt);
+                    if !txt.is_empty() && sc > best_score {
+                        best_res = Some(res);
+                    }
+                }
+            }
+        }
+    }
+    if is_cancelled() {
+        return (Vec::new(), false);
     }
     let Some(res) = best_res else {
         return (Vec::new(), false);
@@ -115,8 +133,9 @@ pub(super) fn recognize_tile_lines(
     oy: i32,
     sx: f32,
     sy: f32,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> (Vec<OcrBlock>, bool) {
-    let (spans, filtered_all) = recognize_tile_spans(rgb, ox, oy, sx, sy);
+    let (spans, filtered_all) = recognize_tile_spans(rgb, ox, oy, sx, sy, is_cancelled);
     let lines = build_line_blocks_from_spans(spans);
     (lines, filtered_all)
 }
@@ -321,7 +340,13 @@ fn compute_axis_tiles(dim: u32, max_dim: u32, overlap: u32) -> Vec<(u32, u32)> {
     out
 }
 
-pub fn ocr_rgb_lines(rgb: &image::RgbImage) -> WinOcrLinesOutcome {
+pub fn ocr_rgb_lines_cancellable(
+    rgb: &image::RgbImage,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> WinOcrLinesOutcome {
+    if is_cancelled() {
+        return WinOcrLinesOutcome::Empty;
+    }
     let Some(_com) = crate::platform::ComApartment::enter() else {
         return WinOcrLinesOutcome::Empty;
     };
@@ -348,9 +373,21 @@ pub fn ocr_rgb_lines(rgb: &image::RgbImage) -> WinOcrLinesOutcome {
             tile_specs
                 .into_iter()
                 .map(|(tx, ty, tw, th)| {
+                    if is_cancelled() {
+                        return (
+                            TileBounds {
+                                x: tx as i32,
+                                y: ty as i32,
+                                w: tw as i32,
+                                h: th as i32,
+                            },
+                            Vec::new(),
+                            false,
+                        );
+                    }
                     let tile = image::imageops::crop_imm(rgb, tx, ty, tw, th).to_image();
                     let (spans, filtered) =
-                        recognize_tile_spans(&tile, tx as i32, ty as i32, 1.0, 1.0);
+                        recognize_tile_spans(&tile, tx as i32, ty as i32, 1.0, 1.0, is_cancelled);
                     (
                         TileBounds {
                             x: tx as i32,
@@ -367,15 +404,36 @@ pub fn ocr_rgb_lines(rgb: &image::RgbImage) -> WinOcrLinesOutcome {
             // Run independent tiles concurrently (up to 4 at a time) and merge seam-aware spans.
             let mut all_res = Vec::with_capacity(tile_specs.len());
             for chunk in tile_specs.chunks(4) {
+                if is_cancelled() {
+                    return WinOcrLinesOutcome::Empty;
+                }
                 let chunk_res: Vec<(TileBounds, Vec<WordSpan>, bool)> = std::thread::scope(|s| {
                     let handles: Vec<_> = chunk
                         .iter()
                         .map(|&(tx, ty, tw, th)| {
                             s.spawn(move || {
+                                if is_cancelled() {
+                                    return (
+                                        TileBounds {
+                                            x: tx as i32,
+                                            y: ty as i32,
+                                            w: tw as i32,
+                                            h: th as i32,
+                                        },
+                                        Vec::new(),
+                                        false,
+                                    );
+                                }
                                 let tile =
                                     image::imageops::crop_imm(rgb, tx, ty, tw, th).to_image();
-                                let (spans, filtered) =
-                                    recognize_tile_spans(&tile, tx as i32, ty as i32, 1.0, 1.0);
+                                let (spans, filtered) = recognize_tile_spans(
+                                    &tile,
+                                    tx as i32,
+                                    ty as i32,
+                                    1.0,
+                                    1.0,
+                                    is_cancelled,
+                                );
                                 (
                                     TileBounds {
                                         x: tx as i32,
@@ -406,6 +464,9 @@ pub fn ocr_rgb_lines(rgb: &image::RgbImage) -> WinOcrLinesOutcome {
             }
             all_res
         };
+        if is_cancelled() {
+            return WinOcrLinesOutcome::Empty;
+        }
         let mut any_filtered_all = false;
         let mut tile_spans = Vec::with_capacity(tile_results.len());
         for (bounds, spans, tile_filtered_all) in tile_results {
@@ -418,8 +479,12 @@ pub fn ocr_rgb_lines(rgb: &image::RgbImage) -> WinOcrLinesOutcome {
         (merged, any_filtered_all)
     } else {
         let can_double = ow * 2 <= max_dim && oh * 2 <= max_dim && (ow < 1400 || oh < 600);
-        screenshot::recognize_lines_adaptive(rgb, can_double)
+        screenshot::recognize_lines_adaptive(rgb, can_double, is_cancelled)
     };
+
+    if is_cancelled() {
+        return WinOcrLinesOutcome::Empty;
+    }
 
     let lines: Vec<OcrBlock> = lines
         .into_iter()

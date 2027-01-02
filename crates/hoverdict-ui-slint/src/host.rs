@@ -15,7 +15,8 @@ use hoverdict_core::platform::cursor::probe_exact_cursor;
 use hoverdict_core::services::TranslationResult;
 use hoverdict_core::state::ThemeInfo;
 use hoverdict_core::ui_host::{
-    compute_overlay_layout, resolve_dark, AppContext, OverlayLayout, UiEvent, UiHost, WindowId,
+    compute_overlay_layout, resolve_dark, AppContext, OverlayBlockUpdate, OverlayLayout, UiEvent,
+    UiHost, WindowId,
 };
 use slint::winit_030::{winit, EventResult, WinitWindowAccessor};
 use slint::{CloseRequestResponse, ComponentHandle};
@@ -173,6 +174,14 @@ impl WindowCache {
             .unwrap_or(false)
     }
 
+    fn any_window_visible(&self) -> bool {
+        self.snaps
+            .lock()
+            .ok()
+            .map(|m| m.values().any(|s| s.visible && !s.minimized))
+            .unwrap_or(false)
+    }
+
     fn set_outer_rect(&self, id: WindowId, rect: Option<(i32, i32, i32, i32, f64)>) {
         if let Ok(mut m) = self.snaps.lock() {
             m.entry(id).or_default().outer_rect = rect;
@@ -263,10 +272,68 @@ impl PendingTranslateResults {
     }
 }
 
+#[derive(Default)]
+struct OverlayUpdateQueue {
+    seq: u64,
+    updates: Vec<OverlayBlockUpdate>,
+    idx_pos: HashMap<usize, usize>,
+}
+
+struct PendingOverlayUpdates {
+    queue: Mutex<OverlayUpdateQueue>,
+    drain_scheduled: AtomicBool,
+}
+
+impl PendingOverlayUpdates {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(OverlayUpdateQueue::default()),
+            drain_scheduled: AtomicBool::new(false),
+        }
+    }
+
+    /// Coalesce overlay block updates per `(seq, idx)` so burst batch completions drain in a
+    /// single UI-thread wakeup and single region sync.
+    fn enqueue(&self, upd: OverlayBlockUpdate) -> bool {
+        if let Ok(mut q) = self.queue.lock() {
+            if upd.seq < q.seq {
+                return false;
+            }
+            if upd.seq > q.seq {
+                q.seq = upd.seq;
+                q.updates.clear();
+                q.idx_pos.clear();
+            }
+            if let Some(&pos) = q.idx_pos.get(&upd.idx) {
+                q.updates[pos] = upd;
+            } else {
+                let pos = q.updates.len();
+                q.idx_pos.insert(upd.idx, pos);
+                q.updates.push(upd);
+            }
+        }
+        self.drain_scheduled
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    fn drain(&self) -> Vec<OverlayBlockUpdate> {
+        self.drain_scheduled.store(false, Ordering::SeqCst);
+        self.queue
+            .lock()
+            .map(|mut q| {
+                q.idx_pos.clear();
+                std::mem::take(&mut q.updates)
+            })
+            .unwrap_or_default()
+    }
+}
+
 pub struct SlintHost {
     cache: Arc<WindowCache>,
     ctx_slot: OnceLock<std::sync::Weak<AppContext>>,
     pending_results: Arc<PendingTranslateResults>,
+    pending_overlay_updates: Arc<PendingOverlayUpdates>,
 }
 
 impl SlintHost {
@@ -275,6 +342,7 @@ impl SlintHost {
             cache: Arc::new(WindowCache::new()),
             ctx_slot: OnceLock::new(),
             pending_results: Arc::new(PendingTranslateResults::new()),
+            pending_overlay_updates: Arc::new(PendingOverlayUpdates::new()),
         })
     }
 
@@ -421,7 +489,9 @@ impl SlintUiRegistry {
             g.set_font_size(theme.font_size as f32);
             g.set_font_family(font.into());
             apply_window_titlebar_theme(w.window(), theme.dark);
-            ctrl.on_resized(w, &self.ctx);
+            let visible =
+                self.cache.is_visible(WindowId::Mini) && !self.cache.is_minimized(WindowId::Mini);
+            ctrl.on_font_size_changed(w, &self.ctx, theme.font_size, visible);
         }
         if let Some((w, _)) = &self.pop {
             let g = w.global::<Theme>();
@@ -579,10 +649,19 @@ impl SlintUiRegistry {
                                                     UI_REG.with(|cell| {
                                                         if let Some(reg) = cell.borrow().as_ref() {
                                                             if let Some((w, ctrl)) = &reg.mini {
-                                                                if restored_from_min {
-                                                                    ctrl.sync_on_show(w, &reg.ctx);
+                                                                if !reg.cache.is_visible(WindowId::Mini)
+                                                                    || reg.cache.is_minimized(WindowId::Mini)
+                                                                {
+                                                                    ctrl.mark_layout_dirty();
+                                                                    return;
                                                                 }
-                                                                ctrl.on_resized(w, &reg.ctx);
+                                                                if restored_from_min {
+                                                                    if !ctrl.sync_on_show(w, &reg.ctx) {
+                                                                        ctrl.on_resized(w, &reg.ctx);
+                                                                    }
+                                                                } else {
+                                                                    ctrl.on_resized(w, &reg.ctx);
+                                                                }
                                                                 w.window().request_redraw();
                                                             }
                                                         }
@@ -594,8 +673,9 @@ impl SlintUiRegistry {
                                                 UI_REG.with(|cell| {
                                                     if let Some(reg) = cell.borrow().as_ref() {
                                                         if let Some((w, ctrl)) = &reg.mini {
-                                                            ctrl.sync_on_show(w, &reg.ctx);
-                                                            ctrl.on_resized(w, &reg.ctx);
+                                                            if !ctrl.sync_on_show(w, &reg.ctx) {
+                                                                ctrl.on_resized(w, &reg.ctx);
+                                                            }
                                                             w.window().request_redraw();
                                                         }
                                                     }
@@ -1423,7 +1503,9 @@ impl SlintUiRegistry {
         }
         self.cache.set_visible(WindowId::Mini, false);
         self.cache.set_minimized(WindowId::Mini, false);
-        trim_process_working_set();
+        if !self.cache.any_window_visible() {
+            trim_process_working_set();
+        }
     }
 
     fn hide_window_now(&mut self, id: WindowId) {
@@ -1490,7 +1572,9 @@ impl SlintUiRegistry {
                     let _ = win.hide();
                 }
                 self.cache.set_visible(WindowId::Overlay, false);
-                trim_process_working_set();
+                if !self.cache.any_window_visible() {
+                    trim_process_working_set();
+                }
             }
             WindowId::Settings => {
                 if let Some((win, ctrl)) = &self.settings {
@@ -1501,7 +1585,9 @@ impl SlintUiRegistry {
                                     let _ = win.hide();
                                 }
                                 reg.cache.set_visible(WindowId::Settings, false);
-                                trim_process_working_set();
+                                if !reg.cache.any_window_visible() {
+                                    trim_process_working_set();
+                                }
                             }
                         });
                     });
@@ -2195,7 +2281,7 @@ impl SlintUiRegistry {
                     ctrl.refresh_star(win);
                 }
                 if let Some((win, ctrl)) = &self.settings {
-                    ctrl.refresh_vocab_and_history(win);
+                    ctrl.refresh_vocab(win);
                 }
             }
             UiEvent::HistoryCleared => {
@@ -2203,12 +2289,12 @@ impl SlintUiRegistry {
                     ctrl.forget_history(win);
                 }
                 if let Some((win, ctrl)) = &self.settings {
-                    ctrl.refresh_vocab_and_history(win);
+                    ctrl.refresh_history(win);
                 }
             }
             UiEvent::HistoryUpdated => {
                 if let Some((win, ctrl)) = &self.settings {
-                    ctrl.refresh_vocab_and_history(win);
+                    ctrl.refresh_history(win);
                 }
             }
         }
@@ -2513,6 +2599,25 @@ impl UiHost for SlintHost {
             }
             return;
         }
+        if let UiEvent::OverlayBlockUpdate(upd) = event {
+            if self.pending_overlay_updates.enqueue(upd) {
+                let pending = Arc::clone(&self.pending_overlay_updates);
+                let _ = slint::invoke_from_event_loop(move || {
+                    let batch = pending.drain();
+                    if batch.is_empty() {
+                        return;
+                    }
+                    UI_REG.with(|cell| {
+                        if let Some(reg) = cell.borrow_mut().as_mut() {
+                            if let Some((win, ctrl)) = &reg.overlay {
+                                ctrl.apply_block_updates(win, batch);
+                            }
+                        }
+                    });
+                });
+            }
+            return;
+        }
         let _ = slint::invoke_from_event_loop(move || {
             UI_REG.with(|cell| {
                 if let Some(reg) = cell.borrow_mut().as_mut() {
@@ -2550,8 +2655,9 @@ pub(crate) fn hide_all_snip_windows_now() {
 
 #[cfg(test)]
 mod hover_edit_tests {
-    use super::{is_small_click_movement, PendingTranslateResults};
+    use super::{is_small_click_movement, PendingOverlayUpdates, PendingTranslateResults};
     use hoverdict_core::services::empty_result;
+    use hoverdict_core::ui_host::OverlayBlockUpdate;
 
     #[test]
     fn small_click_movement_allows_minor_jitter_and_rejects_drag() {
@@ -2597,5 +2703,50 @@ mod hover_edit_tests {
         assert_eq!(batch.len(), 1);
         assert!(batch[0].is_finished);
         assert_eq!(batch[0].translated_text, "hello world");
+    }
+
+    #[test]
+    fn overlay_update_coalescer_drops_stale_seq_and_deduplicates_idx() {
+        let q = PendingOverlayUpdates::new();
+        assert!(q.enqueue(OverlayBlockUpdate {
+            seq: 1,
+            idx: 0,
+            text: "old".into(),
+            error: None,
+        }));
+        // Newer seq supersedes seq 1
+        assert!(!q.enqueue(OverlayBlockUpdate {
+            seq: 2,
+            idx: 0,
+            text: "first".into(),
+            error: None,
+        }));
+        // Stale seq 1 is ignored
+        assert!(!q.enqueue(OverlayBlockUpdate {
+            seq: 1,
+            idx: 1,
+            text: "stale".into(),
+            error: None,
+        }));
+        // Same idx in seq 2 replaces previous value
+        assert!(!q.enqueue(OverlayBlockUpdate {
+            seq: 2,
+            idx: 0,
+            text: "updated".into(),
+            error: None,
+        }));
+        assert!(!q.enqueue(OverlayBlockUpdate {
+            seq: 2,
+            idx: 1,
+            text: "second".into(),
+            error: None,
+        }));
+        let batch = q.drain();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].seq, 2);
+        assert_eq!(batch[0].idx, 0);
+        assert_eq!(batch[0].text, "updated");
+        assert_eq!(batch[1].idx, 1);
+        assert_eq!(batch[1].text, "second");
     }
 }

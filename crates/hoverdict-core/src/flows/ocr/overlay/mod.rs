@@ -177,7 +177,8 @@ pub(super) async fn run_ocr_blocks_overlay(
 
     // Run CPU-intensive pixel color sampling, obstacle-free margin scanning, and adaptive
     // backdrop synthesis on the blocking pool so the 2-thread Tokio runtime stays responsive.
-    let Ok((styled_blocks, mut work_items, text_rects, first_dark, truncated_blocks)) =
+    let st_style = Arc::clone(&ctx.state);
+    let Ok(Some((styled_blocks, mut work_items, text_rects, first_dark, truncated_blocks))) =
         tokio::task::spawn_blocking(move || {
             let mut raw_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
             let mut orig_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
@@ -191,6 +192,9 @@ pub(super) async fn run_ocr_blocks_overlay(
             let mut truncated_blocks = 0usize;
 
             for mut b in blocks {
+                if st_style.overlay.seq.load(Ordering::SeqCst) != seq {
+                    return None;
+                }
                 // A native OCR line may straddle an inline formula. Keep that line on screen.
                 if regions_owned.iter().any(|r| r.intersects(b.x, b.y, b.w, b.h)) {
                     formula_skipped += 1;
@@ -327,8 +331,11 @@ pub(super) async fn run_ocr_blocks_overlay(
                     item.0 = new_idx;
                 }
                 if work_items.is_empty() && qrs.is_empty() {
-                    return (Vec::new(), work_items, text_rects, first_dark, truncated_blocks);
+                    return Some((Vec::new(), work_items, text_rects, first_dark, truncated_blocks));
                 }
+            }
+            if st_style.overlay.seq.load(Ordering::SeqCst) != seq {
+                return None;
             }
 
             // Build ready-to-render QR link overlay blocks before dropping `rgb`.
@@ -471,13 +478,13 @@ pub(super) async fn run_ocr_blocks_overlay(
                 .chain(qr_blocks)
                 .collect();
 
-            (
+            Some((
                 styled_blocks,
                 work_items,
                 text_rects,
                 first_dark,
                 truncated_blocks,
-            )
+            ))
         })
         .await
     else {

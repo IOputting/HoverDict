@@ -9,16 +9,25 @@ use std::path::PathBuf;
 use super::word_hit::OcrBox;
 pub(super) use win_ocr::WinOcrLinesOutcome;
 
-pub(super) fn run_windows_ocr(path: &PathBuf) -> Option<String> {
-    win_ocr::ocr_file(path)
+pub(super) fn run_windows_ocr_cancellable(
+    path: &PathBuf,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<String> {
+    win_ocr::ocr_file_cancellable(path, is_cancelled)
 }
 
-pub(super) fn run_windows_ocr_rgb(rgb: &RgbImage) -> Option<String> {
-    win_ocr::ocr_rgb(rgb)
+pub(super) fn run_windows_ocr_rgb_cancellable(
+    rgb: &RgbImage,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<String> {
+    win_ocr::ocr_rgb_cancellable(rgb, is_cancelled)
 }
 
-pub(super) fn run_windows_ocr_rgb_lines(rgb: &RgbImage) -> WinOcrLinesOutcome {
-    win_ocr::ocr_rgb_lines(rgb)
+pub(super) fn run_windows_ocr_rgb_lines_cancellable(
+    rgb: &RgbImage,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> WinOcrLinesOutcome {
+    win_ocr::ocr_rgb_lines_cancellable(rgb, is_cancelled)
 }
 
 pub(super) fn run_windows_ocr_boxes_rgb(rgb: &RgbImage, scale: u32) -> Vec<Vec<OcrBox>> {

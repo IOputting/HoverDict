@@ -275,6 +275,8 @@ struct MiniInner {
     history_epoch: u64,
     auto_copied_qid: u64,
     pinned: bool,
+    layout_dirty: bool,
+    built_font_size: u32,
 }
 
 impl Default for MiniInner {
@@ -299,6 +301,8 @@ impl Default for MiniInner {
             history_epoch: controller::history_epoch(),
             auto_copied_qid: 0,
             pinned: false,
+            layout_dirty: false,
+            built_font_size: 0,
         }
     }
 }
@@ -910,6 +914,7 @@ impl MiniController {
             g.pending_service = None;
             g.flows.clear();
             g.sel.clear_all();
+            g.layout_dirty = false;
             for card in &mut g.cards {
                 card.copy_flashed = false;
                 if !card.result.as_ref().is_some_and(|r| r.is_finished && !r.is_streaming) {
@@ -923,13 +928,58 @@ impl MiniController {
         win.set_cards(ModelRc::from(Rc::new(VecModel::<ServiceCardItem>::default())));
     }
 
-    pub fn sync_on_show(&self, win: &MiniWindow, ctx: &Arc<AppContext>) {
+    /// Rebuild Slint card models on show when they were cleared on hide or marked dirty
+    /// while hidden (e.g. font size or width changed). Returns `true` if a rebuild ran.
+    pub fn sync_on_show(&self, win: &MiniWindow, ctx: &Arc<AppContext>) -> bool {
         let needs_rebuild = self
             .inner
             .lock()
-            .map(|g| !g.cards.is_empty() && win.get_cards().row_count() == 0)
+            .map(|g| !g.cards.is_empty() && (win.get_cards().row_count() == 0 || g.layout_dirty))
             .unwrap_or(false);
         if needs_rebuild {
+            sync_cards_to_ui(win, ctx, &self.inner);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn mark_layout_dirty(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            if !g.cards.is_empty() {
+                g.layout_dirty = true;
+            }
+        }
+    }
+
+    /// Rebuild cards only when `font_size` actually changed AND the window is visible;
+    /// pure dark/light toggles are handled reactively by `Theme.*` with zero rebuild cost,
+    /// and font changes while hidden/minimized are deferred until `sync_on_show`.
+    pub fn on_font_size_changed(
+        &self,
+        win: &MiniWindow,
+        ctx: &Arc<AppContext>,
+        font_size: u32,
+        visible: bool,
+    ) {
+        let should_rebuild_now = self
+            .inner
+            .lock()
+            .map(|mut g| {
+                if g.cards.is_empty() || g.built_font_size == font_size {
+                    return false;
+                }
+                if visible {
+                    g.sel.clear_all();
+                    true
+                } else {
+                    g.layout_dirty = true;
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if should_rebuild_now {
+            clear_selection_ui(win);
             sync_cards_to_ui(win, ctx, &self.inner);
         }
     }
@@ -2348,6 +2398,15 @@ fn build_card_item(
     }
 }
 
+fn effective_mini_font_size(win: &MiniWindow, cfg_font_size: u32) -> u32 {
+    let ui_fs = win.global::<crate::Theme>().get_font_size().round() as u32;
+    if ui_fs >= 10 {
+        ui_fs
+    } else {
+        cfg_font_size
+    }
+}
+
 fn sync_single_card_to_ui(
     win: &MiniWindow,
     ctx: &Arc<AppContext>,
@@ -2360,7 +2419,8 @@ fn sync_single_card_to_ui(
         return;
     };
     let cfg = ctx.state.config_snapshot();
-    let m = card_layout_metrics(win, cfg.font_size);
+    let font_size = effective_mini_font_size(win, cfg.font_size);
+    let m = card_layout_metrics(win, font_size);
 
     let updated: Option<(usize, ServiceCardItem)> = {
         let Ok(mut g) = inner.lock() else { return };
@@ -2392,10 +2452,13 @@ fn sync_single_card_to_ui(
 fn sync_cards_to_ui(win: &MiniWindow, ctx: &Arc<AppContext>, inner: &Arc<Mutex<MiniInner>>) {
     let cfg = ctx.state.config_snapshot();
     let hide_failed = cfg.hide_failed_services;
-    let m = card_layout_metrics(win, cfg.font_size);
+    let font_size = effective_mini_font_size(win, cfg.font_size);
+    let m = card_layout_metrics(win, font_size);
 
     let items: Vec<ServiceCardItem> = {
         let Ok(mut g) = inner.lock() else { return };
+        g.layout_dirty = false;
+        g.built_font_size = font_size;
         let total = g.cards.len();
         let hidden_count = g
             .cards

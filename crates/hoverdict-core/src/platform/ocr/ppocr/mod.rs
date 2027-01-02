@@ -32,62 +32,78 @@ pub fn recognize_line_blocks(
     rec_model: &str,
     cpu_threads: u32,
 ) -> Result<Vec<OcrBlock>, String> {
-    recognize_protected_lines(rgb, det_model, rec_model, cpu_threads, &[])
+    recognize_protected_lines_cancellable(rgb, det_model, rec_model, cpu_threads, &[], &|| false)
 }
 
-pub(super) fn recognize_protected_lines(
+pub(super) fn recognize_protected_lines_cancellable(
     rgb: &RgbImage,
     det_model: &str,
     rec_model: &str,
     cpu_threads: u32,
     regions: &[formula::Region],
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<OcrBlock>, String> {
+    if is_cancelled() {
+        return Err("已取消".into());
+    }
     let (ow, oh) = rgb.dimensions();
     if ow == 0 || oh == 0 {
         return Ok(Vec::new());
     }
     let started = std::time::Instant::now();
     let max_side = if ow.max(oh) > 1920 { 1920 } else { 1600 };
-    runtime::with_session_pair(det_model, rec_model, cpu_threads, |det_entry, rec_entry| {
-        let mut boxes = det::run_det(det_entry, rgb, max_side)?;
-        if !regions.is_empty() {
-            boxes = fragments::split_for_recognition(rgb, boxes, regions);
-        }
-        let det_count = boxes.len();
-        if boxes.is_empty() {
+    runtime::with_session_pair_cancellable(
+        det_model,
+        rec_model,
+        cpu_threads,
+        is_cancelled,
+        |det_entry, rec_entry| {
+            let mut boxes = det::run_det(det_entry, rgb, max_side)?;
+            if is_cancelled() {
+                return Err("已取消".into());
+            }
+            if !regions.is_empty() {
+                boxes = fragments::split_for_recognition(rgb, boxes, regions);
+            }
+            let det_count = boxes.len();
+            if boxes.is_empty() {
+                crate::core::log::info(
+                    "ocr",
+                    &format!(
+                        "ppocr det={det_model} rec={rec_model} det_boxes=0 rec_lines=0 elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    ),
+                );
+                return Ok(Vec::new());
+            }
+            let lines = rec::run_rec_batch_cancellable(rec_entry, rgb, &boxes, is_cancelled)?;
+            if is_cancelled() {
+                return Err("已取消".into());
+            }
+            let rec_count = lines.len();
+            let refined = refine_ppocr_line_boxes(rgb, &lines);
             crate::core::log::info(
                 "ocr",
                 &format!(
-                    "ppocr det={det_model} rec={rec_model} det_boxes=0 rec_lines=0 elapsed_ms={}",
+                    "ppocr det={det_model} rec={rec_model} det_boxes={det_count} rec_lines={rec_count} elapsed_ms={}",
                     started.elapsed().as_millis()
                 ),
             );
-            return Ok(Vec::new());
-        }
-        let lines = rec::run_rec_batch(rec_entry, rgb, &boxes)?;
-        let rec_count = lines.len();
-        let refined = refine_ppocr_line_boxes(rgb, &lines);
-        crate::core::log::info(
-            "ocr",
-            &format!(
-                "ppocr det={det_model} rec={rec_model} det_boxes={det_count} rec_lines={rec_count} elapsed_ms={}",
-                started.elapsed().as_millis()
-            ),
-        );
-        Ok(lines
-            .into_iter()
-            .zip(refined)
-            .map(|((_, text, _), (x, y, w, h))| OcrBlock {
-                text,
-                x,
-                y,
-                w: w.max(1),
-                h: h.max(1),
-                line_count: 1,
-                avg_line_h: h.max(1),
-            })
-            .collect())
-    })
+            Ok(lines
+                .into_iter()
+                .zip(refined)
+                .map(|((_, text, _), (x, y, w, h))| OcrBlock {
+                    text,
+                    x,
+                    y,
+                    w: w.max(1),
+                    h: h.max(1),
+                    line_count: 1,
+                    avg_line_h: h.max(1),
+                })
+                .collect())
+        },
+    )
 }
 
 /// Refine PP-OCR unclipped layout boxes back to true glyph ink bounds using DBNet core boxes
@@ -374,7 +390,27 @@ pub fn recognize_text(
     rec_model: &str,
     cpu_threads: u32,
 ) -> Result<String, String> {
-    let lines = recognize_line_blocks(rgb, det_model, rec_model, cpu_threads)?;
+    recognize_text_cancellable(rgb, det_model, rec_model, cpu_threads, &|| false)
+}
+
+pub(super) fn recognize_text_cancellable(
+    rgb: &RgbImage,
+    det_model: &str,
+    rec_model: &str,
+    cpu_threads: u32,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<String, String> {
+    let lines = recognize_protected_lines_cancellable(
+        rgb,
+        det_model,
+        rec_model,
+        cpu_threads,
+        &[],
+        is_cancelled,
+    )?;
+    if is_cancelled() {
+        return Err("已取消".into());
+    }
     let grouped = super::blocks::group_lines_into_blocks(lines);
     Ok(grouped
         .into_iter()
@@ -397,7 +433,11 @@ pub(super) fn recognize_hover_boxes(
     det_model: &str,
     rec_model: &str,
     cpu_threads: u32,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<PpocrHoverResult, String> {
+    if is_cancelled() {
+        return Err("已取消".into());
+    }
     let (ow, oh) = rgb.dimensions();
     if ow == 0 || oh == 0 {
         return Ok(PpocrHoverResult {
@@ -405,29 +445,41 @@ pub(super) fn recognize_hover_boxes(
             line_confs: Vec::new(),
         });
     }
-    runtime::with_session_pair(det_model, rec_model, cpu_threads, |det_entry, rec_entry| {
-        let boxes = det::run_det(det_entry, rgb, 640)?;
-        if boxes.is_empty() {
-            return Ok(PpocrHoverResult {
-                boxes: Vec::new(),
-                line_confs: Vec::new(),
-            });
-        }
-        let lines = rec::run_rec_batch(rec_entry, rgb, &boxes)?;
-        let refined = refine_ppocr_line_boxes(rgb, &lines);
-        let mut word_boxes: Vec<OcrBox> = Vec::with_capacity(lines.len() * 3);
-        let mut line_confs: Vec<(i32, i32, i32, i32, f32)> = Vec::with_capacity(lines.len());
-        for ((_, text, conf), (rx, ry, rw, rh)) in lines.into_iter().zip(refined) {
-            let rw = rw.max(1);
-            let rh = rh.max(1);
-            line_confs.push((rx, ry, rw, rh, conf));
-            split_line_to_word_boxes(&text, rx, ry, rw, rh, &mut word_boxes);
-        }
-        Ok(PpocrHoverResult {
-            boxes: split_mixed_script_boxes(&word_boxes),
-            line_confs,
-        })
-    })
+    runtime::with_session_pair_cancellable(
+        det_model,
+        rec_model,
+        cpu_threads,
+        is_cancelled,
+        |det_entry, rec_entry| {
+            let boxes = det::run_det(det_entry, rgb, 640)?;
+            if is_cancelled() {
+                return Err("已取消".into());
+            }
+            if boxes.is_empty() {
+                return Ok(PpocrHoverResult {
+                    boxes: Vec::new(),
+                    line_confs: Vec::new(),
+                });
+            }
+            let lines = rec::run_rec_batch_cancellable(rec_entry, rgb, &boxes, is_cancelled)?;
+            if is_cancelled() {
+                return Err("已取消".into());
+            }
+            let refined = refine_ppocr_line_boxes(rgb, &lines);
+            let mut word_boxes: Vec<OcrBox> = Vec::with_capacity(lines.len() * 3);
+            let mut line_confs: Vec<(i32, i32, i32, i32, f32)> = Vec::with_capacity(lines.len());
+            for ((_, text, conf), (rx, ry, rw, rh)) in lines.into_iter().zip(refined) {
+                let rw = rw.max(1);
+                let rh = rh.max(1);
+                line_confs.push((rx, ry, rw, rh, conf));
+                split_line_to_word_boxes(&text, rx, ry, rw, rh, &mut word_boxes);
+            }
+            Ok(PpocrHoverResult {
+                boxes: split_mixed_script_boxes(&word_boxes),
+                line_confs,
+            })
+        },
+    )
 }
 
 fn char_display_weight(c: char) -> f32 {

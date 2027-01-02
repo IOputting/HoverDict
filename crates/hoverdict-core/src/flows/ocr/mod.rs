@@ -11,8 +11,9 @@ use crate::platform::clipboard::write_clipboard;
 use crate::platform::ocr::ppocr::formula::{self, Region};
 use crate::platform::ocr::qr::{self, QrDetection};
 use crate::platform::ocr::{
-    capture_interactive_area, ocr_image_file_with_route, ocr_rgb_blocks_with_route,
-    ocr_rgb_text_with_route, CapturedFileOwnership, OcrBlocksOutcome,
+    capture_interactive_area, ocr_image_file_with_route_cancellable,
+    ocr_rgb_blocks_with_route_cancellable, ocr_rgb_text_with_route_cancellable,
+    CapturedFileOwnership, OcrBlocksOutcome,
 };
 use crate::platform::send_notification;
 use crate::ui_host::AppContext;
@@ -247,22 +248,41 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
         let ocr_res: Result<SnipTextOutcome, String> = tokio::task::spawn_blocking({
             let p = path.clone();
             let route = snip_route.clone();
+            let st_cancel = Arc::clone(&ctx.state);
             move || {
+                let is_cancelled = || st_cancel.snip.ocr_seq.load(Ordering::SeqCst) != capture_seq;
+                if is_cancelled() {
+                    return Err("已取消".into());
+                }
                 if formula_mode != "off" || qr_detect {
                     let mut rgb = load_capture(rgb_opt, p)?;
+                    if is_cancelled() {
+                        return Err("已取消".into());
+                    }
                     let qrs = if qr_detect {
                         qr::detect_qr_codes(&rgb)
                     } else {
                         Vec::new()
                     };
+                    if is_cancelled() {
+                        return Err("已取消".into());
+                    }
                     let regions = detect_regions(&rgb, &formula_mode, ocr_cpu_threads)?;
+                    if is_cancelled() {
+                        return Err("已取消".into());
+                    }
                     for &r in &regions {
                         r.mask(&mut rgb);
                     }
                     let text = if !regions.is_empty() && blank_after_mask(&rgb) {
                         String::new()
                     } else {
-                        ocr_rgb_text_with_route(&rgb, &route, ocr_cpu_threads)?
+                        ocr_rgb_text_with_route_cancellable(
+                            &rgb,
+                            &route,
+                            ocr_cpu_threads,
+                            &is_cancelled,
+                        )?
                     };
                     if text.trim().is_empty() {
                         if !qrs.is_empty() {
@@ -280,11 +300,16 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                     return Ok(SnipTextOutcome::Text(text));
                 }
                 if let Some(ref rgb) = rgb_opt {
-                    ocr_rgb_text_with_route(rgb, &route, ocr_cpu_threads)
+                    ocr_rgb_text_with_route_cancellable(rgb, &route, ocr_cpu_threads, &is_cancelled)
                         .map(SnipTextOutcome::Text)
                 } else if let Some(ref p) = p {
-                    ocr_image_file_with_route(p, &route, ocr_cpu_threads)
-                        .map(SnipTextOutcome::Text)
+                    ocr_image_file_with_route_cancellable(
+                        p,
+                        &route,
+                        ocr_cpu_threads,
+                        &is_cancelled,
+                    )
+                    .map(SnipTextOutcome::Text)
                 } else {
                     Ok(SnipTextOutcome::Text(String::new()))
                 }
@@ -398,9 +423,16 @@ async fn run_overlay_ocr_on_capture(
         let mode = formula_mode;
         let current = Arc::clone(&ctx);
         move || {
+            let is_cancelled = || current.state.overlay.seq.load(Ordering::SeqCst) != seq;
+            if is_cancelled() {
+                return Err("已取消".into());
+            }
             let mut rgb = load_capture(rgb_opt, p)?;
+            if is_cancelled() {
+                return Err("已取消".into());
+            }
             let regions = detect_regions(&rgb, &mode, ocr_cpu_threads)?;
-            if current.state.overlay.seq.load(Ordering::SeqCst) != seq {
+            if is_cancelled() {
                 return Err("已取消".into());
             }
             let mut leaders = crate::platform::ocr::toc::LeaderCache::default();
@@ -409,33 +441,44 @@ async fn run_overlay_ocr_on_capture(
             let (outcome, qrs): (OcrBlocksOutcome, Vec<QrDetection>) =
                 if qr_detect && regions.is_empty() {
                     std::thread::scope(|s| {
-                        let qr_handle = s.spawn(|| qr::detect_qr_codes(&rgb));
-                        let ocr_res = ocr_rgb_blocks_with_route(
+                        let qr_handle = s.spawn(|| {
+                            if is_cancelled() {
+                                Vec::new()
+                            } else {
+                                qr::detect_qr_codes(&rgb)
+                            }
+                        });
+                        let ocr_res = ocr_rgb_blocks_with_route_cancellable(
                             &rgb,
                             &regions,
                             &overlay_route,
                             ocr_cpu_threads,
                             &mut leaders,
+                            &is_cancelled,
                         );
                         let qrs = qr_handle.join().unwrap_or_default();
                         ocr_res.map(|o| (o, qrs))
                     })?
                 } else {
-                    let qrs = if qr_detect {
+                    let qrs = if qr_detect && !is_cancelled() {
                         qr::detect_qr_codes(&rgb)
                     } else {
                         Vec::new()
                     };
+                    if is_cancelled() {
+                        return Err("已取消".into());
+                    }
                     let outcome = with_masked_capture(&mut rgb, &regions, |masked| {
                         if !regions.is_empty() && blank_after_mask(masked) {
                             return Ok(OcrBlocksOutcome::Empty);
                         }
-                        ocr_rgb_blocks_with_route(
+                        ocr_rgb_blocks_with_route_cancellable(
                             masked,
                             &regions,
                             &overlay_route,
                             ocr_cpu_threads,
                             &mut leaders,
+                            &is_cancelled,
                         )
                     })?;
                     (outcome, qrs)

@@ -17,7 +17,9 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
-use crate::core::cache::{TtlCache, TRANSLATION_CACHE_CAP, TRANSLATION_CACHE_TTL};
+use crate::core::cache::{
+    TtlCache, TRANSLATION_CACHE_CAP, TRANSLATION_CACHE_MAX_BYTES, TRANSLATION_CACHE_TTL,
+};
 use crate::core::config::{config_dir, AppConfig, ServiceConfig};
 use crate::core::sync::LockExt;
 use crate::core::text::encode_base64;
@@ -980,13 +982,52 @@ pub struct ServiceEngine {
     overlay_cache: Mutex<TtlCache<CacheKey, TranslationResult>>,
 }
 
+fn estimate_cache_entry_bytes(key: &CacheKey, res: &TranslationResult) -> usize {
+    let mut bytes = 256
+        + key.service_id.len()
+        + key.text.len()
+        + key.from_lang.len()
+        + key.to_lang.len()
+        + res.service_id.len()
+        + res.service_name.len()
+        + res.icon.len()
+        + res.original_text.len()
+        + res.translated_text.len()
+        + res.detected_lang.len()
+        + res.target_lang.len();
+    for p in &res.phonetics {
+        bytes += 32 + p.text.len() + p.accent.len() + p.audio_url.len();
+    }
+    for part in &res.parts {
+        bytes += 24 + part.pos.len();
+        for m in &part.means {
+            bytes += 24 + m.len();
+        }
+    }
+    for ex in &res.exchanges {
+        bytes += 24 + ex.name.len() + ex.value.len();
+    }
+    for s in &res.examples {
+        bytes += 24 + s.source.len() + s.target.len();
+    }
+    bytes
+}
+
 impl ServiceEngine {
     pub fn new(proxy_mode: &str, proxy_url: &str) -> Self {
         let http = build_http_client(proxy_mode, proxy_url);
         Self {
             http: Mutex::new(http),
-            cache: Mutex::new(TtlCache::new(TRANSLATION_CACHE_TTL, TRANSLATION_CACHE_CAP)),
-            overlay_cache: Mutex::new(TtlCache::new(TRANSLATION_CACHE_TTL, TRANSLATION_CACHE_CAP)),
+            cache: Mutex::new(TtlCache::with_max_bytes(
+                TRANSLATION_CACHE_TTL,
+                TRANSLATION_CACHE_CAP,
+                TRANSLATION_CACHE_MAX_BYTES,
+            )),
+            overlay_cache: Mutex::new(TtlCache::with_max_bytes(
+                TRANSLATION_CACHE_TTL,
+                TRANSLATION_CACHE_CAP,
+                TRANSLATION_CACHE_MAX_BYTES,
+            )),
         }
     }
 
@@ -1031,7 +1072,8 @@ impl ServiceEngine {
     pub(crate) fn cache_context(&self, key: CacheKey, reply: &str) {
         let mut hit = empty_result(&key.service_id, "", &key.to_lang);
         hit.translated_text = reply.into();
-        self.overlay_cache.lock_safe().insert(key, hit);
+        let bytes = estimate_cache_entry_bytes(&key, &hit);
+        self.overlay_cache.lock_safe().insert_weighted(key, hit, bytes);
     }
 
     pub fn evict_cache_entry(
@@ -1172,7 +1214,8 @@ impl ServiceEngine {
         res.icon = icon;
         res.translated_text = trimmed.to_string();
         res.detected_lang = from_lang.to_string();
-        self.overlay_cache.lock_safe().insert(key, res);
+        let bytes = estimate_cache_entry_bytes(&key, &res);
+        self.overlay_cache.lock_safe().insert_weighted(key, res, bytes);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1326,7 +1369,10 @@ impl ServiceEngine {
         }
 
         if use_full_cache && res.error.is_none() && (!res.translated_text.is_empty() || !res.parts.is_empty()) {
-            self.cache.lock_safe().insert(cache_key, res.clone());
+            let bytes = estimate_cache_entry_bytes(&cache_key, &res);
+            self.cache
+                .lock_safe()
+                .insert_weighted(cache_key, res.clone(), bytes);
         }
         res
     }
