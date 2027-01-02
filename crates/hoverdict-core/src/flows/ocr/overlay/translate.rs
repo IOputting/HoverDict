@@ -127,7 +127,7 @@ fn service_stats() -> &'static Mutex<HashMap<String, ServiceLatency>> {
     SERVICE_STATS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(crate) fn reset_service_stats() {
+pub fn reset_service_stats() {
     if let Some(m) = SERVICE_STATS.get() {
         m.lock_safe().clear();
     }
