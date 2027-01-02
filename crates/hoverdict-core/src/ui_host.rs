@@ -274,17 +274,17 @@ pub fn compute_overlay_layout(
 ) -> (i32, i32, i32, i32, OverlayLayout) {
     let cw = rw.clamp(1, 7680);
     let ch = rh.clamp(1, 4320);
-    let (mon_x, mon_y, mon_w, mon_h, coord_scale, is_primary) =
-        if let Some(m) = crate::geometry::pick_monitor_rect(monitors, rx + cw / 2, ry + ch / 2) {
-            let cs = crate::geometry::platform_coord_scale(m.scale);
-            (m.work_x, m.work_y, m.work_w, m.work_h, cs, m.is_primary)
-        } else {
-            (0, 0, 7680, 4320, 1.0, true)
-        };
+    let picked = crate::geometry::pick_monitor_rect(monitors, rx + cw / 2, ry + ch / 2);
+    let (mon_x, mon_y, mon_w, mon_h, coord_scale, is_primary) = if let Some(m) = picked {
+        let cs = crate::geometry::platform_coord_scale(m.scale);
+        (m.work_x, m.work_y, m.work_w, m.work_h, cs, m.is_primary)
+    } else {
+        (rx, ry, cw.max(1920), ch.max(1080), 1.0, true)
+    };
 
-    let rx = rx.clamp(mon_x, (mon_x + mon_w - cw).max(mon_x));
-    let ry = ry.clamp(mon_y, (mon_y + mon_h - ch).max(mon_y));
-
+    // Preserve the exact captured origin `(rx, ry)` so cross-monitor selections,
+    // negative secondary-monitor coordinates, and taskbar-adjacent captures never
+    // shift off their underlying pixels. Only toolbar placement uses work-area bounds.
     let gutter_h = (32.0 * coord_scale).round() as i32;
     // Reserve enough width for status pill + 6px gap + 146px toolbar + margins so they never overlap;
     // unused transparent area is clipped away by `apply_overlay_region`.
@@ -304,10 +304,10 @@ pub fn compute_overlay_layout(
     };
 
     let mut win_w = cw.max(min_win_w);
-    let mut win_x = if rx + win_w <= mon_x + mon_w {
-        rx
+    let mut win_x = if picked.is_some() && rx + win_w > mon_x + mon_w {
+        (mon_x + mon_w - win_w).max(mon_x).min(rx)
     } else {
-        (mon_x + mon_w - win_w).max(mon_x)
+        rx
     };
     win_x = win_x.min(rx);
     if rx + cw > win_x + win_w {
@@ -323,4 +323,58 @@ pub fn compute_overlay_layout(
     };
 
     (win_x, win_y, win_w.clamp(40, 7680), win_h.clamp(24, 4320), layout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_mon(x: i32, y: i32, w: i32, h: i32, work_h: i32, scale: f64, is_primary: bool) -> MonitorRect {
+        MonitorRect {
+            x,
+            y,
+            w,
+            h,
+            work_x: x,
+            work_y: y,
+            work_w: w,
+            work_h,
+            scale,
+            is_primary,
+        }
+    }
+
+    #[test]
+    fn compute_overlay_layout_preserves_cross_monitor_negative_and_taskbar_origins() {
+        let mons = [
+            mk_mon(0, 0, 1920, 1080, 1040, 1.0, true),
+            mk_mon(1920, 0, 1920, 1080, 1040, 1.0, false),
+        ];
+        // Cross-monitor snip [1800, 100, 300, 200] whose center (1950) lies on the right monitor.
+        let (wx, wy, ww, _wh, layout) = compute_overlay_layout(&mons, 1800, 100, 300, 200);
+        let origin_x = wx as f64 + layout.content_x;
+        let origin_y = wy as f64 + layout.content_y;
+        assert!((origin_x - 1800.0).abs() < 1e-6, "cross-monitor origin shifted to {origin_x}");
+        assert!((origin_y - 100.0).abs() < 1e-6, "origin_y shifted to {origin_y}");
+        assert!(wx <= 1800 && wx + ww >= 2100);
+
+        // Taskbar-overlapping snip on primary monitor must keep exact y=1050.
+        let (wx2, wy2, _, _, layout2) = compute_overlay_layout(&mons, 200, 1050, 300, 30);
+        assert!(((wx2 as f64 + layout2.content_x) - 200.0).abs() < 1e-6);
+        assert!(((wy2 as f64 + layout2.content_y) - 1050.0).abs() < 1e-6);
+
+        // Negative left-side secondary monitor.
+        let left_mons = [
+            mk_mon(-1920, 0, 1920, 1080, 1040, 1.0, false),
+            mk_mon(0, 0, 1920, 1080, 1040, 1.0, true),
+        ];
+        let (wx3, wy3, _, _, layout3) = compute_overlay_layout(&left_mons, -400, 80, 300, 200);
+        assert!(((wx3 as f64 + layout3.content_x) - (-400.0)).abs() < 1e-6);
+        assert!(((wy3 as f64 + layout3.content_y) - 80.0).abs() < 1e-6);
+
+        // Empty monitor list with negative coordinates must not clamp to (0, 0).
+        let (wx4, wy4, _, _, layout4) = compute_overlay_layout(&[], -250, -120, 300, 150);
+        assert!(((wx4 as f64 + layout4.content_x) - (-250.0)).abs() < 1e-6);
+        assert!(((wy4 as f64 + layout4.content_y) - (-120.0)).abs() < 1e-6);
+    }
 }

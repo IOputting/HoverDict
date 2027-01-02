@@ -21,6 +21,10 @@ fn terms(text: &str) -> impl Iterator<Item = regex::Match<'_>> {
     })
 }
 
+pub(super) fn starts_with_term(text: &str) -> bool {
+    terms(text).next().is_some_and(|m| m.start() == 0)
+}
+
 pub(super) fn parameter_only(text: &str) -> bool {
     let mut pos = 0;
     for m in terms(text) {
@@ -30,6 +34,51 @@ pub(super) fn parameter_only(text: &str) -> bool {
         pos = m.end();
     }
     pos > 0 && !text[pos..].chars().any(char::is_alphabetic)
+}
+
+pub(super) fn encode_tagged_batch(items: &[&str]) -> String {
+    let mut out = String::new();
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("{{{{HD{}}}}} {}", i + 1, item));
+    }
+    out
+}
+
+/// Strictly decode a `{{HD1}} ... {{HDN}}` tagged batch reply.
+/// Rejects missing, duplicated, out-of-order, or extra markers, stray preamble prose,
+/// empty items, or residual braces so a misaligned batch can never overwrite screen blocks
+/// or pollute the cache.
+pub(super) fn decode_tagged_batch(reply: &str, count: usize) -> Option<Vec<String>> {
+    if count < 2 {
+        return None;
+    }
+    let matches: Vec<regex::Match<'_>> = MARKER.find_iter(reply).collect();
+    if matches.len() != count {
+        return None;
+    }
+    if !reply[..matches[0].start()].trim().is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for (i, m) in matches.iter().enumerate() {
+        let number: String = m.as_str().chars().filter(char::is_ascii_digit).collect();
+        if number != (i + 1).to_string() {
+            return None;
+        }
+        let end = matches
+            .get(i + 1)
+            .map(|next| next.start())
+            .unwrap_or(reply.len());
+        let seg = reply[m.end()..end].trim();
+        if seg.is_empty() || seg.contains("{{") || seg.contains("}}") {
+            return None;
+        }
+        out.push(seg.to_string());
+    }
+    Some(out)
 }
 
 #[derive(Default, serde::Serialize)]
@@ -268,5 +317,37 @@ mod tests {
         assert!(!linked(a, [104, 40, 65, 17], &[&r]));
         r.inline = false;
         assert!(!linked(a, b, &[&r]));
+    }
+
+    #[test]
+    fn tagged_batch_roundtrip_and_strict_rejection() {
+        let encoded = encode_tagged_batch(&["Save", "Cancel"]);
+        assert_eq!(encoded, "{{HD1}} Save\n{{HD2}} Cancel");
+
+        assert_eq!(
+            decode_tagged_batch("{{HD1}} 保存\n{{HD2}} 取消", 2).unwrap(),
+            vec!["保存", "取消"]
+        );
+        // Works even when engine collapses newline or adds spaces inside marker
+        assert_eq!(
+            decode_tagged_batch("{{ HD1 }} 保存 {{HD2}} 取消", 2).unwrap(),
+            vec!["保存", "取消"]
+        );
+        // Rejects swapped IDs, duplicate IDs, missing IDs, extra IDs, merged/empty, preamble, residual braces
+        for bad in [
+            "{{HD2}} 取消\n{{HD1}} 保存",
+            "{{HD1}} 保存\n{{HD1}} 取消",
+            "{{HD1}} 保存",
+            "{{HD1}} 保存\n{{HD2}} 取消\n{{HD3}} 确定",
+            "{{HD1}} \n{{HD2}} 取消",
+            "Note:\n{{HD1}} 保存\n{{HD2}} 取消",
+            "{{HD1}} 保存{{\n{{HD2}} 取消",
+            "保存\n取消",
+        ] {
+            assert!(
+                decode_tagged_batch(bad, 2).is_none(),
+                "should reject malformed tagged batch reply: {bad:?}"
+            );
+        }
     }
 }

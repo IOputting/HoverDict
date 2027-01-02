@@ -1825,9 +1825,11 @@ impl SlintUiRegistry {
             #[cfg(target_os = "windows")]
             if !crate::win_native::has_winit_window(win.window()) {
                 let weak = win.as_weak();
+                let ctx_first = Arc::clone(&self.ctx);
                 let _ = slint::spawn_local(async move {
                     let Some(w) = weak.upgrade() else { return };
                     let _ = w.window().winit_window().await;
+                    let mut should_check_drift = false;
                     UI_REG.with(|cell| {
                         let guard = cell.borrow();
                         let Some(reg) = guard.as_ref() else { return };
@@ -1849,6 +1851,10 @@ impl SlintUiRegistry {
                             ctrl.sync_region(&w);
                         }
                         let _ = w.show();
+                        position_popup_window(w.window(), win_x, win_y, win_w, win_h, true, true);
+                        if let Some((_, ctrl)) = &reg.overlay {
+                            ctrl.sync_region(&w);
+                        }
                         force_activate_overlay(w.window());
                         w.invoke_focus_root();
                         let actual = read_window_outer_rect(w.window());
@@ -1861,7 +1867,55 @@ impl SlintUiRegistry {
                         );
                         reg.cache.set_focused(WindowId::Overlay, true);
                         reg.cache.set_outer_rect(WindowId::Overlay, actual);
+                        should_check_drift = true;
                     });
+                    if should_check_drift {
+                        hoverdict_core::runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            if ctx_first.state.overlay.seq.load(Ordering::SeqCst) != ov_seq {
+                                return;
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                UI_REG.with(|cell| {
+                                    if let Some(reg) = cell.borrow().as_ref() {
+                                        if reg.ctx.state.overlay.seq.load(Ordering::SeqCst) != ov_seq
+                                            || !reg.cache.is_visible(WindowId::Overlay)
+                                        {
+                                            return;
+                                        }
+                                        if let Some((w, ctrl)) = &reg.overlay {
+                                            let drifted = read_window_outer_rect(w.window())
+                                                .map(|(ax, ay, aw, ah, _)| {
+                                                    (ax - win_x).abs() > 2
+                                                        || (ay - win_y).abs() > 2
+                                                        || (aw - win_w).abs() > 2
+                                                        || (ah - win_h).abs() > 2
+                                                })
+                                                .unwrap_or(true);
+                                            if drifted {
+                                                configure_popup_window(w.window(), true);
+                                                position_popup_window(
+                                                    w.window(),
+                                                    win_x,
+                                                    win_y,
+                                                    win_w,
+                                                    win_h,
+                                                    false,
+                                                    false,
+                                                );
+                                                ctrl.invalidate_region_cache();
+                                                ctrl.refit_blocks(w);
+                                                reg.cache.set_outer_rect(
+                                                    WindowId::Overlay,
+                                                    read_window_outer_rect(w.window()),
+                                                );
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    }
                 });
                 return;
             }

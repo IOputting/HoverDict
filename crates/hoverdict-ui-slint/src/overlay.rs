@@ -30,6 +30,7 @@ struct OverlayInner {
     seq: u64,
     original: String,
     status_text: String,
+    selection_notice: String,
     content_x: f64,
     content_y: f64,
     content_w: f64,
@@ -52,6 +53,7 @@ impl Default for OverlayInner {
             seq: 0,
             original: String::new(),
             status_text: String::new(),
+            selection_notice: String::new(),
             content_x: 0.0,
             content_y: 0.0,
             content_w: 320.0,
@@ -97,7 +99,12 @@ impl OverlayController {
                     .map(|g| {
                         g.blocks
                             .iter()
-                            .filter(|e| e.error.is_none())
+                            .filter(|e| {
+                                !e.data.is_qr
+                                    && e.error.is_none()
+                                    && e.data.w > 1e-4
+                                    && e.data.h > 1e-4
+                            })
                             .map(|e| e.data.text.trim())
                             .filter(|s| !s.is_empty())
                             .collect::<Vec<_>>()
@@ -133,6 +140,12 @@ impl OverlayController {
                         } else {
                             g.blocks
                                 .iter()
+                                .filter(|e| {
+                                    !e.data.is_qr
+                                        && e.error.is_none()
+                                        && e.data.w > 1e-4
+                                        && e.data.h > 1e-4
+                                })
                                 .map(|e| e.data.text.trim())
                                 .filter(|s| !s.is_empty())
                                 .collect::<Vec<_>>()
@@ -324,13 +337,23 @@ impl OverlayController {
             "inside" => 2,
             _ => 0,
         };
+        let selection_notice = if payload.is_selection {
+            payload.status_text.clone()
+        } else {
+            String::new()
+        };
+        let translatable_total = payload.blocks.iter().filter(|b| !b.is_qr).count();
         let status_text = if !payload.status_text.is_empty() {
-            payload.status_text
-        } else if !payload.blocks.is_empty() && payload.blocks.iter().any(|b| b.loading) {
+            if payload.is_selection && payload.blocks.iter().any(|b| b.loading) {
+                format!("正在翻译… · {}", payload.status_text)
+            } else {
+                payload.status_text
+            }
+        } else if translatable_total > 0 && payload.blocks.iter().any(|b| !b.is_qr && b.loading) {
             if payload.is_selection {
                 "正在翻译…".into()
             } else {
-                format!("正在翻译 0/{}", payload.blocks.len())
+                format!("正在翻译 0/{translatable_total}")
             }
         } else {
             String::new()
@@ -341,6 +364,7 @@ impl OverlayController {
             g.seq = payload.seq;
             g.original = payload.original;
             g.status_text = status_text.clone();
+            g.selection_notice = selection_notice;
             g.content_x = payload.content_x;
             g.content_y = payload.content_y;
             g.content_w = payload.content_w.max(1.0);
@@ -423,19 +447,23 @@ impl OverlayController {
                     (row_idx, built.item)
                 });
             found.map(|(row_idx, item)| {
-                let total = g.blocks.len();
-                let done = g.blocks.iter().filter(|e| !e.data.loading).count();
+                let total = g.blocks.iter().filter(|e| !e.data.is_qr).count();
+                let done = g
+                    .blocks
+                    .iter()
+                    .filter(|e| !e.data.is_qr && !e.data.loading)
+                    .count();
                 let hidden = g
                     .blocks
                     .iter()
-                    .filter(|e| !e.data.loading && !e.visible_fit)
+                    .filter(|e| !e.data.is_qr && !e.data.loading && !e.visible_fit)
                     .count();
                 if done == total && hidden > 0 {
                     let mut hidden_err = 0usize;
                     let mut hidden_suppressed = 0usize;
                     let mut hidden_fit = 0usize;
                     for e in &g.blocks {
-                        if e.visible_fit {
+                        if e.data.is_qr || e.visible_fit {
                             continue;
                         }
                         if e.data.w <= 1e-4 || e.data.h <= 1e-4 {
@@ -798,31 +826,44 @@ fn window_logical_size(win: &OverlayWindow) -> (f64, f64) {
 }
 
 fn compute_overlay_status(g: &OverlayInner) -> (String, bool, bool) {
-    let total = g.blocks.len();
-    let done = g.blocks.iter().filter(|e| !e.data.loading).count();
+    let total = g.blocks.iter().filter(|e| !e.data.is_qr).count();
+    let done = g
+        .blocks
+        .iter()
+        .filter(|e| !e.data.is_qr && !e.data.loading)
+        .count();
     if done < total {
         let msg = if g.is_selection {
-            "正在翻译…".into()
+            if g.selection_notice.is_empty() {
+                "正在翻译…".into()
+            } else {
+                format!("正在翻译… · {}", g.selection_notice)
+            }
         } else {
             format!("正在翻译 {done}/{total}")
         };
         return (msg, false, false);
     }
     if g.is_selection {
-        return (String::new(), false, false);
+        return (g.selection_notice.clone(), false, false);
     }
-    let preserved_total = g.blocks.iter().filter(|e| e.preserved_original).count();
+    let preserved_total = g
+        .blocks
+        .iter()
+        .filter(|e| !e.data.is_qr && e.preserved_original)
+        .count();
     let preserved_hidden = g
         .blocks
         .iter()
-        .filter(|e| e.preserved_original && !e.revealed)
+        .filter(|e| !e.data.is_qr && e.preserved_original && !e.revealed)
         .count();
-    // Ignore overlap-suppressed 0x0 duplicate boxes; only count real non-suppressed translation failures.
+    // Ignore overlap-suppressed 0x0 duplicate boxes and QR cards; only count real translation failures.
     let failed_count = g
         .blocks
         .iter()
         .filter(|e| {
-            !e.data.loading
+            !e.data.is_qr
+                && !e.data.loading
                 && !e.visible_fit
                 && !e.preserved_original
                 && e.data.w > 1e-4
@@ -1730,5 +1771,66 @@ mod tests {
         );
         b1.item.pop_y = b1.pop_rect.1 as f32;
         assert_eq!(b1.item.pop_y, b1.pop_rect.1 as f32);
+    }
+
+    #[test]
+    fn selection_overlay_preserves_truncation_notice_and_qr_excluded_from_progress() {
+        let mk_blk = |loading: bool, is_qr: bool| OverlayBlockState {
+            data: OverlayBlockData {
+                idx: 0,
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+                safe_expand: [0.0; 4],
+                lines: 1,
+                line_h_norm: 0.0,
+                bg: "#ffffff".into(),
+                fg: "#211f1c".into(),
+                dark: false,
+                bold: false,
+                backdrop: None,
+                text: if loading { String::new() } else { "译文".into() },
+                loading,
+                is_qr,
+                link_url: None,
+            },
+            error: None,
+            visible_fit: !loading,
+            preserved_original: false,
+            revealed: false,
+            eff_rect: (0.0, 0.0, 1.0, 1.0),
+            pop_rect: (0.0, 0.0, 0.0, 0.0),
+        };
+
+        let notice = "原文超过 8000 字，仅翻译前 8000 字".to_string();
+        let loading_sel = OverlayInner {
+            is_selection: true,
+            selection_notice: notice.clone(),
+            blocks: vec![mk_blk(true, false)],
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_overlay_status(&loading_sel),
+            (format!("正在翻译… · {notice}"), false, false)
+        );
+        let done_sel = OverlayInner {
+            is_selection: true,
+            selection_notice: notice.clone(),
+            blocks: vec![mk_blk(false, false)],
+            ..Default::default()
+        };
+        assert_eq!(compute_overlay_status(&done_sel), (notice, false, false));
+
+        // QR blocks must not count toward OCR translation progress.
+        let mixed_qr = OverlayInner {
+            is_selection: false,
+            blocks: vec![mk_blk(true, false), mk_blk(false, true)],
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_overlay_status(&mixed_qr),
+            ("正在翻译 0/1".into(), false, false)
+        );
     }
 }

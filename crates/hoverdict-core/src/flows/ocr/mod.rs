@@ -239,7 +239,12 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
             return;
         }
 
-        let ocr_res = tokio::task::spawn_blocking({
+        enum SnipTextOutcome {
+            Text(String),
+            QrOnly(String),
+        }
+
+        let ocr_res: Result<SnipTextOutcome, String> = tokio::task::spawn_blocking({
             let p = path.clone();
             let route = snip_route.clone();
             move || {
@@ -261,24 +266,27 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
                     };
                     if text.trim().is_empty() {
                         if !qrs.is_empty() {
-                            return Ok(qrs
-                                .into_iter()
-                                .map(|q| q.content)
-                                .collect::<Vec<_>>()
-                                .join("\n"));
+                            return Ok(SnipTextOutcome::QrOnly(
+                                qrs.into_iter()
+                                    .map(|q| q.content)
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            ));
                         }
                         if !regions.is_empty() {
                             return Err("仅检测到公式，未更改剪贴板".into());
                         }
                     }
-                    return Ok(text);
+                    return Ok(SnipTextOutcome::Text(text));
                 }
                 if let Some(ref rgb) = rgb_opt {
                     ocr_rgb_text_with_route(rgb, &route, ocr_cpu_threads)
+                        .map(SnipTextOutcome::Text)
                 } else if let Some(ref p) = p {
                     ocr_image_file_with_route(p, &route, ocr_cpu_threads)
+                        .map(SnipTextOutcome::Text)
                 } else {
-                    Ok(String::new())
+                    Ok(SnipTextOutcome::Text(String::new()))
                 }
             }
         })
@@ -291,7 +299,15 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
             return;
         }
         match ocr_res {
-            Ok(text) if !text.trim().is_empty() => {
+            Ok(SnipTextOutcome::QrOnly(qr_text)) if !qr_text.trim().is_empty() => {
+                // Never auto-transmit QR payloads to online translation services; copy locally only.
+                if !write_clipboard(&qr_text) {
+                    send_notification("HoverDict OCR", "二维码内容写入剪贴板失败");
+                    return;
+                }
+                send_notification("HoverDict OCR", "已复制二维码内容到剪贴板");
+            }
+            Ok(SnipTextOutcome::Text(text)) if !text.trim().is_empty() => {
                 crate::core::log::info(
                     "ocr",
                     &format!(
@@ -439,7 +455,7 @@ async fn run_overlay_ocr_on_capture(
     match parsed {
         Ok((
             OcrBlocksOutcome::Blocks {
-                full_text,
+                mut full_text,
                 mut blocks,
                 img_w,
                 img_h,
@@ -450,7 +466,16 @@ async fn run_overlay_ocr_on_capture(
             qrs,
         )) if !blocks.is_empty() || !qrs.is_empty() => {
             if !qrs.is_empty() {
+                let before = blocks.len();
                 blocks.retain(|b| !qr::overlaps_any_qr((b.x, b.y, b.w, b.h), &qrs));
+                if blocks.len() != before {
+                    full_text = blocks
+                        .iter()
+                        .map(|b| b.text.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                }
             }
             crate::core::log::info(
                 "ocr",

@@ -35,7 +35,7 @@ pub(super) fn preprocess_crop_around(rgb: &RgbImage, scale: u32, focus_x: i32, f
     // or dark borders elsewhere in the crop never suppress low-contrast text.
     let min_v = if n >= 20 { local_vals[n / 50] } else { *local_vals.first().unwrap_or(&0) };
     let max_v = if n >= 20 { local_vals[n - 1 - n / 50] } else { *local_vals.last().unwrap_or(&255) };
-    if max_v > min_v + 10 {
+    if max_v.saturating_sub(min_v) > 10 {
         let range = (max_v - min_v) as f32;
         for p in gray.pixels_mut() {
             let v = (((p.0[0].saturating_sub(min_v)) as f32 / range) * 255.0).clamp(0.0, 255.0);

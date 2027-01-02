@@ -208,7 +208,7 @@ fn hedge_delay_for(service_id: &str) -> Duration {
 
 pub(super) enum Expected<'a> {
     Text,
-    Lines(usize),
+    Batch(usize),
     Context(&'a super::context::Plan),
 }
 
@@ -216,8 +216,15 @@ impl Expected<'_> {
     fn accepts(&self, text: &str) -> bool {
         match self {
             Self::Text => true,
-            Self::Lines(n) => text.lines().filter(|line| !line.trim().is_empty()).count() == *n,
+            Self::Batch(n) => super::context::decode_tagged_batch(text, *n).is_some(),
             Self::Context(plan) => plan.restore(text).is_some(),
+        }
+    }
+
+    fn cache_policy(&self) -> crate::services::CachePolicy {
+        match self {
+            Self::Text => crate::services::CachePolicy::Full,
+            Self::Batch(_) | Self::Context(_) => crate::services::CachePolicy::NoFullCache,
         }
     }
 }
@@ -306,6 +313,7 @@ pub(super) async fn translate_fastest_race(
             may_launch(active, prev_protected, next_protected)
         })
     };
+    let cache_policy = expected.cache_policy();
     let launch_next = |next_idx: &mut usize,
                        in_flight: &mut usize,
                        next_hedge_at: &mut tokio::time::Instant,
@@ -339,7 +347,17 @@ pub(super) async fn translate_fastest_race(
             ));
             let t0 = Instant::now();
             let res = eng
-                .translate_one(seq, &sid_task, &c, &t, &src_lang, &tgt, false, |_| {})
+                .translate_one_with_policy(
+                    seq,
+                    &sid_task,
+                    &c,
+                    &t,
+                    &src_lang,
+                    &tgt,
+                    false,
+                    cache_policy,
+                    |_| {},
+                )
                 .await;
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             let msg = match format_translation_text(&t, &res) {

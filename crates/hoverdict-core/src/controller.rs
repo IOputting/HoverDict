@@ -560,11 +560,10 @@ pub async fn pop_button_clicked(ctx: &Arc<AppContext>) {
     ctx.ui.hide_window(WindowId::Pop);
 
     if let Some((txt, sel_rect)) = pending {
+        let query = truncate_chars(&txt, MAX_RAW_SELECTION_CHARS);
         if ctx.state.config_snapshot().selection_overlay_replace {
-            let query = truncate_chars(&txt, MAX_SELECTION_CHARS);
             crate::flows::show_selection_overlay(ctx, query, sel_rect).await;
         } else {
-            let query = truncate_chars(&txt, MAX_RAW_SELECTION_CHARS);
             ctx.query_in_mini(&query);
         }
     }

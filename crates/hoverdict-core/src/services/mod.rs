@@ -919,9 +919,21 @@ fn build_http_client(proxy_mode: &str, proxy_url: &str) -> reqwest::Client {
     builder.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CachePolicy {
+    /// Normal Mini / Hover / single-item lookup: read and write `CacheScope::Full`.
+    Full,
+    /// Structured/batched overlay queries: never read or write `CacheScope::Full`.
+    NoFullCache,
+}
+
 pub struct ServiceEngine {
     http: Mutex<reqwest::Client>,
+    /// Isolated cache for Mini / Hover / single-item `CacheScope::Full` entries.
     cache: Mutex<TtlCache<CacheKey, TranslationResult>>,
+    /// Dedicated cache for `CacheScope::OverlayBatch` and `CacheScope::OverlayContext`
+    /// so large OCR pages never evict Mini/Hover dictionary entries.
+    overlay_cache: Mutex<TtlCache<CacheKey, TranslationResult>>,
 }
 
 impl ServiceEngine {
@@ -930,6 +942,7 @@ impl ServiceEngine {
         Self {
             http: Mutex::new(http),
             cache: Mutex::new(TtlCache::new(TRANSLATION_CACHE_TTL, TRANSLATION_CACHE_CAP)),
+            overlay_cache: Mutex::new(TtlCache::new(TRANSLATION_CACHE_TTL, TRANSLATION_CACHE_CAP)),
         }
     }
 
@@ -944,10 +957,11 @@ impl ServiceEngine {
 
     pub fn clear_cache(&self) {
         self.cache.lock_safe().clear();
+        self.overlay_cache.lock_safe().clear();
     }
 
     pub fn purge_expired_cache(&self) -> usize {
-        self.cache.lock_safe().purge_expired()
+        self.cache.lock_safe().purge_expired() + self.overlay_cache.lock_safe().purge_expired()
     }
 
     pub(crate) fn context_key(
@@ -967,13 +981,13 @@ impl ServiceEngine {
     }
 
     pub(crate) fn cached_context(&self, key: &CacheKey) -> Option<String> {
-        self.cache.lock_safe().get(key).map(|hit| hit.translated_text)
+        self.overlay_cache.lock_safe().get(key).map(|hit| hit.translated_text)
     }
 
     pub(crate) fn cache_context(&self, key: CacheKey, reply: &str) {
         let mut hit = empty_result(&key.service_id, "", &key.to_lang);
         hit.translated_text = reply.into();
-        self.cache.lock_safe().insert(key, hit);
+        self.overlay_cache.lock_safe().insert(key, hit);
     }
 
     pub fn evict_cache_entry(
@@ -986,18 +1000,20 @@ impl ServiceEngine {
     ) {
         let scfg = cfg.services.get(service_id).cloned().unwrap_or_default();
         let fp = service_config_fingerprint(&scfg);
-        let mut cache = self.cache.lock_safe();
-        for scope in [CacheScope::Full, CacheScope::OverlayBatch] {
-            let key = CacheKey {
-                scope,
-                service_id: service_id.to_string(),
-                config_fingerprint: fp,
-                text: text.to_string(),
-                from_lang: from_lang.to_string(),
-                to_lang: to_lang.to_string(),
-            };
-            cache.remove(&key);
-        }
+        let full_key = CacheKey {
+            scope: CacheScope::Full,
+            service_id: service_id.to_string(),
+            config_fingerprint: fp,
+            text: text.to_string(),
+            from_lang: from_lang.to_string(),
+            to_lang: to_lang.to_string(),
+        };
+        self.cache.lock_safe().remove(&full_key);
+        let overlay_key = CacheKey {
+            scope: CacheScope::OverlayBatch,
+            ..full_key
+        };
+        self.overlay_cache.lock_safe().remove(&overlay_key);
     }
 
     /// Look up a cached translation across candidate services in order without network I/O.
@@ -1010,12 +1026,12 @@ impl ServiceEngine {
         from_lang: &str,
         to_lang: &str,
     ) -> Option<TranslationResult> {
-        let mut cache = self.cache.lock_safe();
-        for scope in [CacheScope::Full, CacheScope::OverlayBatch] {
+        {
+            let mut cache = self.cache.lock_safe();
             for service_id in service_ids {
                 let scfg = cfg.services.get(service_id).cloned().unwrap_or_default();
                 let key = CacheKey {
-                    scope,
+                    scope: CacheScope::Full,
                     service_id: service_id.clone(),
                     config_fingerprint: service_config_fingerprint(&scfg),
                     text: text.to_string(),
@@ -1023,6 +1039,23 @@ impl ServiceEngine {
                     to_lang: to_lang.to_string(),
                 };
                 if let Some(hit) = cache.get(&key) {
+                    return Some(hit);
+                }
+            }
+        }
+        {
+            let mut overlay = self.overlay_cache.lock_safe();
+            for service_id in service_ids {
+                let scfg = cfg.services.get(service_id).cloned().unwrap_or_default();
+                let key = CacheKey {
+                    scope: CacheScope::OverlayBatch,
+                    service_id: service_id.clone(),
+                    config_fingerprint: service_config_fingerprint(&scfg),
+                    text: text.to_string(),
+                    from_lang: from_lang.to_string(),
+                    to_lang: to_lang.to_string(),
+                };
+                if let Some(hit) = overlay.get(&key) {
                     return Some(hit);
                 }
             }
@@ -1095,7 +1128,7 @@ impl ServiceEngine {
         res.icon = icon;
         res.translated_text = trimmed.to_string();
         res.detected_lang = from_lang.to_string();
-        self.cache.lock_safe().insert(key, res);
+        self.overlay_cache.lock_safe().insert(key, res);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1108,6 +1141,36 @@ impl ServiceEngine {
         from_lang: &str,
         to_lang: &str,
         bypass_cache: bool,
+        on_stream: F,
+    ) -> TranslationResult
+    where
+        F: Fn(&TranslationResult) + Send + Sync,
+    {
+        self.translate_one_with_policy(
+            query_id,
+            service_id,
+            cfg,
+            text,
+            from_lang,
+            to_lang,
+            bypass_cache,
+            CachePolicy::Full,
+            on_stream,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn translate_one_with_policy<F>(
+        &self,
+        query_id: u64,
+        service_id: &str,
+        cfg: &AppConfig,
+        text: &str,
+        from_lang: &str,
+        to_lang: &str,
+        bypass_cache: bool,
+        cache_policy: CachePolicy,
         on_stream: F,
     ) -> TranslationResult
     where
@@ -1137,10 +1200,10 @@ impl ServiceEngine {
             to_lang: to_lang.to_string(),
         };
 
-        // Internal overlay queries contain temporary positional markers.
-        // They must never read or populate the ordinary translation cache.
-        let temporary = text.contains("{{HD");
-        if !bypass_cache && !temporary {
+        // Structured/batched overlay queries and internal `{{HD` marker queries must
+        // never read or populate the ordinary Full translation cache.
+        let use_full_cache = cache_policy == CachePolicy::Full && !text.contains("{{HD");
+        if !bypass_cache && use_full_cache {
             if let Some(mut hit) = self.cache.lock_safe().get(&cache_key) {
                 hit.query_id = query_id;
                 hit.timing_ms = 0;
@@ -1218,7 +1281,7 @@ impl ServiceEngine {
             );
         }
 
-        if !temporary && res.error.is_none() && (!res.translated_text.is_empty() || !res.parts.is_empty()) {
+        if use_full_cache && res.error.is_none() && (!res.translated_text.is_empty() || !res.parts.is_empty()) {
             self.cache.lock_safe().insert(cache_key, res.clone());
         }
         res
@@ -1405,5 +1468,39 @@ mod tests {
         );
         assert!(describe_overlay_route(&cfg).contains("并发竞速"));
         assert!(!describe_mini_route(&cfg).is_empty());
+    }
+
+    #[test]
+    fn overlay_cache_capacity_is_isolated_from_full_cache() {
+        let engine = ServiceEngine::new("none", "");
+        let cfg = AppConfig::default();
+        let scfg = cfg.services.get("youdao").cloned().unwrap_or_default();
+        let key = CacheKey {
+            scope: CacheScope::Full,
+            service_id: "youdao".into(),
+            config_fingerprint: service_config_fingerprint(&scfg),
+            text: "important_word".into(),
+            from_lang: "en".into(),
+            to_lang: "zh-CN".into(),
+        };
+        let mut full_res = empty_result("youdao", "important_word", "zh-CN");
+        full_res.translated_text = "重要词".into();
+        engine.cache.lock_safe().insert(key, full_res);
+
+        // Fill overlay cache beyond TRANSLATION_CACHE_CAP; Full cache must remain untouched.
+        for i in 0..(TRANSLATION_CACHE_CAP + 40) {
+            engine.cache_translation_text(
+                "youdao",
+                &cfg,
+                &format!("overlay_item_{i}"),
+                "en",
+                "zh-CN",
+                &format!("译文_{i}"),
+            );
+        }
+        let hit = engine
+            .lookup_cached_full("youdao", &cfg, "important_word", "en", "zh-CN")
+            .expect("full cache entry must not be evicted by overlay batch flood");
+        assert_eq!(hit.translated_text, "重要词");
     }
 }

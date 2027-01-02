@@ -539,10 +539,11 @@ async fn run_translate_selection(
 }
 
 async fn present_selection(ctx: &Arc<AppContext>, text: &str, rect: Option<[i32; 4]>) {
+    let bounded = truncate_chars(text, MAX_RAW_SELECTION_CHARS);
     if ctx.state.config_snapshot().selection_overlay_replace {
-        show_selection_overlay(ctx, text.to_string(), rect).await;
+        show_selection_overlay(ctx, bounded, rect).await;
     } else {
-        ctx.query_in_mini(&truncate_chars(text, MAX_RAW_SELECTION_CHARS));
+        ctx.query_in_mini(&bounded);
     }
 }
 

@@ -85,7 +85,9 @@ fn build_translation_batches(unique_items: Vec<UniqueWorkItem>) -> Vec<BatchGrou
         HashMap::new();
     for item in unique_items {
         let item_chars = item.text.chars().count();
-        let is_short_single = item.est_lines <= 1 && item_chars <= MAX_SHORT_ITEM_CHARS;
+        let has_marker_braces = item.text.contains("{{") || item.text.contains("}}");
+        let is_short_single =
+            item.est_lines <= 1 && item_chars <= MAX_SHORT_ITEM_CHARS && !has_marker_braces;
         if !is_short_single {
             batches.push(BatchGroup {
                 plan: None,
@@ -149,7 +151,7 @@ fn is_suspicious_batch_echo(src: &str, translated: &str, from_lang: &str, target
 pub(super) async fn run_ocr_blocks_overlay(
     ctx: &Arc<AppContext>,
     seq: u64,
-    mut full_original: String,
+    full_original: String,
     blocks: Vec<OcrBlock>,
     qrs: Vec<QrDetection>,
     img_w: u32,
@@ -169,15 +171,6 @@ pub(super) async fn run_ocr_blocks_overlay(
     let page_is_mostly_english = total_latin >= 12 && total_latin * 2 >= total_cjk * 3;
     let auto_remove_line_breaks = cfg.auto_remove_line_breaks;
     let regions_owned = regions.to_vec();
-
-    if !qrs.is_empty() {
-        for q in &qrs {
-            if !full_original.is_empty() {
-                full_original.push('\n');
-            }
-            full_original.push_str(&q.content);
-        }
-    }
 
     // Run CPU-intensive pixel color sampling, obstacle-free margin scanning, and adaptive
     // backdrop synthesis on the blocking pool so the 2-thread Tokio runtime stays responsive.
@@ -209,6 +202,10 @@ pub(super) async fn run_ocr_blocks_overlay(
                 if let Some(dots) = leader {
                     b.w = (dots.start - b.x).max(1);
                     cleaned = toc::label(&rgb, &mut b, &cleaned).to_string();
+                }
+                if context::parameter_only(&cleaned) {
+                    non_translatable_skipped += 1;
+                    continue;
                 }
                 if b.line_count <= 1 {
                     cleaned = strip_ui_bullet_ocr_artifacts(&cleaned);
@@ -275,6 +272,61 @@ pub(super) async fn run_ocr_blocks_overlay(
             }
 
             clamp_overlay_rects(&mut raw_rects, &orig_rects);
+
+            // Compact away overlap-suppressed 0x0 blocks before assigning final indices,
+            // building styled blocks, or submitting translation work items so hidden
+            // duplicate boxes are neither translated nor included in copy-all/auto-copy.
+            if raw_rects.iter().any(|r| r.2 <= 1e-4 || r.3 <= 1e-4) {
+                let keep: Vec<bool> = raw_rects
+                    .iter()
+                    .map(|r| r.2 > 1e-4 && r.3 > 1e-4)
+                    .collect();
+                let mut k_idx = 0usize;
+                raw_rects.retain(|_| {
+                    let ok = keep[k_idx];
+                    k_idx += 1;
+                    ok
+                });
+                k_idx = 0;
+                orig_rects.retain(|_| {
+                    let ok = keep[k_idx];
+                    k_idx += 1;
+                    ok
+                });
+                k_idx = 0;
+                clear_px_list.retain(|_| {
+                    let ok = keep[k_idx];
+                    k_idx += 1;
+                    ok
+                });
+                k_idx = 0;
+                block_meta.retain(|_| {
+                    let ok = keep[k_idx];
+                    k_idx += 1;
+                    ok
+                });
+                k_idx = 0;
+                text_rects.retain(|_| {
+                    let ok = keep[k_idx];
+                    k_idx += 1;
+                    ok
+                });
+                k_idx = 0;
+                work_items.retain(|_| {
+                    let ok = keep[k_idx];
+                    k_idx += 1;
+                    ok
+                });
+                for (new_idx, meta) in block_meta.iter_mut().enumerate() {
+                    meta.0 = new_idx;
+                }
+                for (new_idx, item) in work_items.iter_mut().enumerate() {
+                    item.0 = new_idx;
+                }
+                if work_items.is_empty() && qrs.is_empty() {
+                    return (Vec::new(), work_items, text_rects, first_dark, truncated_blocks);
+                }
+            }
 
             // Build ready-to-render QR link overlay blocks before dropping `rgb`.
             let iw = img_w.max(1) as f64;
@@ -564,7 +616,10 @@ pub(super) async fn run_ocr_blocks_overlay(
             let expected_lines = items.len();
             let joined = match &plan {
                 Some(p) => p.query.clone(),
-                None => items.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n"),
+                None => {
+                    let refs: Vec<&str> = items.iter().map(|(_, s)| s.as_str()).collect();
+                    context::encode_tagged_batch(&refs)
+                }
             };
             let batch_res = {
                 let _permit = sem_c.acquire().await.ok();
@@ -579,7 +634,7 @@ pub(super) async fn run_ocr_blocks_overlay(
                     joined,
                     from_lang.clone(),
                     target.clone(),
-                    plan.as_ref().map_or(Expected::Lines(expected_lines), Expected::Context),
+                    plan.as_ref().map_or(Expected::Batch(expected_lines), Expected::Context),
                     Some(batch_candidates.clone()),
                 )
                 .await
@@ -604,24 +659,22 @@ pub(super) async fn run_ocr_blocks_overlay(
 
             let mut pending = items;
             if batch_res.error.is_none() {
-                let restored;
-                let lines: Vec<&str> = if let Some(p) = &plan {
-                    restored = p.restore(&batch_res.text).unwrap_or_default();
-                    restored.iter().map(String::as_str).collect()
+                let decoded = if let Some(p) = &plan {
+                    p.restore(&batch_res.text)
                 } else {
-                    batch_res.text.lines().map(str::trim).filter(|l| !l.is_empty()).collect()
+                    context::decode_tagged_batch(&batch_res.text, pending.len())
                 };
-                if lines.len() == pending.len() {
+                if let Some(lines) = decoded.filter(|v| v.len() == pending.len()) {
                     let mut retry_items: Vec<(Vec<usize>, String)> = Vec::new();
                     for ((indices, src), line) in pending.into_iter().zip(lines) {
-                        let line_s = format_overlay_line(&src, line);
+                        let line_s = format_overlay_line(&src, &line);
                         if is_suspicious_batch_echo(&src, &line_s, &from_lang, &target) {
                             retry_items.push((indices, src));
                             continue;
                         }
                         if let Some(winner_sid) = batch_res.service_id.as_ref().filter(|_| plan.is_none()) {
                             eng.cache_translation_text(
-                                winner_sid, &c, &src, &from_lang, &target, line,
+                                winner_sid, &c, &src, &from_lang, &target, &line,
                             );
                         }
                         for idx in indices {
@@ -671,8 +724,13 @@ pub(super) async fn run_ocr_blocks_overlay(
                         return item_res;
                     }
                     if let Some(p) = literal.filter(|_| outcome.error.is_none()) {
-                        let Some(parts) = p.restore(&outcome.text) else { return item_res };
-                        outcome.text = parts.join("");
+                        match p.restore(&outcome.text) {
+                            Some(parts) => outcome.text = parts.join(""),
+                            None => {
+                                outcome.text.clear();
+                                outcome.error = Some("译文占位符不匹配".into());
+                            }
+                        }
                     }
                     for idx in indices {
                         ctx_i.emit_overlay_block_update(OverlayBlockUpdate {
@@ -745,7 +803,13 @@ pub async fn show_selection_overlay(
         let (sw, sh) = cursor.map(|(_, _, sw, sh)| (sw, sh)).unwrap_or((1920, 1080));
         (x, y, w.clamp(48, 1200), h.clamp(24, 760), sw, sh)
     } else if let Some((cx, cy, sw, sh)) = cursor {
-        let [ex, ey, ew, eh] = super::super::selection::estimate_selection_rect(cx, cy, &text);
+        let [mut ex, mut ey, ew, eh] = super::super::selection::estimate_selection_rect(cx, cy, &text);
+        if let Some(mon) = crate::geometry::monitor_rect_at(ctx.ui.as_ref(), cx, cy) {
+            let (clamped_x, clamped_y) =
+                crate::geometry::clamp_rect_to_work_area(mon, ex, ey, ew, eh, 8);
+            ex = clamped_x;
+            ey = clamped_y;
+        }
         (ex, ey, ew, eh, sw, sh)
     } else {
         ctx.query_in_mini(&text);
@@ -791,7 +855,7 @@ pub async fn show_selection_overlay(
     }
 
     let raw_trimmed = text.trim();
-    let truncated = raw_trimmed.chars().count() > crate::state::MAX_SELECTION_CHARS;
+    let truncated = raw_trimmed.chars().nth(crate::state::MAX_SELECTION_CHARS).is_some();
     let bounded = if truncated {
         crate::core::text::truncate_chars(raw_trimmed, crate::state::MAX_SELECTION_CHARS)
     } else {
@@ -807,11 +871,12 @@ pub async fn show_selection_overlay(
     } else {
         String::new()
     };
+    let raw_for_mini = crate::core::text::truncate_chars(raw_trimmed, crate::state::MAX_RAW_SELECTION_CHARS);
 
     let dpi_scale = crate::geometry::platform_coord_scale(
         crate::geometry::monitor_scale_at(ctx.ui.as_ref(), rx + rw / 2, ry + rh / 2)
     ).max(0.5);
-    let est_lines = text
+    let est_lines = cleaned
         .lines()
         .count()
         .max(((rh as f64) / (22.0 * dpi_scale)).round() as usize)
@@ -820,7 +885,7 @@ pub async fn show_selection_overlay(
     ctx.emit_overlay_state(OverlayStatePayload {
         seq,
         dark,
-        original: cleaned.clone(),
+        original: raw_for_mini,
         status_text,
         content_x: layout.content_x,
         content_y: layout.content_y,
@@ -870,11 +935,14 @@ pub async fn show_selection_overlay(
         return;
     }
     if cfg.auto_copy_translation
-        && !truncated
         && outcome.error.is_none()
         && !outcome.text.is_empty()
     {
-        copy_if_current(ctx, seq, outcome.text.clone());
+        if truncated {
+            send_notification("HoverDict", "译文已被截断，已跳过自动复制");
+        } else {
+            copy_if_current(ctx, seq, outcome.text.clone());
+        }
     }
     ctx.emit_overlay_block_update(OverlayBlockUpdate {
         seq,

@@ -35,7 +35,7 @@ use hover::{crop_hover_fingerprint, hover_crop_cache_get, hover_crop_cache_put};
 #[cfg(target_os = "macos")]
 use macos::{prewarm_daemon, run_macos_ocr, run_macos_ocr_lines};
 #[cfg(test)]
-use preprocess::{extract_color_contrast_crop, extract_white_text_mask};
+use preprocess::{extract_color_contrast_crop, extract_white_text_mask, preprocess_crop_around};
 use preprocess::{encode_pgm, estimate_median_line_height, pad_white, preprocess_crop_f32};
 use tesseract::{parse_tsv_lines, run_tesseract_region_res};
 #[cfg(test)]

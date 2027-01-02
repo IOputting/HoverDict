@@ -2,6 +2,61 @@
 
 use crate::core::lang::{detect_language, resolve_target_language};
 
+fn is_unit_after_zero(token: &str) -> bool {
+    let clean = token.trim_end_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | ')' | ']'));
+    if matches!(
+        clean,
+        "Hz" | "KHz"
+            | "MHz"
+            | "GHz"
+            | "THz"
+            | "Vpp"
+            | "Vrms"
+            | "Vac"
+            | "Vdc"
+            | "MV"
+            | "MW"
+            | "MA"
+            | "MF"
+            | "KB"
+            | "MB"
+            | "GB"
+            | "TB"
+            | "PB"
+            | "KiB"
+            | "MiB"
+            | "GiB"
+            | "TiB"
+            | "FPS"
+            | "RPM"
+            | "PPM"
+            | "PPB"
+            | "Ms"
+            | "Us"
+            | "Ns"
+            | "Ps"
+            | "Px"
+            | "Pt"
+            | "Pa"
+            | "Deg"
+            | "Rad"
+            | "Volts"
+            | "Watts"
+            | "Amps"
+            | "Ohms"
+            | "Bytes"
+            | "Bits"
+            | "Seconds"
+            | "Minutes"
+            | "Hours"
+            | "Percent"
+    ) {
+        return true;
+    }
+    // Mixed-case or all-uppercase short unit/acronym (e.g. `MHz`, `KHz`, `Vpp`, `dBm`)
+    clean.len() <= 5 && clean.chars().skip(1).any(|c| c.is_ascii_uppercase())
+}
+
 /// Strip WinRT/Tesseract radio-button & checkbox OCR artifacts (e.g. `C) Small`,
 /// `O Standard`, `O Large`, `o Light`, `O Dark`) from short single-line UI labels so
 /// translation engines don't translate `O` as "氧" or `o` as "哦".
@@ -20,6 +75,9 @@ pub(super) fn strip_ui_bullet_ocr_artifacts(s: &str) -> String {
     }
     let mut parts = t.split_whitespace();
     if let (Some(first), Some(second)) = (parts.next(), parts.next()) {
+        if first == "0" && (super::context::starts_with_term(t) || is_unit_after_zero(second)) {
+            return t.to_string();
+        }
         let word_count = 2 + parts.count();
         let is_unambiguous_icon = matches!(
             first,
@@ -49,8 +107,8 @@ pub(super) fn strip_ui_bullet_ocr_artifacts(s: &str) -> String {
             .unwrap_or(false)
             && second.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2;
         if second_is_cap_label && (is_unambiguous_icon || (is_ambiguous_radio && word_count <= 4)) {
-            if let Some(idx) = t.find(second) {
-                return t[idx..].trim().to_string();
+            if let Some(rest) = t.strip_prefix(first).map(str::trim_start).filter(|r| !r.is_empty()) {
+                return rest.to_string();
             }
         }
     }
@@ -185,95 +243,157 @@ pub(super) fn clamp_expand_bounds_for_regions(
     Some((min_x, min_y, max_x, max_y))
 }
 
-/// Trim slight padding overlaps between adjacent overlay blocks without ever chopping
-/// a tall paragraph vertically when a side-column caption or nested box sits beside it.
-/// Shrinks only padding margins first before touching unpadded OCR text bounds.
+fn intersect_rect(a: NormRect, b: NormRect) -> NormRect {
+    let x0 = a.0.max(b.0);
+    let y0 = a.1.max(b.1);
+    let x1 = (a.0 + a.2).min(b.0 + b.2);
+    let y1 = (a.1 + a.3).min(b.1 + b.3);
+    if x1 <= x0 + 1e-4 || y1 <= y0 + 1e-4 {
+        (x0, y0, 0.0, 0.0)
+    } else {
+        (x0, y0, x1 - x0, y1 - y0)
+    }
+}
+
+fn split_vertical(
+    top_r: &mut NormRect,
+    bot_r: &mut NormRect,
+    top_orig: NormRect,
+    bot_orig: NormRect,
+) {
+    let (ay, ah) = (top_r.1, top_r.3);
+    let (by, bh) = (bot_r.1, bot_r.3);
+    let (_, oay, _, oah) = top_orig;
+    let (_, oby, _, _) = bot_orig;
+    let raw_mid = (ay + ah + by) * 0.5;
+    let split = if (oay + oah) <= oby + 1e-6 {
+        // Only padding overlapped: keep split inside the clear gap between original boxes.
+        raw_mid.clamp(oay + oah, oby)
+    } else {
+        raw_mid
+    }
+    .clamp(ay + 1e-4, (by + bh - 1e-4).max(ay + 1e-4));
+    let new_top_h = (split - ay).max(0.0);
+    let new_bot_h = ((by + bh) - split).max(0.0);
+    top_r.3 = if new_top_h > 1e-4 { new_top_h } else { 0.0 };
+    bot_r.1 = split;
+    bot_r.3 = if new_bot_h > 1e-4 { new_bot_h } else { 0.0 };
+}
+
+fn split_horizontal(
+    left_r: &mut NormRect,
+    right_r: &mut NormRect,
+    left_orig: NormRect,
+    right_orig: NormRect,
+) {
+    let (ax, aw) = (left_r.0, left_r.2);
+    let (bx, bw) = (right_r.0, right_r.2);
+    let (oax, _, oaw, _) = left_orig;
+    let (obx, _, _, _) = right_orig;
+    let raw_mid = (ax + aw + bx) * 0.5;
+    let split = if (oax + oaw) <= obx + 1e-6 {
+        raw_mid.clamp(oax + oaw, obx)
+    } else {
+        raw_mid
+    }
+    .clamp(ax + 1e-4, (bx + bw - 1e-4).max(ax + 1e-4));
+    let new_left_w = (split - ax).max(0.0);
+    let new_right_w = ((bx + bw) - split).max(0.0);
+    left_r.2 = if new_left_w > 1e-4 { new_left_w } else { 0.0 };
+    right_r.0 = split;
+    right_r.2 = if new_right_w > 1e-4 { new_right_w } else { 0.0 };
+}
+
+/// Trim overlaps between adjacent overlay blocks without chopping a tall paragraph
+/// vertically when a side-column caption sits beside it. Converges across passes so
+/// surviving blocks are guaranteed non-overlapping, and never undoes earlier trims.
 pub(super) fn clamp_overlay_rects(
     raw_rects: &mut [(f64, f64, f64, f64)],
     orig_rects: &[(f64, f64, f64, f64)],
 ) {
-    for i in 0..raw_rects.len() {
-        for j in (i + 1)..raw_rects.len() {
-            let (ax, ay, aw, ah) = raw_rects[i];
-            let (bx, by, bw, bh) = raw_rects[j];
-            let ox = (ax + aw).min(bx + bw) - ax.max(bx);
-            let oy = (ay + ah).min(by + bh) - ay.max(by);
-            if ox <= 1e-4 || oy <= 1e-4 {
+    for _pass in 0..3 {
+        let mut changed = false;
+        for i in 0..raw_rects.len() {
+            if raw_rects[i].2 <= 1e-4 || raw_rects[i].3 <= 1e-4 {
                 continue;
             }
-            let min_w = aw.min(bw).max(1e-6);
-            let min_h = ah.min(bh).max(1e-6);
-            let rx_ov = ox / min_w;
-            let ry_ov = oy / min_h;
+            for j in (i + 1)..raw_rects.len() {
+                let (ax, ay, aw, ah) = raw_rects[i];
+                if aw <= 1e-4 || ah <= 1e-4 {
+                    break;
+                }
+                let (bx, by, bw, bh) = raw_rects[j];
+                if bw <= 1e-4 || bh <= 1e-4 {
+                    continue;
+                }
+                let ox = (ax + aw).min(bx + bw) - ax.max(bx);
+                let oy = (ay + ah).min(by + bh) - ay.max(by);
+                if ox <= 1e-4 || oy <= 1e-4 {
+                    continue;
+                }
+                changed = true;
+                let min_w = aw.min(bw).max(1e-6);
+                let min_h = ah.min(bh).max(1e-6);
+                let rx_ov = ox / min_w;
+                let ry_ov = oy / min_h;
 
-            if ry_ov < 0.45 && rx_ov >= 0.45 {
-                // Vertically adjacent blocks in the same column: prefer trimming only padding
-                // before touching the unpadded OCR bounds.
-                let (_, oay, _, oah) = orig_rects[i];
-                let (_, oby, _, obh) = orig_rects[j];
-                if ay <= by {
-                    let mid = (ay + ah + by) * 0.5;
-                    let orig_clear = (oay + oah) <= oby + 1e-6;
-                    let floor_a = if orig_clear { oay + oah } else { ay + oah * 0.85 };
-                    let cap_b = if orig_clear { oby } else { oby + obh * 0.15 };
-                    let new_a_end = mid.max(floor_a).min(ay + ah);
-                    raw_rects[i].3 = (new_a_end - ay).max(1e-4);
-                    let new_by = mid.max(by).min(cap_b);
-                    raw_rects[j].3 = ((by + bh) - new_by).max(obh * 0.85).max(1e-4);
-                    raw_rects[j].1 = new_by;
+                if ry_ov < 0.45 && rx_ov >= 0.45 {
+                    let mut ri = raw_rects[i];
+                    let mut rj = raw_rects[j];
+                    if ay <= by {
+                        split_vertical(&mut ri, &mut rj, orig_rects[i], orig_rects[j]);
+                    } else {
+                        split_vertical(&mut rj, &mut ri, orig_rects[j], orig_rects[i]);
+                    }
+                    raw_rects[i] = ri;
+                    raw_rects[j] = rj;
+                } else if rx_ov < 0.45 {
+                    let mut ri = raw_rects[i];
+                    let mut rj = raw_rects[j];
+                    if ax <= bx {
+                        split_horizontal(&mut ri, &mut rj, orig_rects[i], orig_rects[j]);
+                    } else {
+                        split_horizontal(&mut rj, &mut ri, orig_rects[j], orig_rects[i]);
+                    }
+                    raw_rects[i] = ri;
+                    raw_rects[j] = rj;
                 } else {
-                    let mid = (by + bh + ay) * 0.5;
-                    let orig_clear = (oby + obh) <= oay + 1e-6;
-                    let floor_b = if orig_clear { oby + obh } else { by + obh * 0.85 };
-                    let cap_a = if orig_clear { oay } else { oay + oah * 0.15 };
-                    let new_b_end = mid.max(floor_b).min(by + bh);
-                    raw_rects[j].3 = (new_b_end - by).max(1e-4);
-                    let new_ay = mid.max(ay).min(cap_a);
-                    raw_rects[i].3 = ((ay + ah) - new_ay).max(oah * 0.85).max(1e-4);
-                    raw_rects[i].1 = new_ay;
-                }
-            } else if rx_ov < 0.45 {
-                // Side-by-side blocks (e.g. main article paragraph + right figure caption):
-                // trim ONLY horizontally along the shared side edge so vertical bounds stay intact.
-                let (oax, _, oaw, _) = orig_rects[i];
-                let (obx, _, obw, _) = orig_rects[j];
-                if ax <= bx {
-                    let mid = (ax + aw + bx) * 0.5;
-                    let orig_clear = (oax + oaw) <= obx + 1e-6;
-                    let floor_a = if orig_clear { oax + oaw } else { ax + oaw * 0.85 };
-                    let cap_b = if orig_clear { obx } else { obx + obw * 0.15 };
-                    let new_a_end = mid.max(floor_a).min(ax + aw);
-                    raw_rects[i].2 = (new_a_end - ax).max(1e-4);
-                    let new_bx = mid.max(bx).min(cap_b);
-                    raw_rects[j].2 = ((bx + bw) - new_bx).max(obw * 0.85).max(1e-4);
-                    raw_rects[j].0 = new_bx;
-                } else {
-                    let mid = (bx + bw + ax) * 0.5;
-                    let orig_clear = (obx + obw) <= oax + 1e-6;
-                    let floor_b = if orig_clear { obx + obw } else { bx + obw * 0.85 };
-                    let cap_a = if orig_clear { oax } else { oax + oaw * 0.15 };
-                    let new_b_end = mid.max(floor_b).min(bx + bw);
-                    raw_rects[j].2 = (new_b_end - bx).max(1e-4);
-                    let new_ax = mid.max(ax).min(cap_a);
-                    raw_rects[i].2 = ((ax + aw) - new_ax).max(oaw * 0.85).max(1e-4);
-                    raw_rects[i].0 = new_ax;
-                }
-            } else {
-                // High overlap on BOTH axes (rx_ov >= 0.45 && ry_ov >= 0.45):
-                // First revert both to their unpadded OCR bounds; if they still overlap
-                // heavily (e.g. duplicate detection or heading/body collision), suppress the
-                // smaller block so translated text never paints over another block.
-                raw_rects[i] = orig_rects[i];
-                raw_rects[j] = orig_rects[j];
-                let (ax2, ay2, aw2, ah2) = raw_rects[i];
-                let (bx2, by2, bw2, bh2) = raw_rects[j];
-                let ox2 = (ax2 + aw2).min(bx2 + bw2) - ax2.max(bx2);
-                let oy2 = (ay2 + ah2).min(by2 + bh2) - ay2.max(by2);
-                if ox2 > 1e-4 && oy2 > 1e-4 {
-                    let rx2 = ox2 / aw2.min(bw2).max(1e-6);
-                    let ry2 = oy2 / ah2.min(bh2).max(1e-6);
-                    if rx2 >= 0.45 && ry2 >= 0.45 {
-                        if aw2 * ah2 >= bw2 * bh2 {
+                    // High overlap on BOTH axes (rx_ov >= 0.45 && ry_ov >= 0.45):
+                    // Strip padding by intersecting with orig_rects (preserving prior trims),
+                    // then either split along a newly clean axis or suppress the smaller block.
+                    raw_rects[i] = intersect_rect(raw_rects[i], orig_rects[i]);
+                    raw_rects[j] = intersect_rect(raw_rects[j], orig_rects[j]);
+                    let (ax2, ay2, aw2, ah2) = raw_rects[i];
+                    let (bx2, by2, bw2, bh2) = raw_rects[j];
+                    if aw2 <= 1e-4 || ah2 <= 1e-4 || bw2 <= 1e-4 || bh2 <= 1e-4 {
+                        continue;
+                    }
+                    let ox2 = (ax2 + aw2).min(bx2 + bw2) - ax2.max(bx2);
+                    let oy2 = (ay2 + ah2).min(by2 + bh2) - ay2.max(by2);
+                    if ox2 > 1e-4 && oy2 > 1e-4 {
+                        let rx2 = ox2 / aw2.min(bw2).max(1e-6);
+                        let ry2 = oy2 / ah2.min(bh2).max(1e-6);
+                        if ry2 < 0.45 && rx2 >= 0.45 {
+                            let mut ri = raw_rects[i];
+                            let mut rj = raw_rects[j];
+                            if ay2 <= by2 {
+                                split_vertical(&mut ri, &mut rj, orig_rects[i], orig_rects[j]);
+                            } else {
+                                split_vertical(&mut rj, &mut ri, orig_rects[j], orig_rects[i]);
+                            }
+                            raw_rects[i] = ri;
+                            raw_rects[j] = rj;
+                        } else if rx2 < 0.45 {
+                            let mut ri = raw_rects[i];
+                            let mut rj = raw_rects[j];
+                            if ax2 <= bx2 {
+                                split_horizontal(&mut ri, &mut rj, orig_rects[i], orig_rects[j]);
+                            } else {
+                                split_horizontal(&mut rj, &mut ri, orig_rects[j], orig_rects[i]);
+                            }
+                            raw_rects[i] = ri;
+                            raw_rects[j] = rj;
+                        } else if aw2 * ah2 >= bw2 * bh2 {
                             raw_rects[j].2 = 0.0;
                             raw_rects[j].3 = 0.0;
                         } else {
@@ -283,6 +403,9 @@ pub(super) fn clamp_overlay_rects(
                     }
                 }
             }
+        }
+        if !changed {
+            break;
         }
     }
 }
@@ -353,6 +476,13 @@ mod tests {
             strip_ui_bullet_ocr_artifacts("✓ Extract and straighten all original diagrams"),
             "Extract and straighten all original diagrams"
         );
+        // Must never strip zero values in numeric parameters (O02)
+        assert_eq!(strip_ui_bullet_ocr_artifacts("0 MHz"), "0 MHz");
+        assert_eq!(strip_ui_bullet_ocr_artifacts("0 Hz"), "0 Hz");
+        assert_eq!(strip_ui_bullet_ocr_artifacts("0 mV"), "0 mV");
+        assert_eq!(strip_ui_bullet_ocr_artifacts("0 MHz offset"), "0 MHz offset");
+        assert_eq!(strip_ui_bullet_ocr_artifacts("0 MB"), "0 MB");
+        assert_eq!(strip_ui_bullet_ocr_artifacts("0 Vpp"), "0 Vpp");
         // Must never strip real English prose or long ambiguous "O ..." sentences
         assert_eq!(strip_ui_bullet_ocr_artifacts("A wiki is a publication"), "A wiki is a publication");
         assert_eq!(strip_ui_bullet_ocr_artifacts("I am testing"), "I am testing");
@@ -515,5 +645,36 @@ mod tests {
         assert!((raw[0].2 - 0.5).abs() < 1e-6 && (raw[0].3 - 0.3).abs() < 1e-6);
         assert_eq!(raw[1].2, 0.0);
         assert_eq!(raw[1].3, 0.0);
+    }
+
+    #[test]
+    fn clamp_overlay_rects_guarantees_disjoint_for_29_30_40_45_percent_overlaps() {
+        for pct in [0.29f64, 0.30, 0.40, 0.45] {
+            let x2 = 0.10 * (1.0 - pct);
+            for reversed in [false, true] {
+                let mut orig = vec![(0.0, 0.1, 0.10, 0.05), (x2, 0.1, 0.10, 0.05)];
+                if reversed {
+                    orig.reverse();
+                }
+                let mut raw = orig.clone();
+                clamp_overlay_rects(&mut raw, &orig);
+                let live: Vec<_> = raw.iter().copied().filter(|r| r.2 > 1e-4 && r.3 > 1e-4).collect();
+                assert!(!live.is_empty());
+                for i in 0..live.len() {
+                    for j in (i + 1)..live.len() {
+                        let ox = (live[i].0 + live[i].2).min(live[j].0 + live[j].2)
+                            - live[i].0.max(live[j].0);
+                        let oy = (live[i].1 + live[i].3).min(live[j].1 + live[j].3)
+                            - live[i].1.max(live[j].1);
+                        assert!(
+                            ox <= 1e-4 || oy <= 1e-4,
+                            "pct={pct} reversed={reversed} still overlapped: {:?} vs {:?}",
+                            live[i],
+                            live[j]
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -1353,3 +1353,40 @@ fn estimate_median_line_height_distinguishes_small_and_large_text_bands() {
     assert_eq!(choose_tesseract_scale(400, 100, Some(36)), 1.0);
     assert_eq!(choose_tesseract_scale(400, 100, Some(120)), 1.0);
 }
+
+#[test]
+fn preprocess_crop_around_handles_bright_backgrounds_without_overflow_or_blackout() {
+    use image::Rgb;
+
+    for v in [0u8, 245, 246, 254, 255] {
+        let img = RgbImage::from_pixel(64, 32, Rgb([v, v, v]));
+        for scale in [1u32, 2] {
+            let out = preprocess_crop_around(&img, scale, 32, 16);
+            assert_eq!(out.dimensions(), (64 * scale, 32 * scale));
+            // Solid bright stays bright (never wraps or NaNs to 0); solid black inverts to bright.
+            let min_px = out.as_raw().iter().copied().min().unwrap_or(0);
+            assert!(
+                min_px >= 240,
+                "solid v={v} scale={scale} unexpectedly darkened to min_px={min_px}"
+            );
+        }
+    }
+
+    // Threshold span boundary checks: spans 9, 10 must skip stretch; span 11 stretches.
+    for span in [9u8, 10, 11] {
+        let mut img = RgbImage::from_pixel(60, 20, Rgb([255, 255, 255]));
+        let low = 255 - span;
+        for y in 0..20 {
+            for x in 0..10 {
+                img.put_pixel(x, y, Rgb([low, low, low]));
+            }
+        }
+        let out = preprocess_crop_around(&img, 1, 30, 10);
+        let min_px = out.as_raw().iter().copied().min().unwrap_or(255);
+        if span <= 10 {
+            assert_eq!(min_px, low, "span={span} should skip contrast stretch");
+        } else {
+            assert!(min_px < 10, "span={span} should stretch dark pixels near 0, got {min_px}");
+        }
+    }
+}
