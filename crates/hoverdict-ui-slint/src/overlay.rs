@@ -426,7 +426,7 @@ impl OverlayController {
             return;
         }
         let (win_w, win_h) = window_logical_size(win);
-        let applied: Option<(Vec<(usize, OverlayBlockItem)>, String, bool, bool, bool)> = {
+        let applied = {
             let Ok(mut g) = self.inner.lock() else { return };
             let ctx_geom = OverlayGeom::from_inner(&g, win_w, win_h);
             let mut changed = Vec::with_capacity(updates.len());
