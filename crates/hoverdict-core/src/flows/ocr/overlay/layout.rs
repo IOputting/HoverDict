@@ -3,7 +3,7 @@
 use crate::core::lang::{detect_language, resolve_target_language};
 
 fn is_unit_after_zero(token: &str) -> bool {
-    let clean = token.trim_end_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | ')' | ']'));
+    let clean = token.trim_end_matches([',', '.', ';', ':', ')', ']']);
     if matches!(
         clean,
         "Hz" | "KHz"

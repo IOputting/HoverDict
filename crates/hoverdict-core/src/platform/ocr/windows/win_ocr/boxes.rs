@@ -188,7 +188,7 @@ fn merge_tiled_word_spans(
     for (tile_idx, (bounds, spans)) in tiles.into_iter().enumerate() {
         let line_base = tile_idx * 100_000;
         for mut span in spans {
-            span.line_id = line_base + span.line_id;
+            span.line_id += line_base;
             let (clipped, clearance) = span_interior_seam_clearance(&span, bounds, img_w, img_h);
             let w = (span.x1 - span.x0).max(1) as i64;
             let h = (span.y1 - span.y0).max(1) as i64;
