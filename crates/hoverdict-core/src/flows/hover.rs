@@ -815,14 +815,31 @@ fn hover_result_lacks_meaning(
 
 /// Generate up to 2 high-precision single-substitution OCR confusable candidates for
 /// monospace/small-font English misreads (e.g. `atchemy` -> `alchemy` where WinRT OCR
-/// confuses serif-`l` with `t`). Only invoked when a primary dictionary lookup returns
-/// no entry, so valid words pay zero extra cost.
+/// confuses serif-`l` with `t`, or `hovero`/`hover0` -> `hover` when a trailing `。`
+/// is fused into the word). Only invoked when a primary dictionary lookup returns no entry,
+/// so real words (`hero`, `video`, `studio`, etc.) pay zero extra cost.
 fn ocr_confusable_candidates(word: &str) -> Vec<String> {
-    if word.len() < 4 || word.len() > 28 || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+    if word.len() < 4 || word.len() > 28 {
         return Vec::new();
     }
     let bytes = word.as_bytes();
+    let all_alpha = bytes.iter().all(|b| b.is_ascii_alphabetic());
+    let trailing_zero_alpha = bytes.last() == Some(&b'0')
+        && bytes[..bytes.len() - 1].iter().all(|b| b.is_ascii_alphabetic());
+    if !all_alpha && !trailing_zero_alpha {
+        return Vec::new();
+    }
     let mut out = Vec::new();
+    // 0. Trailing `o`/`O`/`0` fused from CJK full stop `。` (e.g. `hovero` -> `hover`)
+    if matches!(bytes.last(), Some(b'o' | b'O' | b'0')) && bytes.len() >= 4 {
+        let stem = &word[..word.len() - 1];
+        if stem.bytes().all(|b| b.is_ascii_alphabetic()) {
+            out.push(stem.to_string());
+        }
+    }
+    if !all_alpha {
+        return out;
+    }
     // 1. `t` -> `l` (most common monospace serif-l misread, e.g. `atchemy` -> `alchemy`)
     for (i, &b) in bytes.iter().enumerate() {
         if b == b't' {

@@ -37,7 +37,7 @@ fn abort_active_download() {
     }
 }
 
-fn replace_active_child(mut child: Child, key: String, expected_gen: u64) {
+fn replace_active_child(child: Child, key: String, expected_gen: u64) {
     let stale_or_prev = {
         let mut guard = player_slot().lock().unwrap_or_else(|e| e.into_inner());
         if PLAY_GEN.load(Ordering::SeqCst) != expected_gen {

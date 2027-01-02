@@ -108,7 +108,7 @@ pub enum InputAction {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ListenerConfig {
     pub hotkeys: HashMap<String, String>,
     pub enable_mouse_selection: bool,

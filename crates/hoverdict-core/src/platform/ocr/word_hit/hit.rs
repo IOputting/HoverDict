@@ -178,6 +178,12 @@ pub fn merge_tight_fragments(boxes: &[OcrBox]) -> Vec<OcrBox> {
                     (min_h / 10).clamp(1, 3)
                 };
                 let min_gap = -(min_h / 4).max(2);
+                // Prevent gluing a tiny baseline-positioned CJK full-stop misread ("o"/"O"/"0"/"°")
+                // onto the end of an English word (e.g. "hover" + "o" for "hover。").
+                let looks_like_trailing_period_dot = prev.text.chars().count() >= 3
+                    && is_cjk_period_misread(&b.text)
+                    && (b.h * 10 <= prev.h * 5
+                        || (b.h * 10 <= prev.h * 7 && b.y >= prev.y + (prev.h * 35) / 100));
                 let forms_tech_token = overlap * 2 >= min_h
                     && (-2..=2).contains(&gap)
                     && prev.text.len() + b.text.len() <= 6
@@ -186,6 +192,7 @@ pub fn merge_tight_fragments(boxes: &[OcrBox]) -> Vec<OcrBox> {
                     || (both_latin
                         && has_tiny_frag
                         && !looks_like_separate_short_word
+                        && !looks_like_trailing_period_dot
                         && overlap * 2 >= min_h
                         && (min_gap..=max_gap).contains(&gap))
             } else {
@@ -316,18 +323,37 @@ pub fn hit_test_candidate(
     weight: i32,
 ) -> Option<HitCandidate> {
     let split = split_mixed_script_boxes(boxes);
-    let boxes = merge_tight_fragments(&split);
+    let trimmed = super::split_outer_punct_boxes(&split);
+    let boxes = merge_tight_fragments(&trimmed);
 
-    // If cursor is strictly inside a CJK punctuation box or a CJK-adjacent period misread
-    // (e.g. "。" misread as "o"/"O"/"0"), return None immediately so we neither pop up a
-    // bogus "o" card nor jump across punctuation to an unrelated neighbor word.
+    // If cursor is strictly inside a CJK punctuation box, a CJK-adjacent period misread,
+    // or a tiny baseline-dot period misread ("o"/"O"/"0") immediately after a Latin word,
+    // return None immediately so we neither pop up a bogus "o" card nor jump to a neighbor word.
+    let is_latin_trailing_period_box = |b: &OcrBox| -> bool {
+        if !is_cjk_period_misread(&b.text) {
+            return false;
+        }
+        boxes.iter().any(|prev| {
+            !std::ptr::eq(prev, b)
+                && prev.text.chars().count() >= 3
+                && prev.text.chars().all(|c| c.is_ascii_alphanumeric())
+                && same_visual_row(prev, b)
+                && {
+                    let gap = b.x - (prev.x + prev.w);
+                    (-2..=(prev.h / 2).max(6)).contains(&gap)
+                }
+                && (b.h * 10 <= prev.h * 5
+                    || (b.h * 10 <= prev.h * 7 && b.y >= prev.y + (prev.h * 35) / 100))
+        })
+    };
     let inside_cjk_boundary = boxes.iter().any(|b| {
         rel_x >= b.x
             && rel_x <= b.x + b.w
             && rel_y >= b.y
             && rel_y <= b.y + b.h
             && (is_cjk_punct_box(&b.text)
-                || (is_cjk_period_misread(&b.text) && is_adjacent_to_cjk(b, &boxes)))
+                || (is_cjk_period_misread(&b.text) && is_adjacent_to_cjk(b, &boxes))
+                || is_latin_trailing_period_box(b))
     });
     if inside_cjk_boundary {
         return None;
@@ -361,21 +387,21 @@ pub fn hit_test_candidate(
         })
         .collect();
 
-    if let Some((best, word, refined_x_range)) = direct.into_iter().min_by_key(|(b, w, _)| {
-        let inside = rel_x >= b.x
-            && rel_x <= b.x + b.w
+    if let Some((best, word, refined_x_range)) = direct.into_iter().min_by_key(|(b, w, rspan)| {
+        let inside = rel_x >= rspan.0
+            && rel_x <= rspan.1
             && rel_y >= b.y
             && rel_y <= b.y + b.h;
-        // Distance to nearest point on the box (0 when cursor is inside the box).
+        // Distance to nearest point on the refined span (0 when cursor is inside).
         // Weight vertical distance 3x higher so we never jump to an adjacent line.
-        let edge_dx = (b.x - rel_x).max(0).max(rel_x - (b.x + b.w)) as i64;
+        let edge_dx = (rspan.0 - rel_x).max(0).max(rel_x - rspan.1) as i64;
         let edge_dy = (b.y - rel_y).max(0).max(rel_y - (b.y + b.h)) as i64;
         let area = (b.w.max(1) as i64) * (b.h.max(1) as i64);
         let weak_outside = !inside && !is_strong_hit(w);
         (!inside, weak_outside, edge_dy * 3 + edge_dx, area)
     }) {
-        let inside = rel_x >= best.x
-            && rel_x <= best.x + best.w
+        let inside = rel_x >= refined_x_range.0
+            && rel_x <= refined_x_range.1
             && rel_y >= best.y
             && rel_y <= best.y + best.h;
         let tier = if inside { HitTier::Inside } else { HitTier::Near };

@@ -20,7 +20,8 @@ const PUNCT_STRIP: &[char] = &[
     '<', '>', '«', '»', '‹', '›', '“', '”', '‘', '’', '/', '\\', '|', '`', '~', '@', '#', '$', '%',
     '^', '&', '*', '+', '=', '—', '–', '-', '_', '•', '·', '‧', '∙', '°', '¬', '¦', '§', '¨', '…',
     '™', '®', '©', '†', '‡', '→', '←', '↑', '↓', '▾', '▸', '▶', '▼', '★', '☆', '✓', '✔', '✕', '✖',
-    '×', '≡', '「', '」', '『', '』', '【', '】', '《', '》', '、', '，', '。', '；', '：', '！', '？',
+    '×', '≡', '「', '」', '『', '』', '【', '】', '《', '》', '〈', '〉', '（', '）', '、', '，', '。',
+    '；', '：', '！', '？', '～', '．',
 ];
 
 pub(super) fn is_cjk_punct_char(c: char) -> bool {
@@ -183,6 +184,73 @@ fn visual_char_weight(ch: char) -> i32 {
     } else {
         10
     }
+}
+
+/// Split leading/trailing punctuation off non-CJK word boxes (e.g. `"hover。"`, `"(hello),"`)
+/// with proportional horizontal geometry so hovering directly over outer punctuation does not
+/// register as `HitTier::Inside` the word, while preserving known tech tokens (`C++`, `.NET`).
+pub(super) fn split_outer_punct_boxes(boxes: &[OcrBox]) -> Vec<OcrBox> {
+    let mut out = Vec::with_capacity(boxes.len());
+    for b in boxes {
+        if b.text.is_empty() || b.text.chars().any(is_cjk) || is_punct_only(&b.text) {
+            out.push(b.clone());
+            continue;
+        }
+        let chars: Vec<char> = b.text.chars().collect();
+        let n = chars.len();
+        if n <= 1 {
+            out.push(b.clone());
+            continue;
+        }
+        // Preserve leading '.' in `.NET` and trailing '+'/'#' in `C++`/`C#`/`F#`/`g++`.
+        let mut core_start = 0usize;
+        while core_start < n && PUNCT_STRIP.contains(&chars[core_start]) {
+            if match_tech_token_at(&chars, core_start).is_some() {
+                break;
+            }
+            core_start += 1;
+        }
+        let mut core_end = n;
+        while core_end > core_start && PUNCT_STRIP.contains(&chars[core_end - 1]) {
+            let slice_str: String = chars[core_start..core_end].iter().collect();
+            if is_known_tech_token(&slice_str) {
+                break;
+            }
+            core_end -= 1;
+        }
+        if (core_start == 0 && core_end == n) || core_start >= core_end {
+            out.push(b.clone());
+            continue;
+        }
+
+        let mut prefix_w = Vec::with_capacity(n + 1);
+        prefix_w.push(0i32);
+        let mut acc = 0i32;
+        for &ch in &chars {
+            acc += visual_char_weight(ch);
+            prefix_w.push(acc);
+        }
+        let total_w = acc.max(1) as f32;
+        let mut emit = |start: usize, end: usize| {
+            if start >= end {
+                return;
+            }
+            let sub_text: String = chars[start..end].iter().collect();
+            let sx = b.x + ((prefix_w[start] as f32 / total_w) * b.w as f32).round() as i32;
+            let ex = b.x + ((prefix_w[end] as f32 / total_w) * b.w as f32).round() as i32;
+            out.push(OcrBox {
+                text: sub_text,
+                x: sx,
+                y: b.y,
+                w: (ex - sx).max(1),
+                h: b.h,
+            });
+        };
+        emit(0, core_start);
+        emit(core_start, core_end);
+        emit(core_end, n);
+    }
+    out
 }
 
 /// Split OCR boxes that mix CJK with Latin, technical tokens (`C++`, `.NET`), digits, or

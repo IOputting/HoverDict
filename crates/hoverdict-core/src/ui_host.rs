@@ -248,7 +248,7 @@ impl AppContext {
             }
         }
         // Also cancel any in-flight hover lookup even if the card is not yet visible.
-        if !self.state.hover.editing.load(Ordering::SeqCst) {
+        if !self.state.hover.editing.load(std::sync::atomic::Ordering::SeqCst) {
             self.state.hover.cancel();
         }
         hid_any

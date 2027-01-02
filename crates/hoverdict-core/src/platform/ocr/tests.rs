@@ -1679,3 +1679,148 @@ fn extract_white_text_mask_matches_reference_implementation() {
         reference_white_text_mask(&dark, 1).as_raw()
     );
 }
+
+#[test]
+fn outer_punctuation_splits_cjk_period_and_returns_none_over_period() {
+    // "hover。" in a single box: hovering on "hover" returns "hover", hovering on "。" returns None.
+    let boxes = vec![OcrBox {
+        text: "hover。".into(),
+        x: 66,
+        y: 50,
+        w: 84,
+        h: 18,
+    }];
+    assert_eq!(hit_test(&boxes, 100, 59, 6).as_deref(), Some("hover"));
+    assert_eq!(hit_test(&boxes, 144, 59, 6), None);
+
+    // Tech token with trailing CJK period stays intact on body and returns None on period.
+    let tech = vec![OcrBox {
+        text: "C++。".into(),
+        x: 10,
+        y: 20,
+        w: 56,
+        h: 18,
+    }];
+    assert_eq!(hit_test(&tech, 24, 29, 6).as_deref(), Some("C++"));
+    assert_eq!(hit_test(&tech, 58, 29, 6), None);
+}
+
+#[test]
+fn separate_tiny_baseline_period_misread_does_not_merge_into_hover() {
+    // Separate boxes: "hover" (h=18, y=50..68) + tiny lowered "o" (h=7, y=61..68)
+    let boxes = vec![
+        OcrBox {
+            text: "hover".into(),
+            x: 66,
+            y: 50,
+            w: 72,
+            h: 18,
+        },
+        OcrBox {
+            text: "o".into(),
+            x: 140,
+            y: 61,
+            w: 7,
+            h: 7,
+        },
+    ];
+    let merged = merge_tight_fragments(&boxes);
+    assert_eq!(merged.len(), 2, "tiny lowered period 'o' must not glue into hover");
+    assert_eq!(hit_test(&boxes, 100, 59, 6).as_deref(), Some("hover"));
+    assert_eq!(hit_test(&boxes, 143, 64, 6), None);
+}
+
+#[test]
+fn vote_does_not_let_single_hovero_crush_hover_and_blocks_early_return() {
+    let candidates = vec![
+        HitCandidate {
+            word: "hover".into(),
+            direct: true,
+            tier: HitTier::Inside,
+            x_range: Some((66, 138)),
+            weight: 22,
+            pass_id: 1,
+        },
+        HitCandidate {
+            word: "hover".into(),
+            direct: true,
+            tier: HitTier::Inside,
+            x_range: Some((66, 138)),
+            weight: 22,
+            pass_id: 2,
+        },
+        HitCandidate {
+            word: "hovero".into(),
+            direct: true,
+            tier: HitTier::Inside,
+            x_range: Some((66, 149)),
+            weight: 18,
+            pass_id: 3,
+        },
+    ];
+    assert_eq!(has_consensus_early_return(&candidates), None);
+    assert_eq!(
+        select_best_candidate(&candidates, &HoverOcrHints::default()).as_deref(),
+        Some("hover")
+    );
+}
+
+#[test]
+fn trailing_cjk_period_pixel_detector_recovers_hover_and_protects_real_o_words() {
+    use image::Rgb;
+
+    // Synthesize "hover。" on light background: 5 letters (h=12..18, center ~60.5) + 7x7 period
+    // lowered by 3.5px (y=61..67, center=64.0) with 1px blank gap, matching real screenshot geometry.
+    for (bg, fg) in [
+        (Rgb([255, 255, 255]), Rgb([20, 20, 20])),
+        (Rgb([24, 24, 28]), Rgb([235, 235, 240])),
+    ] {
+        let mut img = RgbImage::from_pixel(200, 100, bg);
+        let glyphs = [
+            (70..80, 49..67),  // h (18px)
+            (84..95, 55..67),  // o (12px)
+            (99..109, 55..67), // v (12px)
+            (113..124, 55..67), // e (12px)
+            (128..136, 55..67), // r (12px)
+            (142..149, 61..68), // 。(7x7, center 64.0 vs med 60.5 -> drop 3.5/12 = 0.292 >= 0.25)
+        ];
+        for (xr, yr) in glyphs {
+            for y in yr {
+                for x in xr.clone() {
+                    img.put_pixel(x, y, fg);
+                }
+            }
+        }
+        // Cursor on word body -> trims misread 'o' to "hover"
+        assert_eq!(
+            hover::refine_trailing_cjk_period_misread(&img, 100, 60, 1.0, "hovero".into(), Some((68, 150))),
+            Some("hover".into())
+        );
+        // Cursor directly on the period -> returns None
+        assert_eq!(
+            hover::refine_trailing_cjk_period_misread(&img, 145, 64, 1.0, "hovero".into(), Some((68, 150))),
+            None
+        );
+
+        // Real word "hello" where trailing 'o' is full x-height (12x12 at y=55..67) -> untouched!
+        let mut real_o = RgbImage::from_pixel(200, 100, bg);
+        let hello_glyphs = [
+            (70..80, 49..67),  // h
+            (84..95, 55..67),  // e
+            (99..105, 49..67), // l
+            (109..115, 49..67), // l
+            (119..131, 55..67), // o (12x12, same height & center as 'e')
+        ];
+        for (xr, yr) in hello_glyphs {
+            for y in yr {
+                for x in xr.clone() {
+                    real_o.put_pixel(x, y, fg);
+                }
+            }
+        }
+        assert_eq!(
+            hover::refine_trailing_cjk_period_misread(&real_o, 100, 60, 1.0, "hello".into(), Some((68, 134))),
+            Some("hello".into())
+        );
+    }
+}

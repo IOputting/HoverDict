@@ -9,7 +9,7 @@ use super::super::super::preprocess::{
     binarize_crop_adaptive, extract_white_text_mask, gray_has_ink, pad_border_rgb, pad_white,
 };
 use super::super::super::word_hit::{
-    clean_word_token, filter_en_boxes_overlapping_cjk, is_cjk, split_mixed_script_boxes, OcrBox,
+    filter_en_boxes_overlapping_cjk, is_cjk, split_mixed_script_boxes, OcrBox,
 };
 use super::super::super::text_score::clean_cjk_punctuation_spaces;
 use super::super::super::{looks_garbled_latin, score_ocr_text, OcrBlock};
@@ -526,15 +526,9 @@ fn extract_boxes(res: &OcrResult, scale: i32, pad_px: u32) -> Option<Vec<OcrBox>
             if raw_trimmed.is_empty() {
                 continue;
             }
-            let cleaned = clean_word_token(&raw_trimmed);
-            // Keep punctuation-only boxes AND CJK boxes containing punctuation intact so
-            // `split_mixed_script_boxes` preserves exact geometric punctuation boundaries
-            // (e.g. "保存，" or "保存，取消" must not stretch CJK across the comma).
-            let stored_text = if cleaned.is_empty() || raw_trimmed.chars().any(is_cjk) {
-                raw_trimmed
-            } else {
-                cleaned
-            };
+            // Keep raw text intact so `word_hit::split_outer_punct_boxes` preserves exact
+            // horizontal punctuation geometry (e.g. "hover。" or "(hello),").
+            let stored_text = raw_trimmed;
             let x0 = (rect.X - pad_f).max(0.0);
             let y0 = (rect.Y - pad_f).max(0.0);
             let x1 = (rect.X + rect.Width - pad_f).max(x0 + 1.0);

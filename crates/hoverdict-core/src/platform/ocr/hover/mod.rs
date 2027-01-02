@@ -167,7 +167,17 @@ pub fn ocr_word_at_crop_cancellable(
         None
     };
 
-    let result = ocr_word_at_crop_inner(crop, rel_x, rel_y, hints, &is_cancelled);
+    let raw_result = ocr_word_at_crop_inner(crop, rel_x, rel_y, hints, &is_cancelled);
+    let result = raw_result.and_then(|(word, word_x_range)| {
+        let eff_dpi = if hints.dpi_scale > 0.5 {
+            hints.dpi_scale.clamp(1.0, 3.0)
+        } else if crop.width() >= 640 {
+            2.0
+        } else {
+            1.0
+        };
+        refine_trailing_cjk_period_misread(crop, rel_x, rel_y, eff_dpi, word, word_x_range)
+    });
     if let Some(fp) = cache_fp {
         // Cache only confirmed non-empty hits so transient OCR misses/timeouts never poison
         // retries for 15 seconds.
@@ -176,6 +186,240 @@ pub fn ocr_word_at_crop_cancellable(
         }
     }
     result
+}
+
+/// Inspect the crop ink around an OCR-winning ASCII word ending in `'o'`/`'O'`/`'0'` (e.g.
+/// `"hovero"` from `"hover。"`). Uses the column-group shape test (preceding median height `H`,
+/// tail group `w <= 0.75*H`, `h <= 0.70*H`, aspect `0.6..=1.5`, vertical center drop `>= 0.25*H`)
+/// on both light and dark backgrounds:
+/// - If the cursor is directly over the trailing `。` glyph, returns `None`.
+/// - If the cursor is on the word body and the tail is a lowered small circle, trims `'o'`/`'O'`/`'0'`.
+/// - Otherwise preserves the original word untouched (protecting real `hello`, `video`, `win10`, etc.).
+pub(super) fn refine_trailing_cjk_period_misread(
+    crop: &RgbImage,
+    rel_x: i32,
+    rel_y: i32,
+    dpi_scale: f32,
+    word: String,
+    word_x_range: Option<(i32, i32)>,
+) -> Option<String> {
+    if word.len() < 4 || !word.is_ascii() || crate::core::text::is_known_tech_token(&word) {
+        return Some(word);
+    }
+    let last = *word.as_bytes().last()?;
+    if !matches!(last, b'o' | b'O' | b'0') {
+        return Some(word);
+    }
+    let stem = &word[..word.len() - 1];
+    if stem.bytes().filter(|b| b.is_ascii_alphabetic()).count() < 3 {
+        return Some(word);
+    }
+    let (iw, ih) = (crop.width() as i32, crop.height() as i32);
+    if iw < 8 || ih < 8 {
+        return Some(word);
+    }
+    let half_h = (22.0 * dpi_scale.clamp(1.0, 3.0)).round() as i32;
+    let pad_x = (6.0 * dpi_scale.clamp(1.0, 3.0)).round() as i32;
+    let (sx0, sx1) = match word_x_range {
+        Some((x0, x1)) if x1 > x0 => ((x0 - pad_x).clamp(0, iw - 1), (x1 + pad_x).clamp(1, iw)),
+        _ => {
+            let est_half = (60.0 * dpi_scale.clamp(1.0, 3.0)).round() as i32;
+            ((rel_x - est_half).clamp(0, iw - 1), (rel_x + est_half).clamp(1, iw))
+        }
+    };
+    let sy0 = (rel_y - half_h).clamp(0, ih - 1);
+    let sy1 = (rel_y + half_h).clamp(sy0 + 1, ih);
+    if sx1 - sx0 < 8 || sy1 - sy0 < 6 {
+        return Some(word);
+    }
+
+    // Estimate local background RGB from the top & bottom rows of the search band (light & dark safe).
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+    for x in (sx0..sx1).step_by(((sx1 - sx0) as usize / 24).max(1)) {
+        for &y in &[sy0, sy1 - 1] {
+            let p = crop.get_pixel(x as u32, y as u32).0;
+            rs.push(p[0]);
+            gs.push(p[1]);
+            bs.push(p[2]);
+        }
+    }
+    if rs.len() < 6 {
+        return Some(word);
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let n = rs.len();
+    let bg = [rs[n / 2], gs[n / 2], bs[n / 2]];
+    let iqr = (rs[n * 3 / 4] - rs[n / 4])
+        .max(gs[n * 3 / 4] - gs[n / 4])
+        .max(bs[n * 3 / 4] - bs[n / 4]);
+    if iqr > 32 {
+        return Some(word);
+    }
+
+    let is_ink = |x: i32, y: i32| -> bool {
+        let p = crop.get_pixel(x as u32, y as u32).0;
+        let dr = (p[0] as i16 - bg[0] as i16).abs();
+        let dg = (p[1] as i16 - bg[1] as i16).abs();
+        let db = (p[2] as i16 - bg[2] as i16).abs();
+        dr.max(dg).max(db) >= 32
+    };
+
+    // Isolate the single text line around `rel_y` by expanding outward from inked rows near `rel_y`
+    // and stopping at 2 consecutive blank rows so neighboring lines never pollute vertical bounds.
+    let band_h = (sy1 - sy0) as usize;
+    let mut row_ink = vec![false; band_h];
+    for y in sy0..sy1 {
+        let ry = (y - sy0) as usize;
+        for x in sx0..sx1 {
+            if is_ink(x, y) {
+                row_ink[ry] = true;
+                break;
+            }
+        }
+    }
+    let anchor_ry = (rel_y.clamp(sy0, sy1 - 1) - sy0) as usize;
+    let seed_rad = (6.0 * dpi_scale.clamp(1.0, 3.0)).round() as usize;
+    let seed_lo = anchor_ry.saturating_sub(seed_rad);
+    let seed_hi = (anchor_ry + seed_rad + 1).min(band_h);
+    let mut ly0 = None;
+    let mut ly1 = 0usize;
+    for (ry, &has) in row_ink.iter().enumerate().take(seed_hi).skip(seed_lo) {
+        if has {
+            if ly0.is_none() {
+                ly0 = Some(ry);
+            }
+            ly1 = ry + 1;
+        }
+    }
+    let Some(mut line_ry0) = ly0 else {
+        return Some(word);
+    };
+    let mut line_ry1 = ly1;
+    let mut blank = 0usize;
+    let mut r = line_ry0;
+    while r > 0 {
+        r -= 1;
+        if row_ink[r] {
+            line_ry0 = r;
+            blank = 0;
+        } else {
+            blank += 1;
+            if blank > 2 {
+                break;
+            }
+        }
+    }
+    blank = 0;
+    r = line_ry1;
+    while r < band_h {
+        if row_ink[r] {
+            line_ry1 = r + 1;
+            blank = 0;
+        } else {
+            blank += 1;
+            if blank > 2 {
+                break;
+            }
+        }
+        r += 1;
+    }
+    let line_y0 = sy0 + line_ry0 as i32;
+    let line_y1 = sy0 + line_ry1 as i32;
+
+    // Group contiguous inked columns within `[sx0..sx1, line_y0..line_y1]`.
+    #[derive(Clone, Copy)]
+    struct ColGroup {
+        x0: i32,
+        x1: i32,
+        y0: i32,
+        y1: i32,
+    }
+    let mut groups: Vec<ColGroup> = Vec::new();
+    let mut cur: Option<ColGroup> = None;
+    for x in sx0..sx1 {
+        let mut c_y0: Option<i32> = None;
+        let mut c_y1 = 0i32;
+        for y in line_y0..line_y1 {
+            if is_ink(x, y) {
+                if c_y0.is_none() {
+                    c_y0 = Some(y);
+                }
+                c_y1 = y;
+            }
+        }
+        if let Some(gy0) = c_y0 {
+            if let Some(ref mut g) = cur {
+                g.x1 = x;
+                g.y0 = g.y0.min(gy0);
+                g.y1 = g.y1.max(c_y1);
+            } else {
+                cur = Some(ColGroup {
+                    x0: x,
+                    x1: x,
+                    y0: gy0,
+                    y1: c_y1,
+                });
+            }
+        } else if let Some(g) = cur.take() {
+            groups.push(g);
+        }
+    }
+    if let Some(g) = cur.take() {
+        groups.push(g);
+    }
+    if groups.len() < 4 {
+        return Some(word);
+    }
+
+    let tail = *groups.last()?;
+    let prev_end = groups.len() - 1;
+    let prev_start = prev_end.saturating_sub(5);
+    let prev = &groups[prev_start..prev_end];
+    if prev.len() < 3 {
+        return Some(word);
+    }
+
+    let mut heights: Vec<f32> = prev.iter().map(|g| (g.y1 - g.y0 + 1) as f32).collect();
+    let mut centers: Vec<f32> = prev.iter().map(|g| (g.y0 + g.y1) as f32 * 0.5).collect();
+    heights.sort_by(|a, b| a.total_cmp(b));
+    centers.sort_by(|a, b| a.total_cmp(b));
+    let median_f32 = |v: &[f32]| -> f32 {
+        let m = v.len() / 2;
+        if v.len() % 2 == 1 {
+            v[m]
+        } else {
+            (v[m - 1] + v[m]) * 0.5
+        }
+    };
+    let med_h = median_f32(&heights);
+    let med_cy = median_f32(&centers);
+    if med_h < 5.0 {
+        return Some(word);
+    }
+
+    let tail_w = (tail.x1 - tail.x0 + 1) as f32;
+    let tail_h = (tail.y1 - tail.y0 + 1) as f32;
+    let tail_cy = (tail.y0 + tail.y1) as f32 * 0.5;
+    let aspect = tail_w / tail_h.max(1.0);
+
+    let looks_like_cjk_period = tail_w >= 2.0
+        && tail_h >= 2.0
+        && tail_w <= med_h * 0.75
+        && tail_h <= med_h * 0.70
+        && (0.60..=1.50).contains(&aspect)
+        && (tail_cy - med_cy) >= med_h * 0.25;
+
+    if looks_like_cjk_period {
+        if rel_x >= tail.x0 - 1 && rel_x <= tail.x1 + 2 {
+            return None;
+        }
+        return Some(stem.to_string());
+    }
+    Some(word)
 }
 
 /// Tunable geometry & hit-test tolerances for hover OCR, scaled by display DPI.
@@ -247,13 +491,28 @@ fn extract_cursor_strip(crop: &RgbImage, rel_y: i32, tuning: &HoverOcrTuning) ->
     }
 }
 
+fn winning_x_range(candidates: &[HitCandidate], winner: &str) -> Option<(i32, i32)> {
+    let mut best: Option<(i32, i32)> = None;
+    for c in candidates {
+        if c.word.eq_ignore_ascii_case(winner) {
+            if let Some((x0, x1)) = c.x_range {
+                best = Some(match best {
+                    Some((a0, a1)) => (a0.min(x0), a1.max(x1)),
+                    None => (x0, x1),
+                });
+            }
+        }
+    }
+    best
+}
+
 fn ocr_word_at_crop_inner(
     crop: &RgbImage,
     rel_x: i32,
     rel_y: i32,
     hints: &HoverOcrHints,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) -> Option<String> {
+) -> Option<(String, Option<(i32, i32)>)> {
     let tuning = HoverOcrTuning::from_crop_and_hints(crop, hints);
     let strip_opt = extract_cursor_strip(crop, rel_y, &tuning);
     let mut candidates: Vec<HitCandidate> = Vec::new();
@@ -294,8 +553,10 @@ fn ocr_word_at_crop_inner(
                         && !looks_garbled_latin(&cand.word)
                         && hit_conf >= 0.70
                     {
+                        let xr = cand.x_range;
                         candidates.push(cand);
-                        return select_best_candidate(&candidates, hints);
+                        return select_best_candidate(&candidates, hints)
+                            .map(|w| (w, xr));
                     }
                     // Weak, boundary (`Near`/`SameLine`), garbled, or low-confidence PP-OCR hits
                     // stay in the candidate pool and let system OCR verify & vote alongside them.
@@ -326,7 +587,8 @@ fn ocr_word_at_crop_inner(
         &mut candidates,
         is_cancelled,
     ) {
-        return Some(early);
+        let xr = winning_x_range(&candidates, &early);
+        return Some((early, xr));
     }
 
     #[cfg(target_os = "macos")]
@@ -340,14 +602,17 @@ fn ocr_word_at_crop_inner(
         &mut candidates,
         is_cancelled,
     ) {
-        return Some(early);
+        let xr = winning_x_range(&candidates, &early);
+        return Some((early, xr));
     }
 
     if is_cancelled() {
         return None;
     }
     if let Some(early) = has_consensus_early_return(&candidates) {
-        return select_best_candidate(&candidates, hints).or(Some(early));
+        let w = select_best_candidate(&candidates, hints).unwrap_or(early);
+        let xr = winning_x_range(&candidates, &w);
+        return Some((w, xr));
     }
 
     if tesseract_available() && (candidates.is_empty() || cfg!(target_os = "linux")) {
@@ -361,9 +626,13 @@ fn ocr_word_at_crop_inner(
             &mut candidates,
             is_cancelled,
         ) {
-            return Some(early);
+            let xr = winning_x_range(&candidates, &early);
+            return Some((early, xr));
         }
     }
 
-    select_best_candidate(&candidates, hints)
+    select_best_candidate(&candidates, hints).map(|w| {
+        let xr = winning_x_range(&candidates, &w);
+        (w, xr)
+    })
 }

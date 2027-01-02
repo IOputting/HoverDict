@@ -184,6 +184,18 @@ fn build_vote_groups(candidates: &[HitCandidate]) -> Vec<VoteGroup> {
     groups
 }
 
+/// True when `ext` is `stem + "o"` (covering OCR misreads of trailing `。` as `o`/`O`/`0`,
+/// since vote keys lowercase and fold `0` -> `o`). Exempted from fragment suppression so a
+/// single `"hovero"` pass cannot crush `"hover"`.
+fn is_trailing_period_o_extension(stem: &str, ext: &str) -> bool {
+    stem.len() >= 3
+        && ext.len() == stem.len() + 1
+        && stem.is_ascii()
+        && ext.is_ascii()
+        && ext.starts_with(stem)
+        && ext.ends_with('o')
+}
+
 /// Early return only when at least 2 independent passes agree on a clean, substantial word
 /// with a strict `Inside` hit and no strong conflicting competitor.
 pub fn has_consensus_early_return(candidates: &[HitCandidate]) -> Option<String> {
@@ -208,14 +220,17 @@ pub fn has_consensus_early_return(candidates: &[HitCandidate]) -> Option<String>
     {
         return None;
     }
-    // Do not early-return if another clean `Inside` candidate competes closely.
+    // Do not early-return if another clean `Inside` candidate competes closely,
+    // or if `best` is an exact trailing-`o` extension of another `Inside` stem (e.g. `hovero` vs `hover`).
     let has_strong_conflict = groups.iter().enumerate().any(|(i, other)| {
         i != best_idx
             && other.best_tier == HitTier::Inside
             && is_strong_hit(&other.rep)
             && !looks_garbled_latin(&other.rep)
             && (other.distinct_passes.count_ones() >= best_dp
-                || other.total_weight > best.total_weight)
+                || other.total_weight > best.total_weight
+                || is_trailing_period_o_extension(&other.key, &best.key)
+                || is_trailing_period_o_extension(&best.key, &other.key))
     });
     if has_strong_conflict {
         return None;
@@ -291,6 +306,7 @@ pub fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOcrHints)
             if g.key.len() < other.key.len()
                 && g.key.len() >= 2
                 && other.key.contains(&g.key)
+                && !is_trailing_period_o_extension(&g.key, &other.key)
                 && !looks_garbled_latin(&other.rep)
                 && (!g_pure_alpha || other_pure_alpha)
             {
@@ -305,6 +321,7 @@ pub fn select_best_candidate(candidates: &[HitCandidate], hints: &HoverOcrHints)
             if other.key.len() < g.key.len()
                 && other.key.len() >= 2
                 && g.key.contains(&other.key)
+                && !is_trailing_period_o_extension(&other.key, &g.key)
                 && !looks_garbled_latin(&g.rep)
                 && (!other_pure_alpha || g_pure_alpha)
             {

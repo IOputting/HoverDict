@@ -1289,7 +1289,7 @@ mod selection_tests {
     fn idle_trim_tracks_activity_across_short_bursts_and_active_tasks() {
         let st = Arc::new(AppState::new(
             AppConfig::default(),
-            Arc::new(ServiceEngine::new(&AppConfig::default())),
+            Arc::new(ServiceEngine::new("none", "")),
             Arc::new(SilentCapturer::new(String::new())),
             Arc::new(Mutex::new(ListenerConfig::default())),
             None,

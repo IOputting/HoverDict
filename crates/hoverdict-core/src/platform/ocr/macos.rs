@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 
-use super::word_hit::{clean_word_token, is_cjk, OcrBox};
+use super::word_hit::OcrBox;
 use super::OcrBlock;
 
 const MACOS_OCR_HELPER_BYTES: &[u8] =
@@ -349,12 +349,8 @@ pub(super) fn run_macos_ocr_boxes(
         if raw_trimmed.is_empty() {
             continue;
         }
-        let cleaned = clean_word_token(raw_trimmed);
-        let text = if cleaned.is_empty() || raw_trimmed.chars().any(is_cjk) {
-            raw_trimmed.to_string()
-        } else {
-            cleaned
-        };
+        // Keep raw text intact so `word_hit::split_outer_punct_boxes` preserves punctuation bounds.
+        let text = raw_trimmed.to_string();
         let x: i32 = cols[0].parse().unwrap_or(0);
         let y: i32 = cols[1].parse().unwrap_or(0);
         let w: i32 = cols[2].parse().unwrap_or(0);

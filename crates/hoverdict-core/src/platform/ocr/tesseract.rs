@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::word_hit::{clean_word_token, is_cjk, OcrBox};
+use super::word_hit::OcrBox;
 use super::OcrBlock;
 
 const TESSERACT_HOVER_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -244,14 +244,8 @@ pub(super) fn parse_tsv(tsv: &str, scale: i32, pad: i32, min_conf: f32) -> Vec<O
         if raw_trimmed.is_empty() {
             continue;
         }
-        let cleaned = clean_word_token(raw_trimmed);
-        // Preserve standalone punctuation and CJK boxes with punctuation so cursor hit-testing
-        // respects punctuation boundaries instead of snapping across them.
-        let text = if cleaned.is_empty() || raw_trimmed.chars().any(is_cjk) {
-            raw_trimmed.to_string()
-        } else {
-            cleaned
-        };
+        // Keep raw text intact so `word_hit::split_outer_punct_boxes` preserves punctuation bounds.
+        let text = raw_trimmed.to_string();
         let raw_left: i32 = cols[6].parse().unwrap_or(0);
         let raw_top: i32 = cols[7].parse().unwrap_or(0);
         let width: i32 = cols[8].parse().unwrap_or(0);
