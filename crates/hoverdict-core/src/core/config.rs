@@ -412,6 +412,7 @@ impl MouseGestureConfig {
                     | "toggle_mini"
                     | "ocr_translate"
                     | "ocr_silent"
+                    | "screenshot_copy"
             ) {
                 val.clear();
             }
@@ -430,6 +431,7 @@ pub fn default_hotkeys() -> HashMap<String, String> {
         ("lookup_selection".into(), "Ctrl+Alt+D".into()),
         ("ocr_translate".into(), "Ctrl+Shift+Z".into()),
         ("ocr_silent".into(), "Ctrl+Alt+Z".into()),
+        ("screenshot_copy".into(), "Ctrl+Alt+S".into()),
         ("toggle_hover_free".into(), "Ctrl+Alt+H".into()),
     ])
 }

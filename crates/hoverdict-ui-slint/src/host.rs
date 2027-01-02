@@ -2571,16 +2571,43 @@ impl UiHost for SlintHost {
         geoms: Vec<hoverdict_core::state::SnipGeom>,
     ) -> usize {
         let count = frames.len().min(geoms.len());
-        let _ = slint::invoke_from_event_loop(move || {
-            UI_REG.with(|cell| {
+        if count == 0 {
+            return 0;
+        }
+        let queued = slint::invoke_from_event_loop(move || {
+            let ctx_opt = UI_REG.with(|cell| {
                 if let Some(reg) = cell.borrow_mut().as_mut() {
                     reg.close_snip_windows();
-                    reg.snips =
-                        crate::snip::create_snip_windows(&reg.ctx, session_id, frames, geoms);
+                    Some(Arc::clone(&reg.ctx))
+                } else {
+                    None
                 }
             });
+            let Some(ctx) = ctx_opt else {
+                return;
+            };
+            let snips = crate::snip::create_snip_windows(&ctx, session_id, frames, geoms);
+            if snips.is_empty() {
+                hoverdict_core::controller::fail_snip_open(&ctx, session_id);
+                return;
+            }
+            let stored = UI_REG.with(|cell| {
+                if let Some(reg) = cell.borrow_mut().as_mut() {
+                    reg.snips = snips;
+                    true
+                } else {
+                    false
+                }
+            });
+            if !stored {
+                hoverdict_core::controller::fail_snip_open(&ctx, session_id);
+            }
         });
-        count
+        if queued.is_err() {
+            0
+        } else {
+            count
+        }
     }
 
     #[cfg(target_os = "linux")]

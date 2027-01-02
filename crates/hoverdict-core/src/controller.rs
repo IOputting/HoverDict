@@ -534,9 +534,21 @@ pub async fn list_running_apps() -> Vec<String> {
 
 #[cfg(target_os = "linux")]
 pub fn finish_snip(ctx: &AppContext, session_id: u64, index: usize, rect: Option<[f64; 4]>) {
-    ctx.ui.destroy_snip_windows();
     if let Some(tx) = ctx.state.snip.take_tx_for(session_id) {
-        let _ = tx.send(rect.map(|r| (index, r)));
+        ctx.ui.destroy_snip_windows();
+        let outcome = match rect {
+            Some(r) => crate::state::SnipOutcome::Selected(index, r),
+            None => crate::state::SnipOutcome::Cancelled,
+        };
+        let _ = tx.send(outcome);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn fail_snip_open(ctx: &AppContext, session_id: u64) {
+    if let Some(tx) = ctx.state.snip.take_tx_for(session_id) {
+        ctx.ui.destroy_snip_windows();
+        let _ = tx.send(crate::state::SnipOutcome::OpenFailed);
     }
 }
 

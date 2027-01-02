@@ -573,3 +573,204 @@ fn win_write_clipboard(text: &str, exclude_history: bool) -> bool {
         .flat_map(u16::to_le_bytes).collect();
     publish(&[(13, bytes)], exclude_history)
 }
+
+fn encode_rgb_to_png(rgb: &image::RgbImage) -> Option<Vec<u8>> {
+    use image::codecs::png::PngEncoder;
+    use image::ImageEncoder;
+    let mut out = Vec::new();
+    PngEncoder::new(&mut out)
+        .write_image(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+        .ok()?;
+    Some(out)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn encode_rgb_to_cf_dib(rgb: &image::RgbImage) -> Option<Vec<u8>> {
+    let w = rgb.width() as usize;
+    let h = rgb.height() as usize;
+    if w == 0 || h == 0 || w > i32::MAX as usize || h > i32::MAX as usize {
+        return None;
+    }
+    let pixel_bytes = w.checked_mul(h)?.checked_mul(4)?;
+    let mut dib = Vec::with_capacity(40usize.checked_add(pixel_bytes)?);
+    // 40-byte BITMAPINFOHEADER (bottom-up 32bpp BI_RGB BGRA)
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&(w as i32).to_le_bytes()); // biWidth
+    dib.extend_from_slice(&(h as i32).to_le_bytes()); // biHeight (>0 = bottom-up)
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    dib.extend_from_slice(&(pixel_bytes as u32).to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+
+    let raw = rgb.as_raw();
+    let row_stride = w * 3;
+    for y in (0..h).rev() {
+        let row = &raw[y * row_stride..(y + 1) * row_stride];
+        for px in row.as_chunks::<3>().0 {
+            dib.push(px[2]); // B
+            dib.push(px[1]); // G
+            dib.push(px[0]); // R
+            dib.push(255); // A
+        }
+    }
+    Some(dib)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_write_clipboard_bytes(cmd: &str, args: &[&str], bytes: &[u8]) -> bool {
+    let Ok(mut child) = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(bytes).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+    }
+    // `wl-copy` / `xclip` may fork a daemon to serve clipboard requests; wait briefly for the
+    // parent process to exit cleanly, without blocking indefinitely.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Copy an RGB screenshot image directly to the OS clipboard without saving any file to disk.
+pub fn write_clipboard_image(rgb: &image::RgbImage) -> bool {
+    write_clipboard_png_bytes(None, Some(rgb))
+}
+
+/// Copy a screenshot (from in-memory PNG bytes and/or `RgbImage`) directly to the OS clipboard.
+pub fn write_clipboard_png_bytes(png: Option<&[u8]>, rgb: Option<&image::RgbImage>) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::OnceLock;
+        use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
+        const CF_DIB: u32 = 8;
+
+        let owned_rgb;
+        let rgb_ref = match rgb {
+            Some(r) => r,
+            None => {
+                let Some(bytes) = png else { return false };
+                let Ok(im) = image::load_from_memory(bytes) else {
+                    return false;
+                };
+                owned_rgb = im.into_rgb8();
+                &owned_rgb
+            }
+        };
+        let Some(dib) = encode_rgb_to_cf_dib(rgb_ref) else {
+            return false;
+        };
+        let mut formats = vec![(CF_DIB, dib)];
+
+        static PNG_FMT: OnceLock<u32> = OnceLock::new();
+        let png_fmt = *PNG_FMT.get_or_init(|| {
+            let w: Vec<u16> = "PNG\0".encode_utf16().collect();
+            unsafe { RegisterClipboardFormatW(w.as_ptr()) }
+        });
+        if png_fmt != 0 {
+            if let Some(p) = png {
+                if !p.is_empty() {
+                    formats.push((png_fmt, p.to_vec()));
+                }
+            } else if let Some(encoded) = encode_rgb_to_png(rgb_ref) {
+                formats.push((png_fmt, encoded));
+            }
+        }
+        publish(&formats, false)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(bytes) = png {
+            if !bytes.is_empty() {
+                return super::apple::write_clipboard_png(bytes);
+            }
+        }
+        let Some(rgb_ref) = rgb else { return false };
+        let Some(encoded) = encode_rgb_to_png(rgb_ref) else {
+            return false;
+        };
+        super::apple::write_clipboard_png(&encoded)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let owned_png;
+        let png_bytes = match png {
+            Some(b) if !b.is_empty() => b,
+            _ => {
+                let Some(rgb_ref) = rgb else { return false };
+                let Some(encoded) = encode_rgb_to_png(rgb_ref) else {
+                    return false;
+                };
+                owned_png = encoded;
+                &owned_png
+            }
+        };
+        if is_wayland()
+            && linux_write_clipboard_bytes("wl-copy", &["--type", "image/png"], png_bytes)
+        {
+            return true;
+        }
+        linux_write_clipboard_bytes(
+            "xclip",
+            &["-selection", "clipboard", "-t", "image/png"],
+            png_bytes,
+        )
+    }
+}
+
+#[cfg(test)]
+mod image_clipboard_tests {
+    use super::*;
+
+    #[test]
+    fn encode_rgb_to_cf_dib_and_png_preserve_dimensions_and_bottom_up_bgra() {
+        let mut rgb = image::RgbImage::new(2, 2);
+        // Top-left (0, 0) = Red (255, 0, 0)
+        rgb.put_pixel(0, 0, image::Rgb([255, 0, 0]));
+        // Bottom-left (0, 1) = Blue (0, 0, 255)
+        rgb.put_pixel(0, 1, image::Rgb([0, 0, 255]));
+
+        let dib = encode_rgb_to_cf_dib(&rgb).expect("dib");
+        assert_eq!(dib.len(), 40 + 2 * 2 * 4);
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
+        // Bottom-up: first pixel in DIB data is bottom-left (0, 1) = Blue -> BGRA [255, 0, 0, 255]
+        assert_eq!(&dib[40..44], &[255, 0, 0, 255]);
+        // Second row first pixel is top-left (0, 0) = Red -> BGRA [0, 0, 255, 255]
+        assert_eq!(&dib[48..52], &[0, 0, 255, 255]);
+
+        let png = encode_rgb_to_png(&rgb).expect("png");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = image::load_from_memory(&png).expect("decode png").into_rgb8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(*decoded.get_pixel(0, 0), image::Rgb([255, 0, 0]));
+    }
+}

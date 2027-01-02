@@ -277,6 +277,17 @@ bool hd_write_clipboard(const char *utf8) {
     }
 }
 
+bool hd_write_clipboard_png(const uint8_t *bytes, size_t len) {
+    @autoreleasepool {
+        if (!bytes || len == 0) return false;
+        NSData *data = [NSData dataWithBytes:bytes length:len];
+        if (!data) return false;
+        NSPasteboard *pb = NSPasteboard.generalPasteboard;
+        [pb clearContents];
+        return [pb setData:data forType:NSPasteboardTypePNG] ? true : false;
+    }
+}
+
 void hd_macos_configure_popup(void *ns_view, bool is_overlay) {
     @autoreleasepool {
         if (!ns_view) return;

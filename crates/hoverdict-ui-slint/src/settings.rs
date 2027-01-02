@@ -2342,7 +2342,8 @@ fn hotkey_key_for_idx(idx: i32) -> &'static str {
         2 => "lookup_selection",
         3 => "ocr_translate",
         4 => "ocr_silent",
-        _ => "toggle_hover_free",
+        5 => "toggle_hover_free",
+        _ => "screenshot_copy",
     }
 }
 
@@ -3028,6 +3029,7 @@ fn sync_hotkeys_ui(win: &SettingsWindow, inner: &Arc<Mutex<SettingsInner>>) {
     win.set_hk_ocr_translate(label("ocr_translate"));
     win.set_hk_ocr_silent(label("ocr_silent"));
     win.set_hk_toggle_hover_free(label("toggle_hover_free"));
+    win.set_hk_screenshot_copy(label("screenshot_copy"));
 }
 
 fn gesture_action_to_idx(act: &str) -> i32 {
@@ -3038,6 +3040,7 @@ fn gesture_action_to_idx(act: &str) -> i32 {
         "ocr_translate" => 4,
         "ocr_silent" => 5,
         "lookup_selection" => 6,
+        "screenshot_copy" => 7,
         _ => 0,
     }
 }
@@ -3050,6 +3053,7 @@ fn idx_to_gesture_action(idx: i32) -> &'static str {
         4 => "ocr_translate",
         5 => "ocr_silent",
         6 => "lookup_selection",
+        7 => "screenshot_copy",
         _ => "",
     }
 }

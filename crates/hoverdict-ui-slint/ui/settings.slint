@@ -549,7 +549,8 @@ export component SettingsWindow inherits Window {
     in-out property <string> hk-ocr-translate: "Ctrl+Shift+Z";
     in-out property <string> hk-ocr-silent: "Ctrl+Alt+Z";
     in-out property <string> hk-toggle-hover-free: "Ctrl+Alt+H";
-    // -1=none, 0=toggle_mini, 1=translate_selection, 2=lookup_selection, 3=ocr_translate, 4=ocr_silent, 5=toggle_hover_free
+    in-out property <string> hk-screenshot-copy: "Ctrl+Alt+S";
+    // -1=none, 0=toggle_mini, 1=translate_selection, 2=lookup_selection, 3=ocr_translate, 4=ocr_silent, 5=toggle_hover_free, 6=screenshot_copy
     in-out property <int> recording-hk-idx: -1;
 
     // --- Tab 5: Vocab & History ---
@@ -619,6 +620,7 @@ export component SettingsWindow inherits Window {
         "OCR 截图翻译",
         "静默 OCR 仅复制",
         "查词（选中单词）",
+        "截图仅复制",
     ];
 
     // Callbacks
@@ -2228,6 +2230,7 @@ export component SettingsWindow inherits Window {
                                     { label: "OCR 截图翻译", val: root.hk-ocr-translate },
                                     { label: "静默 OCR 仅复制", val: root.hk-ocr-silent },
                                     { label: "开关免按键悬停取词", val: root.hk-toggle-hover-free },
+                                    { label: "截图仅复制（不保存）", val: root.hk-screenshot-copy },
                                 ]: HorizontalLayout {
                                     spacing: 10px;
                                     Text { text: hk.label; font-size: Theme.fs-sm; color: Theme.text; vertical-alignment: center; width: max(145px, Theme.font-size * 10.0); }

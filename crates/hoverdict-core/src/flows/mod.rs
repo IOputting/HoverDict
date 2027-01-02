@@ -7,7 +7,8 @@ pub use hover::{
     handle_toggle_hover_free,
 };
 pub use ocr::{
-    refresh_last_ocr_region, reset_overlay_service_stats, run_ocr_flow, show_selection_overlay,
+    refresh_last_ocr_region, reset_overlay_service_stats, run_ocr_flow, run_screenshot_copy_flow,
+    show_selection_overlay,
 };
 pub use selection::handle_selection_gesture;
 
@@ -590,6 +591,7 @@ pub fn handle_action(ctx: &Arc<AppContext>, action: &str, payload: Option<String
         }
         "ocr_translate" => run_ocr_flow(Arc::clone(ctx), false),
         "ocr_silent" => run_ocr_flow(Arc::clone(ctx), true),
+        "screenshot_copy" => run_screenshot_copy_flow(Arc::clone(ctx)),
         "ocr_refresh_last" => refresh_last_ocr_region(Arc::clone(ctx)),
         "toggle_hover_free" => handle_toggle_hover_free(ctx),
         "query" => {

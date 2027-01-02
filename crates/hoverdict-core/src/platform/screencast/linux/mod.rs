@@ -7,9 +7,51 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use image::RgbImage;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const CLI_CAPTURE_TIMEOUT: Duration = Duration::from_secs(4);
+
+fn run_cmd_stdout_with_timeout(mut cmd: Command, timeout: Duration) -> Option<Vec<u8>> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let data = reader.join().ok()?;
+                return status.success().then_some(data);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    }
+}
 
 use crate::core::cache::PIPEWIRE_IDLE_TIMEOUT;
 use crate::core::sync::LockExt;
@@ -120,11 +162,10 @@ impl SilentCapturer {
         if is_wayland() && matches!(desktop_env().as_str(), "sway" | "hyprland") && which("grim") {
             let geom = format!("{rx},{ry} {rw}x{rh}");
             let res = tokio::task::spawn_blocking(move || {
-                let out = Command::new("grim").args(["-g", &geom, "-"]).output().ok()?;
-                if !out.status.success() {
-                    return None;
-                }
-                let img = image::load_from_memory(&out.stdout).ok()?;
+                let mut cmd = Command::new("grim");
+                cmd.args(["-g", &geom, "-"]);
+                let stdout = run_cmd_stdout_with_timeout(cmd, CLI_CAPTURE_TIMEOUT)?;
+                let img = image::load_from_memory(&stdout).ok()?;
                 let rgb = img.to_rgb8();
                 let sx = rgb.width() as f32 / rw as f32;
                 let sy = rgb.height() as f32 / rh as f32;
@@ -175,14 +216,10 @@ impl SilentCapturer {
         if which("import") {
             let crop_arg = format!("{rw}x{rh}+{crx}+{cry}");
             let res = tokio::task::spawn_blocking(move || {
-                let out = Command::new("import")
-                    .args(["-window", "root", "-crop", &crop_arg, "png:-"])
-                    .output()
-                    .ok()?;
-                if !out.status.success() {
-                    return None;
-                }
-                let img = image::load_from_memory(&out.stdout).ok()?;
+                let mut cmd = Command::new("import");
+                cmd.args(["-window", "root", "-crop", &crop_arg, "png:-"]);
+                let stdout = run_cmd_stdout_with_timeout(cmd, CLI_CAPTURE_TIMEOUT)?;
+                let img = image::load_from_memory(&stdout).ok()?;
                 Some((img.to_rgb8(), crx, cry, 1.0, 1.0))
             })
             .await
@@ -292,22 +329,30 @@ impl SilentCapturer {
     }
 
     pub fn purge_stale_frame(&self) {
-        let mut g = self.state.lock_safe();
-        if !g.streams.is_empty() && g.last_used.elapsed() >= PIPEWIRE_IDLE_TIMEOUT {
-            for s in g.streams.drain(..) {
-                let _ = s.pipeline.set_state(gst::State::Null);
+        let stale_streams = {
+            let mut g = self.state.lock_safe();
+            if !g.streams.is_empty() && g.last_used.elapsed() >= PIPEWIRE_IDLE_TIMEOUT {
+                g.dbus_conn = None;
+                g.session_path = None;
+                std::mem::take(&mut g.streams)
+            } else {
+                Vec::new()
             }
-            g.dbus_conn = None;
-            g.session_path = None;
+        };
+        for s in stale_streams {
+            let _ = s.pipeline.set_state(gst::State::Null);
         }
     }
 
     pub fn stop(&self) {
-        let mut g = self.state.lock_safe();
-        for s in g.streams.drain(..) {
+        let streams = {
+            let mut g = self.state.lock_safe();
+            g.dbus_conn = None;
+            g.session_path = None;
+            std::mem::take(&mut g.streams)
+        };
+        for s in streams {
             let _ = s.pipeline.set_state(gst::State::Null);
         }
-        g.dbus_conn = None;
-        g.session_path = None;
     }
 }

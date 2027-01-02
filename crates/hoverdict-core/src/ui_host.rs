@@ -257,6 +257,7 @@ impl AppContext {
     pub fn cleanup_on_exit(&self) {
         crate::core::cache::flush_hover_word_cache();
         crate::core::vocab::flush_pending_writes();
+        crate::platform::ocr::shutdown_platform_ocr();
         self.state.capturer.stop();
     }
 

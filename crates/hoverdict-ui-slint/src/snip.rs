@@ -21,6 +21,8 @@ pub fn create_snip_windows(
 ) -> Vec<SnipWindow> {
     let finished = Arc::new(AtomicBool::new(false));
     let mut windows = Vec::with_capacity(frames.len());
+    let expect_cursor_window = geoms.iter().any(|g| g.has_cursor);
+    let mut opened_cursor_window = false;
 
     for (idx, (frame, geom)) in frames.into_iter().zip(geoms).enumerate() {
         let Ok(win) = SnipWindow::new() else {
@@ -107,6 +109,7 @@ pub fn create_snip_windows(
             });
         }
         if geom.has_cursor {
+            opened_cursor_window = true;
             crate::win_native::force_activate_overlay(win.window());
             win.invoke_focus_root();
         }
@@ -114,8 +117,13 @@ pub fn create_snip_windows(
         windows.push(win);
     }
 
-    if windows.is_empty() && !finished.swap(true, Ordering::SeqCst) {
-        controller::finish_snip(ctx, session_id, 0, None);
+    if windows.is_empty() || (expect_cursor_window && !opened_cursor_window) {
+        for win in windows.drain(..) {
+            let _ = win.hide();
+        }
+        if !finished.swap(true, Ordering::SeqCst) {
+            controller::fail_snip_open(ctx, session_id);
+        }
     }
 
     windows

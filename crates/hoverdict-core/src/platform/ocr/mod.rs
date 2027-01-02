@@ -36,7 +36,14 @@ use hover::{
     hover_crop_cache_put,
 };
 #[cfg(target_os = "macos")]
-use macos::{prewarm_daemon, run_macos_ocr_cancellable, run_macos_ocr_lines_cancellable};
+use macos::{
+    prewarm_daemon, run_macos_ocr_cancellable, run_macos_ocr_lines_cancellable, shutdown_ocr,
+};
+
+pub fn shutdown_platform_ocr() {
+    #[cfg(target_os = "macos")]
+    shutdown_ocr();
+}
 #[cfg(test)]
 use preprocess::{extract_color_contrast_crop, extract_white_text_mask, preprocess_crop_around};
 use preprocess::{encode_pgm, estimate_median_line_height, pad_white, preprocess_crop_f32};

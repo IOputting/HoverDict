@@ -128,13 +128,21 @@ impl SilentCapturer {
                     g.missing_monitor_auth = false;
                     0
                 };
-                let s = &g.streams[picked_idx];
+                let s = &mut g.streams[picked_idx];
                 let eff_w = if s.mon_w > 0 { s.mon_w } else { screen_w };
                 let eff_h = if s.mon_h > 0 { s.mon_h } else { screen_h };
+                let has_cached = match &s.last_frame {
+                    Some((_, at)) if at.elapsed() <= MAX_CACHED_FRAME_AGE => true,
+                    Some(_) => {
+                        s.last_frame = None;
+                        false
+                    }
+                    None => false,
+                };
                 (
                     picked_idx,
                     s.appsink.clone(),
-                    s.last_frame.is_some(),
+                    has_cached,
                     s.mon_x,
                     s.mon_y,
                     eff_w,
@@ -168,9 +176,12 @@ impl SilentCapturer {
                     return Some((shared, mx, my, out_w, out_h));
                 }
             }
-            let g = state.lock_safe();
+            let mut g = state.lock_safe();
             let (shared, captured_at) = g.streams.get(idx).and_then(|s| s.last_frame.clone())?;
             if captured_at.elapsed() > MAX_CACHED_FRAME_AGE {
+                if let Some(s) = g.streams.get_mut(idx) {
+                    s.last_frame = None;
+                }
                 crate::core::log::warn(
                     "screencast",
                     "discarding stale cached PipeWire frame exceeding max age",
@@ -189,7 +200,7 @@ impl SilentCapturer {
         // stay instant (~40ms), then automatically tear it down once idle.
         if !self.restore_token().is_empty() {
             self.schedule_idle_stop_after(std::time::Duration::from_secs(2));
-        } else if res.is_some() {
+        } else {
             self.schedule_idle_stop();
         }
         res
@@ -215,15 +226,23 @@ impl SilentCapturer {
                 }
                 g.last_used = Instant::now();
                 g.streams
-                    .iter()
+                    .iter_mut()
                     .enumerate()
                     .map(|(idx, s)| {
                         let eff_w = if s.mon_w > 0 { s.mon_w } else { screen_w };
                         let eff_h = if s.mon_h > 0 { s.mon_h } else { screen_h };
+                        let has_cached = match &s.last_frame {
+                            Some((_, at)) if at.elapsed() <= MAX_CACHED_FRAME_AGE => true,
+                            Some(_) => {
+                                s.last_frame = None;
+                                false
+                            }
+                            None => false,
+                        };
                         (
                             idx,
                             s.appsink.clone(),
-                            s.last_frame.is_some(),
+                            has_cached,
                             s.mon_x,
                             s.mon_y,
                             eff_w,
@@ -310,7 +329,7 @@ impl SilentCapturer {
 
         if !self.restore_token().is_empty() {
             self.schedule_idle_stop_after(std::time::Duration::from_secs(2));
-        } else if res.is_some() {
+        } else {
             self.schedule_idle_stop();
         }
         res

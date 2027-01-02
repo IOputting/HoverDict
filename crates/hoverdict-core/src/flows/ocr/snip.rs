@@ -131,17 +131,19 @@ pub(super) async fn capture_via_pipewire_snip(ctx: &Arc<AppContext>) -> Option<O
         return None;
     }
 
-    let selection = match tokio::time::timeout(Duration::from_secs(60), rx).await {
+    let outcome = match tokio::time::timeout(Duration::from_secs(60), rx).await {
         Ok(Ok(r)) => r,
         _ => {
             ctx.state.snip.cancel_session(session_id);
             ctx.ui.destroy_snip_windows();
-            None
+            crate::state::SnipOutcome::Cancelled
         }
     };
 
-    let Some((mon_idx, [x0, y0, x1, y1])) = selection else {
-        return Some(None);
+    let (mon_idx, [x0, y0, x1, y1]) = match outcome {
+        crate::state::SnipOutcome::Selected(idx, r) => (idx, r),
+        crate::state::SnipOutcome::Cancelled => return Some(None),
+        crate::state::SnipOutcome::OpenFailed => return None,
     };
     let Some(g) = geoms.get(mon_idx) else {
         return Some(None);

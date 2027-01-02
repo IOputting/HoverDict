@@ -6,6 +6,7 @@ unsafe extern "C" {
     fn hd_copy(pid: i32) -> *mut c_char;
     fn hd_display(x: i32, y: i32, bounds: *mut i32) -> bool;
     fn hd_write_clipboard(utf8: *const c_char) -> bool;
+    fn hd_write_clipboard_png(bytes: *const u8, len: usize) -> bool;
     fn hd_enable_ax_manual(pid: i32) -> bool;
     fn hd_macos_set_accessory_policy();
 }
@@ -49,6 +50,13 @@ pub(super) fn write_clipboard(text: &str) -> bool {
         return false;
     };
     unsafe { hd_write_clipboard(cstr.as_ptr()) }
+}
+
+pub(super) fn write_clipboard_png(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    unsafe { hd_write_clipboard_png(bytes.as_ptr(), bytes.len()) }
 }
 
 pub(super) fn enable_ax_manual(pid: u32) -> bool {

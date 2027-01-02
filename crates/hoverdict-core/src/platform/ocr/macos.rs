@@ -160,6 +160,11 @@ impl HelperDaemon {
 
 static OCR_DAEMON: Mutex<Option<HelperDaemon>> = Mutex::new(None);
 
+pub(super) fn shutdown_ocr() {
+    let mut guard = OCR_DAEMON.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
 pub(super) fn prewarm_daemon() {
     let mut guard = OCR_DAEMON.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {

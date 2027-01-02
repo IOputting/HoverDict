@@ -236,22 +236,32 @@ impl SilentCapturer {
             return Err("failed to start any PipeWire stream".into());
         }
 
-        let (old_conn, old_sp) = {
+        let (old_streams, old_conn, old_sp) = {
             let mut guard = self.state.lock_safe();
-            for old in guard.streams.drain(..) {
-                let _ = old.pipeline.set_state(gst::State::Null);
-            }
+            let prev_streams = std::mem::take(&mut guard.streams);
             let prev_conn = guard.dbus_conn.replace(conn);
             let prev_sp = guard.session_path.replace(sess_str);
             guard.streams = built_streams;
             guard.last_used = Instant::now();
             guard.restore_token = new_token.clone();
             guard.missing_monitor_auth = false;
-            (prev_conn, prev_sp)
+            (prev_streams, prev_conn, prev_sp)
         };
+        if !old_streams.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for old in old_streams {
+                    let _ = old.pipeline.set_state(gst::State::Null);
+                }
+            })
+            .await;
+        }
         close_portal_session(old_conn, old_sp).await;
         if !new_token.is_empty() {
             crate::core::config::save_screencast_token(&new_token);
+        } else {
+            // Compositor did not return a restore_token (or user authorized without persistence):
+            // schedule idle teardown so GNOME/KDE never keeps screen sharing alive forever.
+            self.schedule_idle_stop();
         }
         Ok(new_token)
     }

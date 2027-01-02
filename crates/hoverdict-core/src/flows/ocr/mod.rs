@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::geometry::monitor_scale_at;
-use crate::platform::clipboard::write_clipboard;
+use crate::platform::clipboard::{write_clipboard, write_clipboard_png_bytes};
 use crate::platform::ocr::ppocr::formula::{self, Region};
 use crate::platform::ocr::qr::{self, QrDetection};
 use crate::platform::ocr::{
@@ -145,6 +145,87 @@ fn disabled_detection_and_formula_only_capture_do_not_need_ocr() {
     assert!(blank_after_mask(&rgb));
 }
 
+async fn capture_interactive_area_with_pipewire(
+    ctx: &Arc<AppContext>,
+) -> Option<crate::platform::ocr::CapturedArea> {
+    #[cfg(target_os = "linux")]
+    {
+        let has_pw = !ctx.state.capturer.needs_wayland_auth();
+        if has_pw {
+            match snip::capture_via_pipewire_snip(ctx).await {
+                Some(res) => res,
+                None => capture_interactive_area().await,
+            }
+        } else {
+            capture_interactive_area().await
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ctx;
+        capture_interactive_area().await
+    }
+}
+
+/// Interactive region screenshot that copies the captured image directly to the clipboard
+/// without saving any persistent file on disk.
+pub fn run_screenshot_copy_flow(ctx: Arc<AppContext>) {
+    if ctx
+        .state
+        .snip
+        .ocr_capturing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        #[cfg(target_os = "macos")]
+        send_notification("HoverDict 截图", "截图正在进行，请先完成框选或按 Esc 取消");
+        return;
+    }
+
+    crate::runtime::spawn(async move {
+        let _task_guard = ctx.state.begin_task();
+        let _capture_guard = OcrCaptureGuard(Arc::clone(&ctx));
+        let hid_any = ctx.hide_popup_windows_for_capture();
+        if hid_any {
+            tokio::time::sleep(Duration::from_millis(160)).await;
+        } else {
+            #[cfg(target_os = "linux")]
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let captured_opt = capture_interactive_area_with_pipewire(&ctx).await;
+        drop(_capture_guard);
+
+        let Some(captured) = captured_opt else {
+            return;
+        };
+        let path = captured.path;
+        let _owned_temp = OwnedTempGuard::new(path.clone(), captured.file_ownership);
+        let rgb_opt = captured.rgb;
+
+        let copied = tokio::task::spawn_blocking(move || {
+            let png_bytes = if rgb_opt.is_none() {
+                path.as_ref().and_then(|p| std::fs::read(p).ok())
+            } else {
+                None
+            };
+            let ok = write_clipboard_png_bytes(png_bytes.as_deref(), rgb_opt.as_ref());
+            // Keep `_owned_temp` alive until after the temp file has been read into memory,
+            // then drop immediately so no screenshot file ever persists on disk.
+            drop(_owned_temp);
+            ok
+        })
+        .await
+        .unwrap_or(false);
+
+        if copied {
+            send_notification("HoverDict 截图", "已复制截图到剪贴板");
+        } else {
+            send_notification("HoverDict 截图", "复制截图到剪贴板失败");
+        }
+    });
+}
+
 pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
     if ctx
         .state
@@ -169,24 +250,7 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
-        let path_opt = {
-            #[cfg(target_os = "linux")]
-            {
-                let has_pw = !ctx.state.capturer.needs_wayland_auth();
-                if has_pw {
-                    match snip::capture_via_pipewire_snip(&ctx).await {
-                        Some(res) => res,
-                        None => capture_interactive_area().await,
-                    }
-                } else {
-                    capture_interactive_area().await
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                capture_interactive_area().await
-            }
-        };
+        let path_opt = capture_interactive_area_with_pipewire(&ctx).await;
 
         drop(_capture_guard);
 

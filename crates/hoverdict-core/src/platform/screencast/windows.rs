@@ -66,26 +66,72 @@ impl SilentCapturer {
         let ah = h.min((vy + vh - ay).max(1)).max(1);
 
         tokio::task::spawn_blocking(move || unsafe {
-            let hdc_screen = GetDC(std::ptr::null_mut());
-            if hdc_screen.is_null() {
+            struct ScreenDc(windows_sys::Win32::Graphics::Gdi::HDC);
+            impl Drop for ScreenDc {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        unsafe {
+                            ReleaseDC(std::ptr::null_mut(), self.0);
+                        }
+                    }
+                }
+            }
+            struct MemDc(windows_sys::Win32::Graphics::Gdi::HDC);
+            impl Drop for MemDc {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        unsafe {
+                            DeleteDC(self.0);
+                        }
+                    }
+                }
+            }
+            struct CompatBitmap(windows_sys::Win32::Graphics::Gdi::HBITMAP);
+            impl Drop for CompatBitmap {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        unsafe {
+                            DeleteObject(self.0 as _);
+                        }
+                    }
+                }
+            }
+            struct SelectedObj(
+                windows_sys::Win32::Graphics::Gdi::HDC,
+                windows_sys::Win32::Graphics::Gdi::HGDIOBJ,
+            );
+            impl Drop for SelectedObj {
+                fn drop(&mut self) {
+                    if !self.0.is_null() && !self.1.is_null() {
+                        unsafe {
+                            SelectObject(self.0, self.1);
+                        }
+                    }
+                }
+            }
+
+            let screen_dc = ScreenDc(GetDC(std::ptr::null_mut()));
+            if screen_dc.0.is_null() {
                 return None;
             }
-            let hdc_mem = CreateCompatibleDC(hdc_screen);
-            let hbm = CreateCompatibleBitmap(hdc_screen, aw, ah);
-            if hdc_mem.is_null() || hbm.is_null() {
-                if !hbm.is_null() {
-                    DeleteObject(hbm as _);
-                }
-                if !hdc_mem.is_null() {
-                    DeleteDC(hdc_mem);
-                }
-                ReleaseDC(std::ptr::null_mut(), hdc_screen);
+            let mem_dc = MemDc(CreateCompatibleDC(screen_dc.0));
+            if mem_dc.0.is_null() {
                 return None;
             }
-            let old = SelectObject(hdc_mem, hbm as _);
-            let ok = !old.is_null()
-                && BitBlt(hdc_mem, 0, 0, aw, ah, hdc_screen, ax, ay, SRCCOPY) != 0
-                && !SelectObject(hdc_mem, old).is_null();
+            let hbm = CompatBitmap(CreateCompatibleBitmap(screen_dc.0, aw, ah));
+            if hbm.0.is_null() {
+                return None;
+            }
+
+            let ok = {
+                let old = SelectObject(mem_dc.0, hbm.0 as _);
+                if old.is_null() {
+                    false
+                } else {
+                    let _restore = SelectedObj(mem_dc.0, old);
+                    BitBlt(mem_dc.0, 0, 0, aw, ah, screen_dc.0, ax, ay, SRCCOPY) != 0
+                }
+            };
 
             let mut bmi: BITMAPINFO = std::mem::zeroed();
             bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -98,8 +144,8 @@ impl SilentCapturer {
             let mut bgra = vec![0u8; (aw as usize) * (ah as usize) * 4];
             let got = if ok {
                 GetDIBits(
-                    hdc_screen,
-                    hbm,
+                    screen_dc.0,
+                    hbm.0,
                     0,
                     ah as u32,
                     bgra.as_mut_ptr() as *mut _,
@@ -109,10 +155,6 @@ impl SilentCapturer {
             } else {
                 0
             };
-
-            DeleteDC(hdc_mem);
-            DeleteObject(hbm as _);
-            ReleaseDC(std::ptr::null_mut(), hdc_screen);
 
             if got != ah {
                 return None;

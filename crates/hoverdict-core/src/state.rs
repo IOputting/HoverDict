@@ -48,7 +48,15 @@ impl PendingSelection {
 }
 
 #[cfg(target_os = "linux")]
-pub type SnipReplyTx = tokio::sync::oneshot::Sender<Option<(usize, [f64; 4])>>;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SnipOutcome {
+    Selected(usize, [f64; 4]),
+    Cancelled,
+    OpenFailed,
+}
+
+#[cfg(target_os = "linux")]
+pub type SnipReplyTx = tokio::sync::oneshot::Sender<SnipOutcome>;
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]

@@ -145,6 +145,7 @@ func runRecognize(
                 }
                 return true
             }
+            tokenizer.string = nil
             if !emitted {
                 var idx = s.startIndex
                 while idx < s.endIndex {
@@ -167,7 +168,6 @@ func runRecognize(
     return 0
 }
 
-let req = makeRequest()
 let tokenizer = NLTokenizer(unit: .word)
 
 if mode == "daemon" {
@@ -183,6 +183,7 @@ if mode == "daemon" {
             guard parts.count >= 2 else { return 1 }
             let wArg = parts.count >= 3 ? parts[2] : nil
             let hArg = parts.count >= 4 ? parts[3] : nil
+            let req = makeRequest()
             return runRecognize(
                 mode: parts[0],
                 filePath: parts[1],
@@ -197,6 +198,8 @@ if mode == "daemon" {
     }
     exit(0)
 }
+
+let req = makeRequest()
 
 let wArg = args.count >= 4 ? args[3] : nil
 let hArg = args.count >= 5 ? args[4] : nil

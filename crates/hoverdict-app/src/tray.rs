@@ -25,13 +25,14 @@ pub fn setup_tray(ctx: Arc<AppContext>) -> Result<TrayGuard, Box<dyn std::error:
     let m_mini = MenuItem::with_id("show_mini", "显示翻译窗口", true, None);
     let m_sel = MenuItem::with_id("translate_selection", "翻译选中文字", true, None);
     let m_ocr = MenuItem::with_id("ocr_translate", "OCR 截图翻译", true, None);
+    let m_shot = MenuItem::with_id("screenshot_copy", "截图仅复制", true, None);
     let m_set = MenuItem::with_id("settings", "设置", true, None);
     let m_quit = MenuItem::with_id("quit", "退出 HoverDict", true, None);
     let sep1 = PredefinedMenuItem::separator();
     let sep2 = PredefinedMenuItem::separator();
 
     let menu = Menu::new();
-    menu.append_items(&[&m_mini, &sep1, &m_sel, &m_ocr, &sep2, &m_set, &m_quit])?;
+    menu.append_items(&[&m_mini, &sep1, &m_sel, &m_ocr, &m_shot, &sep2, &m_set, &m_quit])?;
 
     let ctx_menu = Arc::clone(&ctx);
     MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
@@ -172,6 +173,14 @@ impl ksni::Tray for LinuxTray {
                 label: "OCR 截图翻译".into(),
                 activate: Box::new(|this: &mut Self| {
                     handle_action(&this.ctx, "ocr_translate", None);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "截图仅复制".into(),
+                activate: Box::new(|this: &mut Self| {
+                    handle_action(&this.ctx, "screenshot_copy", None);
                 }),
                 ..Default::default()
             }

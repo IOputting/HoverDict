@@ -43,8 +43,8 @@ fn parse_command(action: &str, text: Option<&str>) -> Result<Command, &'static s
         "query" => Ok(Command::Query),
         "ping" => Ok(Command::Ping),
         "toggle_mini" | "show_mini" | "translate_selection" | "lookup_selection"
-        | "ocr_translate" | "ocr_silent" | "ocr_refresh_last" | "toggle_hover_free"
-        | "settings" | "quit" => Ok(Command::Action),
+        | "ocr_translate" | "ocr_silent" | "screenshot_copy" | "ocr_refresh_last"
+        | "toggle_hover_free" | "settings" | "quit" => Ok(Command::Action),
         #[cfg(target_os = "linux")]
         "grant_input_perm" => Ok(Command::Action),
         #[cfg(target_os = "macos")]
