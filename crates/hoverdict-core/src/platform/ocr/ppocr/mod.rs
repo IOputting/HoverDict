@@ -433,12 +433,12 @@ pub(super) fn recognize_hover_boxes(
 fn char_display_weight(c: char) -> f32 {
     if is_cjk(c) || is_cjk_punct_char(c) {
         1.8
-    } else if c.is_whitespace() {
-        0.55
-    } else if matches!(
-        c,
-        'i' | 'l' | 'I' | '1' | 'j' | 't' | 'f' | 'r' | '.' | ',' | ':' | ';' | '!' | '|' | '\''
-    ) {
+    } else if c.is_whitespace()
+        || matches!(
+            c,
+            'i' | 'l' | 'I' | '1' | 'j' | 't' | 'f' | 'r' | '.' | ',' | ':' | ';' | '!' | '|' | '\''
+        )
+    {
         0.55
     } else if matches!(c, 'm' | 'w' | 'M' | 'W' | '@' | '%') {
         1.35
