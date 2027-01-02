@@ -141,7 +141,6 @@ fn spawn_input_listener(ctx: Arc<AppContext>, listener_cfg: Arc<Mutex<ListenerCo
             InputAction::CancelHover => {
                 use std::sync::atomic::Ordering;
                 if !ctx_c.state.hover.editing.load(Ordering::SeqCst) {
-                    ctx_c.state.hover.seq.fetch_add(1, Ordering::SeqCst);
                     hoverdict_core::controller::hide_window(&ctx_c, WindowId::Hover);
                 }
             }
@@ -330,8 +329,16 @@ fn spawn_periodic_janitor(ctx: Arc<AppContext>) {
                 })
                 .await
                 .unwrap_or(false);
-                if unloaded && !any_app_window_visible(&ctx_onnx) {
-                    let _ = tokio::task::spawn_blocking(hoverdict_ui_slint::trim_process_working_set).await;
+                if unloaded {
+                    ctx_onnx.state.note_activity();
+                    if !any_app_window_visible(&ctx_onnx)
+                        && ctx_onnx.state.try_claim_idle_trim(Duration::from_secs(5))
+                    {
+                        let _ = tokio::task::spawn_blocking(
+                            hoverdict_ui_slint::trim_process_working_set,
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -340,7 +347,6 @@ fn spawn_periodic_janitor(ctx: Arc<AppContext>) {
         tokio::time::sleep(JANITOR_INITIAL_DELAY).await;
         let mut ticker = tokio::time::interval(JANITOR_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut trimmed_while_idle = false;
         loop {
             ticker.tick().await;
             ctx.state.engine.purge_expired_cache();
@@ -350,15 +356,8 @@ fn spawn_periodic_janitor(ctx: Arc<AppContext>) {
             ctx.state.selection.purge_expired_pending();
             let keep_hover = ctx.state.config_snapshot().keep_hover_cache;
             let any_visible = any_app_window_visible(&ctx);
-            let should_trim = if any_visible {
-                trimmed_while_idle = false;
-                false
-            } else if !trimmed_while_idle {
-                trimmed_while_idle = true;
-                true
-            } else {
-                false
-            };
+            let should_trim =
+                !any_visible && ctx.state.try_claim_idle_trim(Duration::from_secs(10));
             let _ = tokio::task::spawn_blocking(move || {
                 if keep_hover {
                     hoverdict_core::core::cache::purge_expired_hover_cache();

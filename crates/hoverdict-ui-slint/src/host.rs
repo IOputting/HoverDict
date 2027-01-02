@@ -113,6 +113,7 @@ struct WindowCache {
     snaps: Mutex<HashMap<WindowId, WindowSnap>>,
     monitors: Mutex<Vec<MonitorRect>>,
     mini_show_gen: AtomicU64,
+    hover_show_token: AtomicU64,
     #[cfg(target_os = "macos")]
     last_display_probe: Mutex<Option<std::time::Instant>>,
 }
@@ -123,6 +124,7 @@ impl WindowCache {
             snaps: Mutex::new(HashMap::new()),
             monitors: Mutex::new(Vec::new()),
             mini_show_gen: AtomicU64::new(0),
+            hover_show_token: AtomicU64::new(0),
             #[cfg(target_os = "macos")]
             last_display_probe: Mutex::new(None),
         }
@@ -134,6 +136,14 @@ impl WindowCache {
 
     fn mini_show_gen(&self) -> u64 {
         self.mini_show_gen.load(Ordering::SeqCst)
+    }
+
+    fn bump_hover_show_token(&self) -> u64 {
+        self.hover_show_token.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn hover_show_token(&self) -> u64 {
+        self.hover_show_token.load(Ordering::SeqCst)
     }
 
     fn set_visible(&self, id: WindowId, visible: bool) {
@@ -378,11 +388,13 @@ impl SlintHost {
     }
 }
 
-pub(crate) fn hide_hover_on_ui_thread() {
+pub(crate) fn hide_hover_on_ui_thread(expected_seq: u64) {
     UI_REG.with(|cell| {
         if let Some(reg) = cell.borrow_mut().as_mut() {
-            reg.ctx.maybe_stop_tts();
-            reg.hide_window_now(WindowId::Hover);
+            if reg.ctx.state.hover.cancel_if_seq(expected_seq) {
+                reg.ctx.maybe_stop_tts();
+                reg.hide_window_now(WindowId::Hover);
+            }
         }
     });
 }
@@ -1489,6 +1501,29 @@ impl SlintUiRegistry {
         }
     }
 
+    /// Schedule a single debounced background working-set trim once all windows are hidden
+    /// and all background tasks have finished, waiting 2s so rapid re-shows cancel cleanly.
+    fn schedule_idle_trim_if_quiet(&self) {
+        let seq = self.ctx.state.note_activity();
+        if self.cache.any_window_visible() || self.ctx.state.active_task_count() > 0 {
+            return;
+        }
+        let state = Arc::clone(&self.ctx.state);
+        let cache = Arc::clone(&self.cache);
+        hoverdict_core::runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if state.activity_seq() != seq
+                || cache.any_window_visible()
+                || state.active_task_count() > 0
+            {
+                return;
+            }
+            if state.try_claim_idle_trim(Duration::from_secs(10)) {
+                let _ = tokio::task::spawn_blocking(trim_process_working_set).await;
+            }
+        });
+    }
+
     fn hide_mini_now(&mut self) {
         self.cache.bump_mini_show_gen();
         if let Some((win, mini)) = &self.mini {
@@ -1503,9 +1538,7 @@ impl SlintUiRegistry {
         }
         self.cache.set_visible(WindowId::Mini, false);
         self.cache.set_minimized(WindowId::Mini, false);
-        if !self.cache.any_window_visible() {
-            trim_process_working_set();
-        }
+        self.schedule_idle_trim_if_quiet();
     }
 
     fn hide_window_now(&mut self, id: WindowId) {
@@ -1519,6 +1552,7 @@ impl SlintUiRegistry {
                     let _ = win.hide();
                 }
                 self.cache.set_visible(WindowId::Pop, false);
+                self.schedule_idle_trim_if_quiet();
             }
             WindowId::Hover => {
                 self.hover_show_gen = self.hover_show_gen.saturating_add(1);
@@ -1528,8 +1562,10 @@ impl SlintUiRegistry {
                     crate::win_native::hide_macos_window_immediately(win.window());
                     let _ = win.hide();
                     ctrl.reset_pointer(&self.ctx);
+                    ctrl.clear_hidden_models(win);
                 }
                 self.cache.set_visible(WindowId::Hover, false);
+                self.schedule_idle_trim_if_quiet();
             }
             WindowId::Overlay => {
                 self.destroy_window_now(WindowId::Overlay);
@@ -1550,6 +1586,7 @@ impl SlintUiRegistry {
                     let _ = win.hide();
                 }
                 self.cache.set_visible(WindowId::Pop, false);
+                self.schedule_idle_trim_if_quiet();
             }
             WindowId::Hover => {
                 self.hover_show_gen = self.hover_show_gen.saturating_add(1);
@@ -1560,8 +1597,10 @@ impl SlintUiRegistry {
                     crate::win_native::hide_macos_window_immediately(win.window());
                     let _ = win.hide();
                     ctrl.reset_pointer(&self.ctx);
+                    ctrl.clear_hidden_models(&win);
                 }
                 self.cache.set_visible(WindowId::Hover, false);
+                self.schedule_idle_trim_if_quiet();
             }
             WindowId::Overlay => {
                 self.overlay_target_rect = None;
@@ -1572,9 +1611,7 @@ impl SlintUiRegistry {
                     let _ = win.hide();
                 }
                 self.cache.set_visible(WindowId::Overlay, false);
-                if !self.cache.any_window_visible() {
-                    trim_process_working_set();
-                }
+                self.schedule_idle_trim_if_quiet();
             }
             WindowId::Settings => {
                 if let Some((win, ctrl)) = &self.settings {
@@ -1585,9 +1622,7 @@ impl SlintUiRegistry {
                                     let _ = win.hide();
                                 }
                                 reg.cache.set_visible(WindowId::Settings, false);
-                                if !reg.cache.any_window_visible() {
-                                    trim_process_working_set();
-                                }
+                                reg.schedule_idle_trim_if_quiet();
                             }
                         });
                     });
@@ -2303,6 +2338,9 @@ impl SlintUiRegistry {
 
 impl UiHost for SlintHost {
     fn show_managed_window(&self, id: WindowId) {
+        if let Some(ctx) = self.ctx_slot.get().and_then(std::sync::Weak::upgrade) {
+            ctx.state.note_activity();
+        }
         if id == WindowId::Mini {
             self.cache.bump_mini_show_gen();
         }
@@ -2406,24 +2444,28 @@ impl UiHost for SlintHost {
     }
 
     fn show_popup_at(&self, id: WindowId, px: i32, py: i32) {
-        let expected_hover_seq = if id == WindowId::Hover {
+        let expected_hover = if id == WindowId::Hover {
+            let tok = self.cache.bump_hover_show_token();
             self.ctx_slot
                 .get()
                 .and_then(std::sync::Weak::upgrade)
-                .map(|ctx| ctx.state.hover.seq.load(Ordering::SeqCst))
+                .map(|ctx| (ctx.state.hover.seq.load(Ordering::SeqCst), tok))
         } else {
             None
         };
         if let Some(ctx) = self.ctx_slot.get().and_then(std::sync::Weak::upgrade) {
+            ctx.state.note_activity();
             ctx.state.mark_internal_click(id.as_label());
         }
         self.cache.set_visible(id, true);
         let _ = slint::invoke_from_event_loop(move || {
             UI_REG.with(|cell| {
                 if let Some(reg) = cell.borrow_mut().as_mut() {
-                    if let Some(exp) = expected_hover_seq {
-                        if reg.ctx.state.hover.seq.load(Ordering::SeqCst) != exp {
-                            reg.cache.set_visible(WindowId::Hover, false);
+                    if let Some((exp_seq, exp_tok)) = expected_hover {
+                        if reg.ctx.state.hover.seq.load(Ordering::SeqCst) != exp_seq {
+                            if reg.cache.hover_show_token() == exp_tok {
+                                reg.cache.set_visible(WindowId::Hover, false);
+                            }
                             return;
                         }
                     }
@@ -2435,6 +2477,7 @@ impl UiHost for SlintHost {
 
     fn show_overlay_rect(&self, rx: i32, ry: i32, rw: i32, rh: i32) -> OverlayLayout {
         if let Some(ctx) = self.ctx_slot.get().and_then(std::sync::Weak::upgrade) {
+            ctx.state.note_activity();
             ctx.state.mark_internal_click("overlay");
         }
         let mons = self.available_monitors();

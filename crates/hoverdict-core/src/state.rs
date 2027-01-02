@@ -187,6 +187,28 @@ impl HoverState {
         self.editing.store(false, Ordering::SeqCst);
     }
 
+    /// Synchronously invalidate any in-flight hover OCR/lookup and clear hover UI flags.
+    pub fn cancel(&self) -> u64 {
+        let next = self.seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        self.reset();
+        next
+    }
+
+    /// Conditionally invalidate only if `seq` still matches `expected` (avoids cancelling a newer card).
+    pub fn cancel_if_seq(&self, expected: u64) -> bool {
+        let next = expected.wrapping_add(1);
+        if self
+            .seq
+            .compare_exchange(expected, next, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.reset();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn save_free_restore(&self, enable_hover_lookup: bool, modifier: String) {
         *self.free_restore.lock_safe() = Some(HoverFreeRestore {
             enable_hover_lookup,
@@ -819,6 +841,19 @@ impl Default for SnipState {
     }
 }
 
+/// RAII guard tracking an active background user task (OCR, snip, hover lookup, screenshot copy)
+/// so idle working-set cleanup never runs mid-task and always notices completed windowless tasks.
+pub struct ActiveTaskGuard {
+    state: Arc<AppState>,
+}
+
+impl Drop for ActiveTaskGuard {
+    fn drop(&mut self) {
+        self.state.active_tasks.fetch_sub(1, Ordering::SeqCst);
+        self.state.note_activity();
+    }
+}
+
 pub struct AppState {
     config: RwLock<Arc<AppConfig>>,
     pub config_save_lock: tokio::sync::Mutex<()>,
@@ -832,6 +867,10 @@ pub struct AppState {
     pub snip: SnipState,
     internal_clicks: Mutex<HashMap<String, Instant>>,
     just_updated_version: Mutex<Option<String>>,
+    activity_seq: AtomicU64,
+    active_tasks: std::sync::atomic::AtomicUsize,
+    last_trimmed_activity_seq: AtomicU64,
+    last_trim_at: Mutex<Option<Instant>>,
     pub exe_path: String,
 }
 
@@ -857,8 +896,56 @@ impl AppState {
             snip: SnipState::new(),
             internal_clicks: Mutex::new(HashMap::new()),
             just_updated_version: Mutex::new(just_updated_version),
+            activity_seq: AtomicU64::new(1),
+            active_tasks: std::sync::atomic::AtomicUsize::new(0),
+            last_trimmed_activity_seq: AtomicU64::new(0),
+            last_trim_at: Mutex::new(None),
             exe_path,
         }
+    }
+
+    pub fn note_activity(&self) -> u64 {
+        self.activity_seq
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
+    pub fn activity_seq(&self) -> u64 {
+        self.activity_seq.load(Ordering::SeqCst)
+    }
+
+    pub fn begin_task(self: &Arc<Self>) -> ActiveTaskGuard {
+        self.active_tasks.fetch_add(1, Ordering::SeqCst);
+        self.note_activity();
+        ActiveTaskGuard {
+            state: Arc::clone(self),
+        }
+    }
+
+    pub fn active_task_count(&self) -> usize {
+        self.active_tasks.load(Ordering::SeqCst)
+    }
+
+    /// Check whether an idle working-set trim is warranted (new activity occurred since the last
+    /// trim, no tasks are active, and the cooldown has elapsed). If so, atomically records the
+    /// trim timestamp & activity sequence and returns `true`.
+    pub fn try_claim_idle_trim(&self, min_cooldown: Duration) -> bool {
+        if self.active_tasks.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        let seq = self.activity_seq.load(Ordering::SeqCst);
+        if seq == self.last_trimmed_activity_seq.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut guard = self.last_trim_at.lock_safe();
+        if let Some(prev) = *guard {
+            if prev.elapsed() < min_cooldown {
+                return false;
+            }
+        }
+        *guard = Some(Instant::now());
+        self.last_trimmed_activity_seq.store(seq, Ordering::SeqCst);
+        true
     }
 
     pub fn config_snapshot(&self) -> Arc<AppConfig> {
@@ -1181,5 +1268,46 @@ mod selection_tests {
         );
         #[cfg(target_os = "linux")]
         assert!(!sel.foreign_primary(g1, None, "Ubuntu Wayland"));
+    }
+
+    #[test]
+    fn hover_cancel_if_seq_only_invalidates_matching_generation() {
+        let hover = HoverState::new();
+        let g1 = hover.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        hover.card_hovered.store(true, Ordering::SeqCst);
+        // Stale generation cannot cancel newer card
+        assert!(!hover.cancel_if_seq(g1.wrapping_sub(1)));
+        assert_eq!(hover.seq.load(Ordering::SeqCst), g1);
+        assert!(hover.card_hovered.load(Ordering::SeqCst));
+        // Matching generation cancels & resets flags
+        assert!(hover.cancel_if_seq(g1));
+        assert_ne!(hover.seq.load(Ordering::SeqCst), g1);
+        assert!(!hover.card_hovered.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn idle_trim_tracks_activity_across_short_bursts_and_active_tasks() {
+        let st = Arc::new(AppState::new(
+            AppConfig::default(),
+            Arc::new(ServiceEngine::new(&AppConfig::default())),
+            Arc::new(SilentCapturer::new(String::new())),
+            Arc::new(Mutex::new(ListenerConfig::default())),
+            None,
+            String::new(),
+        ));
+        // Initial idle trim succeeds once (t=10s)
+        assert!(st.try_claim_idle_trim(Duration::ZERO));
+        // Repeated idle check without new activity is skipped
+        assert!(!st.try_claim_idle_trim(Duration::ZERO));
+        // Short windowless task (t=30s..34s) blocks trim while running, then enables next trim
+        {
+            let _guard = st.begin_task();
+            assert!(!st.try_claim_idle_trim(Duration::ZERO));
+        }
+        // After task exits (t=34s / 310s), new activity triggers one trim
+        assert!(st.try_claim_idle_trim(Duration::ZERO));
+        // Cooldown prevents rapid back-to-back trims
+        st.note_activity();
+        assert!(!st.try_claim_idle_trim(Duration::from_secs(60)));
     }
 }

@@ -484,8 +484,11 @@ pub fn hide_window(ctx: &AppContext, id: WindowId) {
         WindowId::Overlay | WindowId::Settings => ctx.destroy_window(id),
         WindowId::Mini => ctx.ui.hide_mini(),
         WindowId::Hover => {
-            ctx.state.hover.card_hovered.store(false, Ordering::SeqCst);
-            ctx.maybe_stop_tts();
+            let was_visible = ctx.ui.is_window_visible(WindowId::Hover);
+            ctx.state.hover.cancel();
+            if was_visible {
+                ctx.maybe_stop_tts();
+            }
             ctx.ui.hide_window(WindowId::Hover);
         }
         _ => ctx.ui.hide_window(id),
@@ -629,7 +632,7 @@ pub async fn apply_update(ctx: &Arc<AppContext>) -> Result<UpdateStatus, String>
 }
 
 pub async fn authorize_screencast(ctx: &AppContext) -> Result<bool, String> {
-    ctx.ui.hide_window(WindowId::Hover);
+    hide_window(ctx, WindowId::Hover);
     ctx.state.capturer.clear_restore_token();
     if !ctx.state.config_snapshot().screencast_restore_token.is_empty() {
         ctx.state.update_config(|c| c.screencast_restore_token.clear());

@@ -526,9 +526,36 @@ impl HoverController {
         self.hovered.store(false, Ordering::SeqCst);
         controller::set_hover_card_hovered(ctx, false);
         if let Ok(mut meta) = self.meta.lock() {
-            meta.sel.clear_drag();
+            meta.sel.clear_all();
             meta.state_kind = 0;
         }
+    }
+
+    /// Release retained dictionary models, token hit-test tables, and strings once `HoverWindow`
+    /// is actually hidden so idle memory drops cleanly while keeping the reusable window alive.
+    pub fn clear_hidden_models(&self, win: &HoverWindow) {
+        if let Ok(mut g) = self.meta.lock() {
+            g.word.clear();
+            g.phonetic.clear();
+            g.meaning.clear();
+            g.lang.clear();
+            g.audio_url = None;
+            g.state_kind = 0;
+            g.flows.clear();
+            g.sel.clear_all();
+        }
+        clear_hover_selection_ui(win);
+        win.set_card_state(0);
+        win.set_word(SharedString::default());
+        win.set_edit_word(SharedString::default());
+        win.set_corrected_from(SharedString::default());
+        win.set_service_name(SharedString::default());
+        win.set_phonetics_line(SharedString::default());
+        win.set_error_text(SharedString::default());
+        win.set_has_more_hint(false);
+        win.set_text_flow_id(-1);
+        win.set_parts(ModelRc::from(Rc::new(VecModel::<PartItem>::default())));
+        win.set_text_rows(ModelRc::default());
     }
 
     pub fn set_hovered(&self, ctx: &Arc<AppContext>, is_hov: bool) {
@@ -649,7 +676,7 @@ fn schedule_hide(ctx: Arc<AppContext>, timer_gen: Arc<AtomicU64>, ms: u64) {
             ctx.state.hover.seq.load(Ordering::SeqCst),
             ctx.state.hover.editing.load(Ordering::SeqCst),
         ) {
-            crate::host::hide_hover_on_ui_thread();
+            crate::host::hide_hover_on_ui_thread(request);
         }
     });
 }

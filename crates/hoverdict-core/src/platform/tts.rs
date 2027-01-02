@@ -37,12 +37,18 @@ fn abort_active_download() {
     }
 }
 
-fn replace_active_child(child: Child, key: String) {
-    let prev = {
+fn replace_active_child(mut child: Child, key: String, expected_gen: u64) {
+    let stale_or_prev = {
         let mut guard = player_slot().lock().unwrap_or_else(|e| e.into_inner());
-        guard.replace(ActivePlayback { child, key })
+        if PLAY_GEN.load(Ordering::SeqCst) != expected_gen {
+            // Cancelled while spawning: kill the newly spawned child outside the lock
+            // without disturbing any newer playback.
+            Some(ActivePlayback { child, key })
+        } else {
+            guard.replace(ActivePlayback { child, key })
+        }
     };
-    if let Some(mut old) = prev {
+    if let Some(mut old) = stale_or_prev {
         std::thread::spawn(move || {
             let _ = old.child.kill();
             let _ = old.child.wait();
@@ -71,10 +77,13 @@ fn stop_current_async() -> u64 {
     gen
 }
 
-/// Returns `(toggled_off, new_gen)` where `toggled_off` is true if we stopped an active
-/// playback matching `same_key`. Intended to run on a blocking worker thread, never UI thread.
-fn stop_current(same_key: &str) -> (bool, u64) {
-    let new_gen = PLAY_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+/// Returns `true` if we stopped an active playback matching `same_key`.
+/// Caller must have already bumped `PLAY_GEN` synchronously to `expected_gen` so a
+/// concurrent newer `speak_start()` is never invalidated by this blocking worker.
+fn stop_current(same_key: &str, expected_gen: u64) -> bool {
+    if PLAY_GEN.load(Ordering::SeqCst) != expected_gen {
+        return true;
+    }
     #[cfg(target_os = "windows")]
     let mci_matched = win_mci::stop_if_playing(same_key);
     #[cfg(not(target_os = "windows"))]
@@ -82,6 +91,9 @@ fn stop_current(same_key: &str) -> (bool, u64) {
 
     let active_opt = {
         let mut guard = player_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if PLAY_GEN.load(Ordering::SeqCst) != expected_gen {
+            return true;
+        }
         guard.take()
     };
     if let Some(mut active) = active_opt {
@@ -91,9 +103,9 @@ fn stop_current(same_key: &str) -> (bool, u64) {
             let _ = active.child.kill();
             let _ = active.child.wait();
         });
-        return (matched || mci_matched, new_gen);
+        return matched || mci_matched;
     }
-    (mci_matched, new_gen)
+    mci_matched
 }
 
 #[cfg(target_os = "windows")]
@@ -114,6 +126,7 @@ mod win_mci {
 
     enum MciReq {
         Play {
+            gen: u64,
             path: PathBuf,
             key: String,
             reply: mpsc::SyncSender<bool>,
@@ -181,7 +194,11 @@ mod win_mci {
                                 current_key.clear();
                                 is_open = false;
                             }
-                            MciReq::Play { path, key, reply } => {
+                            MciReq::Play { gen, path, key, reply } => {
+                                if super::PLAY_GEN.load(super::Ordering::SeqCst) != gen {
+                                    let _ = reply.send(false);
+                                    continue;
+                                }
                                 let _ = send_mci("stop hoverdict_tts");
                                 let _ = send_mci("close hoverdict_tts");
                                 is_open = false;
@@ -190,14 +207,19 @@ mod win_mci {
                                     format!("open \"{p}\" type mpegvideo alias hoverdict_tts");
                                 let (c1, _) = send_mci(&open_cmd);
                                 let ok = if c1 == 0 {
-                                    let (c2, _) = send_mci("play hoverdict_tts");
-                                    if c2 == 0 {
-                                        current_key = key;
-                                        is_open = true;
-                                        true
-                                    } else {
+                                    if super::PLAY_GEN.load(super::Ordering::SeqCst) != gen {
                                         let _ = send_mci("close hoverdict_tts");
                                         false
+                                    } else {
+                                        let (c2, _) = send_mci("play hoverdict_tts");
+                                        if c2 == 0 {
+                                            current_key = key;
+                                            is_open = true;
+                                            true
+                                        } else {
+                                            let _ = send_mci("close hoverdict_tts");
+                                            false
+                                        }
                                     }
                                 } else {
                                     false
@@ -230,10 +252,14 @@ mod win_mci {
             .unwrap_or(false)
     }
 
-    pub fn play(path: &Path, key: String) -> bool {
+    pub fn play(path: &Path, key: String, gen: u64) -> bool {
+        if super::PLAY_GEN.load(super::Ordering::SeqCst) != gen {
+            return false;
+        }
         let (reply, rx) = mpsc::sync_channel(1);
         if worker()
             .send(MciReq::Play {
+                gen,
                 path: path.to_path_buf(),
                 key,
                 reply,
@@ -247,9 +273,15 @@ mod win_mci {
     }
 }
 
-fn spawn_audio_player(path: &std::path::Path, key: String) -> bool {
+fn spawn_audio_player(path: &std::path::Path, key: String, active_gen: u64) -> bool {
+    if PLAY_GEN.load(Ordering::SeqCst) != active_gen {
+        return true;
+    }
     #[cfg(target_os = "windows")]
-    if win_mci::play(path, key.clone()) {
+    if win_mci::play(path, key.clone(), active_gen) {
+        return true;
+    }
+    if PLAY_GEN.load(Ordering::SeqCst) != active_gen {
         return true;
     }
 
@@ -307,13 +339,16 @@ fn spawn_audio_player(path: &std::path::Path, key: String) -> bool {
     };
 
     if let Some(c) = child {
-        replace_active_child(c, key);
+        replace_active_child(c, key, active_gen);
         return true;
     }
     false
 }
 
-fn spawn_offline_tts(clean: &str, key: String) {
+fn spawn_offline_tts(clean: &str, key: String, active_gen: u64) {
+    if PLAY_GEN.load(Ordering::SeqCst) != active_gen {
+        return;
+    }
     let text: String = clean.chars().take(180).collect();
     let child = {
         #[cfg(target_os = "macos")]
@@ -357,7 +392,7 @@ fn spawn_offline_tts(clean: &str, key: String) {
     };
 
     if let Some(c) = child {
-        replace_active_child(c, key);
+        replace_active_child(c, key, active_gen);
     }
 }
 
@@ -431,33 +466,31 @@ fn speak_impl(
         .clone()
         .unwrap_or_else(|| format!("{lang}:{clean}"));
 
-    let gen = if !toggle {
+    let active_gen = if !toggle {
         stop_current_async()
     } else {
-        0
+        abort_active_download();
+        PLAY_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
     };
 
     let handle = crate::runtime::spawn(async move {
-        let active_gen = if toggle {
+        if toggle {
             let k_cmp = key.clone();
-            let (toggled_off, new_gen) =
-                tokio::task::spawn_blocking(move || stop_current(&k_cmp))
+            let toggled_off =
+                tokio::task::spawn_blocking(move || stop_current(&k_cmp, active_gen))
                     .await
-                    .unwrap_or((false, PLAY_GEN.load(Ordering::SeqCst)));
-            if toggled_off {
+                    .unwrap_or(true);
+            if toggled_off || PLAY_GEN.load(Ordering::SeqCst) != active_gen {
                 return;
             }
-            new_gen
-        } else {
-            gen
-        };
+        }
 
         if policy == TtsPolicy::LocalOnly {
             if PLAY_GEN.load(Ordering::SeqCst) != active_gen {
                 return;
             }
             let _ = tokio::task::spawn_blocking(move || {
-                spawn_offline_tts(&clean, key);
+                spawn_offline_tts(&clean, key, active_gen);
             })
             .await;
             return;
@@ -551,10 +584,13 @@ fn speak_impl(
             return;
         }
         let _ = tokio::task::spawn_blocking(move || {
-            if target.exists() && spawn_audio_player(&target, key.clone()) {
+            if PLAY_GEN.load(Ordering::SeqCst) != active_gen {
                 return;
             }
-            spawn_offline_tts(&clean, key);
+            if target.exists() && spawn_audio_player(&target, key.clone(), active_gen) {
+                return;
+            }
+            spawn_offline_tts(&clean, key, active_gen);
         })
         .await;
     });

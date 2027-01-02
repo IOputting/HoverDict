@@ -213,7 +213,7 @@ impl AppContext {
         match id {
             WindowId::Overlay => self.state.overlay.reset(),
             WindowId::Hover => {
-                self.state.hover.reset();
+                self.state.hover.cancel();
                 self.maybe_stop_tts();
             }
             WindowId::Settings => crate::platform::hotkeys::set_hotkey_recording(false),
@@ -234,6 +234,11 @@ impl AppContext {
                 hid_any = true;
                 match id {
                     WindowId::Mini => self.ui.hide_mini(),
+                    WindowId::Hover => {
+                        self.state.hover.cancel();
+                        self.maybe_stop_tts();
+                        self.ui.hide_window(WindowId::Hover);
+                    }
                     WindowId::Overlay => {
                         self.state.overlay.reset();
                         self.ui.destroy_window(WindowId::Overlay);
@@ -241,6 +246,10 @@ impl AppContext {
                     _ => self.ui.hide_window(id),
                 }
             }
+        }
+        // Also cancel any in-flight hover lookup even if the card is not yet visible.
+        if !self.state.hover.editing.load(Ordering::SeqCst) {
+            self.state.hover.cancel();
         }
         hid_any
     }

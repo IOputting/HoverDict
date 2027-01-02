@@ -21,10 +21,15 @@ use crate::ui_host::{AppContext, HoverStatePayload, UiEvent, WindowId};
 /// is temporarily demoted behind a healthy fallback so hover doesn't stall on every word.
 static HOVER_FAIL_STATE: OnceLock<Mutex<HashMap<String, (u32, Instant)>>> = OnceLock::new();
 static HOVER_OCR_SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+static HOVER_OCR_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
 const HOVER_COOLDOWN_SECS: u64 = 30;
 
 fn hover_ocr_semaphore() -> Arc<tokio::sync::Semaphore> {
     Arc::clone(HOVER_OCR_SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1))))
+}
+
+fn hover_ocr_notify() -> &'static tokio::sync::Notify {
+    HOVER_OCR_NOTIFY.get_or_init(tokio::sync::Notify::new)
 }
 
 fn hover_fail_map() -> &'static Mutex<HashMap<String, (u32, Instant)>> {
@@ -224,8 +229,12 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
     #[cfg(target_os = "macos")]
     let started = Instant::now();
     let gen = ctx.state.hover.seq.fetch_add(1, Ordering::SeqCst) + 1;
+    // Immediately wake any older hover trigger waiting for the OCR permit so it drops without
+    // allocating a screenshot or occupying the queue.
+    hover_ocr_notify().notify_waiters();
 
     crate::runtime::spawn(async move {
+        let _task_guard = ctx.state.begin_task();
         let st = &ctx.state;
         if st.snip.ocr_capturing.load(Ordering::SeqCst)
             || st.hover.seq.load(Ordering::SeqCst) != gen
@@ -401,6 +410,57 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
                 return;
             }
 
+            // Acquire the single hover OCR permit BEFORE screen capture / pixel allocation
+            // so rapid triggers never pile up full RGB crops in memory while waiting.
+            // Older waiters wake immediately via `hover_ocr_notify()` as soon as `hover.seq` advances.
+            let ocr_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+            let ocr_permit = loop {
+                if st.hover.seq.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+                let notified = hover_ocr_notify().notified();
+                let acq = tokio::time::timeout_at(
+                    ocr_deadline,
+                    hover_ocr_semaphore().acquire_owned(),
+                );
+                tokio::select! {
+                    biased;
+                    _ = notified => {
+                        if st.hover.seq.load(Ordering::SeqCst) != gen {
+                            return;
+                        }
+                    }
+                    res = acq => {
+                        match res {
+                            Ok(Ok(permit)) => break permit,
+                            Ok(Err(_)) => return,
+                            Err(_) => {
+                                let next = gen.wrapping_add(1);
+                                if st
+                                    .hover
+                                    .seq
+                                    .compare_exchange(gen, next, Ordering::SeqCst, Ordering::SeqCst)
+                                    .is_ok()
+                                    && !is_none_mode
+                                {
+                                    ctx.emit_hover_state(
+                                        next,
+                                        HoverStatePayload::Miss {
+                                            message: Some("取词超时，请重试".into()),
+                                        },
+                                    );
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+            };
+            if st.hover.seq.load(Ordering::SeqCst) != gen {
+                drop(ocr_permit);
+                return;
+            }
+
             let cap_scale = if cfg!(target_os = "macos") {
                 1.0f32
             } else {
@@ -412,15 +472,42 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
             let cap_oy = if cfg!(target_os = "macos") { cap_h / 2 } else { (65.0 * cap_scale).round() as i32 };
             #[cfg(target_os = "macos")]
             if origin == 0 || crate::platform::apple::pid() != origin {
+                drop(ocr_permit);
                 return;
             }
             #[cfg(target_os = "macos")]
             let capture_start = Instant::now();
-            let crop_opt = st
-                .capturer
-                .capture_region_anchored(x - cap_ox, y - cap_oy, cap_w, cap_h, x, y, sw, sh)
-                .await;
+            let crop_opt = match tokio::time::timeout_at(
+                ocr_deadline,
+                st.capturer.capture_region_anchored(
+                    x - cap_ox, y - cap_oy, cap_w, cap_h, x, y, sw, sh,
+                ),
+            )
+            .await
+            {
+                Ok(opt) => opt,
+                Err(_) => {
+                    drop(ocr_permit);
+                    let next = gen.wrapping_add(1);
+                    if st
+                        .hover
+                        .seq
+                        .compare_exchange(gen, next, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                        && !is_none_mode
+                    {
+                        ctx.emit_hover_state(
+                            next,
+                            HoverStatePayload::Miss {
+                                message: Some("取词超时，请重试".into()),
+                            },
+                        );
+                    }
+                    return;
+                }
+            };
             if st.hover.seq.load(Ordering::SeqCst) != gen {
+                drop(ocr_permit);
                 return;
             }
 
@@ -437,6 +524,7 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
 
             #[cfg(target_os = "macos")]
             if crop_opt.is_none() {
+                drop(ocr_permit);
                 if !is_none_mode {
                     ctx.emit_hover_state(gen, HoverStatePayload::Miss {
                         message: Some("截图失败，请检查屏幕录制权限".into()),
@@ -448,6 +536,7 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
             if crop_opt.is_none()
                 && (st.capturer.needs_wayland_auth() || st.capturer.needs_monitor_reauth())
             {
+                drop(ocr_permit);
                 let is_multi = st.capturer.needs_monitor_reauth();
                 ctx.ui.show_popup_at(WindowId::Hover, hx, hy);
                 ctx.emit_hover_state(
@@ -479,38 +568,6 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
             };
             match crop_opt {
                 Some((crop, ax, ay, sx, sy)) => {
-                    let ocr_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-                    let ocr_permit = match tokio::time::timeout_at(
-                        ocr_deadline,
-                        hover_ocr_semaphore().acquire_owned(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(permit)) => permit,
-                        Ok(Err(_)) => return,
-                        Err(_) => {
-                            let next = gen.wrapping_add(1);
-                            if st
-                                .hover
-                                .seq
-                                .compare_exchange(gen, next, Ordering::SeqCst, Ordering::SeqCst)
-                                .is_ok()
-                                && !is_none_mode
-                            {
-                                ctx.emit_hover_state(
-                                    next,
-                                    HoverStatePayload::Miss {
-                                        message: Some("取词超时，请重试".into()),
-                                    },
-                                );
-                            }
-                            return;
-                        }
-                    };
-                    if st.hover.seq.load(Ordering::SeqCst) != gen {
-                        drop(ocr_permit);
-                        return;
-                    }
                     let rx = ((x - ax) as f32 * sx).round() as i32;
                     let ry = ((y - ay) as f32 * sy).round() as i32;
                     let st_ocr = Arc::clone(&ctx.state);
@@ -542,7 +599,10 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
                         }
                     }
                 }
-                None => None,
+                None => {
+                    drop(ocr_permit);
+                    None
+                }
             }
         };
         if st.hover.seq.load(Ordering::SeqCst) != gen {
@@ -1158,6 +1218,9 @@ async fn lookup_and_emit_hover(
         let ctx_fav = Arc::clone(ctx);
         let word_fav = word.clone();
         crate::runtime::spawn(async move {
+            if ctx_fav.state.hover.seq.load(Ordering::SeqCst) != gen {
+                return;
+            }
             let _ = crate::controller::add_vocab_if_missing(
                 &ctx_fav,
                 word_fav,

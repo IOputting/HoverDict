@@ -159,6 +159,7 @@ pub fn run_ocr_flow(ctx: Arc<AppContext>, silent: bool) {
     }
 
     crate::runtime::spawn(async move {
+        let _task_guard = ctx.state.begin_task();
         let _capture_guard = OcrCaptureGuard(Arc::clone(&ctx));
         let hid_any = ctx.hide_popup_windows_for_capture();
         if hid_any {
@@ -614,6 +615,7 @@ pub fn refresh_last_ocr_region(ctx: Arc<AppContext>) {
     let was_pinned = ctx.state.overlay.pinned.load(Ordering::SeqCst);
 
     crate::runtime::spawn(async move {
+        let _task_guard = ctx.state.begin_task();
         let _capture_guard = OcrCaptureGuard(Arc::clone(&ctx));
         // Hide overlay & popups first and wait briefly so the OS compositor clears
         // our own pixels before re-capturing the exact same region.

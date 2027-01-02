@@ -712,6 +712,10 @@ pub fn handle_outside_click(ctx: Arc<AppContext>) {
                 if inside_hover {
                     continue;
                 }
+                if !recent && !ctx.ui.is_window_visible(WindowId::Hover) {
+                    st.hover.cancel();
+                    continue;
+                }
             }
             if !recent && ctx.ui.is_window_visible(id) {
                 if id == WindowId::Overlay {
@@ -719,8 +723,7 @@ pub fn handle_outside_click(ctx: Arc<AppContext>) {
                     ctx.ui.destroy_window(WindowId::Overlay);
                 } else {
                     if id == WindowId::Hover {
-                        st.hover.seq.fetch_add(1, Ordering::SeqCst);
-                        st.hover.reset();
+                        st.hover.cancel();
                         ctx.maybe_stop_tts();
                     }
                     ctx.ui.hide_window(id);
@@ -767,13 +770,16 @@ pub fn handle_overlay_peek(ctx: Arc<AppContext>, peeking: bool) {
     if peeking {
         let hover_editing = ctx.state.hover.editing.load(Ordering::SeqCst);
         if !hover_editing {
-            ctx.state.hover.card_hovered.store(false, Ordering::SeqCst);
+            ctx.state.hover.cancel();
         }
         for id in [WindowId::Pop, WindowId::Hover] {
             if id == WindowId::Hover && hover_editing {
                 continue;
             }
             if ctx.ui.is_window_visible(id) {
+                if id == WindowId::Hover {
+                    ctx.maybe_stop_tts();
+                }
                 ctx.ui.hide_window(id);
             }
         }

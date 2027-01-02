@@ -199,6 +199,17 @@ impl Layout {
     }
 }
 
+fn finalize_detector_slot(slot: &mut Option<Detector>, immediate_unload: bool) -> Option<Detector> {
+    if immediate_unload {
+        slot.take()
+    } else {
+        if let Some(d) = slot.as_mut() {
+            d.used = Instant::now();
+        }
+        None
+    }
+}
+
 pub(crate) fn detect(rgb: &RgbImage, threads: u32, inline: bool) -> Result<Vec<Region>, String> {
     let (w, h) = rgb.dimensions();
     if w == 0 || h == 0 {
@@ -218,36 +229,36 @@ pub(crate) fn detect(rgb: &RgbImage, threads: u32, inline: bool) -> Result<Vec<R
             used: Instant::now(),
         });
     }
-    let detector = slot.as_mut().ok_or("公式检测器未加载")?;
     let layout = Layout::new(w, h);
-    let input = Tensor::<f32>::from_array((
-        [1usize, 3, layout.ph as usize, layout.pw as usize],
-        layout.input(rgb).into_boxed_slice(),
-    ))
-    .map_err(|e| e.to_string())?;
-    let outputs = detector
-        .session
-        .run(ort::inputs!["images" => input])
-        .map_err(|e| format!("公式检测失败: {e}"))?;
-    let (shape, raw) = outputs[0]
-        .try_extract_tensor::<f32>()
+    let res = (|| -> Result<Vec<Region>, String> {
+        let detector = slot.as_mut().ok_or("公式检测器未加载")?;
+        let input = Tensor::<f32>::from_array((
+            [1usize, 3, layout.ph as usize, layout.pw as usize],
+            layout.input(rgb).into_boxed_slice(),
+        ))
         .map_err(|e| e.to_string())?;
-    if shape.len() != 3
-        || shape[0] != 1
-        || shape[1] != 6
-        || shape[2] <= 0
-        || raw.len() != 6 * shape[2] as usize
-    {
-        return Err(format!("公式模型输出维度异常: {shape:?}"));
-    }
-    let regions = layout.decode(raw, shape[2] as usize, inline);
-    drop(outputs);
-    if super::runtime::is_immediate_unload() {
-        *slot = None;
-    } else if let Some(d) = slot.as_mut() {
-        d.used = Instant::now();
-    }
+        let outputs = detector
+            .session
+            .run(ort::inputs!["images" => input])
+            .map_err(|e| format!("公式检测失败: {e}"))?;
+        let (shape, raw) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| e.to_string())?;
+        if shape.len() != 3
+            || shape[0] != 1
+            || shape[1] != 6
+            || shape[2] <= 0
+            || raw.len() != 6 * shape[2] as usize
+        {
+            return Err(format!("公式模型输出维度异常: {shape:?}"));
+        }
+        Ok(layout.decode(raw, shape[2] as usize, inline))
+    })();
+    // Always honor immediate unload (even on inference/shape errors) and drop outside the mutex.
+    let evicted = finalize_detector_slot(&mut slot, super::runtime::is_immediate_unload());
     drop(slot);
+    drop(evicted);
+    let regions = res?;
     crate::core::log::info(
         "mfd",
         &format!(
@@ -384,5 +395,19 @@ mod tests {
         let layout = Layout::new(32, 16);
         assert_eq!(layout.input(&rgb)[0], 1.0);
         assert_eq!(rgb.get_pixel(0, 0)[0], 0);
+    }
+
+    #[test]
+    fn immediate_unload_clears_slot_on_error_and_drops_outside_lock() {
+        let mut slot: Option<u32> = Some(42);
+        let run_err = |s: &mut Option<u32>, imm: bool| -> (Result<(), &'static str>, Option<u32>) {
+            let res: Result<(), &'static str> = Err("shape mismatch");
+            let evicted = if imm { s.take() } else { None };
+            (res, evicted)
+        };
+        let (res, evicted) = run_err(&mut slot, true);
+        assert!(res.is_err());
+        assert_eq!(evicted, Some(42));
+        assert!(slot.is_none());
     }
 }
