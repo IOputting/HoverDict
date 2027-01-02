@@ -173,6 +173,8 @@ pub async fn save_config(
     notify_listener_config_changed();
     crate::core::log::set_enabled(cfg_to_persist.enable_debug_log);
 
+    crate::flows::reset_overlay_service_stats();
+
     if proxy_changed {
         let eng = ctx.state.engine.clone();
         let pm = cfg_to_persist.proxy_mode.clone();

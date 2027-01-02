@@ -199,9 +199,11 @@ where
                 v.pointer("/error/message")
                     .and_then(Value::as_str)
                     .map(|s| s.chars().take(180).collect::<String>())
-            })
-            .unwrap_or_else(|| format!("HTTP {status}"));
-        res.error = Some(detail);
+            });
+        res.error = Some(match detail {
+            Some(msg) if !msg.trim().is_empty() => format!("HTTP {status}: {msg}"),
+            _ => format!("HTTP {status}"),
+        });
         return res;
     }
 

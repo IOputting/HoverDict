@@ -8,6 +8,7 @@ mod translate;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::core::lang::{detect_language, resolve_target_language};
 use crate::core::text::remove_pdf_line_breaks;
@@ -15,6 +16,7 @@ use crate::platform::clipboard::write_clipboard;
 use crate::platform::ocr::qr::QrDetection;
 use crate::platform::ocr::{toc, OcrBlock};
 use crate::platform::send_notification;
+use crate::services::OverlayCandidate;
 use crate::ui_host::{
     resolve_dark, AppContext, OverlayBlockData, OverlayBlockUpdate, OverlayStatePayload, WindowId,
 };
@@ -26,8 +28,9 @@ use layout::{
 };
 use translate::{
     format_overlay_line, format_translation_text, has_translatable_chars,
-    select_overlay_candidates, translate_fastest_race, Expected,
+    is_non_layout_fatal_error, select_overlay_candidates, translate_fastest_race, Expected,
 };
+pub use translate::reset_service_stats as reset_overlay_service_stats;
 
 type Work = (usize, String, String, String, usize);
 
@@ -37,7 +40,7 @@ struct UniqueWorkItem {
     from_lang: String,
     target: String,
     est_lines: usize,
-    candidates: Vec<String>,
+    candidates: Vec<OverlayCandidate>,
 }
 
 fn deduplicate_work_items(
@@ -71,7 +74,7 @@ struct BatchGroup {
     plan: Option<context::Plan>,
     from_lang: String,
     target: String,
-    candidates: Vec<String>,
+    candidates: Vec<OverlayCandidate>,
     items: Vec<(Vec<usize>, String)>,
 }
 
@@ -81,7 +84,7 @@ const MAX_BATCH_CHARS: usize = 1400;
 
 fn build_translation_batches(unique_items: Vec<UniqueWorkItem>) -> Vec<BatchGroup> {
     let mut batches: Vec<BatchGroup> = Vec::new();
-    let mut open_short_by_group: HashMap<(String, String, Vec<String>), (usize, usize)> =
+    let mut open_short_by_group: HashMap<(String, String, Vec<OverlayCandidate>), (usize, usize)> =
         HashMap::new();
     for item in unique_items {
         let item_chars = item.text.chars().count();
@@ -535,8 +538,9 @@ pub(super) async fn run_ocr_blocks_overlay(
     let mut uncached_items: Vec<UniqueWorkItem> = Vec::with_capacity(unique_items.len());
     for mut item in unique_items {
         let candidates = select_overlay_candidates(&cfg, &item.text);
+        let cand_ids: Vec<String> = candidates.iter().map(|c| c.service_id.clone()).collect();
         if let Some(hit) = st.engine.lookup_cached_any(
-            &candidates,
+            &cand_ids,
             &cfg,
             &item.text,
             &item.from_lang,
@@ -562,6 +566,18 @@ pub(super) async fn run_ocr_blocks_overlay(
     let mut batches = build_translation_batches(uncached_items);
     batches.append(&mut contextual);
 
+    let has_slow_provider = batches.iter().any(|b| {
+        b.candidates
+            .iter()
+            .any(|c| crate::services::should_avoid_speculative_hedge(&c.service_id, &cfg))
+    });
+    let page_deadline = tokio::time::Instant::now()
+        + if has_slow_provider {
+            Duration::from_secs(45)
+        } else {
+            Duration::from_secs(28)
+        };
+
     let sem = Arc::new(tokio::sync::Semaphore::new(6));
     let http_sem = Arc::new(tokio::sync::Semaphore::new(8));
     let mut futs = Vec::with_capacity(batches.len());
@@ -579,7 +595,23 @@ pub(super) async fn run_ocr_blocks_overlay(
         futs.push(async move {
             let mut results: Vec<(usize, String)> = Vec::new();
             if plan.is_none() && items.len() == 1 {
-                let _permit = sem_c.acquire().await.ok();
+                let Ok(Ok(_permit)) =
+                    tokio::time::timeout_at(page_deadline, sem_c.acquire()).await
+                else {
+                    if ctx_c.state.overlay.seq.load(Ordering::SeqCst) == seq {
+                        for (indices, _) in items {
+                            for idx in indices {
+                                ctx_c.emit_overlay_block_update(OverlayBlockUpdate {
+                                    seq,
+                                    idx,
+                                    text: String::new(),
+                                    error: Some("翻译超时".into()),
+                                });
+                            }
+                        }
+                    }
+                    return results;
+                };
                 if ctx_c.state.overlay.seq.load(Ordering::SeqCst) != seq {
                     return results;
                 }
@@ -594,6 +626,7 @@ pub(super) async fn run_ocr_blocks_overlay(
                     target,
                     Expected::Text,
                     Some(batch_candidates),
+                    page_deadline,
                 )
                 .await;
                 if ctx_c.state.overlay.seq.load(Ordering::SeqCst) != seq {
@@ -622,7 +655,23 @@ pub(super) async fn run_ocr_blocks_overlay(
                 }
             };
             let batch_res = {
-                let _permit = sem_c.acquire().await.ok();
+                let Ok(Ok(_permit)) =
+                    tokio::time::timeout_at(page_deadline, sem_c.acquire()).await
+                else {
+                    if ctx_c.state.overlay.seq.load(Ordering::SeqCst) == seq {
+                        for (indices, _) in items {
+                            for idx in indices {
+                                ctx_c.emit_overlay_block_update(OverlayBlockUpdate {
+                                    seq,
+                                    idx,
+                                    text: String::new(),
+                                    error: Some("翻译超时".into()),
+                                });
+                            }
+                        }
+                    }
+                    return results;
+                };
                 if ctx_c.state.overlay.seq.load(Ordering::SeqCst) != seq {
                     return results;
                 }
@@ -636,6 +685,7 @@ pub(super) async fn run_ocr_blocks_overlay(
                     target.clone(),
                     plan.as_ref().map_or(Expected::Batch(expected_lines), Expected::Context),
                     Some(batch_candidates.clone()),
+                    page_deadline,
                 )
                 .await
             };
@@ -643,16 +693,22 @@ pub(super) async fn run_ocr_blocks_overlay(
                 return results;
             }
 
-            // A lone protected item has already exhausted every candidate.
-            // Never retry it as unprotected text.
-            if plan.is_some() && items.len() == 1 && batch_res.error.is_some() {
-                for idx in &items[0].0 {
-                    ctx_c.emit_overlay_block_update(OverlayBlockUpdate {
-                        seq,
-                        idx: *idx,
-                        text: batch_res.text.clone(),
-                        error: batch_res.error.clone(),
-                    });
+            // A lone protected item, or a batch that failed due to auth/offline/rate-limit/budget
+            // exhaustion across all candidates, must not fan out into N redundant failing calls.
+            let fatal_batch_err = batch_res
+                .error
+                .as_deref()
+                .is_some_and(is_non_layout_fatal_error);
+            if (plan.is_some() && items.len() == 1 && batch_res.error.is_some()) || fatal_batch_err {
+                for (indices, _) in &items {
+                    for idx in indices {
+                        ctx_c.emit_overlay_block_update(OverlayBlockUpdate {
+                            seq,
+                            idx: *idx,
+                            text: String::new(),
+                            error: batch_res.error.clone(),
+                        });
+                    }
                 }
                 return results;
             }
@@ -702,7 +758,21 @@ pub(super) async fn run_ocr_blocks_overlay(
                 let tg = target.clone();
                 async move {
                     let mut item_res = Vec::new();
-                    let _permit = sem_i.acquire().await.ok();
+                    let Ok(Ok(_permit)) =
+                        tokio::time::timeout_at(page_deadline, sem_i.acquire()).await
+                    else {
+                        if ctx_i.state.overlay.seq.load(Ordering::SeqCst) == seq {
+                            for idx in indices {
+                                ctx_i.emit_overlay_block_update(OverlayBlockUpdate {
+                                    seq,
+                                    idx,
+                                    text: String::new(),
+                                    error: Some("翻译超时".into()),
+                                });
+                            }
+                        }
+                        return item_res;
+                    };
                     if ctx_i.state.overlay.seq.load(Ordering::SeqCst) != seq {
                         return item_res;
                     }
@@ -718,6 +788,7 @@ pub(super) async fn run_ocr_blocks_overlay(
                         tg,
                         literal.as_ref().map_or(Expected::Text, Expected::Context),
                         Some(cands_i),
+                        page_deadline,
                     )
                     .await;
                     if ctx_i.state.overlay.seq.load(Ordering::SeqCst) != seq {
@@ -919,6 +990,16 @@ pub async fn show_selection_overlay(
     let detected = detect_language(&cleaned);
     let target = resolve_target_language(detected, "auto");
     let http_sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let sel_cands = select_overlay_candidates(&cfg, &cleaned);
+    let has_slow = sel_cands
+        .iter()
+        .any(|c| crate::services::should_avoid_speculative_hedge(&c.service_id, &cfg));
+    let page_deadline = tokio::time::Instant::now()
+        + if has_slow {
+            Duration::from_secs(45)
+        } else {
+            Duration::from_secs(25)
+        };
     let outcome = translate_fastest_race(
         Arc::clone(st),
         cfg.clone(),
@@ -928,7 +1009,8 @@ pub async fn show_selection_overlay(
         detected.to_string(),
         target,
         Expected::Text,
-        None,
+        Some(sel_cands),
+        page_deadline,
     )
     .await;
     if st.overlay.seq.load(Ordering::SeqCst) != seq {
@@ -984,6 +1066,10 @@ mod tests {
 
     #[test]
     fn multiline_short_caption_not_merged_with_following_ui_buttons() {
+        let mk_cand = |id: &str| OverlayCandidate {
+            service_id: id.into(),
+            allow_concurrent_race: false,
+        };
         let items = vec![
             UniqueWorkItem {
                 indices: vec![0],
@@ -991,7 +1077,7 @@ mod tests {
                 from_lang: "en".into(),
                 target: "zh-CN".into(),
                 est_lines: 2,
-                candidates: vec!["google".into()],
+                candidates: vec![mk_cand("google")],
             },
             UniqueWorkItem {
                 indices: vec![1],
@@ -999,7 +1085,7 @@ mod tests {
                 from_lang: "en".into(),
                 target: "zh-CN".into(),
                 est_lines: 1,
-                candidates: vec!["youdao".into()],
+                candidates: vec![mk_cand("youdao")],
             },
             UniqueWorkItem {
                 indices: vec![2],
@@ -1007,7 +1093,7 @@ mod tests {
                 from_lang: "en".into(),
                 target: "zh-CN".into(),
                 est_lines: 1,
-                candidates: vec!["youdao".into()],
+                candidates: vec![mk_cand("youdao")],
             },
         ];
         let batches = build_translation_batches(items);
@@ -1018,6 +1104,10 @@ mod tests {
 
     #[test]
     fn short_items_grouped_across_interleaved_multiline_paragraphs() {
+        let mk_cand = |id: &str| OverlayCandidate {
+            service_id: id.into(),
+            allow_concurrent_race: false,
+        };
         let items = vec![
             UniqueWorkItem {
                 indices: vec![0],
@@ -1025,7 +1115,7 @@ mod tests {
                 from_lang: "en".into(),
                 target: "zh-CN".into(),
                 est_lines: 1,
-                candidates: vec!["youdao".into()],
+                candidates: vec![mk_cand("youdao")],
             },
             UniqueWorkItem {
                 indices: vec![1],
@@ -1033,7 +1123,7 @@ mod tests {
                 from_lang: "en".into(),
                 target: "zh-CN".into(),
                 est_lines: 3,
-                candidates: vec!["google".into()],
+                candidates: vec![mk_cand("google")],
             },
             UniqueWorkItem {
                 indices: vec![2],
@@ -1041,7 +1131,7 @@ mod tests {
                 from_lang: "en".into(),
                 target: "zh-CN".into(),
                 est_lines: 1,
-                candidates: vec!["youdao".into()],
+                candidates: vec![mk_cand("youdao")],
             },
             UniqueWorkItem {
                 indices: vec![3],
@@ -1049,7 +1139,7 @@ mod tests {
                 from_lang: "en".into(),
                 target: "zh-CN".into(),
                 est_lines: 1,
-                candidates: vec!["google".into()],
+                candidates: vec![mk_cand("google")],
             },
         ];
         let batches = build_translation_batches(items);

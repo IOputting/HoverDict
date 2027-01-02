@@ -145,12 +145,39 @@ fn bitmap_from_gray(gray: &image::GrayImage) -> Option<SoftwareBitmap> {
     SoftwareBitmap::CreateCopyFromBuffer(&ibuf, BitmapPixelFormat::Gray8, w as i32, h as i32).ok()
 }
 
+fn pick_best_ocr_result<T>(
+    candidates: impl IntoIterator<Item = (T, String, bool)>,
+) -> Option<T> {
+    let mut best: Option<(T, i32)> = None;
+    for (res, txt, prefer_on_tie) in candidates {
+        let score = score_ocr_text(&txt);
+        match &best {
+            None => best = Some((res, score)),
+            Some((_, best_score)) => {
+                if !txt.is_empty()
+                    && (if prefer_on_tie {
+                        score >= *best_score
+                    } else {
+                        score > *best_score
+                    })
+                {
+                    best = Some((res, score));
+                }
+            }
+        }
+    }
+    best.map(|(res, _)| res)
+}
+
 fn recognize_bitmap(bitmap: &SoftwareBitmap) -> Option<OcrResult> {
     let engines = get_engines();
-    let primary = engines.primary.as_ref()?;
 
-    // Launch all installed language engines concurrently on the shared immutable SoftwareBitmap.
-    let primary_op = primary.RecognizeAsync(bitmap).ok()?;
+    // Launch all installed language engines independently on the shared immutable SoftwareBitmap
+    // so a missing or failing primary engine never discards auxiliary language results.
+    let primary_op = engines
+        .primary
+        .as_ref()
+        .and_then(|eng| eng.RecognizeAsync(bitmap).ok());
     let en_op = engines
         .english
         .as_ref()
@@ -160,31 +187,16 @@ fn recognize_bitmap(bitmap: &SoftwareBitmap) -> Option<OcrResult> {
         .as_ref()
         .and_then(|eng| eng.RecognizeAsync(bitmap).ok());
 
-    let mut best_res = primary_op.join().ok()?;
-    let mut best_score = score_ocr_text(&ocr_result_text(&best_res));
-
-    if let Some(op) = en_op {
-        if let Ok(en_res) = op.join() {
-            let en_txt = ocr_result_text(&en_res);
-            let en_score = score_ocr_text(&en_txt);
-            if !en_txt.is_empty() && en_score >= best_score {
-                best_res = en_res;
-                best_score = en_score;
+    let mut results: Vec<(OcrResult, String, bool)> = Vec::with_capacity(3);
+    for (op_opt, prefer_on_tie) in [(primary_op, false), (en_op, true), (zh_op, false)] {
+        if let Some(op) = op_opt {
+            if let Ok(res) = op.join() {
+                let txt = ocr_result_text(&res);
+                results.push((res, txt, prefer_on_tie));
             }
         }
     }
-
-    if let Some(op) = zh_op {
-        if let Ok(zh_res) = op.join() {
-            let zh_txt = ocr_result_text(&zh_res);
-            let zh_score = score_ocr_text(&zh_txt);
-            if !zh_txt.is_empty() && zh_score > best_score {
-                best_res = zh_res;
-            }
-        }
-    }
-
-    Some(best_res)
+    pick_best_ocr_result(results)
 }
 
 fn recognize_rgb(rgb: &image::RgbImage) -> Option<OcrResult> {
@@ -313,5 +325,44 @@ pub fn prewarm() {
         return;
     };
     let _ = get_engines();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_best_ocr_result;
+
+    #[test]
+    fn pick_best_ocr_result_keeps_auxiliary_when_primary_absent_or_empty() {
+        // Primary failed/absent -> English auxiliary result still wins.
+        assert_eq!(
+            pick_best_ocr_result(vec![("en", "Hello world".to_string(), true)]),
+            Some("en")
+        );
+        // Primary returned empty -> English wins.
+        assert_eq!(
+            pick_best_ocr_result(vec![
+                ("primary", String::new(), false),
+                ("en", "Settings".to_string(), true),
+            ]),
+            Some("en")
+        );
+        // Tie between primary and English prefers English (prefer_on_tie = true).
+        assert_eq!(
+            pick_best_ocr_result(vec![
+                ("primary", "Hello".to_string(), false),
+                ("en", "Hello".to_string(), true),
+            ]),
+            Some("en")
+        );
+        // Tie between primary and Chinese keeps primary (prefer_on_tie = false).
+        assert_eq!(
+            pick_best_ocr_result(vec![
+                ("primary", "中文测试".to_string(), false),
+                ("zh", "中文测试".to_string(), false),
+            ]),
+            Some("primary")
+        );
+        assert_eq!(pick_best_ocr_result(Vec::<(&str, String, bool)>::new()), None);
+    }
 }
 

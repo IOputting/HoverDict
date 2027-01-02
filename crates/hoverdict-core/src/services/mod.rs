@@ -522,10 +522,19 @@ fn service_display_name(cfg: &AppConfig, id: &str) -> String {
         .to_string()
 }
 
-/// Unified candidate selection for in-place OCR / selection overlay.
+/// Structured overlay candidate preserving whether a service is permitted to race
+/// speculatively in parallel (`allow_concurrent_race == true`) or is primary / fallback-only.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OverlayCandidate {
+    pub service_id: String,
+    pub allow_concurrent_race: bool,
+}
+
+/// Unified candidate plan for in-place OCR / selection overlay.
 /// Follows `cfg.routing.overlay` (`primary`, optional `concurrent_services` in user priority
-/// order when `concurrent == true`, and `fallback`).
-pub fn select_overlay_services(cfg: &AppConfig, is_word: bool) -> Vec<String> {
+/// order when `concurrent == true`, and `fallback`). Fallback-only services always carry
+/// `allow_concurrent_race = false` so they never speculatively race ahead of primary/racing.
+pub fn select_overlay_plan(cfg: &AppConfig, is_word: bool) -> Vec<OverlayCandidate> {
     let route = &cfg.routing.overlay;
     let is_dict_only = |id: &str| matches!(id, "bing_dict" | "freedict");
     let is_dict_like = |id: &str| matches!(id, "bing_dict" | "freedict" | "youdao");
@@ -569,10 +578,13 @@ pub fn select_overlay_services(cfg: &AppConfig, is_word: bool) -> Vec<String> {
     };
     let pool = auto_pool();
 
-    let mut out: Vec<String> = Vec::with_capacity(4);
-    let push_unique = |out: &mut Vec<String>, id: &str| {
-        if !out.iter().any(|x| x == id) {
-            out.push(id.to_string());
+    let mut out: Vec<OverlayCandidate> = Vec::with_capacity(4);
+    let push_unique = |out: &mut Vec<OverlayCandidate>, id: &str, allow_concurrent_race: bool| {
+        if !out.iter().any(|x| x.service_id == id) {
+            out.push(OverlayCandidate {
+                service_id: id.to_string(),
+                allow_concurrent_race,
+            });
         }
     };
 
@@ -595,13 +607,13 @@ pub fn select_overlay_services(cfg: &AppConfig, is_word: bool) -> Vec<String> {
         }
     };
 
-    // 1. Primary service
+    // 1. Primary service (always launched first, never a speculative race add-on)
     if route.primary != "auto" {
         if let Some(resolved) = resolve_overlay_id(&route.primary) {
-            push_unique(&mut out, &resolved);
+            push_unique(&mut out, &resolved, false);
         }
     } else if let Some(first) = pool.first() {
-        push_unique(&mut out, first);
+        push_unique(&mut out, first, false);
     }
 
     // 2. Concurrent candidates (only when user enabled concurrent racing)
@@ -609,7 +621,7 @@ pub fn select_overlay_services(cfg: &AppConfig, is_word: bool) -> Vec<String> {
         if !route.concurrent_services.is_empty() {
             for id in &route.concurrent_services {
                 if let Some(resolved) = resolve_overlay_id(id) {
-                    push_unique(&mut out, &resolved);
+                    push_unique(&mut out, &resolved, true);
                 }
             }
         } else {
@@ -617,35 +629,47 @@ pub fn select_overlay_services(cfg: &AppConfig, is_word: bool) -> Vec<String> {
                 if out.len() >= 3 {
                     break;
                 }
-                push_unique(&mut out, id);
+                let allow_race = !should_avoid_speculative_hedge(id, cfg);
+                push_unique(&mut out, id, allow_race);
             }
         }
     }
 
-    // 3. Fallback service
+    // 3. Fallback-only service (never races speculatively while earlier candidates are in flight)
     match route.fallback.as_str() {
         "none" => {}
         "auto" => {
-            if let Some(next) = pool.iter().find(|id| !out.iter().any(|x| x == *id)) {
-                push_unique(&mut out, next);
+            if let Some(next) = pool
+                .iter()
+                .find(|id| !out.iter().any(|x| x.service_id == **id))
+            {
+                push_unique(&mut out, next, false);
             }
             if out.is_empty() {
                 for id in &pool {
                     if out.len() >= 2 {
                         break;
                     }
-                    push_unique(&mut out, id);
+                    push_unique(&mut out, id, false);
                 }
             }
         }
         explicit => {
             if let Some(resolved) = resolve_overlay_id(explicit) {
-                push_unique(&mut out, &resolved);
+                push_unique(&mut out, &resolved, false);
             }
         }
     }
 
     out
+}
+
+/// Unified candidate selection for in-place OCR / selection overlay (flat ID list).
+pub fn select_overlay_services(cfg: &AppConfig, is_word: bool) -> Vec<String> {
+    select_overlay_plan(cfg, is_word)
+        .into_iter()
+        .map(|c| c.service_id)
+        .collect()
 }
 
 /// Unified candidate selection for Hover / Selection word lookup card.
@@ -747,24 +771,44 @@ pub fn describe_word_route(cfg: &AppConfig) -> String {
 
 /// Human-readable live summary for Scenario 2 (Selection / OCR overlay) in Settings UI.
 pub fn describe_overlay_route(cfg: &AppConfig) -> String {
-    let list = select_overlay_services(cfg, false);
-    if list.is_empty() {
+    let plan = select_overlay_plan(cfg, false);
+    if plan.is_empty() {
         return "当前生效：无可用服务，请先在「服务厂商」中启用并开启自动翻译".into();
     }
-    let names: Vec<String> = list.iter().map(|id| service_display_name(cfg, id)).collect();
-    if cfg.routing.overlay.concurrent && names.len() > 1 {
-        format!(
-            "当前生效：首选 {} · 并发竞速 [{}]",
-            names[0],
-            names[1..].join(" > ")
-        )
-    } else if names.len() == 1 {
-        format!("当前生效：首选 {}（顺序模式，不回退）", names[0])
+    let primary = service_display_name(cfg, &plan[0].service_id);
+    if cfg.routing.overlay.concurrent {
+        let racing: Vec<String> = plan[1..]
+            .iter()
+            .filter(|c| c.allow_concurrent_race)
+            .map(|c| service_display_name(cfg, &c.service_id))
+            .collect();
+        let fallback: Vec<String> = plan[1..]
+            .iter()
+            .filter(|c| !c.allow_concurrent_race)
+            .map(|c| service_display_name(cfg, &c.service_id))
+            .collect();
+        if !racing.is_empty() {
+            return if fallback.is_empty() {
+                format!("当前生效：首选 {primary} · 并发竞速 [{}]", racing.join(" > "))
+            } else {
+                format!(
+                    "当前生效：首选 {primary} · 并发竞速 [{}] → 失败回退 {}",
+                    racing.join(" > "),
+                    fallback.join(" → ")
+                )
+            };
+        }
+    }
+    if plan.len() == 1 {
+        format!("当前生效：首选 {primary}（顺序模式，不回退）")
     } else {
+        let rest: Vec<String> = plan[1..]
+            .iter()
+            .map(|c| service_display_name(cfg, &c.service_id))
+            .collect();
         format!(
-            "当前生效：首选 {} → 失败回退 {}（顺序模式）",
-            names[0],
-            names[1..].join(" → ")
+            "当前生效：首选 {primary} → 失败回退 {}（顺序模式）",
+            rest.join(" → ")
         )
     }
 }
@@ -1502,5 +1546,33 @@ mod tests {
             .lookup_cached_full("youdao", &cfg, "important_word", "en", "zh-CN")
             .expect("full cache entry must not be evicted by overlay batch flood");
         assert_eq!(hit.translated_text, "重要词");
+    }
+
+    #[test]
+    fn overlay_plan_keeps_fallback_service_out_of_concurrent_racing() {
+        let mut cfg = AppConfig::default();
+        for id in ["google", "bing", "youdao"] {
+            if let Some(s) = cfg.services.get_mut(id) {
+                s.enabled = true;
+                s.auto_translate = true;
+            }
+        }
+        cfg.routing.overlay.primary = "google".into();
+        cfg.routing.overlay.concurrent = true;
+        cfg.routing.overlay.concurrent_services = vec!["bing".into()];
+        cfg.routing.overlay.fallback = "youdao".into();
+
+        let plan = select_overlay_plan(&cfg, false);
+        assert_eq!(
+            plan,
+            vec![
+                OverlayCandidate { service_id: "google".into(), allow_concurrent_race: false },
+                OverlayCandidate { service_id: "bing".into(), allow_concurrent_race: true },
+                OverlayCandidate { service_id: "youdao".into(), allow_concurrent_race: false },
+            ]
+        );
+        let desc = describe_overlay_route(&cfg);
+        assert!(desc.contains("并发竞速"));
+        assert!(desc.contains("失败回退"));
     }
 }

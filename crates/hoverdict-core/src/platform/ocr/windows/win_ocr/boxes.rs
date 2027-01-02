@@ -24,7 +24,7 @@ pub enum WinOcrLinesOutcome {
     Empty,
 }
 
-fn extract_line_blocks(res: &OcrResult, scale_x: f32, scale_y: f32) -> (Vec<OcrBlock>, bool) {
+fn extract_line_spans(res: &OcrResult, scale_x: f32, scale_y: f32) -> (Vec<WordSpan>, bool) {
     let Ok(lines) = res.Lines() else {
         return (Vec::new(), false);
     };
@@ -64,17 +64,16 @@ fn extract_line_blocks(res: &OcrResult, scale_x: f32, scale_y: f32) -> (Vec<OcrB
     }
     let (kept, filtered_any) = filter_dense_graphic_words(spans);
     let filtered_all = filtered_any && kept.is_empty();
-    let blocks = build_line_blocks_from_spans(kept);
-    (blocks, filtered_all)
+    (kept, filtered_all)
 }
 
-pub(super) fn recognize_tile_lines(
+fn recognize_tile_spans(
     rgb: &image::RgbImage,
     ox: i32,
     oy: i32,
     sx: f32,
     sy: f32,
-) -> (Vec<OcrBlock>, bool) {
+) -> (Vec<WordSpan>, bool) {
     let Some(_com) = crate::platform::ComApartment::enter() else {
         return (Vec::new(), false);
     };
@@ -100,12 +99,201 @@ pub(super) fn recognize_tile_lines(
     let Some(res) = best_res else {
         return (Vec::new(), false);
     };
-    let (mut lines, filtered_all) = extract_line_blocks(&res, sx, sy);
-    for b in &mut lines {
-        b.x += ox;
-        b.y += oy;
+    let (mut spans, filtered_all) = extract_line_spans(&res, sx, sy);
+    for s in &mut spans {
+        s.x0 += ox;
+        s.x1 += ox;
+        s.y0 += oy;
+        s.y1 += oy;
     }
+    (spans, filtered_all)
+}
+
+pub(super) fn recognize_tile_lines(
+    rgb: &image::RgbImage,
+    ox: i32,
+    oy: i32,
+    sx: f32,
+    sy: f32,
+) -> (Vec<OcrBlock>, bool) {
+    let (spans, filtered_all) = recognize_tile_spans(rgb, ox, oy, sx, sy);
+    let lines = build_line_blocks_from_spans(spans);
     (lines, filtered_all)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TileBounds {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+fn span_interior_seam_clearance(
+    s: &WordSpan,
+    tile: TileBounds,
+    img_w: i32,
+    img_h: i32,
+) -> (bool, i32) {
+    let mut clipped = false;
+    let mut min_clear = i32::MAX;
+    if tile.x > 0 {
+        let d = s.x0 - tile.x;
+        min_clear = min_clear.min(d);
+        if d <= 3 {
+            clipped = true;
+        }
+    }
+    if tile.x + tile.w < img_w {
+        let d = (tile.x + tile.w) - s.x1;
+        min_clear = min_clear.min(d);
+        if d <= 3 {
+            clipped = true;
+        }
+    }
+    if tile.y > 0 {
+        let d = s.y0 - tile.y;
+        min_clear = min_clear.min(d);
+        if d <= 3 {
+            clipped = true;
+        }
+    }
+    if tile.y + tile.h < img_h {
+        let d = (tile.y + tile.h) - s.y1;
+        min_clear = min_clear.min(d);
+        if d <= 3 {
+            clipped = true;
+        }
+    }
+    (clipped, min_clear)
+}
+
+/// Merge word spans from overlapping tiles while preferring unclipped, higher-scored spans
+/// away from interior tile seams, and unifying lines that straddle a vertical tile seam.
+fn merge_tiled_word_spans(
+    tiles: Vec<(TileBounds, Vec<WordSpan>)>,
+    img_w: i32,
+    img_h: i32,
+) -> Vec<OcrBlock> {
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    struct SpanQuality(bool, i32, usize, i64, i32);
+
+    struct KeptSpan {
+        span: WordSpan,
+        tile_idx: usize,
+        quality: SpanQuality,
+    }
+
+    let mut kept: Vec<KeptSpan> = Vec::new();
+    for (tile_idx, (bounds, spans)) in tiles.into_iter().enumerate() {
+        let line_base = tile_idx * 100_000;
+        for mut span in spans {
+            span.line_id = line_base + span.line_id;
+            let (clipped, clearance) = span_interior_seam_clearance(&span, bounds, img_w, img_h);
+            let w = (span.x1 - span.x0).max(1) as i64;
+            let h = (span.y1 - span.y0).max(1) as i64;
+            let quality = SpanQuality(
+                !clipped,
+                score_ocr_text(&span.text),
+                span.text.chars().count(),
+                w * h,
+                clearance,
+            );
+            let mut overlapping: Vec<usize> = Vec::new();
+            let mut beats_all = true;
+            for (idx, ex) in kept.iter().enumerate() {
+                let ox = ex.span.x1.min(span.x1) - ex.span.x0.max(span.x0);
+                let oy = ex.span.y1.min(span.y1) - ex.span.y0.max(span.y0);
+                if ox <= 0 || oy <= 0 {
+                    continue;
+                }
+                let ex_area =
+                    (ex.span.x1 - ex.span.x0).max(1) as i64 * (ex.span.y1 - ex.span.y0).max(1) as i64;
+                let min_area = ex_area.min(w * h).max(1);
+                if (ox as i64 * oy as i64) * 100 >= min_area * 40 {
+                    if quality <= ex.quality {
+                        beats_all = false;
+                        break;
+                    }
+                    overlapping.push(idx);
+                }
+            }
+            if !beats_all {
+                continue;
+            }
+            for idx in overlapping.into_iter().rev() {
+                kept.swap_remove(idx);
+            }
+            kept.push(KeptSpan {
+                span,
+                tile_idx,
+                quality,
+            });
+        }
+    }
+
+    if kept.is_empty() {
+        return Vec::new();
+    }
+
+    // Unify `line_id`s within each tile and across adjacent tiles on the same visual row.
+    let n = kept.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+        let ra = uf_find(parent, a);
+        let rb = uf_find(parent, b);
+        if ra != rb {
+            parent[rb] = ra;
+        }
+    }
+
+    let mut by_line: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for (idx, item) in kept.iter().enumerate() {
+        if let Some(&first) = by_line.get(&item.span.line_id) {
+            uf_union(&mut parent, first, idx);
+        } else {
+            by_line.insert(item.span.line_id, idx);
+        }
+    }
+
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if kept[i].tile_idx == kept[j].tile_idx {
+                continue;
+            }
+            let a = &kept[i].span;
+            let b = &kept[j].span;
+            let y_ov = a.y1.min(b.y1) - a.y0.max(b.y0);
+            let min_h = (a.y1 - a.y0).min(b.y1 - b.y0).max(1);
+            if y_ov * 100 < min_h * 55 {
+                continue;
+            }
+            let (left, right) = if a.x0 <= b.x0 { (a, b) } else { (b, a) };
+            let gap_x = right.x0 - left.x1;
+            let max_gap = (min_h * 2).max(24);
+            let min_gap = -(min_h / 2).max(4);
+            if gap_x >= min_gap && gap_x <= max_gap {
+                uf_union(&mut parent, i, j);
+            }
+        }
+    }
+
+    let spans: Vec<WordSpan> = kept
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut item)| {
+            item.span.line_id = uf_find(&mut parent, i);
+            item.span
+        })
+        .collect();
+    build_line_blocks_from_spans(spans)
 }
 
 /// Compute non-redundant `(start, len)` spans along one image axis.
@@ -156,63 +344,77 @@ pub fn ocr_rgb_lines(rgb: &image::RgbImage) -> WinOcrLinesOutcome {
                 tile_specs.push((tx, ty, tw, th));
             }
         }
-        let tile_results: Vec<(Vec<OcrBlock>, bool)> = if tile_specs.len() <= 1 {
+        let tile_results: Vec<(TileBounds, Vec<WordSpan>, bool)> = if tile_specs.len() <= 1 {
             tile_specs
                 .into_iter()
                 .map(|(tx, ty, tw, th)| {
                     let tile = image::imageops::crop_imm(rgb, tx, ty, tw, th).to_image();
-                    recognize_tile_lines(&tile, tx as i32, ty as i32, 1.0, 1.0)
+                    let (spans, filtered) =
+                        recognize_tile_spans(&tile, tx as i32, ty as i32, 1.0, 1.0);
+                    (
+                        TileBounds {
+                            x: tx as i32,
+                            y: ty as i32,
+                            w: tw as i32,
+                            h: th as i32,
+                        },
+                        spans,
+                        filtered,
+                    )
                 })
                 .collect()
         } else {
-            // Run independent tiles concurrently (up to 4 at a time) and merge in deterministic order.
+            // Run independent tiles concurrently (up to 4 at a time) and merge seam-aware spans.
             let mut all_res = Vec::with_capacity(tile_specs.len());
             for chunk in tile_specs.chunks(4) {
-                let chunk_res: Vec<(Vec<OcrBlock>, bool)> = std::thread::scope(|s| {
+                let chunk_res: Vec<(TileBounds, Vec<WordSpan>, bool)> = std::thread::scope(|s| {
                     let handles: Vec<_> = chunk
                         .iter()
                         .map(|&(tx, ty, tw, th)| {
                             s.spawn(move || {
                                 let tile =
                                     image::imageops::crop_imm(rgb, tx, ty, tw, th).to_image();
-                                recognize_tile_lines(&tile, tx as i32, ty as i32, 1.0, 1.0)
+                                let (spans, filtered) =
+                                    recognize_tile_spans(&tile, tx as i32, ty as i32, 1.0, 1.0);
+                                (
+                                    TileBounds {
+                                        x: tx as i32,
+                                        y: ty as i32,
+                                        w: tw as i32,
+                                        h: th as i32,
+                                    },
+                                    spans,
+                                    filtered,
+                                )
                             })
                         })
                         .collect();
                     handles
                         .into_iter()
-                        .map(|h| h.join().unwrap_or_else(|_| (Vec::new(), false)))
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                (
+                                    TileBounds { x: 0, y: 0, w: 0, h: 0 },
+                                    Vec::new(),
+                                    false,
+                                )
+                            })
+                        })
                         .collect()
                 });
                 all_res.extend(chunk_res);
             }
             all_res
         };
-        let mut merged: Vec<OcrBlock> = Vec::new();
         let mut any_filtered_all = false;
-        for (tile_lines, tile_filtered_all) in tile_results {
+        let mut tile_spans = Vec::with_capacity(tile_results.len());
+        for (bounds, spans, tile_filtered_all) in tile_results {
             if tile_filtered_all {
                 any_filtered_all = true;
             }
-            for cand in tile_lines {
-                let dup = merged.iter().any(|existing| {
-                    let ox = (existing.x + existing.w).min(cand.x + cand.w)
-                        - existing.x.max(cand.x);
-                    let oy = (existing.y + existing.h).min(cand.y + cand.h)
-                        - existing.y.max(cand.y);
-                    if ox <= 0 || oy <= 0 {
-                        return false;
-                    }
-                    let min_area = (existing.w.max(1) as i64 * existing.h.max(1) as i64)
-                        .min(cand.w.max(1) as i64 * cand.h.max(1) as i64)
-                        .max(1);
-                    (ox as i64 * oy as i64) * 100 >= min_area * 45
-                });
-                if !dup {
-                    merged.push(cand);
-                }
-            }
+            tile_spans.push((bounds, spans));
         }
+        let merged = merge_tiled_word_spans(tile_spans, ow as i32, oh as i32);
         (merged, any_filtered_all)
     } else {
         let can_double = ow * 2 <= max_dim && oh * 2 <= max_dim && (ow < 1400 || oh < 600);
@@ -395,7 +597,7 @@ pub fn ocr_boxes_from_gray(gray: &image::GrayImage, scale: i32) -> Vec<Vec<OcrBo
 
 #[cfg(test)]
 mod tests {
-    use super::compute_axis_tiles;
+    use super::{compute_axis_tiles, merge_tiled_word_spans, TileBounds, WordSpan};
 
     #[test]
     fn axis_tiling_does_not_split_fitting_axis_or_emit_redundant_tail() {
@@ -409,5 +611,37 @@ mod tests {
             compute_axis_tiles(2610, 2600, 80),
             vec![(0, 2600), (2520, 90)]
         );
+    }
+
+    #[test]
+    fn seam_aware_tile_merge_prefers_unclipped_spans_and_joins_straddling_lines() {
+        let left_tile = TileBounds { x: 0, y: 0, w: 2600, h: 1000 };
+        let right_tile = TileBounds { x: 2520, y: 0, w: 1320, h: 1000 };
+
+        // Clipped prefix "Sett" touching left_tile right edge (x1=2600) vs full "Settings" in right_tile,
+        // plus a long line straddling the vertical seam.
+        let left_spans = vec![
+            WordSpan { text: "Sett".into(), x0: 2550, y0: 100, x1: 2600, y1: 120, line_id: 0 },
+            WordSpan { text: "Hello".into(), x0: 2450, y0: 200, x1: 2510, y1: 220, line_id: 1 },
+            WordSpan { text: "world".into(), x0: 2525, y0: 200, x1: 2595, y1: 220, line_id: 1 },
+        ];
+        let right_spans = vec![
+            WordSpan { text: "Settings".into(), x0: 2550, y0: 100, x1: 2660, y1: 120, line_id: 0 },
+            WordSpan { text: "world".into(), x0: 2525, y0: 200, x1: 2595, y1: 220, line_id: 1 },
+            WordSpan { text: "today".into(), x0: 2605, y0: 200, x1: 2675, y1: 220, line_id: 1 },
+        ];
+
+        for reversed in [false, true] {
+            let tiles = if reversed {
+                vec![(right_tile, right_spans.clone()), (left_tile, left_spans.clone())]
+            } else {
+                vec![(left_tile, left_spans.clone()), (right_tile, right_spans.clone())]
+            };
+            let mut blocks = merge_tiled_word_spans(tiles, 3840, 1000);
+            blocks.sort_by_key(|b| b.y);
+            assert_eq!(blocks.len(), 2, "reversed={reversed} blocks={blocks:?}");
+            assert_eq!(blocks[0].text, "Settings");
+            assert_eq!(blocks[1].text, "Hello world today");
+        }
     }
 }

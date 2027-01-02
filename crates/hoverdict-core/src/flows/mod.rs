@@ -6,7 +6,9 @@ pub use hover::{
     handle_hover_manual_lookup, handle_hover_selection_lookup, handle_hover_trigger,
     handle_toggle_hover_free,
 };
-pub use ocr::{refresh_last_ocr_region, run_ocr_flow, show_selection_overlay};
+pub use ocr::{
+    refresh_last_ocr_region, reset_overlay_service_stats, run_ocr_flow, show_selection_overlay,
+};
 pub use selection::handle_selection_gesture;
 
 use std::sync::atomic::Ordering;

@@ -17,7 +17,7 @@ use crate::platform::ocr::{
 use crate::platform::send_notification;
 use crate::ui_host::AppContext;
 
-pub use overlay::show_selection_overlay;
+pub use overlay::{reset_overlay_service_stats, show_selection_overlay};
 
 struct OwnedTempGuard(Option<std::path::PathBuf>);
 impl OwnedTempGuard {

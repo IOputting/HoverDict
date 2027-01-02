@@ -42,7 +42,18 @@ pub async fn translate(
     };
 
     if resp.status().as_u16() == 429 {
-        return translate_web_fallback(http, text, sl, tl).await;
+        // The web fallback endpoint only parses single-segment JSON replies and can mask
+        // HTTP 429 or drop lines on multi-line/tagged overlay batches.
+        if text.contains('\n') || text.contains("{{HD") {
+            res.error = Some("HTTP 429 Too Many Requests".into());
+            return res;
+        }
+        let mut fb = translate_web_fallback(http, text, sl, tl).await;
+        if fb.error.is_some() || fb.translated_text.trim().is_empty() {
+            fb.error = Some("HTTP 429 Too Many Requests".into());
+            fb.translated_text.clear();
+        }
+        return fb;
     }
     if !resp.status().is_success() {
         res.error = Some(format!("HTTP {}", resp.status()));
