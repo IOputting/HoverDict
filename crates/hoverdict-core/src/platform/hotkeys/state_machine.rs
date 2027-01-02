@@ -363,6 +363,7 @@ impl InputStateMachine {
             self.gesture_len = 0;
             self.gesture_moved = false;
         }
+        self.rbtn = false;
     }
 
     pub fn gesture_button_is(&self, btn: &str) -> bool {
@@ -406,6 +407,7 @@ impl InputStateMachine {
         if recording || !self.gesture_button_is(btn) {
             return false;
         }
+        self.rbtn = false;
         self.gesture_active = true;
         self.gesture_start = pos;
         self.gesture_anchor = pos;
@@ -429,7 +431,12 @@ impl InputStateMachine {
         let min_d = self.snap.gesture_min_distance_px.clamp(40, 200) as i32;
         let dx = pos.0 - self.gesture_anchor.0;
         let dy = pos.1 - self.gesture_anchor.1;
-        if dx.abs().max(dy.abs()) >= min_d {
+        let dom = dx.abs().max(dy.abs());
+        let minor = dx.abs().min(dy.abs());
+        // Require a clear directional turn on subsequent strokes so slightly curved
+        // single-direction swipes (e.g. "R") don't spuriously append "D"/"U".
+        let clear_turn = self.gesture_len == 0 || dom * 10 >= minor * 14;
+        if dom >= min_d && clear_turn {
             let dir = if dx.abs() >= dy.abs() {
                 if dx > 0 { b'R' } else { b'L' }
             } else if dy > 0 {
@@ -454,6 +461,22 @@ impl InputStateMachine {
         self.on_gesture_move(pos);
         self.gesture_active = false;
         let moved = self.gesture_moved;
+        // Eliminate the 24..min_d dead zone: if the user dragged at least 24px without
+        // reaching `min_d`, still resolve the dominant single-stroke direction.
+        if moved && self.gesture_len == 0 {
+            let dx = pos.0 - self.gesture_start.0;
+            let dy = pos.1 - self.gesture_start.1;
+            if dx.abs().max(dy.abs()) >= 24 {
+                let dir = if dx.abs() >= dy.abs() {
+                    if dx > 0 { b'R' } else { b'L' }
+                } else if dy > 0 {
+                    b'D'
+                } else {
+                    b'U'
+                };
+                self.push_gesture_stroke(dir);
+            }
+        }
         let mut out = Vec::new();
         if !recording && moved {
             let start = self.gesture_start;
@@ -544,7 +567,7 @@ impl InputStateMachine {
         mask
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "linux", test))]
     pub fn has_non_shift_mod<M: KeyMap>(&self) -> bool {
         (self.active_mod_mask::<M>() & !MOD_SHIFT) != 0
     }
@@ -1102,6 +1125,11 @@ impl InputStateMachine {
         out
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn set_rbtn(&mut self, down: bool) {
+        self.rbtn = down;
+    }
+
     #[cfg(any(target_os = "linux", test))]
     pub fn on_evdev_lbutton_up(&mut self, now: Instant, recording: bool) -> Vec<InputAction> {
         let mut out = Vec::new();
@@ -1112,8 +1140,11 @@ impl InputStateMachine {
         if recording || !self.snap.enable_mouse_selection {
             return out;
         }
+        if self.has_non_shift_mod::<evdev_keys::EvdevKeyMap>() {
+            return out;
+        }
         let elapsed = now.duration_since(self.evdev_down_at).as_secs_f32();
-        let is_quick_click = self.evdev_moved_px < 14 && elapsed < 0.45;
+        let is_quick_click = self.evdev_moved_px < 10 && elapsed < 0.45;
         let within_dbl = now.duration_since(self.last_click_up).as_secs_f32() <= 0.48
             && self.evdev_inter_click_moved <= 36;
         if is_quick_click && within_dbl {
@@ -1129,7 +1160,7 @@ impl InputStateMachine {
                     evdev_delta: None,
                 });
             }
-        } else if self.evdev_moved_px >= 6 && (0.02..=30.0).contains(&elapsed) {
+        } else if self.evdev_moved_px >= 10 && (0.02..=30.0).contains(&elapsed) {
             self.evdev_click_count = 0;
             self.evdev_inter_click_moved = 0;
             self.last_selection_gesture = now;

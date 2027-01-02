@@ -184,7 +184,36 @@ pub fn to_gnome_accel(spec: &str) -> String {
     if mods.contains(&"super") {
         out.push_str("<Super>");
     }
-    out.push_str(&key);
+    let gtk_key = match key.as_str() {
+        "enter" | "return" => "Return",
+        "esc" | "escape" => "Escape",
+        "tab" => "Tab",
+        "space" => "space",
+        "backspace" => "BackSpace",
+        "delete" => "Delete",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" => "Page_Up",
+        "pagedown" => "Page_Down",
+        "up" | "arrowup" => "Up",
+        "down" | "arrowdown" => "Down",
+        "left" | "arrowleft" => "Left",
+        "right" | "arrowright" => "Right",
+        "f1" => "F1",
+        "f2" => "F2",
+        "f3" => "F3",
+        "f4" => "F4",
+        "f5" => "F5",
+        "f6" => "F6",
+        "f7" => "F7",
+        "f8" => "F8",
+        "f9" => "F9",
+        "f10" => "F10",
+        "f11" => "F11",
+        "f12" => "F12",
+        other => other,
+    };
+    out.push_str(gtk_key);
     out
 }
 
@@ -317,13 +346,17 @@ pub fn sync_gnome_hotkeys(hotkeys: &HashMap<String, String>, bin_path: &str) -> 
         count += 1;
     }
 
-    let gvariant = format!(
-        "[{}]",
-        kept.iter()
-            .map(|p| format!("'{p}'"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    let gvariant = if kept.is_empty() {
+        "@as []".to_string()
+    } else {
+        format!(
+            "[{}]",
+            kept.iter()
+                .map(|p| format!("'{p}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
     let _ = Command::new("gsettings")
         .args(["set", schema, "custom-keybindings", &gvariant])
         .status();
@@ -335,21 +368,25 @@ pub fn sync_gnome_hotkeys(_hotkeys: &HashMap<String, String>, _bin_path: &str) -
     Ok(0)
 }
 
-/// Returns true if the current process can read at least one `/dev/input/event*` device
-/// (required on Linux for global evdev modifier-hold hover lookup).
+/// Returns true if the current process can read at least one keyboard `/dev/input/event*` device
+/// (required on Linux for global evdev hotkeys and modifier-hold hover lookup).
 #[cfg(target_os = "linux")]
 pub fn has_evdev_access() -> bool {
+    use std::os::unix::io::AsRawFd;
     if let Ok(entries) = std::fs::read_dir("/dev/input") {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("event")
-                && std::fs::OpenOptions::new()
+            if name.starts_with("event") {
+                if let Ok(file) = std::fs::OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NONBLOCK)
                     .open(entry.path())
-                    .is_ok()
-            {
-                return true;
+                {
+                    let (is_kbd, _) = linux::evdev_device_caps(file.as_raw_fd());
+                    if is_kbd {
+                        return true;
+                    }
+                }
             }
         }
     }

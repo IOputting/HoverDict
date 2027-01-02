@@ -25,6 +25,231 @@ pub fn handle_selection_hotkey_tap(ctx: Arc<AppContext>) {
     start_selection(ctx, false, None);
 }
 
+pub fn handle_tray_translate_selection(ctx: &Arc<AppContext>) {
+    let ctx_run = Arc::clone(ctx);
+    crate::runtime::spawn(async move {
+        run_tray_translate_selection(ctx_run).await;
+    });
+}
+
+async fn run_tray_translate_selection(ctx: Arc<AppContext>) {
+    #[cfg(target_os = "linux")]
+    {
+        if ctx.ui.is_window_visible(WindowId::Pop) {
+            ctx.ui.hide_window(WindowId::Pop);
+        }
+        let blacklist = ctx.state.config_snapshot().app_blacklist.clone();
+        if !blacklist.is_empty() {
+            let bl = blacklist.clone();
+            let blocked = tokio::task::spawn_blocking(move || {
+                crate::platform::is_app_blacklisted(&bl)
+            })
+            .await
+            .unwrap_or(true);
+            if blocked {
+                return;
+            }
+        }
+        if let Some((txt, rect)) = ctx
+            .state
+            .selection
+            .take_permitted(Duration::from_secs(30), &blacklist)
+        {
+            if rect.is_some() {
+                present_selection(&ctx, &txt, rect).await;
+            } else {
+                ctx.query_in_mini(&truncate_chars(&txt, MAX_RAW_SELECTION_CHARS));
+            }
+            return;
+        }
+        let txt = tokio::task::spawn_blocking(|| sel_platform::read_passive(None))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if txt.is_empty() {
+            ctx.ui.emit(UiEvent::ShowToast {
+                message: "未检测到选中文字，请先选中文字后重试".into(),
+                active: false,
+            });
+            return;
+        }
+        ctx.state
+            .selection
+            .set_last_primary_text(truncate_chars(&txt, MAX_RAW_SELECTION_CHARS));
+        // Without a validated text rectangle (cursor is on the top bar/tray), open MiniWindow
+        // instead of spawning an in-place overlay over the tray menu.
+        ctx.query_in_mini(&truncate_chars(&txt, MAX_RAW_SELECTION_CHARS));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+    let blacklist = ctx.state.config_snapshot().app_blacklist.clone();
+    let snap = ctx
+        .state
+        .selection
+        .take_tray_snapshot(Duration::from_secs(30), &blacklist);
+
+    let fallback_target = if snap.as_ref().and_then(|s| s.target).is_none() {
+        tokio::task::spawn_blocking(|| {
+            sel_platform::last_external_foreground(Duration::from_secs(120))
+                .or_else(sel_platform::external_foreground_id)
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+
+    let target_pair = snap.as_ref().and_then(|s| s.target).or(fallback_target);
+    let cached_text = snap.and_then(|s| s.cached_text);
+
+    crate::core::log::info(
+        "selection",
+        &format!(
+            "tray translate_selection: has_target={} has_cached={}",
+            target_pair.is_some(),
+            cached_text.is_some(),
+        ),
+    );
+
+    if ctx.ui.is_window_visible(WindowId::Pop) {
+        ctx.ui.hide_window(WindowId::Pop);
+    }
+
+    let Some((target_win, target_pid)) = target_pair else {
+        ctx.ui.emit(UiEvent::ShowToast {
+            message: "请回到原窗口重新选中文字并按划词快捷键".into(),
+            active: false,
+        });
+        return;
+    };
+
+    // Fast path: if we already have a validated cached selection bound to this exact
+    // external target and gesture before the tray menu opened, verify the target is still
+    // valid and present it directly without fighting OS menu focus restoration.
+    if let Some((txt, rect)) = cached_text {
+        let valid = tokio::task::spawn_blocking(move || {
+            sel_platform::is_valid_external_target(target_win, target_pid)
+        })
+        .await
+        .unwrap_or(false);
+        if valid {
+            present_selection(&ctx, &txt, rect).await;
+            return;
+        }
+    }
+
+    // Live-read path (e.g. keyboard selection with no mouse-gesture cache):
+    // wait briefly for the tray menu to dismiss and foreground focus to return to the
+    // original external window, then read from that verified target only.
+    let mut fg_matched = false;
+    for attempt in 0..8 {
+        let matched = tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "windows")]
+            {
+                let cur = sel_platform::external_foreground_id();
+                if cur == Some((target_win, target_pid)) {
+                    return true;
+                }
+                if attempt == 0 || attempt == 2 || attempt == 4 {
+                    return sel_platform::restore_external_foreground(target_win, target_pid);
+                }
+                false
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = attempt;
+                sel_platform::external_foreground_id() == Some((target_win, target_pid))
+            }
+        })
+        .await
+        .unwrap_or(false);
+        if matched {
+            fg_matched = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    }
+
+    if !fg_matched {
+        crate::core::log::info(
+            "selection",
+            &format!("tray translate_selection aborted: target not restored (pid={target_pid})"),
+        );
+        ctx.ui.emit(UiEvent::ShowToast {
+            message: "请回到原窗口重新选中文字并按划词快捷键".into(),
+            active: false,
+        });
+        return;
+    }
+
+    // Give the restored target window a brief moment for child-control focus to settle
+    // before querying UIA / sending copy fallback.
+    #[cfg(target_os = "windows")]
+    tokio::time::sleep(Duration::from_millis(65)).await;
+
+    #[cfg(target_os = "macos")]
+    let probe_anchor = ctx
+        .state
+        .selection
+        .recent_gesture_anchor(Duration::from_secs(10));
+    #[cfg(not(target_os = "macos"))]
+    let probe_anchor: Option<(i32, i32)> = None;
+
+    let (txt, sel_rect) = tokio::task::spawn_blocking(move || {
+        if crate::platform::is_app_blacklisted(&blacklist) {
+            return (String::new(), None);
+        }
+        let tctx = sel_platform::capture_target_ctx(probe_anchor);
+        #[cfg(target_os = "macos")]
+        if tctx.pid != target_pid {
+            return (String::new(), None);
+        }
+        #[cfg(not(target_os = "macos"))]
+        if tctx.hwnd != target_win || tctx.pid != target_pid {
+            return (String::new(), None);
+        }
+        sel_platform::read_for_trigger(Some(&tctx), true)
+    })
+    .await
+    .unwrap_or_default();
+
+    if txt.is_empty() {
+        crate::core::log::info(
+            "selection",
+            &format!("tray translate_selection read empty (pid={target_pid})"),
+        );
+        ctx.ui.emit(UiEvent::ShowToast {
+            message: "未检测到选中文字，请先选中文字后重试".into(),
+            active: false,
+        });
+        return;
+    }
+
+    // If no exact text bounds are available (e.g. keyboard selection or copy fallback),
+    // avoid spawning an overlay on top of the taskbar/menu bar; open MiniWindow instead
+    // unless we have a recent drag/consumed rect for this selection.
+    let effective_rect = sel_rect.or_else(|| {
+        let drag_span = ctx
+            .state
+            .selection
+            .recent_drag_span(Duration::from_secs(20));
+        let consumed_rect = ctx
+            .state
+            .selection
+            .recent_consumed_rect(Duration::from_secs(20));
+        resolve_fallback_selection_rect(drag_span, consumed_rect, None, &txt)
+    });
+    if effective_rect.is_some() {
+        present_selection(&ctx, &txt, effective_rect).await;
+    } else {
+        ctx.query_in_mini(&truncate_chars(&txt, MAX_RAW_SELECTION_CHARS));
+    }
+    }
+}
+
 fn start_selection(
     ctx: Arc<AppContext>,
     allow_copy_fallback: bool,
@@ -140,8 +365,16 @@ async fn read_selected_text(
     if origin == 0 || origin != crate::platform::apple::pid() {
         return None;
     }
-    if crate::platform::is_app_blacklisted(&ctx.state.config_snapshot().app_blacklist) {
-        return None;
+    let initial_bl = ctx.state.config_snapshot().app_blacklist.clone();
+    if !initial_bl.is_empty() {
+        let blocked = tokio::task::spawn_blocking(move || {
+            crate::platform::is_app_blacklisted(&initial_bl)
+        })
+        .await
+        .unwrap_or(false);
+        if blocked {
+            return None;
+        }
     }
     if ctx.ui.is_window_visible(WindowId::Pop) {
         ctx.ui.hide_window(WindowId::Pop);
@@ -149,16 +382,24 @@ async fn read_selected_text(
 
     let st = &ctx.state;
     #[cfg(not(target_os = "macos"))]
-    let origin_window = sel_platform::foreground_id();
+    let origin_window = tokio::task::spawn_blocking(sel_platform::foreground_id)
+        .await
+        .ok()
+        .flatten();
     st.selection
-        .wait_for_probe(Duration::from_millis(380))
+        .wait_for_probe(Duration::from_millis(850))
         .await;
     #[cfg(not(target_os = "macos"))]
     let gesture = st.selection.current_gesture_id();
     #[cfg(not(target_os = "macos"))]
-    if sel_platform::foreground_id() != origin_window ||
-        !st.selection.prepare_shortcut(gesture, origin_window) {
-        return None;
+    {
+        let cur_window = tokio::task::spawn_blocking(sel_platform::foreground_id)
+            .await
+            .ok()
+            .flatten();
+        if cur_window != origin_window || !st.selection.prepare_shortcut(gesture, origin_window) {
+            return None;
+        }
     }
     #[cfg(not(target_os = "macos"))]
     let cached_pending = st
@@ -183,10 +424,10 @@ async fn read_selected_text(
         SelectionReadPlan::ReadWithCopyFallback | SelectionReadPlan::ReadPassive => {
             let use_copy_fallback = matches!(plan, SelectionReadPlan::ReadWithCopyFallback);
             let blacklist = st.config_snapshot().app_blacklist.clone();
-            #[cfg(target_os = "macos")]
+            #[cfg(not(target_os = "linux"))]
             let probe_cursor = fallback_anchor
                 .or_else(|| st.selection.recent_gesture_anchor(Duration::from_secs(6)));
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             let probe_cursor: Option<(i32, i32)> = None;
             let (t, rect) = tokio::task::spawn_blocking(move || {
                 if crate::platform::is_app_blacklisted(&blacklist) {
@@ -202,7 +443,13 @@ async fn read_selected_text(
             .await
             .unwrap_or_default();
             #[cfg(target_os = "linux")]
-            if st.selection.foreign_primary(gesture, origin_window, &truncate_chars(&t, MAX_RAW_SELECTION_CHARS)) {
+            if !allow_copy_fallback
+                && st.selection.foreign_primary(
+                    gesture,
+                    origin_window,
+                    &truncate_chars(&t, MAX_RAW_SELECTION_CHARS),
+                )
+            {
                 return None;
             }
             #[cfg(target_os = "linux")]
@@ -220,14 +467,28 @@ async fn read_selected_text(
         }
     };
     #[cfg(not(target_os = "macos"))]
-    if gesture != st.selection.current_gesture_id() || sel_platform::foreground_id() != origin_window {
-        return None;
+    {
+        let final_window = tokio::task::spawn_blocking(sel_platform::foreground_id)
+            .await
+            .ok()
+            .flatten();
+        if gesture != st.selection.current_gesture_id() || final_window != origin_window {
+            return None;
+        }
     }
     #[cfg(target_os = "macos")]
     if origin != crate::platform::apple::pid() {
         return None;
     }
-    if txt.is_empty() || crate::platform::is_app_blacklisted(&st.config_snapshot().app_blacklist) {
+    let final_bl = st.config_snapshot().app_blacklist.clone();
+    let final_blocked = if final_bl.is_empty() {
+        false
+    } else {
+        tokio::task::spawn_blocking(move || crate::platform::is_app_blacklisted(&final_bl))
+            .await
+            .unwrap_or(false)
+    };
+    if txt.is_empty() || final_blocked {
         #[cfg(target_os = "macos")]
         crate::core::log::info(
             "selection",
@@ -381,7 +642,30 @@ pub fn handle_outside_click(ctx: Arc<AppContext>) {
         let st = &ctx.state;
         let (pop_recent, hover_recent, overlay_recent, mini_recent) = st.recent_popup_clicks();
 
-        if !pop_recent {
+        let clicked_shell_tray = {
+            let by_point = if let Some((cx, cy)) = ptr_pos {
+                tokio::task::spawn_blocking(move || sel_platform::is_shell_or_tray_point(cx, cy))
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            #[cfg(target_os = "linux")]
+            let in_panel_edge = ptr_pos.is_some_and(|(cx, cy)| {
+                crate::geometry::monitor_rect_at(ctx.ui.as_ref(), cx, cy).is_some_and(|m| {
+                    let edge = (48.0 * crate::geometry::platform_coord_scale(m.scale)).round() as i32;
+                    cy - m.y <= edge || (m.y + m.h) - cy <= edge
+                })
+            });
+            #[cfg(not(target_os = "linux"))]
+            let in_panel_edge = false;
+            by_point || in_panel_edge
+        };
+
+        if !pop_recent
+            && !clicked_shell_tray
+            && !st.selection.is_tray_interaction_recent(Duration::from_secs(20))
+        {
             st.selection.clear_pending_for_gesture(click_gesture_id);
         }
 
@@ -401,7 +685,21 @@ pub fn handle_outside_click(ctx: Arc<AppContext>) {
             if id == WindowId::Hover {
                 // Cross-check pointer against HoverWindow's real rect so clicking inside
                 // the card (e.g. clicking the word to edit or touchpad BTN_TOUCH) never
-                // falsely triggers an outside-click close.
+                // falsely triggers an outside-click close. On Linux Wayland, X11 pointer
+                // coordinates freeze over native Wayland windows, so use Slint's live
+                // `card_hovered` state instead of a stale X11 coordinate.
+                #[cfg(target_os = "linux")]
+                let inside_hover = if crate::platform::is_wayland() {
+                    st.hover.card_hovered.load(Ordering::SeqCst)
+                } else {
+                    match (ctx.ui.window_outer_rect(WindowId::Hover), ptr_pos) {
+                        (Some((wx, wy, ww, wh, _)), Some((cx, cy))) => {
+                            cx >= wx - 8 && cx <= wx + ww + 8 && cy >= wy - 8 && cy <= wy + wh + 8
+                        }
+                        _ => false,
+                    }
+                };
+                #[cfg(not(target_os = "linux"))]
                 let inside_hover = match (ctx.ui.window_outer_rect(WindowId::Hover), ptr_pos) {
                     (Some((wx, wy, ww, wh, _)), Some((cx, cy))) => {
                         cx >= wx - 8 && cx <= wx + ww + 8 && cy >= wy - 8 && cy <= wy + wh + 8
@@ -454,6 +752,12 @@ pub fn handle_outside_click(ctx: Arc<AppContext>) {
 
 pub fn handle_overlay_peek(ctx: Arc<AppContext>, peeking: bool) {
     if ctx.ui.is_window_visible(WindowId::Overlay) {
+        if peeking
+            && ctx.state.overlay.pinned.load(Ordering::SeqCst)
+            && !ctx.ui.is_window_focused(WindowId::Overlay)
+        {
+            return;
+        }
         ctx.ui.emit(UiEvent::OverlayPeek(peeking));
         return;
     }

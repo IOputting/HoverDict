@@ -35,19 +35,76 @@ pub fn setup_tray(ctx: Arc<AppContext>) -> Result<TrayGuard, Box<dyn std::error:
 
     let ctx_menu = Arc::clone(&ctx);
     MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
-        handle_action(&ctx_menu, ev.id.0.as_str(), None);
+        if ev.id.0.as_str() == "translate_selection" {
+            #[cfg(target_os = "windows")]
+            {
+                // Restore the external target window synchronously inside WM_COMMAND while
+                // HoverDict's tray menu window still owns Windows' foreground lock.
+                let target = ctx_menu
+                    .state
+                    .selection
+                    .peek_tray_target(std::time::Duration::from_secs(30))
+                    .or_else(|| {
+                        hoverdict_core::platform::selection::last_external_foreground(
+                            std::time::Duration::from_secs(120),
+                        )
+                    });
+                if let Some((win, pid)) = target {
+                    hoverdict_core::platform::selection::restore_external_foreground(win, pid);
+                }
+            }
+            hoverdict_core::flows::handle_tray_translate_selection(&ctx_menu);
+        } else {
+            ctx_menu.state.selection.clear_tray_snapshot();
+            handle_action(&ctx_menu, ev.id.0.as_str(), None);
+        }
     }));
 
     let ctx_icon = Arc::clone(&ctx);
-    TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
-        if let TrayIconEvent::Click {
+    #[cfg(target_os = "windows")]
+    let mini_was_visible_on_down = std::sync::atomic::AtomicBool::new(false);
+    TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| match ev {
+        TrayIconEvent::Click {
+            button,
+            button_state: MouseButtonState::Down,
+            ..
+        } => {
+            // Capture the external foreground target synchronously before the OS tray menu
+            // steals focus (Windows SetForegroundWindow + TrackPopupMenu / macOS performClick).
+            let target = hoverdict_core::platform::selection::external_foreground_id();
+            ctx_icon
+                .state
+                .selection
+                .begin_tray_interaction(target, std::time::Duration::from_secs(30));
+            #[cfg(target_os = "windows")]
+            if button == MouseButton::Left {
+                mini_was_visible_on_down.store(
+                    ctx_icon.ui.is_window_visible(hoverdict_core::ui_host::WindowId::Mini),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = button;
+        }
+        TrayIconEvent::Click {
             button: MouseButton::Left,
             button_state: MouseButtonState::Up,
             ..
-        } = ev
-        {
-            ctx_icon.ui.toggle_mini();
+        } => {
+            // On macOS, left-click opens the attached status-bar menu natively; do not also
+            // toggle MiniWindow on the same click.
+            #[cfg(target_os = "windows")]
+            {
+                if mini_was_visible_on_down.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    ctx_icon.ui.hide_mini();
+                } else {
+                    ctx_icon
+                        .ui
+                        .show_managed_window(hoverdict_core::ui_host::WindowId::Mini);
+                }
+            }
         }
+        _ => {}
     }));
 
     let tray = TrayIconBuilder::new()
@@ -106,7 +163,7 @@ impl ksni::Tray for LinuxTray {
             StandardItem {
                 label: "翻译选中文字".into(),
                 activate: Box::new(|this: &mut Self| {
-                    handle_action(&this.ctx, "translate_selection", None);
+                    hoverdict_core::flows::handle_tray_translate_selection(&this.ctx);
                 }),
                 ..Default::default()
             }

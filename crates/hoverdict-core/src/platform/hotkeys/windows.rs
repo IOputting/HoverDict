@@ -7,7 +7,8 @@ use windows_sys::Win32::Foundation::{LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, VK_CONTROL,
+    VK_LWIN, VK_MENU, VK_RWIN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowRect, KillTimer,
@@ -157,47 +158,55 @@ fn gesture_short_click_replays_after_hook_borrow_and_drag_emits_gesture() {
         gesture_btn_active: None,
         sm: InputStateMachine::new(snap, now),
     };
-    let make_mouse = |x: i32, y: i32, flags: u32| {
+    let make_mouse = |x: i32, y: i32, flags: u32, extra: usize| {
         // SAFETY: MSLLHOOKSTRUCT only contains integer fields and a POINT.
         let mut ms: MSLLHOOKSTRUCT = unsafe { std::mem::zeroed() };
         ms.pt.x = x;
         ms.pt.y = y;
         ms.flags = flags;
+        ms.dwExtraInfo = extra;
         ms
     };
 
     // Short right-click: returns SuppressAndReplay so SendInput runs AFTER RefCell borrow ends.
     assert_eq!(
-        adapter.on_mouse(WM_RBUTTONDOWN, &make_mouse(100, 100, 0)),
+        adapter.on_mouse(WM_RBUTTONDOWN, &make_mouse(100, 100, 0, 0)),
         MouseHookOutcome::Suppress
     );
     assert_eq!(
-        adapter.on_mouse(WM_RBUTTONUP, &make_mouse(104, 102, 0)),
+        adapter.on_mouse(WM_RBUTTONUP, &make_mouse(104, 102, 0, 0)),
         MouseHookOutcome::SuppressAndReplay("right")
     );
     assert!(matches!(rx.try_recv(), Ok(InputAction::OutsideClick)));
 
-    // Synthetic replayed right-click must pass through untouched.
+    // HoverDict's own synthetic replayed right-click (tagged with HOVERDICT_SYNTHETIC_EXTRA_INFO)
+    // must pass through untouched so it never loops.
     assert_eq!(
-        adapter.on_mouse(WM_RBUTTONDOWN, &make_mouse(104, 102, LLMHF_INJECTED_FLAG)),
+        adapter.on_mouse(
+            WM_RBUTTONDOWN,
+            &make_mouse(104, 102, LLMHF_INJECTED_FLAG, HOVERDICT_SYNTHETIC_EXTRA_INFO)
+        ),
         MouseHookOutcome::Pass
     );
     assert_eq!(
-        adapter.on_mouse(WM_RBUTTONUP, &make_mouse(104, 102, LLMHF_INJECTED_FLAG)),
+        adapter.on_mouse(
+            WM_RBUTTONUP,
+            &make_mouse(104, 102, LLMHF_INJECTED_FLAG, HOVERDICT_SYNTHETIC_EXTRA_INFO)
+        ),
         MouseHookOutcome::Pass
     );
 
     // Right-drag gesture: suppresses without replaying and emits MouseGesture.
     assert_eq!(
-        adapter.on_mouse(WM_RBUTTONDOWN, &make_mouse(100, 100, 0)),
+        adapter.on_mouse(WM_RBUTTONDOWN, &make_mouse(100, 100, 0, 0)),
         MouseHookOutcome::Suppress
     );
     assert_eq!(
-        adapter.on_mouse(WM_MOUSEMOVE, &make_mouse(200, 100, 0)),
+        adapter.on_mouse(WM_MOUSEMOVE, &make_mouse(200, 100, 0, 0)),
         MouseHookOutcome::Pass
     );
     assert_eq!(
-        adapter.on_mouse(WM_RBUTTONUP, &make_mouse(200, 100, 0)),
+        adapter.on_mouse(WM_RBUTTONUP, &make_mouse(200, 100, 0, 0)),
         MouseHookOutcome::Suppress
     );
     assert!(matches!(
@@ -334,7 +343,7 @@ impl HookAdapter {
 
     fn on_timer(&mut self) {
         self.sync_cfg();
-        let suppressed = is_hotkey_recording() || is_synthetic_input_suppressed();
+        let suppressed = is_hotkey_recording();
         let acts = self.sm.on_timer::<WinKeyMap>(Instant::now(), suppressed);
         self.emit_all(acts);
         self.sync_timer();
@@ -371,7 +380,9 @@ impl HookAdapter {
         if !is_down && !is_up {
             return;
         }
-        let suppressed = recording || synthetic_suppressed;
+        // Only suppress real user keystrokes during hotkey recording; HoverDict's own
+        // injected copy-probe keys are already filtered above via `is_injected`.
+        let suppressed = recording;
         let acts = self.sm.on_key::<WinKeyMap>(
             kb.vkCode,
             is_down,
@@ -410,7 +421,9 @@ impl HookAdapter {
             }
             return MouseHookOutcome::Pass;
         }
-        if (ms.flags & LLMHF_INJECTED_FLAG) != 0 {
+        if (ms.flags & LLMHF_INJECTED_FLAG) != 0
+            && ms.dwExtraInfo == HOVERDICT_SYNTHETIC_EXTRA_INFO
+        {
             return MouseHookOutcome::Pass;
         }
         self.sync_cfg();
@@ -434,6 +447,9 @@ impl HookAdapter {
         match msg {
             WM_LBUTTONDOWN => {
                 if !recording {
+                    // Snapshot the current external foreground BEFORE Windows activates
+                    // Shell_TrayWnd / NotifyIconOverflowWindow on taskbar clicks.
+                    let _ = crate::platform::selection::external_foreground_id();
                     // SAFETY: Standard Win32 foreground window geometry snapshot.
                     let fg = unsafe { GetForegroundWindow() };
                     self.down_fg_hwnd = fg as isize;
@@ -482,7 +498,14 @@ impl HookAdapter {
                 } else {
                     crate::platform::selection::is_text_cursor()
                 };
-                let ctrl_or_alt_held = self.sm.has_non_shift_mod::<WinKeyMap>();
+                // Query live modifier key state instead of cached `down_codes`, which can
+                // become stale if a modifier was released over an elevated (UAC/Admin) window.
+                let ctrl_or_alt_held = unsafe {
+                    (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_LWIN as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_RWIN as i32) as u16 & 0x8000) != 0
+                };
                 let acts = self.sm.on_lbutton_up(
                     pos,
                     now,
@@ -495,12 +518,19 @@ impl HookAdapter {
                 self.sync_timer();
             }
             WM_RBUTTONDOWN => {
-                if self.sm.on_gesture_button_down(pos, "right", recording) {
+                if !recording {
+                    // Snapshot external foreground BEFORE Windows activates Shell_TrayWnd on
+                    // taskbar/tray right-clicks.
+                    let _ = crate::platform::selection::external_foreground_id();
+                }
+                let over_shell = !recording
+                    && crate::platform::selection::is_shell_or_tray_point(pos.0, pos.1);
+                if !over_shell && self.sm.on_gesture_button_down(pos, "right", recording) {
                     self.gesture_btn_active = Some("right");
                     self.sync_timer();
                     return MouseHookOutcome::Suppress;
                 }
-                if !recording {
+                if !recording && !over_shell {
                     let _ = self.tx.send(InputAction::ExternalGestureAnchor(pos));
                 }
                 let acts = self.sm.on_rbutton_down(pos, recording);
@@ -578,7 +608,10 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     if code >= 0 && lparam != 0 {
         let msg = wparam as u32;
         let ms = &*(lparam as *const MSLLHOOKSTRUCT);
-        if !matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) && (ms.flags & LLMHF_INJECTED_FLAG) != 0 {
+        if !matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL)
+            && (ms.flags & LLMHF_INJECTED_FLAG) != 0
+            && ms.dwExtraInfo == HOVERDICT_SYNTHETIC_EXTRA_INFO
+        {
             return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
         }
         HOOK_ADAPTER.with(|cell| {

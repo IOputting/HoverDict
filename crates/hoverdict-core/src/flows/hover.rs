@@ -260,12 +260,19 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
             }
             #[cfg(target_os = "macos")]
             if origin == 0 || crate::platform::apple::pid() != origin { return; }
+            #[cfg(target_os = "linux")]
+            let origin_window = tokio::task::spawn_blocking(selection::foreground_id)
+                .await
+                .ok()
+                .flatten();
+            #[cfg(target_os = "linux")]
+            let _ = st.selection.prepare_shortcut(gesture, origin_window);
             #[cfg(target_os = "macos")]
             let pending_txt = None;
             #[cfg(not(target_os = "macos"))]
             let pending_txt = st
                 .selection
-                .take_pending_for_trigger(Duration::from_secs(15));
+                .take_permitted(Duration::from_secs(15), &st.config_snapshot().app_blacklist);
             let selected = if let Some((t, r)) = pending_txt {
                 Some((t, r))
             } else {
@@ -288,6 +295,9 @@ pub fn handle_hover_trigger(ctx: Arc<AppContext>) {
                 #[cfg(target_os = "linux")]
                 let raw = raw.and_then(|t| {
                     let norm = truncate_chars(&t, MAX_RAW_SELECTION_CHARS);
+                    if st.selection.foreign_primary(gesture, origin_window, &norm) {
+                        return None;
+                    }
                     if st.selection.accept_linux_hotkey_selection(&norm, Duration::from_secs(6)) {
                         Some(norm)
                     } else {

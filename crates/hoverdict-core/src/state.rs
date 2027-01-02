@@ -247,6 +247,17 @@ impl Default for OverlayState {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct TraySelectionSnapshot {
+    pub at: Instant,
+    pub gesture_id: u64,
+    /// External window identifier `(hwnd_or_xwin, pid)` on Windows/Linux, or `(0, pid)` on macOS.
+    pub target: Option<(isize, u32)>,
+    /// Validated pending selection snapshot captured before the tray click stole focus.
+    pub cached_text: Option<(String, Option<[i32; 4]>)>,
+    pub source_app: Option<String>,
+}
+
 struct SelectionInner {
     source_app: Option<String>,
     pending: PendingSelection,
@@ -257,11 +268,15 @@ struct SelectionInner {
     last_drag_span: Option<([i32; 4], Instant)>,
     #[cfg(not(target_os = "macos"))]
     gesture_window: Option<(u64, isize, u32)>,
+    #[cfg(target_os = "macos")]
+    gesture_pid: Option<(u64, u32)>,
     #[cfg(target_os = "linux")]
     probed_text: String,
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "linux"))]
     last_gesture_anchor: Option<((i32, i32), Instant)>,
     last_gesture_at: Instant,
+    tray_snapshot: Option<TraySelectionSnapshot>,
+    tray_menu_armed_at: Option<Instant>,
 }
 
 fn rect_moved_significantly(prev: Option<[i32; 4]>, next: Option<[i32; 4]>) -> bool {
@@ -301,11 +316,15 @@ impl SelectionState {
                 last_drag_span: None,
                 #[cfg(not(target_os = "macos"))]
                 gesture_window: None,
+                #[cfg(target_os = "macos")]
+                gesture_pid: None,
                 #[cfg(target_os = "linux")]
                 probed_text: String::new(),
-                #[cfg(target_os = "windows")]
+                #[cfg(not(target_os = "linux"))]
                 last_gesture_anchor: None,
                 last_gesture_at: Instant::now() - Duration::from_secs(60),
+                tray_snapshot: None,
+                tray_menu_armed_at: None,
             }),
         }
     }
@@ -318,7 +337,139 @@ impl SelectionState {
         guard.last_gesture_at = Instant::now();
         guard.pending = PendingSelection::None;
         guard.source_app = None;
+        guard.tray_snapshot = None;
+        guard.tray_menu_armed_at = None;
         id
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn bind_macos_pid(&self, id: u64, pid: u32) {
+        let mut g = self.inner.lock_safe();
+        if id != self.current_gesture_id() {
+            return;
+        }
+        if pid == 0 || g.gesture_pid.map(|(_, p)| p) != Some(pid) {
+            g.last_consumed_rect = None;
+            g.last_gesture_anchor = None;
+        }
+        g.gesture_pid = (pid != 0).then_some((id, pid));
+        g.last_drag_span = None;
+    }
+
+    /// Lightweight pre-menu capture invoked on tray icon mouse-down before the OS menu
+    /// steals foreground focus. Never performs blocking AX/UIA calls.
+    pub fn begin_tray_interaction(&self, target: Option<(isize, u32)>, max_pending_age: Duration) {
+        let now = Instant::now();
+        let gesture_id = self.current_gesture_id();
+        let mut g = self.inner.lock_safe();
+        g.tray_menu_armed_at = Some(now);
+
+        let pending_fresh = match &g.pending {
+            PendingSelection::Ready {
+                gesture_id: pgid,
+                text,
+                at,
+                rect,
+            } if *pgid == gesture_id && at.elapsed() <= max_pending_age && !text.is_empty() => {
+                Some((text.clone(), *rect))
+            }
+            _ => None,
+        };
+
+        // If the OS taskbar/tray overflow panel already stole focus before Down (common on
+        // Windows when clicking `^` or the taskbar before right-clicking HoverDict), recover
+        // the last verified external target even when there is no cached mouse-drag selection
+        // (e.g. keyboard selection or drag whose passive probe returned empty).
+        #[cfg(not(target_os = "macos"))]
+        let effective_target = target
+            .or_else(|| {
+                g.gesture_window
+                    .filter(|(gid, _, _)| *gid == gesture_id)
+                    .map(|(_, win, pid)| (win, pid))
+            })
+            .or_else(|| {
+                crate::platform::selection::last_external_foreground(Duration::from_secs(120))
+            });
+        #[cfg(target_os = "macos")]
+        let effective_target = target
+            .or_else(|| {
+                g.gesture_pid
+                    .filter(|(gid, _)| *gid == gesture_id)
+                    .map(|(_, pid)| (0, pid))
+            })
+            .or_else(|| {
+                crate::platform::selection::last_external_foreground(Duration::from_secs(120))
+            });
+
+        let cached_matches_target = match (effective_target, &pending_fresh) {
+            (Some((win, pid)), Some(_)) => {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    g.gesture_window == Some((gesture_id, win, pid))
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = win;
+                    g.gesture_pid == Some((gesture_id, pid))
+                }
+            }
+            _ => false,
+        };
+
+        g.tray_snapshot = effective_target.map(|tgt| TraySelectionSnapshot {
+            at: now,
+            gesture_id,
+            target: Some(tgt),
+            cached_text: if cached_matches_target {
+                pending_fresh
+            } else {
+                None
+            },
+            source_app: if cached_matches_target {
+                g.source_app.clone()
+            } else {
+                None
+            },
+        });
+    }
+
+    pub fn is_tray_interaction_recent(&self, max_age: Duration) -> bool {
+        self.inner
+            .lock_safe()
+            .tray_menu_armed_at
+            .is_some_and(|at| at.elapsed() <= max_age)
+    }
+
+    pub fn peek_tray_target(&self, max_age: Duration) -> Option<(isize, u32)> {
+        let g = self.inner.lock_safe();
+        let snap = g.tray_snapshot.as_ref()?;
+        if snap.at.elapsed() > max_age {
+            return None;
+        }
+        snap.target
+    }
+
+    pub fn take_tray_snapshot(
+        &self,
+        max_age: Duration,
+        blacklist: &[String],
+    ) -> Option<TraySelectionSnapshot> {
+        let mut g = self.inner.lock_safe();
+        g.tray_menu_armed_at = None;
+        let snap = g.tray_snapshot.take()?;
+        if snap.at.elapsed() > max_age {
+            return None;
+        }
+        if crate::platform::selection_source_blocked(blacklist, snap.source_app.as_deref()) {
+            return None;
+        }
+        Some(snap)
+    }
+
+    pub fn clear_tray_snapshot(&self) {
+        let mut g = self.inner.lock_safe();
+        g.tray_snapshot = None;
+        g.tray_menu_armed_at = None;
     }
 
     pub fn set_source_app(&self, id: u64, app: Option<String>) {
@@ -347,7 +498,14 @@ impl SelectionState {
     pub fn prepare_shortcut(&self, id: u64, target: Option<(isize, u32)>) -> bool {
         let mut g = self.inner.lock_safe();
         if id != self.current_gesture_id() { return false }
-        if target.is_none() || g.gesture_window != target.map(|(win, pid)| (id, win, pid)) {
+        let mismatch = match (g.gesture_window, target) {
+            // Desktop environments without foreground-window tracking (e.g. Ubuntu GNOME Wayland)
+            // report `None` on both gesture and trigger; do not treat that as a cross-window switch.
+            (None, None) => false,
+            (Some((gid, gw, gp)), Some((tw, tp))) => gid != id || gw != tw || gp != tp,
+            _ => true,
+        };
+        if mismatch {
             g.pending = PendingSelection::None;
             g.last_drag_span = None;
             g.last_consumed_rect = None;
@@ -361,8 +519,10 @@ impl SelectionState {
     #[cfg(target_os = "linux")]
     pub fn foreign_primary(&self, id: u64, target: Option<(isize, u32)>, text: &str) -> bool {
         let g = self.inner.lock_safe();
-        (target.is_none() || g.gesture_window != target.map(|(win, pid)| (id, win, pid)))
-            && !text.is_empty() && text == g.probed_text
+        g.gesture_window.is_some()
+            && g.gesture_window != target.map(|(win, pid)| (id, win, pid))
+            && !text.is_empty()
+            && text == g.probed_text
     }
 
     pub fn begin_probe(&self, gesture_id: u64) {
@@ -402,7 +562,10 @@ impl SelectionState {
     }
 
     pub fn record_drag_span(&self, span: [i32; 4]) {
-        self.inner.lock_safe().last_drag_span = Some((span, Instant::now()));
+        let mut g = self.inner.lock_safe();
+        let now = Instant::now();
+        g.last_drag_span = Some((span, now));
+        g.last_gesture_at = now;
     }
 
     pub fn recent_drag_span(&self, max_age: Duration) -> Option<[i32; 4]> {
@@ -413,13 +576,13 @@ impl SelectionState {
             .map(|(span, _)| span)
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "linux"))]
     pub fn record_gesture_anchor(&self, pos: (i32, i32)) {
         self.inner.lock_safe().last_gesture_anchor = Some((pos, Instant::now()));
     }
 
     pub fn recent_gesture_anchor(&self, max_age: Duration) -> Option<(i32, i32)> {
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "linux"))]
         {
             self.inner
                 .lock_safe()
@@ -427,7 +590,7 @@ impl SelectionState {
                 .filter(|(_, at)| at.elapsed() < max_age)
                 .map(|(pos, _)| pos)
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
         {
             let _ = max_age;
             None
@@ -483,10 +646,21 @@ impl SelectionState {
     /// Prevents delayed outside-click cleanups (85ms) from wiping a newer selection.
     pub fn clear_pending_for_gesture(&self, max_gesture_id: u64) {
         let mut guard = self.inner.lock_safe();
-        if let PendingSelection::Ready { gesture_id, .. } = guard.pending {
-            if gesture_id <= max_gesture_id {
-                guard.pending = PendingSelection::None;
+        let should_clear = matches!(
+            guard.pending,
+            PendingSelection::Ready { gesture_id, .. } if gesture_id <= max_gesture_id
+        );
+        if should_clear {
+            let prev = std::mem::replace(&mut guard.pending, PendingSelection::None);
+            #[cfg(target_os = "linux")]
+            if let PendingSelection::Ready { text, .. } = prev {
+                if !text.is_empty() {
+                    guard.last_primary_text = text;
+                }
+                guard.last_gesture_at = Instant::now() - Duration::from_secs(60);
             }
+            #[cfg(not(target_os = "linux"))]
+            let _ = prev;
         }
     }
 
@@ -520,6 +694,7 @@ impl SelectionState {
                 #[cfg(target_os = "linux")]
                 {
                     guard.last_primary_text = text.clone();
+                    guard.last_gesture_at = Instant::now() - Duration::from_secs(60);
                 }
                 guard.last_consumed_rect = rect;
                 guard.last_consumed_at = Instant::now();
@@ -945,5 +1120,65 @@ mod selection_tests {
         let g3 = sel.begin_gesture();
         assert!(!sel.finish_probe_ready(g3, "Settings".into(), Some([22, 642, 70, 20]), false));
         assert_eq!(sel.take_pending_for_trigger(Duration::from_secs(10)), None);
+    }
+
+    #[test]
+    fn tray_snapshot_binds_matching_source_and_rejects_cross_window_cache() {
+        let sel = SelectionState::new();
+        let g1 = sel.begin_gesture();
+        #[cfg(not(target_os = "macos"))]
+        sel.bind_window(g1, Some((1001, 42)));
+        #[cfg(target_os = "macos")]
+        sel.bind_macos_pid(g1, 42);
+        assert!(sel.finish_probe_ready(g1, "Hello world".into(), Some([10, 20, 80, 20]), true));
+
+        // Same external target -> cached text is preserved for single consumption
+        #[cfg(not(target_os = "macos"))]
+        let same_target = Some((1001, 42));
+        #[cfg(target_os = "macos")]
+        let same_target = Some((0, 42));
+        sel.begin_tray_interaction(same_target, Duration::from_secs(15));
+        assert!(sel.is_tray_interaction_recent(Duration::from_secs(5)));
+        let snap = sel
+            .take_tray_snapshot(Duration::from_secs(15), &[])
+            .expect("snapshot for matching target");
+        assert_eq!(snap.target, same_target);
+        assert_eq!(snap.cached_text, Some(("Hello world".into(), Some([10, 20, 80, 20]))));
+        // Single consumption: second take returns None
+        assert!(sel.take_tray_snapshot(Duration::from_secs(15), &[]).is_none());
+
+        // Different window in same process (non-macOS) or different PID (macOS) -> no stale cache
+        #[cfg(not(target_os = "macos"))]
+        let other_target = Some((2002, 42));
+        #[cfg(target_os = "macos")]
+        let other_target = Some((0, 99));
+        sel.begin_tray_interaction(other_target, Duration::from_secs(15));
+        let snap2 = sel
+            .take_tray_snapshot(Duration::from_secs(15), &[])
+            .expect("snapshot for live read of new target");
+        assert_eq!(snap2.target, other_target);
+        assert!(snap2.cached_text.is_none());
+
+        // New gesture invalidates any armed tray snapshot
+        sel.begin_tray_interaction(same_target, Duration::from_secs(15));
+        let _g2 = sel.begin_gesture();
+        assert!(!sel.is_tray_interaction_recent(Duration::from_secs(5)));
+        assert!(sel.take_tray_snapshot(Duration::from_secs(15), &[]).is_none());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn untracked_foreground_does_not_wipe_pending_selection() {
+        let sel = SelectionState::new();
+        let g1 = sel.begin_gesture();
+        sel.bind_window(g1, None);
+        assert!(sel.finish_probe_ready(g1, "Ubuntu Wayland".into(), None, true));
+        assert!(sel.prepare_shortcut(g1, None));
+        assert_eq!(
+            sel.take_pending_for_trigger(Duration::from_secs(10)),
+            Some(("Ubuntu Wayland".into(), None))
+        );
+        #[cfg(target_os = "linux")]
+        assert!(!sel.foreign_primary(g1, None, "Ubuntu Wayland"));
     }
 }

@@ -162,6 +162,8 @@ pub enum PassiveSelection {
     Empty,
     /// Target control/app does not expose selection via passive API.
     Unavailable,
+    /// Protected/secure input (e.g. password field): must never trigger copy fallback.
+    Denied,
 }
 
 #[derive(Clone, Debug)]
@@ -196,18 +198,183 @@ pub fn foreground_id() -> Option<(isize, u32)> {
     {
         use std::process::Command;
         let (id, pid): (isize, u32) = if crate::platform::is_wayland() {
+            if !crate::platform::which("hyprctl") {
+                return None;
+            }
             let out = Command::new("hyprctl").args(["activewindow", "-j"]).output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
             let obj: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-            (isize::from_str_radix(obj["address"].as_str()?.trim_start_matches("0x"), 16).ok()?,
-             obj["pid"].as_u64()?.try_into().ok()?)
+            (
+                u64::from_str_radix(obj["address"].as_str()?.trim_start_matches("0x"), 16).ok()?
+                    as isize,
+                obj["pid"].as_u64()?.try_into().ok()?,
+            )
         } else {
+            if !crate::platform::which("xdotool") {
+                return None;
+            }
             let out = Command::new("xdotool").arg("getactivewindow").output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
             let id = std::str::from_utf8(&out.stdout).ok()?.trim();
             let res = Command::new("xdotool").args(["getwindowpid", id]).output().ok()?;
-            (id.parse().ok()?, std::str::from_utf8(&res.stdout).ok()?.trim().parse().ok()?)
+            if !res.status.success() {
+                return None;
+            }
+            (
+                id.parse().ok()?,
+                std::str::from_utf8(&res.stdout).ok()?.trim().parse().ok()?,
+            )
         };
         (id != 0 && pid != 0).then_some((id, pid))
     }
+}
+
+static LAST_EXTERNAL_FG: std::sync::Mutex<Option<(isize, u32, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
+/// Remember the last verified external foreground window/process (never self or shell/tray),
+/// so tray menu clicks (after Windows activates `Shell_TrayWnd`/`NotifyIconOverflowWindow`)
+/// can still identify the user's source window reliably.
+pub fn record_last_external_foreground(win: isize, pid: u32) {
+    if !is_valid_external_target(win, pid) {
+        return;
+    }
+    if let Ok(mut g) = LAST_EXTERNAL_FG.lock() {
+        *g = Some((win, pid, std::time::Instant::now()));
+    }
+}
+
+pub fn last_external_foreground(max_age: std::time::Duration) -> Option<(isize, u32)> {
+    let (win, pid, at) = LAST_EXTERNAL_FG.lock().ok().and_then(|g| *g)?;
+    if at.elapsed() > max_age {
+        return None;
+    }
+    is_valid_external_target(win, pid).then_some((win, pid))
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_shell_or_menubar_app() -> bool {
+    let Some(id) = crate::platform::apple::identity() else {
+        return false;
+    };
+    const SHELL_IDS: &[&str] = &[
+        "com.apple.systemuiserver",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.dock",
+        "com.apple.spotlight",
+        "com.surteesstudios.bartender",
+        "com.jordanbaird.ice",
+        "com.dwarvesv.minimalbar",
+        "com.mortennn.dozer",
+        "com.bjango.istatmenus",
+    ];
+    SHELL_IDS.iter().any(|s| id.contains(s))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_linux_shell_panel_name(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    matches!(
+        lower.as_str(),
+        "gnome-shell"
+            | "plasmashell"
+            | "xfce4-panel"
+            | "waybar"
+            | "polybar"
+            | "mate-panel"
+            | "lxqt-panel"
+            | "cinnamon"
+            | "plank"
+            | "latte-dock"
+            | "kded5"
+            | "kded6"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_shell_or_panel_pid(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .is_some_and(|comm| is_linux_shell_panel_name(&comm))
+}
+
+pub fn is_shell_or_tray_point(x: i32, y: i32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_shell_or_tray_point(x, y)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let in_menubar = crate::platform::apple::display(x, y)
+            .is_some_and(|[_, my, _, _]| y >= my && y - my <= 44);
+        in_menubar || is_macos_shell_or_menubar_app()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (x, y);
+        crate::platform::active_app_name().is_some_and(|app| is_linux_shell_panel_name(&app))
+    }
+}
+
+/// Returns the current external foreground target `(win_id, pid)` if it is NOT HoverDict
+/// itself and NOT an OS shell/desktop/taskbar/menu-bar surface.
+pub fn external_foreground_id() -> Option<(isize, u32)> {
+    let res = {
+        #[cfg(target_os = "windows")]
+        {
+            let c = capture_target_ctx(None);
+            if windows::is_self_or_shell_window(c.hwnd, c.pid) {
+                None
+            } else {
+                Some((c.hwnd, c.pid))
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if is_macos_shell_or_menubar_app() {
+                None
+            } else {
+                let pid = crate::platform::apple::pid();
+                (pid != 0 && pid != std::process::id()).then_some((0, pid))
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            foreground_id().filter(|&(_, pid)| {
+                pid != 0 && pid != std::process::id() && !is_linux_shell_or_panel_pid(pid)
+            })
+        }
+    };
+    if let Some((win, pid)) = res {
+        record_last_external_foreground(win, pid);
+    }
+    res
+}
+
+pub fn is_valid_external_target(win: isize, pid: u32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_valid_external_window(win, pid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = win;
+        pid != 0 && pid != std::process::id()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        win != 0 && pid != 0 && pid != std::process::id() && !is_linux_shell_or_panel_pid(pid)
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn restore_external_foreground(win: isize, pid: u32) -> bool {
+    windows::restore_foreground_window(win, pid)
 }
 
 /// Check if the current system mouse cursor is an I-beam text selection cursor.
@@ -339,7 +506,7 @@ pub fn read_for_trigger(
     let (status, rect) = read_snapshot(ctx);
     match status {
         PassiveSelection::Selected(txt) => (txt, rect),
-        PassiveSelection::Empty if cfg!(target_os = "macos") => (String::new(), None),
+        PassiveSelection::Denied => (String::new(), None),
         _ if allow_copy => (probe_copy_fallback(ctx).unwrap_or_default(), None),
         _ => (String::new(), None),
     }

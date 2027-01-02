@@ -54,12 +54,14 @@ extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
     fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+    fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
     fn AXUIElementCopyAttributeValue(
         element: AXUIElementRef,
         attribute: CFStringRef,
         value: *mut CFTypeRef,
     ) -> i32;
     fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> i32;
+    fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_in_seconds: f32) -> i32;
 }
 
 static PROMPTED_ONCE: AtomicBool = AtomicBool::new(false);
@@ -133,35 +135,6 @@ pub fn ensure_ax_trusted() -> bool {
     }
 }
 
-fn frontmost_pid() -> u32 {
-    unsafe {
-        if !AXIsProcessTrusted() {
-            return 0;
-        }
-        let sys = AXUIElementCreateSystemWide();
-        if sys.is_null() {
-            return 0;
-        }
-        let attr = cf_string_new("AXFocusedApplication");
-        let mut app_val: CFTypeRef = std::ptr::null();
-        let err = if !attr.is_null() {
-            let e = AXUIElementCopyAttributeValue(sys, attr, &mut app_val);
-            CFRelease(attr);
-            e
-        } else {
-            -1
-        };
-        CFRelease(sys);
-        if err != K_AX_ERROR_SUCCESS || app_val.is_null() {
-            return 0;
-        }
-        let mut pid: i32 = 0;
-        let _ = AXUIElementGetPid(app_val, &mut pid);
-        CFRelease(app_val);
-        pid.max(0) as u32
-    }
-}
-
 pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
     TargetCtx {
         hwnd: 0,
@@ -170,18 +143,31 @@ pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
     }
 }
 
-unsafe fn focused_element() -> AXUIElementRef {
-    let sys = AXUIElementCreateSystemWide();
-    if sys.is_null() {
+unsafe fn focused_element(target_pid: u32) -> AXUIElementRef {
+    let attr = cf_string_new("AXFocusedUIElement");
+    if attr.is_null() {
         return std::ptr::null();
     }
-    let attr = cf_string_new("AXFocusedUIElement");
     let mut element = std::ptr::null();
-    if !attr.is_null() {
-        AXUIElementCopyAttributeValue(sys, attr, &mut element);
-        CFRelease(attr);
+    // Query the verified target application first so a stale or menu-bar SystemWide
+    // focus never blocks reading the actual frontmost app's focused control.
+    if target_pid > 0 {
+        let app = AXUIElementCreateApplication(target_pid as i32);
+        if !app.is_null() {
+            AXUIElementSetMessagingTimeout(app, 0.15);
+            AXUIElementCopyAttributeValue(app, attr, &mut element);
+            CFRelease(app);
+        }
     }
-    CFRelease(sys);
+    if element.is_null() {
+        let sys = AXUIElementCreateSystemWide();
+        if !sys.is_null() {
+            AXUIElementSetMessagingTimeout(sys, 0.15);
+            AXUIElementCopyAttributeValue(sys, attr, &mut element);
+            CFRelease(sys);
+        }
+    }
+    CFRelease(attr);
     element
 }
 
@@ -214,7 +200,7 @@ pub fn read_snapshot(ctx: Option<&TargetCtx>) -> (PassiveSelection, Option<[i32;
     }
     ensure_ax_manual(target);
     unsafe {
-        let element = focused_element();
+        let element = focused_element(target);
         let mut value = std::ptr::null();
         let mut bounds = [0.0; 4];
         let mut status = -1;
@@ -226,6 +212,16 @@ pub fn read_snapshot(ctx: Option<&TargetCtx>) -> (PassiveSelection, Option<[i32;
             }
             status = hd_selection(element, &mut value, bounds.as_mut_ptr());
         }
+        if status == -2 {
+            if !value.is_null() {
+                CFRelease(value);
+            }
+            if !element.is_null() {
+                CFRelease(element);
+            }
+            return (PassiveSelection::Denied, None);
+        }
+        let mut from_hit_test = false;
         if status != 1 {
             if !value.is_null() {
                 CFRelease(value);
@@ -233,7 +229,12 @@ pub fn read_snapshot(ctx: Option<&TargetCtx>) -> (PassiveSelection, Option<[i32;
             }
             bounds = [0.0; 4];
             if let Some((x, y)) = ctx.and_then(|t| t.cursor) {
-                status = hd_selection_at(target as i32, x, y, &mut value, bounds.as_mut_ptr());
+                let hit_status =
+                    hd_selection_at(target as i32, x, y, &mut value, bounds.as_mut_ptr());
+                if hit_status == 1 || hit_status == -2 || (status == -1 && hit_status == 0) {
+                    status = hit_status;
+                    from_hit_test = hit_status == 1;
+                }
             }
         }
         let text = if value.is_null() {
@@ -244,20 +245,28 @@ pub fn read_snapshot(ctx: Option<&TargetCtx>) -> (PassiveSelection, Option<[i32;
             result
         };
         if !element.is_null() {
-            let current = focused_element();
-            let same = !current.is_null() && CFEqual(current, element) != 0;
-            if !current.is_null() {
-                CFRelease(current);
-            }
-            CFRelease(element);
-            if !same || apple::pid() != target {
-                return (PassiveSelection::Empty, None);
+            if !from_hit_test {
+                let current = focused_element(target);
+                let same = !current.is_null() && CFEqual(current, element) != 0;
+                if !current.is_null() {
+                    CFRelease(current);
+                }
+                CFRelease(element);
+                if !same || apple::pid() != target {
+                    return (PassiveSelection::Empty, None);
+                }
+            } else {
+                CFRelease(element);
+                if apple::pid() != target {
+                    return (PassiveSelection::Empty, None);
+                }
             }
         } else if apple::pid() != target {
             return (PassiveSelection::Empty, None);
         }
         match (status, text) {
             (1, Some(s)) => (PassiveSelection::Selected(s), super::ax_rect(bounds)),
+            (-2, _) => (PassiveSelection::Denied, None),
             (-1, _) => (PassiveSelection::Unavailable, None),
             _ => (PassiveSelection::Empty, None),
         }
@@ -271,10 +280,10 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
         .unwrap_or_else(|e| e.into_inner());
 
     let target = ctx?.pid;
-    if target == 0 || target != frontmost_pid() {
+    if target == 0 || target == std::process::id() || target != apple::pid() {
         return None;
     }
-    crate::platform::hotkeys::suppress_synthetic_input(450);
+    crate::platform::hotkeys::suppress_synthetic_input(700);
     let result = crate::platform::apple::copy(target);
     if result.is_none() {
         crate::platform::send_notification("HoverDict", "无法安全复制选区，请检查辅助功能权限或手动复制");

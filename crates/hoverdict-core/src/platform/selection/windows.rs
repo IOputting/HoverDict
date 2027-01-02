@@ -14,22 +14,23 @@ use windows::Win32::UI::Accessibility::{
 use windows_sys::Win32::Foundation::{HWND, POINT as SysPoint};
 use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    VK_CONTROL, VK_INSERT, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_CONTROL, VK_INSERT, VK_LCONTROL, VK_LWIN, VK_MENU,
+    VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClassNameW, GetCursorInfo, GetForegroundWindow, GetWindowThreadProcessId,
-    LoadCursorW, WindowFromPoint, CURSORINFO, CURSOR_SHOWING, GA_ROOT, IDC_IBEAM,
+    BringWindowToTop, GetAncestor, GetClassNameW, GetCursorInfo, GetForegroundWindow,
+    GetWindowThreadProcessId, IsIconic, IsWindow, LoadCursorW, SetForegroundWindow, ShowWindow,
+    WindowFromPoint, CURSORINFO, CURSOR_SHOWING, GA_ROOT, IDC_IBEAM, SW_RESTORE,
 };
 
 use crate::platform::clipboard::{
-    read_clipboard, win_clear_clipboard, win_restore_clipboard_formats, win_snapshot_clipboard,
-    write_clipboard_private, WinClipboardSnap,
+    win_read_and_restore_after_copy, win_snapshot_clipboard, WinClipboardSnap,
 };
 
 use super::{HoverUiaResult, PassiveSelection, TargetCtx};
 
-const UIA_TIMEOUT: Duration = Duration::from_millis(250);
+const UIA_TIMEOUT: Duration = Duration::from_millis(350);
 
 /// Returns true if the current OS mouse cursor is the standard I-beam text cursor.
 pub fn is_text_cursor() -> bool {
@@ -63,9 +64,11 @@ fn hwnd_class_name(hwnd: HWND) -> String {
     }
 }
 
-pub fn is_non_text_foreground() -> bool {
-    let fg = unsafe { GetForegroundWindow() };
-    let cls = hwnd_class_name(fg);
+pub fn is_non_text_hwnd(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return true;
+    }
+    let cls = hwnd_class_name(hwnd);
     matches!(
         cls.as_str(),
         "Progman"
@@ -73,7 +76,67 @@ pub fn is_non_text_foreground() -> bool {
             | "Shell_TrayWnd"
             | "Shell_SecondaryTrayWnd"
             | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "SystemTray_Main"
+            | "XamlExplorerHostIslandWindow"
+            | "ControlCenterWindow"
+            | "Xaml_WindowedPopupClass"
+            | "#32768"
     )
+}
+
+pub fn is_non_text_foreground() -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    is_non_text_hwnd(fg)
+}
+
+pub fn is_self_or_shell_window(hwnd: isize, pid: u32) -> bool {
+    hwnd == 0
+        || pid == 0
+        || pid == std::process::id()
+        || is_non_text_hwnd(hwnd as HWND)
+}
+
+pub fn is_valid_external_window(hwnd: isize, expected_pid: u32) -> bool {
+    if is_self_or_shell_window(hwnd, expected_pid) {
+        return false;
+    }
+    let raw = hwnd as HWND;
+    if unsafe { IsWindow(raw) } == 0 {
+        return false;
+    }
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(raw, &mut pid);
+    }
+    pid == expected_pid
+}
+
+pub fn is_shell_or_tray_point(x: i32, y: i32) -> bool {
+    let hwnd = unsafe { WindowFromPoint(SysPoint { x, y }) };
+    if hwnd.is_null() {
+        return false;
+    }
+    if is_non_text_hwnd(hwnd) {
+        return true;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    is_non_text_hwnd(root)
+}
+
+pub fn restore_foreground_window(hwnd: isize, expected_pid: u32) -> bool {
+    if !is_valid_external_window(hwnd, expected_pid) {
+        return false;
+    }
+    let raw = hwnd as HWND;
+    unsafe {
+        if IsIconic(raw) != 0 {
+            let _ = ShowWindow(raw, SW_RESTORE);
+        }
+        let _ = BringWindowToTop(raw);
+        let _ = SetForegroundWindow(raw);
+        GetForegroundWindow() == raw
+    }
 }
 
 pub fn capture_target_ctx(cursor: Option<(i32, i32)>) -> TargetCtx {
@@ -113,21 +176,21 @@ pub fn is_desktop_point(x: i32, y: i32) -> bool {
     matches!(hwnd_class_name(root).as_str(), "Progman" | "WorkerW")
 }
 
-/// Returns true when the cursor (x, y) is over a known text-bearing application window
-/// (browsers, Electron/VS Code, editors, terminals, PDF viewers, chat apps) where custom
-/// cursors or link/margin drag starts may not report standard system `IDC_IBEAM`, while
-/// still excluding Desktop, Taskbar, and Explorer file lists.
+/// Returns true when the cursor (x, y) is over a normal application window eligible for
+/// drag selection probing, excluding Desktop, Taskbar/Tray, HoverDict itself, and Explorer
+/// file lists. Uses a denylist so Qt5/Qt6, WinForms, Electron, WebView2, WinUI3, Flutter,
+/// Java, Office, PDF readers, and custom text apps all work out of the box.
 pub fn is_likely_text_surface(x: i32, y: i32) -> bool {
     let hwnd = unsafe { WindowFromPoint(SysPoint { x, y }) };
     if hwnd.is_null() {
         return false;
     }
     let cls = hwnd_class_name(hwnd);
-    if matches!(cls.as_str(), "Progman" | "WorkerW") {
+    if matches!(cls.as_str(), "Progman" | "WorkerW" | "SysListView32" | "DirectUIHWND") {
         return false;
     }
-    let root_cls = hwnd_class_name(unsafe { GetAncestor(hwnd, GA_ROOT) });
-    // Explicitly reject Explorer file lists, taskbar, and shell surfaces
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let root_cls = hwnd_class_name(root);
     if matches!(
         root_cls.as_str(),
         "Progman"
@@ -137,54 +200,20 @@ pub fn is_likely_text_surface(x: i32, y: i32) -> bool {
             | "NotifyIconOverflowWindow"
             | "CabinetWClass"
             | "ExploreWClass"
-    ) || matches!(cls.as_str(), "SysListView32" | "DirectUIHWND")
-    {
+    ) {
         return false;
     }
-    // Known browser / Electron / terminal / editor / Office / Qt / WPF / reader / chat classes
-    matches!(
-        root_cls.as_str(),
-        "Chrome_WidgetWin_1"
-            | "Chrome_WidgetWin_0"
-            | "MozillaWindowClass"
-            | "ApplicationFrameWindow"
-            | "WinUIDesktopWin32WindowClass"
-            | "CASCADIA_HOSTING_WINDOW_CLASS"
-            | "ConsoleWindowClass"
-            | "mintty"
-            | "Notepad"
-            | "Notepad++"
-            | "PX_WINDOW_CLASS"
-            | "SunAwtFrame"
-            | "WeChatMainWndForPC"
-            | "TXGuiFoundation"
-            | "SUMATRA_PDF_FRAME"
-            | "AcrobatSDIWindow"
-            | "OpusApp"
-            | "XLMAIN"
-            | "PPTFrameClass"
-            | "WPSOffice"
-    ) || root_cls.starts_with("Qt5QWindow")
-        || root_cls.starts_with("Qt6QWindow")
-        || root_cls.starts_with("HwndWrapper[")
-        || root_cls.starts_with("Foxit")
-        || root_cls.starts_with("CAJViewer")
-        || root_cls.starts_with("KSO")
-        || root_cls.starts_with("Afx:")
-        || root_cls.contains("Editor")
-        || cls.starts_with("Chrome_RenderWidgetHostHWND")
-        || cls.contains("Edit")
-        || cls.contains("RichEdit")
-        || cls.contains("Scintilla")
-        || cls.contains("WebView")
-        || cls.contains("Document")
-        || cls.contains("RenderWidget")
-        || cls.contains("Text")
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(if root.is_null() { hwnd } else { root }, &mut pid);
+    }
+    pid != 0 && pid != std::process::id()
 }
 
 enum UiaRequest {
     Selection {
         cursor: Option<(i32, i32)>,
+        expected_pid: u32,
         deadline: Instant,
         reply: mpsc::SyncSender<PassiveSelection>,
     },
@@ -224,6 +253,7 @@ fn uia_worker() -> &'static mpsc::SyncSender<UiaRequest> {
                     match req {
                         UiaRequest::Selection {
                             cursor,
+                            expected_pid,
                             deadline,
                             reply,
                         } => {
@@ -232,7 +262,7 @@ fn uia_worker() -> &'static mpsc::SyncSender<UiaRequest> {
                             }
                             let result = uia
                                 .as_ref()
-                                .map(|u| query_uia_selection(u, cursor))
+                                .map(|u| query_uia_selection(u, cursor, expected_pid))
                                 .unwrap_or(PassiveSelection::Unavailable);
                             let _ = reply.try_send(result);
                         }
@@ -412,18 +442,75 @@ pub fn read_selection_container_rect(ctx: Option<&TargetCtx>) -> Option<[i32; 4]
     reply_rx.recv_timeout(timeout).ok().flatten()
 }
 
-fn query_uia_selection(uia: &IUIAutomation, cursor: Option<(i32, i32)>) -> PassiveSelection {
+fn extract_text_pattern_with_ancestors(
+    uia: &IUIAutomation,
+    start: &IUIAutomationElement,
+) -> PassiveSelection {
+    let self_pid = std::process::id();
+    let is_self = |e: &IUIAutomationElement| -> bool {
+        unsafe { e.CurrentProcessId() }
+            .map(|p| p > 0 && p as u32 == self_pid)
+            .unwrap_or(false)
+    };
+    if is_self(start) {
+        return PassiveSelection::Empty;
+    }
+    let first = extract_text_pattern(start);
+    match first {
+        PassiveSelection::Selected(txt) => return PassiveSelection::Selected(txt),
+        PassiveSelection::Denied => return PassiveSelection::Denied,
+        PassiveSelection::Empty | PassiveSelection::Unavailable => {}
+    }
+    let Ok(walker) = (unsafe { uia.ControlViewWalker() }) else {
+        return first;
+    };
+    let mut cur = start.clone();
+    let mut saw_empty = matches!(first, PassiveSelection::Empty);
+    for _ in 0..7 {
+        let Ok(parent) = (unsafe { walker.GetParentElement(&cur) }) else {
+            break;
+        };
+        if is_self(&parent) {
+            break;
+        }
+        if unsafe { parent.CurrentProcessId() }.unwrap_or(0) <= 0 {
+            break;
+        }
+        match extract_text_pattern(&parent) {
+            PassiveSelection::Selected(txt) => return PassiveSelection::Selected(txt),
+            PassiveSelection::Denied => return PassiveSelection::Denied,
+            PassiveSelection::Empty => saw_empty = true,
+            PassiveSelection::Unavailable => {}
+        }
+        cur = parent;
+    }
+    if saw_empty {
+        PassiveSelection::Empty
+    } else {
+        PassiveSelection::Unavailable
+    }
+}
+
+fn query_uia_selection(
+    uia: &IUIAutomation,
+    cursor: Option<(i32, i32)>,
+    _expected_pid: u32,
+) -> PassiveSelection {
+    // Do NOT require `elem.CurrentProcessId() == expected_pid`: UWP / Windows 11 apps
+    // (hosted by ApplicationFrameHost.exe), WebView2 (msedgewebview2.exe), and multi-process
+    // browsers/Electron legitimately report a child/content PID different from the top-level HWND.
     let mut focused_empty = false;
     if let Ok(elem) = unsafe { uia.GetFocusedElement() } {
-        match extract_text_pattern(&elem) {
+        match extract_text_pattern_with_ancestors(uia, &elem) {
             PassiveSelection::Selected(txt) => return PassiveSelection::Selected(txt),
+            PassiveSelection::Denied => return PassiveSelection::Denied,
             PassiveSelection::Empty => focused_empty = true,
             PassiveSelection::Unavailable => {}
         }
     }
     if let Some((x, y)) = cursor {
         if let Ok(elem) = unsafe { uia.ElementFromPoint(POINT { x, y }) } {
-            return extract_text_pattern(&elem);
+            return extract_text_pattern_with_ancestors(uia, &elem);
         }
     }
     if focused_empty {
@@ -471,11 +558,18 @@ fn extract_text_pattern(
 }
 
 pub fn read_passive_status(ctx: Option<&TargetCtx>) -> PassiveSelection {
+    if let Some(c) = ctx {
+        if is_self_or_shell_window(c.hwnd, c.pid) {
+            return PassiveSelection::Empty;
+        }
+    }
     let cursor = ctx.and_then(|c| c.cursor);
+    let expected_pid = ctx.map(|c| c.pid).unwrap_or(0);
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     if uia_worker()
         .try_send(UiaRequest::Selection {
             cursor,
+            expected_pid,
             deadline: Instant::now() + UIA_TIMEOUT,
             reply: reply_tx,
         })
@@ -488,44 +582,62 @@ pub fn read_passive_status(ctx: Option<&TargetCtx>) -> PassiveSelection {
         .unwrap_or(PassiveSelection::Unavailable)
 }
 
-fn wait_modifiers_released(max_wait: Duration) {
+fn wait_modifiers_released(max_wait: Duration) -> bool {
     let deadline = Instant::now() + max_wait;
-    let mods = [
+    let all_mods = [
         VK_CONTROL as i32,
         VK_MENU as i32,
         VK_SHIFT as i32,
         VK_LWIN as i32,
         VK_RWIN as i32,
     ];
+    let non_ctrl_mods = [
+        VK_MENU as i32,
+        VK_SHIFT as i32,
+        VK_LWIN as i32,
+        VK_RWIN as i32,
+    ];
     while Instant::now() < deadline {
-        let any_down = mods
+        let any_down = all_mods
             .iter()
             .any(|&vk| (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0);
         if !any_down {
-            return;
+            return true;
         }
-        std::thread::sleep(Duration::from_millis(12));
+        std::thread::sleep(Duration::from_millis(10));
     }
+    // Never send Ctrl+C / Ctrl+Insert while Alt/Shift/Win is still held (e.g. Ctrl+Shift+C opens DevTools).
+    !non_ctrl_mods
+        .iter()
+        .any(|&vk| (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0)
 }
 
 fn send_ctrl_key(vk_key: u16) {
-    let make = |vk: u16, flags: u32| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: crate::platform::hotkeys::HOVERDICT_SYNTHETIC_EXTRA_INFO,
+    let make = |vk: u16, extra_flags: u32| {
+        let scan = unsafe { MapVirtualKeyW(vk as u32, 0) } as u16;
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: scan,
+                    dwFlags: extra_flags,
+                    time: 0,
+                    dwExtraInfo: crate::platform::hotkeys::HOVERDICT_SYNTHETIC_EXTRA_INFO,
+                },
             },
-        },
+        }
+    };
+    let key_ext = if vk_key == VK_INSERT {
+        KEYEVENTF_EXTENDEDKEY
+    } else {
+        0
     };
     let inputs = [
-        make(VK_CONTROL, 0),
-        make(vk_key, 0),
-        make(vk_key, KEYEVENTF_KEYUP),
-        make(VK_CONTROL, KEYEVENTF_KEYUP),
+        make(VK_LCONTROL, 0),
+        make(vk_key, key_ext),
+        make(vk_key, key_ext | KEYEVENTF_KEYUP),
+        make(VK_LCONTROL, KEYEVENTF_KEYUP),
     ];
     unsafe {
         SendInput(
@@ -617,8 +729,20 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
 
     let target_matches = || {
         let fg = unsafe { GetForegroundWindow() };
+        if is_non_text_hwnd(fg) {
+            return false;
+        }
+        let mut fg_pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(fg, &mut fg_pid);
+        }
+        if fg_pid == 0 || fg_pid == std::process::id() {
+            return false;
+        }
         match ctx {
-            Some(c) if c.hwnd != 0 => (fg as isize) == c.hwnd,
+            Some(c) if c.hwnd != 0 => {
+                (fg as isize) == c.hwnd && (c.pid == 0 || fg_pid == c.pid)
+            }
             _ => true,
         }
     };
@@ -626,18 +750,16 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
         return None;
     }
 
-    wait_modifiers_released(Duration::from_millis(300));
-    if !target_matches() {
-        // Focus moved away while waiting for modifiers to release; do not send keys elsewhere.
+    if !wait_modifiers_released(Duration::from_millis(300)) || !target_matches() {
+        // Focus moved away or conflicting modifiers stayed held; do not send keys.
         return None;
     }
 
-    let seq_before = unsafe { GetClipboardSequenceNumber() };
-    let prev_snap = win_snapshot_clipboard();
+    let (prev_snap, seq_before) = win_snapshot_clipboard();
     if matches!(prev_snap, WinClipboardSnap::Unavailable) {
         return None;
     }
-    if seq_before == 0 || !target_matches() || unsafe { GetClipboardSequenceNumber() } != seq_before {
+    if seq_before == 0 || !target_matches() {
         return None;
     }
 
@@ -664,7 +786,7 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
             const VK_C: u16 = 0x43;
             crate::platform::hotkeys::suppress_synthetic_input(260);
             send_ctrl_key(VK_C);
-            for _ in 0..12 {
+            for _ in 0..14 {
                 std::thread::sleep(Duration::from_millis(12));
                 let cur = unsafe { GetClipboardSequenceNumber() };
                 if cur != seq_before {
@@ -678,28 +800,22 @@ pub fn copy_fallback(ctx: Option<&TargetCtx>) -> Option<String> {
         return None;
     }
 
-    let copied_raw = crate::platform::clipboard::during_probe(seq_after, || {
-        let value = read_clipboard();
-        // Both read and restore re-check sequence ownership after OpenClipboard.
-        if unsafe { GetClipboardSequenceNumber() } != seq_after {
-            return None;
+    // Wait briefly for multi-format `SetClipboardData` batches (Chrome/Electron/Office) to finish
+    // and call `CloseClipboard()` before reading & restoring atomically.
+    let mut stable_seq = seq_after;
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(12));
+        let cur = unsafe { GetClipboardSequenceNumber() };
+        if cur == stable_seq {
+            break;
         }
-        match prev_snap {
-            WinClipboardSnap::Empty => {
-                let _ = win_clear_clipboard();
-            }
-            WinClipboardSnap::Text(text) => {
-                if text != value {
-                    let _ = write_clipboard_private(&text);
-                }
-            }
-            WinClipboardSnap::Formats(formats) => {
-                let _ = win_restore_clipboard_formats(&formats);
-            }
-            WinClipboardSnap::Unavailable => {}
-        }
-        target_matches().then_some(value)
-    })?;
+        stable_seq = cur;
+    }
+
+    let copied_raw = win_read_and_restore_after_copy(seq_before, prev_snap)?;
+    if !target_matches() {
+        return None;
+    }
     let trimmed = copied_raw.trim().to_string();
     if trimmed.is_empty() {
         None

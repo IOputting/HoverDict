@@ -130,6 +130,8 @@ fn spawn_input_listener(ctx: Arc<AppContext>, listener_cfg: Arc<Mutex<ListenerCo
             ),
             InputAction::SelectionSpan(span) => {
                 ctx_c.state.selection.record_drag_span(span);
+                #[cfg(not(target_os = "linux"))]
+                ctx_c.state.selection.record_gesture_anchor((span[2], span[3]));
             }
             #[cfg(target_os = "windows")]
             InputAction::ExternalGestureAnchor(pos) => {
@@ -165,7 +167,14 @@ fn spawn_background_prewarm(ctx: Arc<AppContext>) {
             };
             let _ = tokio::task::spawn_blocking(move || {
                 if hoverdict_core::platform::desktop_env() == "gnome" {
-                    let _ = sync_gnome_hotkeys(&hotkeys_snap, &exe_path_snap);
+                    // Avoid double-firing multi-key shortcuts when evdev already handles them.
+                    let empty = std::collections::HashMap::new();
+                    let hk_for_gnome = if has_evdev_access() {
+                        &empty
+                    } else {
+                        &hotkeys_snap
+                    };
+                    let _ = sync_gnome_hotkeys(hk_for_gnome, &exe_path_snap);
                 }
                 if !has_evdev_access() {
                     send_notification(

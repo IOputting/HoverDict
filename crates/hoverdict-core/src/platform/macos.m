@@ -42,57 +42,142 @@ bool hd_display(int x, int y, int *bounds) {
     return true;
 }
 
-static id hd_attr(AXUIElementRef element, CFStringRef attribute) {
+static id hd_attr(AXUIElementRef element, CFStringRef attribute, AXError *err_out) {
     CFTypeRef value = NULL;
-    AXUIElementCopyAttributeValue(element, attribute, &value);
+    AXError err = AXUIElementCopyAttributeValue(element, attribute, &value);
+    if (err_out) *err_out = err;
     return CFBridgingRelease(value);
 }
 
-static id hd_for_range(AXUIElementRef element, CFStringRef name, id range) {
+static id hd_for_range(AXUIElementRef element, CFStringRef name, id range, AXError *err_out) {
     CFTypeRef value = NULL;
-    AXUIElementCopyParameterizedAttributeValue(element, name, (__bridge CFTypeRef)range, &value);
+    AXError err = AXUIElementCopyParameterizedAttributeValue(element, name, (__bridge CFTypeRef)range, &value);
+    if (err_out) *err_out = err;
     return CFBridgingRelease(value);
 }
 
-// 1 = ready, 0 = empty / unsafe (never synthesize Copy), -1 = unsupported.
+static void hd_copy_bounds_value(id box, double *bounds) {
+    AXValueRef v = (__bridge AXValueRef)box;
+    CGRect rect;
+    if (v && CFGetTypeID(v) == AXValueGetTypeID() && AXValueGetType(v) == kAXValueCGRectType &&
+        AXValueGetValue(v, kAXValueCGRectType, &rect) &&
+        rect.size.width >= 2.0 && rect.size.height >= 2.0) {
+        bounds[0] = rect.origin.x;
+        bounds[1] = rect.origin.y;
+        bounds[2] = rect.size.width;
+        bounds[3] = rect.size.height;
+    }
+}
+
+// 1 = ready, 0 = confirmed empty, -1 = unsupported/unavailable, -2 = denied (secure field).
 // All reads refer to one element. The caller owns the returned CFString.
 int hd_selection(AXUIElementRef element, CFStringRef *text, double *bounds) {
     @autoreleasepool {
+        if (text) *text = NULL;
+        if (bounds) {
+            bounds[0] = 0.0;
+            bounds[1] = 0.0;
+            bounds[2] = 0.0;
+            bounds[3] = 0.0;
+        }
         AXUIElementSetMessagingTimeout(element, 0.15f);
-        if ([hd_attr(element, kAXSubroleAttribute) isEqual:(__bridge NSString *)kAXSecureTextFieldSubrole])
-            return 0;
-        id range = hd_attr(element, kAXSelectedTextRangeAttribute);
+        if ([hd_attr(element, kAXSubroleAttribute, NULL) isEqual:(__bridge NSString *)kAXSecureTextFieldSubrole])
+            return -2;
+
+        AXError sel_err = kAXErrorFailure;
+        id raw_selected = hd_attr(element, kAXSelectedTextAttribute, &sel_err);
+        NSString *selected = [raw_selected isKindOfClass:NSString.class] ? (NSString *)raw_selected : nil;
+
+        AXError range_err = kAXErrorFailure;
+        id range = hd_attr(element, kAXSelectedTextRangeAttribute, &range_err);
         CFRange r = {0, 0};
+        bool has_valid_range = false;
+        bool range_zero = false;
         if (range) {
             AXValueRef v = (__bridge AXValueRef)range;
-            if (CFGetTypeID(v) != AXValueGetTypeID() || AXValueGetType(v) != kAXValueCFRangeType ||
-                !AXValueGetValue(v, kAXValueCFRangeType, &r) || r.location < 0 ||
-                r.length <= 0 || r.length > 200000) return 0;
-        }
-        NSString *selected = hd_attr(element, kAXSelectedTextAttribute);
-        if (range && (![selected isKindOfClass:NSString.class] || ![selected length]))
-            selected = hd_for_range(element, kAXStringForRangeParameterizedAttribute, range);
-        if (![selected isKindOfClass:NSString.class]) return -1;
-        if (![selected length]) return 0;
-        if (range) {
-            id box = hd_for_range(element, kAXBoundsForRangeParameterizedAttribute, range);
-            AXValueRef v = (__bridge AXValueRef)box;
-            CGRect rect;
-            if (v && CFGetTypeID(v) == AXValueGetTypeID() && AXValueGetType(v) == kAXValueCGRectType &&
-                AXValueGetValue(v, kAXValueCGRectType, &rect)) {
-                bounds[0] = rect.origin.x; bounds[1] = rect.origin.y;
-                bounds[2] = rect.size.width; bounds[3] = rect.size.height;
+            if (CFGetTypeID(v) == AXValueGetTypeID() && AXValueGetType(v) == kAXValueCFRangeType &&
+                AXValueGetValue(v, kAXValueCFRangeType, &r)) {
+                if (r.location >= 0 && r.length > 0 && r.length <= 200000) {
+                    has_valid_range = true;
+                } else if (r.location >= 0 && r.length == 0) {
+                    range_zero = true;
+                }
             }
-            id current = hd_attr(element, kAXSelectedTextRangeAttribute);
-            AXValueRef now = (__bridge AXValueRef)current;
-            CFRange check;
-            if (!now || CFGetTypeID(now) != AXValueGetTypeID() ||
-                AXValueGetType(now) != kAXValueCFRangeType ||
-                !AXValueGetValue(now, kAXValueCFRangeType, &check) ||
-                check.location != r.location || check.length != r.length) return 0;
         }
-        *text = (__bridge_retained CFStringRef)selected;
-        return 1;
+
+        if (has_valid_range && (!selected || ![selected length])) {
+            id by_range = hd_for_range(element, kAXStringForRangeParameterizedAttribute, range, NULL);
+            if ([by_range isKindOfClass:NSString.class] && [(NSString *)by_range length]) {
+                selected = (NSString *)by_range;
+            }
+        }
+
+        AXError marker_err = kAXErrorFailure;
+        AXError marker_str_err = kAXErrorFailure;
+        id marker_range = nil;
+        if (!selected || ![selected length]) {
+            marker_range = hd_attr(element, CFSTR("AXSelectedTextMarkerRange"), &marker_err);
+            if (marker_range) {
+                id by_marker = hd_for_range(
+                    element,
+                    CFSTR("AXStringForTextMarkerRange"),
+                    marker_range,
+                    &marker_str_err
+                );
+                if ([by_marker isKindOfClass:NSString.class] && [(NSString *)by_marker length]) {
+                    selected = (NSString *)by_marker;
+                }
+            }
+        }
+
+        if (selected && [selected length]) {
+            if (has_valid_range) {
+                if (bounds) {
+                    hd_copy_bounds_value(
+                        hd_for_range(element, kAXBoundsForRangeParameterizedAttribute, range, NULL),
+                        bounds
+                    );
+                }
+                id current = hd_attr(element, kAXSelectedTextRangeAttribute, NULL);
+                AXValueRef now = (__bridge AXValueRef)current;
+                CFRange check;
+                // Only reject if the re-read succeeded AND confirmed the range mutated under us;
+                // transient IPC errors on the second read must not discard a valid selection.
+                if (now && CFGetTypeID(now) == AXValueGetTypeID() &&
+                    AXValueGetType(now) == kAXValueCFRangeType &&
+                    AXValueGetValue(now, kAXValueCFRangeType, &check) &&
+                    (check.location != r.location || check.length != r.length)) {
+                    if (bounds) {
+                        bounds[0] = 0.0;
+                        bounds[1] = 0.0;
+                        bounds[2] = 0.0;
+                        bounds[3] = 0.0;
+                    }
+                    return 0;
+                }
+            } else {
+                // WebKit / Safari / Chromium often return AXSelectedText without AXSelectedTextRange;
+                // fetch AXSelectedTextMarkerRange to obtain accurate screen bounds for overlays.
+                if (!marker_range) {
+                    marker_range = hd_attr(element, CFSTR("AXSelectedTextMarkerRange"), NULL);
+                }
+                if (marker_range && bounds) {
+                    hd_copy_bounds_value(
+                        hd_for_range(element, CFSTR("AXBoundsForTextMarkerRange"), marker_range, NULL),
+                        bounds
+                    );
+                }
+            }
+            if (text) *text = (__bridge_retained CFStringRef)selected;
+            return 1;
+        }
+
+        if ((sel_err == kAXErrorSuccess && selected != nil) ||
+            (range_err == kAXErrorSuccess && range_zero) ||
+            (marker_err == kAXErrorSuccess && marker_str_err == kAXErrorSuccess)) {
+            return 0;
+        }
+        return -1;
     }
 }
 
@@ -101,21 +186,49 @@ int hd_selection(AXUIElementRef element, CFStringRef *text, double *bounds) {
 // Only probe on a mouse gesture.
 int hd_selection_at(pid_t pid, int x, int y, CFStringRef *text, double *bounds) {
     @autoreleasepool {
-        if (pid <= 0 || hd_front(NULL) != pid || !AXIsProcessTrusted()) return 0;
-        AXUIElementRef system = AXUIElementCreateSystemWide();
-        if (!system) return 0;
+        if (text) *text = NULL;
+        if (bounds) {
+            bounds[0] = 0.0;
+            bounds[1] = 0.0;
+            bounds[2] = 0.0;
+            bounds[3] = 0.0;
+        }
+        if (pid <= 0 || hd_front(NULL) != pid || !AXIsProcessTrusted()) return -1;
         AXUIElementRef hit = NULL;
-        AXError err = AXUIElementCopyElementAtPosition(system, x, y, &hit);
-        CFRelease(system);
-        if (err != kAXErrorSuccess || !hit) return 0;
+        AXError err = kAXErrorFailure;
+        AXUIElementRef app = AXUIElementCreateApplication(pid);
+        if (app) {
+            AXUIElementSetMessagingTimeout(app, 0.15f);
+            err = AXUIElementCopyElementAtPosition(app, x, y, &hit);
+            CFRelease(app);
+        }
+        if (err != kAXErrorSuccess || !hit) {
+            AXUIElementRef system = AXUIElementCreateSystemWide();
+            if (!system) return -1;
+            AXUIElementSetMessagingTimeout(system, 0.15f);
+            err = AXUIElementCopyElementAtPosition(system, x, y, &hit);
+            CFRelease(system);
+        }
+        if (err != kAXErrorSuccess || !hit) return -1;
         pid_t owner = 0;
-        int result = 0;
+        int result = -1;
         if (AXUIElementGetPid(hit, &owner) == kAXErrorSuccess && owner == pid) {
             AXUIElementRef cur = hit;
             CFRetain(cur);
-            for (int depth = 0; depth < 3; ++depth) {
-                result = hd_selection(cur, text, bounds);
-                if (result == 1) break;
+            for (int depth = 0; depth < 8; ++depth) {
+                int r = hd_selection(cur, text, bounds);
+                if (r == 1 || r == -2) {
+                    result = r;
+                    break;
+                }
+                if (r == 0 && result == -1) {
+                    result = 0;
+                }
+                id role = hd_attr(cur, kAXRoleAttribute, NULL);
+                if ([role isEqual:(__bridge NSString *)kAXWindowRole] ||
+                    [role isEqual:(__bridge NSString *)kAXApplicationRole]) {
+                    break;
+                }
                 CFTypeRef parent = NULL;
                 if (AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &parent) != kAXErrorSuccess || !parent) {
                     break;
@@ -257,6 +370,11 @@ bool hd_macos_apply_overlay_region(void *ns_view, const double *rects, int count
         layer.backgroundColor = CGColorGetConstantColor(kCGColorClear);
 
         CGRect bounds = view.bounds;
+        if (bounds.size.width <= 0.5 || bounds.size.height <= 0.5) {
+            // View is not laid out yet; return false so callers retry after show()/layout
+            // instead of installing a 0x0 or inverted CAShapeLayer mask that hides the window.
+            return false;
+        }
         BOOL flipped = view.isFlipped;
         CGMutablePathRef path = CGPathCreateMutable();
         if (rects && count > 0) {
@@ -291,8 +409,9 @@ bool hd_macos_apply_overlay_region(void *ns_view, const double *rects, int count
     }
 }
 
-// Only an explicit translate command can reach this path. Refuse promised,
-// confidential or oversized data rather than restoring a partial pasteboard.
+// Only an explicit translate command can reach this path. Refuse confidential
+// password-manager items rather than reading them; skip lazy/unmaterializable UTIs
+// so Finder files, screenshots, and rich browser copies still snapshot and restore cleanly.
 char *hd_copy(pid_t pid) {
     @autoreleasepool {
         if (pid <= 0 || hd_front(NULL) != pid || !AXIsProcessTrusted()) return NULL;
@@ -301,40 +420,65 @@ char *hd_copy(pid_t pid) {
         NSArray *items = pb.pasteboardItems;
         if (!items || items.count > 64) return NULL;
         NSMutableArray *saved = [NSMutableArray array];
-        NSUInteger remaining = 16 * 1024 * 1024;
+        NSUInteger remaining = 64 * 1024 * 1024;
         for (NSPasteboardItem *item in items) {
             NSPasteboardItem *copy = [[NSPasteboardItem alloc] init];
-            if (!item.types.count) return NULL;
+            if (!item.types.count) continue;
+            bool any_saved = false;
             for (NSString *type in item.types) {
-                if ([type localizedCaseInsensitiveContainsString:@"promise"] ||
-                    [type localizedCaseInsensitiveContainsString:@"concealed"]) return NULL;
+                if ([type localizedCaseInsensitiveContainsString:@"concealed"] ||
+                    [type localizedCaseInsensitiveContainsString:@"transient"] ||
+                    [type localizedCaseInsensitiveContainsString:@"AutoGenerated"] ||
+                    [type localizedCaseInsensitiveContainsString:@"1password"]) {
+                    return NULL;
+                }
+                if ([type localizedCaseInsensitiveContainsString:@"promise"]) {
+                    continue;
+                }
                 NSData *data = [item dataForType:type];
-                if (!data || data.length > remaining || ![copy setData:data forType:type]) return NULL;
-                remaining -= data.length;
+                if (!data) {
+                    continue;
+                }
+                if (data.length > remaining) {
+                    return NULL;
+                }
+                if ([copy setData:data forType:type]) {
+                    remaining -= data.length;
+                    any_saved = true;
+                }
             }
-            [saved addObject:copy];
+            if (any_saved) {
+                [saved addObject:copy];
+            }
         }
-        CGEventRef down = CGEventCreateKeyboardEvent(NULL, 8, true);
-        CGEventRef up = CGEventCreateKeyboardEvent(NULL, 8, false);
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        CGEventRef down = CGEventCreateKeyboardEvent(src, 8, true);
+        CGEventRef up = CGEventCreateKeyboardEvent(src, 8, false);
         bool ready = down && up && pb.changeCount == before && hd_front(NULL) == pid;
         if (ready) {
             CGEventSetFlags(down, kCGEventFlagMaskCommand);
             CGEventSetFlags(up, kCGEventFlagMaskCommand);
             CGEventPostToPid(pid, down);
+            [NSThread sleepForTimeInterval:0.010];
             CGEventPostToPid(pid, up);
         }
         if (down) CFRelease(down);
         if (up) CFRelease(up);
+        if (src) CFRelease(src);
         if (!ready) return NULL;
         for (int i = 0; i < 20 && pb.changeCount == before; ++i)
             [NSThread sleepForTimeInterval:0.015];
         NSInteger version = pb.changeCount;
-        if (version != before + 1 || hd_front(NULL) != pid) return NULL;
+        if (version <= before) return NULL;
         NSString *text = [[pb stringForType:NSPasteboardTypeString] copy];
         [NSThread sleepForTimeInterval:0.045];
-        if (hd_front(NULL) != pid || pb.changeCount != version) return NULL;
-        [pb clearContents];
-        if (saved.count && ![pb writeObjects:saved]) return NULL;
+        if (pb.changeCount == version) {
+            [pb clearContents];
+            if (saved.count) {
+                [pb writeObjects:saved];
+            }
+        }
+        if (hd_front(NULL) != pid) return NULL;
         return text.length ? strdup(text.UTF8String) : NULL;
     }
 }

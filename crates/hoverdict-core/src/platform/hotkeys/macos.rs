@@ -67,10 +67,10 @@ where
             let mut sm = InputStateMachine::new(snap, Instant::now());
             let mut scroll_count = hd_scroll_count();
             let mut ctrl_was_down = false;
-            let mut down_pid = 0;
             let mut prev_lbtn = false;
             let mut prev_rbtn = false;
             let mut prev_mbtn = false;
+            let mut prev_cur = crate::platform::cursor::query_pointer_fast().unwrap_or((0, 0));
 
             let emit_all = |acts: Vec<InputAction>| {
                 for act in acts {
@@ -124,7 +124,8 @@ where
                 let recording = is_hotkey_recording();
                 let ctrl_or_alt_held = (flags & ((1 << 18) | (1 << 19) | (1 << 20))) != 0;
 
-                let cur = crate::platform::cursor::query_pointer_fast().unwrap_or((0, 0));
+                let cur = crate::platform::cursor::query_pointer_fast().unwrap_or(prev_cur);
+                prev_cur = cur;
                 if !recording {
                     if sm.is_gesture_active() {
                         sm.on_gesture_move(cur);
@@ -133,20 +134,40 @@ where
                 }
 
                 if lbtn && !prev_lbtn {
-                    down_pid = crate::platform::apple::pid();
+                    if !recording {
+                        let _ = crate::platform::selection::external_foreground_id();
+                    }
                     emit_all(sm.on_lbutton_down(cur, false, recording));
                 } else if !lbtn && prev_lbtn {
-                    let switched = down_pid == 0 || down_pid != crate::platform::apple::pid();
-                    emit_all(sm.on_lbutton_up(cur, now, switched, false, ctrl_or_alt_held, recording));
+                    // Allow drag-selecting inside a previously inactive window (macOS activates
+                    // the target app on mouse-down); only reject if no external target owns focus.
+                    let up_pid = crate::platform::apple::pid();
+                    let invalid_target = up_pid == 0 || up_pid == std::process::id();
+                    emit_all(sm.on_lbutton_up(
+                        cur,
+                        now,
+                        invalid_target,
+                        false,
+                        ctrl_or_alt_held,
+                        recording,
+                    ));
                 }
                 if rbtn && !prev_rbtn {
-                    if !sm.on_gesture_button_down(cur, "right", recording) {
+                    if !recording {
+                        let _ = crate::platform::selection::external_foreground_id();
+                    }
+                    let over_shell = !recording
+                        && crate::platform::selection::is_shell_or_tray_point(cur.0, cur.1);
+                    if over_shell || !sm.on_gesture_button_down(cur, "right", recording) {
                         emit_all(sm.on_rbutton_down(cur, recording));
                     }
                 } else if !rbtn && prev_rbtn {
                     if sm.is_gesture_active() && sm.gesture_button_is("right") {
-                        let (_, acts) = sm.on_gesture_button_up(cur, recording);
+                        let (moved, acts) = sm.on_gesture_button_up(cur, recording);
                         emit_all(acts);
+                        if !moved && !recording {
+                            on_event(InputAction::OutsideClick);
+                        }
                     } else {
                         emit_all(sm.on_rbutton_up(recording));
                     }

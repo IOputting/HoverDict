@@ -425,6 +425,8 @@ impl SlintUiRegistry {
         }
         if let Some((w, _)) = &self.pop {
             let g = w.global::<Theme>();
+            g.set_dark(theme.dark);
+            g.set_font_size(theme.font_size as f32);
             g.set_font_family(font.into());
         }
         if let Some(w) = &self.toast {
@@ -721,7 +723,11 @@ impl SlintUiRegistry {
             return;
         }
         let Ok(win) = PopWindow::new() else { return };
-        win.global::<Theme>().set_font_family(platform_default_font().into());
+        let cfg = self.ctx.state.config_snapshot();
+        let g = win.global::<Theme>();
+        g.set_dark(resolve_dark(&cfg));
+        g.set_font_size(cfg.font_size as f32);
+        g.set_font_family(platform_default_font().into());
         let ctrl = PopController::attach(&win, Arc::clone(&self.ctx));
         {
             let ctx_c = Arc::clone(&self.ctx);
@@ -956,17 +962,32 @@ impl SlintUiRegistry {
                             }
                         }
                     }
-                    #[cfg(target_os = "macos")]
-                    winit::event::WindowEvent::Focused(false) => {
-                        if local_space_down.replace(false) {
-                            if let Some(w) = weak.upgrade() {
-                                UI_REG.with(|cell| {
-                                    if let Some(reg) = cell.borrow().as_ref() {
-                                        if let Some((_, ctrl)) = &reg.overlay {
-                                            ctrl.set_peeking(&w, false, None);
+                    winit::event::WindowEvent::Focused(focused) => {
+                        cache_c.set_focused(WindowId::Overlay, *focused);
+                        if !*focused {
+                            #[cfg(target_os = "macos")]
+                            if local_space_down.replace(false) {
+                                if let Some(w) = weak.upgrade() {
+                                    UI_REG.with(|cell| {
+                                        if let Some(reg) = cell.borrow().as_ref() {
+                                            if let Some((_, ctrl)) = &reg.overlay {
+                                                ctrl.set_peeking(&w, false, None);
+                                            }
                                         }
-                                    }
-                                });
+                                    });
+                                }
+                            }
+                            #[cfg(target_os = "linux")]
+                            if let Some(w) = weak.upgrade() {
+                                if !w.get_external_space_peek() && w.get_space_peeking() {
+                                    UI_REG.with(|cell| {
+                                        if let Some(reg) = cell.borrow().as_ref() {
+                                            if let Some((_, ctrl)) = &reg.overlay {
+                                                ctrl.set_peeking(&w, false, None);
+                                            }
+                                        }
+                                    });
+                                }
                             }
                         }
                     }
@@ -1442,6 +1463,8 @@ impl SlintUiRegistry {
             WindowId::Pop => {
                 self.pop_show_gen = self.pop_show_gen.wrapping_add(1);
                 if let Some((win, _)) = self.pop.take() {
+                    #[cfg(target_os = "macos")]
+                    crate::win_native::hide_macos_window_immediately(win.window());
                     let _ = win.hide();
                 }
                 self.cache.set_visible(WindowId::Pop, false);
@@ -1451,6 +1474,8 @@ impl SlintUiRegistry {
                 self.hover_target_pos = None;
                 self.ctx.state.hover.editing.store(false, Ordering::SeqCst);
                 if let Some((win, ctrl)) = self.hover.take() {
+                    #[cfg(target_os = "macos")]
+                    crate::win_native::hide_macos_window_immediately(win.window());
                     let _ = win.hide();
                     ctrl.reset_pointer(&self.ctx);
                 }
@@ -1525,10 +1550,10 @@ impl SlintUiRegistry {
 
                     self.cache.set_visible(WindowId::Pop, true);
 
-                    // On Windows, Slint creates the winit HWND asynchronously on the next
-                    // event-loop tick. Await the hidden HWND first so popup_proc subclassing,
-                    // WS_POPUP style stripping, and SetWindowRgn all run BEFORE mapping.
-                    #[cfg(target_os = "windows")]
+                    // On Windows & macOS, Slint creates the winit window asynchronously on the
+                    // next event-loop tick. Await it first so native styles, positioning, and
+                    // rounded clip region apply reliably on first show without flashing or clipping.
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
                     if !crate::win_native::has_winit_window(win.window()) {
                         let weak = win.as_weak();
                         let _ = slint::spawn_local(async move {
@@ -1545,7 +1570,17 @@ impl SlintUiRegistry {
                                 configure_popup_window(w.window(), false);
                                 position_popup_window(w.window(), px, py, pw, ph, false, false);
                                 apply_rounded_region_phys(w.window(), pw, ph, 9.0, 2.0);
+                                #[cfg(target_os = "macos")]
+                                crate::win_native::set_macos_window_alpha(w.window(), 1.0);
                                 let _ = w.show();
+                                configure_popup_window(w.window(), false);
+                                position_popup_window(w.window(), px, py, pw, ph, false, true);
+                                apply_rounded_region_phys(w.window(), pw, ph, 9.0, 2.0);
+                                #[cfg(target_os = "macos")]
+                                {
+                                    crate::win_native::set_macos_window_alpha(w.window(), 1.0);
+                                    crate::win_native::order_front_macos_regardless(w.window());
+                                }
                                 reg.cache.set_outer_rect(
                                     WindowId::Pop,
                                     read_window_outer_rect(w.window()),
@@ -1562,6 +1597,7 @@ impl SlintUiRegistry {
                     #[cfg(target_os = "macos")]
                     crate::win_native::set_macos_window_alpha(win.window(), 1.0);
                     let _ = win.show();
+                    configure_popup_window(win.window(), false);
                     position_popup_window(win.window(), px, py, pw, ph, false, true);
                     apply_rounded_region_phys(win.window(), pw, ph, 9.0, 2.0);
                     #[cfg(target_os = "macos")]
@@ -2013,9 +2049,16 @@ impl SlintUiRegistry {
                 configure_toast_window(win.window());
                 position_popup_window(win.window(), px, py, pw, ph, false, false);
                 apply_rounded_region_phys(win.window(), pw, ph, 16.0, 2.0);
+                #[cfg(target_os = "macos")]
+                crate::win_native::set_macos_window_alpha(win.window(), 1.0);
                 let _ = win.show();
                 position_popup_window(win.window(), px, py, pw, ph, false, true);
                 apply_rounded_region_phys(win.window(), pw, ph, 16.0, 2.0);
+                #[cfg(target_os = "macos")]
+                {
+                    crate::win_native::set_macos_window_alpha(win.window(), 1.0);
+                    crate::win_native::order_front_macos_regardless(win.window());
+                }
             }
         }
 

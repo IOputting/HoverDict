@@ -541,6 +541,8 @@ impl OverlayController {
                         w.set_visible(!peeking);
                     });
                     if !peeking {
+                        self.invalidate_region_cache();
+                        let peek_seq = self.inner.lock().map(|g| g.seq).unwrap_or(0);
                         if let Some((wx, wy, ww, wh)) = target_rect {
                             crate::win_native::position_popup_window(
                                 win.window(),
@@ -557,6 +559,13 @@ impl OverlayController {
                             hoverdict_core::runtime::spawn(async move {
                                 tokio::time::sleep(Duration::from_millis(35)).await;
                                 let _ = slint::invoke_from_event_loop(move || {
+                                    let same_seq = inner_c
+                                        .lock()
+                                        .map(|g| g.seq == peek_seq)
+                                        .unwrap_or(false);
+                                    if !same_seq {
+                                        return;
+                                    }
                                     if let Some(w) = weak.upgrade() {
                                         if !w.get_space_peeking() {
                                             crate::win_native::position_popup_window(
@@ -1250,6 +1259,13 @@ fn submit_region(
         RegionResult::Submitted | RegionResult::Matched => {
             g.last_region_key = key;
             g.region_retries = 0;
+            #[cfg(target_os = "macos")]
+            {
+                let alpha = if g.macos_peeking { 0.0 } else { 1.0 };
+                drop(g);
+                crate::win_native::set_macos_window_alpha(win.window(), alpha);
+                crate::win_native::order_front_macos_regardless(win.window());
+            }
         }
         RegionResult::Retry if g.region_retries < 3 => {
             g.last_region_key = None;

@@ -20,12 +20,13 @@ fn run_read_raw(cmd: &str, args: &[&str]) -> String {
     else {
         return String::new();
     };
+    const MAX_READ: usize = 256 * 1024;
     // Drain stdout concurrently on a background thread (capped at 256KB) so large
     // clipboard payloads (>64KB OS pipe buffer) never deadlock waiting for child exit.
     let reader_handle = child.stdout.take().map(|out| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = out.take(256 * 1024).read_to_end(&mut buf);
+            let _ = out.take(MAX_READ as u64).read_to_end(&mut buf);
             buf
         })
     });
@@ -48,12 +49,14 @@ fn run_read_raw(cmd: &str, args: &[&str]) -> String {
             }
         }
     };
-    if !ok {
-        return String::new();
-    }
     let buf = reader_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
+    // If we hit MAX_READ and closed the pipe, the child may exit with SIGPIPE (`!ok`),
+    // so still return the captured prefix.
+    if !ok && buf.len() < MAX_READ {
+        return String::new();
+    }
     String::from_utf8_lossy(&buf).into_owned()
 }
 
@@ -67,23 +70,6 @@ pub fn read_clipboard() -> String {
     win_read_clipboard()
 }
 
-// A synthetic copy temporarily replaces the clipboard. Check the expected
-// sequence number again while locked, both on read and on restoration.
-#[cfg(target_os = "windows")]
-thread_local! {
-    static PROBE_SEQ: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(target_os = "windows")]
-pub(crate) fn during_probe<R>(seq: u32, action: impl FnOnce() -> R) -> R {
-    struct Reset(Option<u32>);
-    impl Drop for Reset {
-        fn drop(&mut self) { PROBE_SEQ.with(|s| s.set(self.0)); }
-    }
-    let _guard = Reset(PROBE_SEQ.with(|s| s.replace(Some(seq))));
-    action()
-}
-
 pub fn write_clipboard(text: &str) -> bool {
     if text.is_empty() {
         return false;
@@ -92,7 +78,11 @@ pub fn write_clipboard(text: &str) -> bool {
     #[cfg(target_os = "linux")]
     {
         let candidates: Vec<(&str, &[&str])> = if is_wayland() {
-            vec![("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])]
+            vec![
+                ("wl-copy", &[]),
+                ("xclip", &["-selection", "clipboard"]),
+                ("xsel", &["-b", "-i"]),
+            ]
         } else {
             vec![
                 ("xclip", &["-selection", "clipboard"]),
@@ -107,11 +97,39 @@ pub fn write_clipboard(text: &str) -> bool {
                 .stderr(Stdio::null())
                 .spawn()
             {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(text.as_bytes());
+                let wrote = child
+                    .stdin
+                    .take()
+                    .map(|mut stdin| stdin.write_all(text.as_bytes()).is_ok())
+                    .unwrap_or(false);
+                if !wrote {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    continue;
                 }
-                let _ = child.wait();
-                return true;
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(600);
+                let ok = loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => break status.success(),
+                        Ok(None) => {
+                            if std::time::Instant::now() >= deadline {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break false;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(12));
+                        }
+                        Err(_) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break false;
+                        }
+                    }
+                };
+                if ok {
+                    return true;
+                }
             }
         }
         false
@@ -157,10 +175,32 @@ pub enum WinClipboardSnap {
 }
 
 #[cfg(target_os = "windows")]
-const MAX_CLIPBOARD_SNAPSHOT_BYTES: usize = 24 * 1024 * 1024;
+const MAX_CLIPBOARD_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 
 #[cfg(target_os = "windows")]
-fn is_snapshotable_hglobal_format(fmt: u32) -> bool {
+fn is_safe_registered_format(fmt: u32) -> bool {
+    use windows_sys::Win32::System::DataExchange::GetClipboardFormatNameW;
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClipboardFormatNameW(fmt, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&buf[..len as usize]);
+    matches!(
+        name.as_str(),
+        "HTML Format"
+            | "Rich Text Format"
+            | "Preferred DropEffect"
+            | "PNG"
+            | "GIF"
+            | "JFIF"
+            | "FileNameW"
+            | "FileName"
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn is_snapshotable_hglobal_format(fmt: u32, has_dibv5: bool) -> bool {
     const CF_TEXT: u32 = 1;
     const CF_OEMTEXT: u32 = 7;
     const CF_DIB: u32 = 8;
@@ -168,40 +208,30 @@ fn is_snapshotable_hglobal_format(fmt: u32) -> bool {
     const CF_HDROP: u32 = 15;
     const CF_LOCALE: u32 = 16;
     const CF_DIBV5: u32 = 17;
-    matches!(
-        fmt,
-        CF_TEXT | CF_OEMTEXT | CF_DIB | CF_UNICODETEXT | CF_HDROP | CF_LOCALE | CF_DIBV5
-    ) || (0xC000..=0xFFFF).contains(&fmt)
+    match fmt {
+        CF_TEXT | CF_OEMTEXT | CF_UNICODETEXT | CF_HDROP | CF_LOCALE | CF_DIBV5 => true,
+        // Avoid double-storing CF_DIB + CF_DIBV5 (e.g. 33MB + 33MB for a 4K screenshot);
+        // Windows automatically synthesizes CF_DIB and CF_BITMAP from CF_DIBV5.
+        CF_DIB => !has_dibv5,
+        0xC000..=0xFFFF => is_safe_registered_format(fmt),
+        _ => false,
+    }
 }
 
 #[cfg(target_os = "windows")]
 fn open_clipboard_retry() -> bool {
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardSequenceNumber,
-    };
-    if !open_unchecked_retry() { return false }
-    if let Some(seq) = PROBE_SEQ.with(|s| s.get()) {
-        unsafe {
-            // Do not reject on GetClipboardOwner() PID mismatch: Electron, Chromium,
-            // VSCode, Typora, Qt, and OLE apps frequently use NULL or a broker/helper PID.
-            if seq == 0 || GetClipboardSequenceNumber() != seq {
-                CloseClipboard();
-                return false;
-            }
-        }
-    }
-    true
+    open_unchecked_retry()
 }
 
 #[cfg(target_os = "windows")]
 fn open_unchecked_retry() -> bool {
     use windows_sys::Win32::System::DataExchange::OpenClipboard;
     unsafe {
-        for _ in 0..5 {
+        for _ in 0..15 {
             if OpenClipboard(WRITE_OWNER.with(|slot| slot.get())) != 0 {
                 return true;
             }
-            std::thread::sleep(std::time::Duration::from_millis(8));
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
     false
@@ -352,27 +382,39 @@ unsafe fn read_locked_unicodetext(
 }
 
 #[cfg(target_os = "windows")]
-pub fn win_snapshot_clipboard() -> WinClipboardSnap {
+pub fn win_snapshot_clipboard() -> (WinClipboardSnap, u32) {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, CountClipboardFormats, EnumClipboardFormats, GetClipboardData,
+        GetClipboardSequenceNumber, IsClipboardFormatAvailable,
     };
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-    if !open_clipboard_retry() { return WinClipboardSnap::Unavailable }
+    if !open_clipboard_retry() {
+        return (WinClipboardSnap::Unavailable, 0);
+    }
     struct Close;
     impl Drop for Close {
-        fn drop(&mut self) { unsafe { CloseClipboard(); } }
+        fn drop(&mut self) {
+            unsafe {
+                CloseClipboard();
+            }
+        }
     }
     let _close = Close;
     unsafe {
         let count = CountClipboardFormats();
-        if count == 0 { return WinClipboardSnap::Empty }
+        if count == 0 {
+            return (WinClipboardSnap::Empty, GetClipboardSequenceNumber());
+        }
+        let has_dibv5 = IsClipboardFormatAvailable(17) != 0;
         let mut saved = Vec::new();
         let mut total = 0usize;
         let mut overflowed = false;
         let mut fmt = EnumClipboardFormats(0);
         while fmt != 0 {
             // The private writer recreates the exclusion flags.
-            if !history_exclusion_formats().contains(&fmt) && is_snapshotable_hglobal_format(fmt) {
+            if !history_exclusion_formats().contains(&fmt)
+                && is_snapshotable_hglobal_format(fmt, has_dibv5)
+            {
                 let h = GetClipboardData(fmt);
                 if !h.is_null() {
                     let len = GlobalSize(h);
@@ -393,17 +435,98 @@ pub fn win_snapshot_clipboard() -> WinClipboardSnap {
             }
             fmt = EnumClipboardFormats(fmt);
         }
+        let seq = GetClipboardSequenceNumber();
         if overflowed || saved.is_empty() {
-            return WinClipboardSnap::Unavailable;
+            return (WinClipboardSnap::Unavailable, seq);
         }
         // Only the Unicode-only case is safe to re-encode as a single string.
         if saved.len() == 1 && saved[0].0 == 13 {
-            return read_locked_unicodetext(GetClipboardData(13))
-                .filter(|s| !s.is_empty()).map(WinClipboardSnap::Text)
-                .unwrap_or(WinClipboardSnap::Unavailable);
+            let snap = match read_locked_unicodetext(GetClipboardData(13)) {
+                Some(s) if s.is_empty() => WinClipboardSnap::Empty,
+                Some(s) => WinClipboardSnap::Text(s),
+                None => WinClipboardSnap::Unavailable,
+            };
+            return (snap, GetClipboardSequenceNumber());
         }
-        WinClipboardSnap::Formats(saved)
+        (WinClipboardSnap::Formats(saved), seq)
     }
+}
+
+/// Atomically open the Windows clipboard, read `CF_UNICODETEXT` copied by the target app,
+/// and restore `prev_snap` inside the same `OpenClipboard` lock.
+/// Prevents `WM_RENDERFORMAT` delayed-rendering sequence bumps and multi-format `SetClipboardData`
+/// races from discarding valid text or skipping clipboard restore.
+#[cfg(target_os = "windows")]
+pub fn win_read_and_restore_after_copy(
+    seq_before: u32,
+    prev_snap: WinClipboardSnap,
+) -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::{
+        EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, SetClipboardData,
+    };
+    const CF_UNICODETEXT: u32 = 13;
+
+    // Pre-allocate restore payloads BEFORE opening the clipboard so restoration is atomic.
+    let restore_formats: Option<Vec<(u32, Vec<u8>)>> = match prev_snap {
+        WinClipboardSnap::Empty => Some(Vec::new()),
+        WinClipboardSnap::Text(text) => {
+            if text.contains('\0') {
+                None
+            } else {
+                let bytes = text
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .flat_map(u16::to_le_bytes)
+                    .collect();
+                Some(vec![(CF_UNICODETEXT, bytes)])
+            }
+        }
+        WinClipboardSnap::Formats(formats) => Some(formats),
+        WinClipboardSnap::Unavailable => None,
+    };
+
+    let mut restore_items = Vec::new();
+    let mut can_restore = false;
+    if let Some(formats) = &restore_formats {
+        let mut all_ok = true;
+        for (fmt, bytes) in formats {
+            match Payload::new(*fmt, bytes) {
+                Some(item) => restore_items.push(item),
+                None => {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if all_ok && !restore_items.is_empty() {
+            for &fmt in history_exclusion_formats() {
+                match Payload::new(fmt, &[0; 4]) {
+                    Some(item) => restore_items.push(item),
+                    None => {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        can_restore = all_ok;
+    }
+
+    let _guard = ClipboardWriter::open()?;
+    if unsafe { GetClipboardSequenceNumber() } == seq_before {
+        return None;
+    }
+    let copied = unsafe { read_locked_unicodetext(GetClipboardData(CF_UNICODETEXT)) }
+        .unwrap_or_default();
+
+    if can_restore && unsafe { EmptyClipboard() } != 0 {
+        for item in restore_items {
+            if !unsafe { SetClipboardData(item.0, item.1) }.is_null() {
+                std::mem::forget(item);
+            }
+        }
+    }
+    Some(copied)
 }
 
 /// Restore a previously snapshotted multi-format clipboard (including screenshots/files)

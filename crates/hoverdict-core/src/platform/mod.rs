@@ -523,7 +523,7 @@ pub fn active_app_name() -> Option<String> {
 
     #[cfg(target_os = "linux")]
     {
-        if which("xdotool") {
+        if !is_wayland() && which("xdotool") {
             if let Ok(out) = Command::new("xdotool")
                 .args(["getactivewindow", "getwindowpid"])
                 .output()

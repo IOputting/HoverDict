@@ -252,6 +252,7 @@ pub fn configure_toast_window(win: &slint::Window) {
         #[cfg(target_os = "linux")]
         {
             configure_popup_x11(w, false);
+            apply_x11_click_through(w);
         }
 
         #[cfg(target_os = "macos")]
@@ -264,7 +265,7 @@ pub fn configure_toast_window(win: &slint::Window) {
 }
 
 /// Returns `true` when Slint has already materialized the backing winit window / OS handle.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub fn has_winit_window(win: &slint::Window) -> bool {
     win.with_winit_window(|_| ()).is_some()
 }
@@ -1074,11 +1075,40 @@ mod linux_x11 {
 }
 
 #[cfg(target_os = "linux")]
+fn linux_fallback_scale() -> f64 {
+    for key in ["GDK_SCALE", "QT_SCALE_FACTOR"] {
+        if let Ok(val) = std::env::var(key) {
+            if let Ok(f) = val.trim().parse::<f64>() {
+                if (0.5..=4.0).contains(&f) {
+                    return f;
+                }
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("xrdb").arg("-query").output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            for line in s.lines() {
+                if let Some(rest) = line.strip_prefix("Xft.dpi:") {
+                    if let Ok(dpi) = rest.trim().parse::<f64>() {
+                        if (48.0..=384.0).contains(&dpi) {
+                            return (dpi / 96.0).max(0.5);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    1.0
+}
+
+#[cfg(target_os = "linux")]
 pub fn enumerate_monitors_os() -> Vec<MonitorRect> {
     use std::ffi::c_int;
     let Some(fns) = linux_x11::load() else {
         return Vec::new();
     };
+    let scale = linux_fallback_scale();
     unsafe {
         let dpy = (fns.open_display)(std::ptr::null());
         if dpy.is_null() {
@@ -1104,7 +1134,7 @@ pub fn enumerate_monitors_os() -> Vec<MonitorRect> {
                             work_y: m.y,
                             work_w: m.width,
                             work_h: m.height,
-                            scale: 1.0,
+                            scale,
                             is_primary: m.primary != 0,
                         });
                     }
@@ -1125,7 +1155,7 @@ pub fn enumerate_monitors_os() -> Vec<MonitorRect> {
                     work_y: 0,
                     work_w: sw,
                     work_h: sh,
-                    scale: 1.0,
+                    scale,
                     is_primary: true,
                 });
             }
@@ -1499,20 +1529,54 @@ fn rounded_rect_scanlines(x0: i32, y0: i32, x1: i32, y1: i32, radius: i32) -> Ve
 }
 
 #[cfg(target_os = "linux")]
+fn apply_x11_click_through(w: &winit::window::Window) {
+    let Some(xid) = x11_window_id(w) else {
+        return;
+    };
+    let Some(fns) = linux_x11::load() else {
+        return;
+    };
+    let Some(combine_rects) = fns.xshape_combine_rectangles else {
+        return;
+    };
+    const SHAPE_INPUT: std::ffi::c_int = 2;
+    const SHAPE_SET: std::ffi::c_int = 0;
+    const UNSORTED: std::ffi::c_int = 0;
+    unsafe {
+        let dpy = (fns.open_display)(std::ptr::null());
+        if dpy.is_null() {
+            return;
+        }
+        combine_rects(
+            dpy,
+            xid as std::ffi::c_ulong,
+            SHAPE_INPUT,
+            0,
+            0,
+            std::ptr::null(),
+            0,
+            SHAPE_SET,
+            UNSORTED,
+        );
+        (fns.flush)(dpy);
+        (fns.close_display)(dpy);
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) -> RegionResult {
+    use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     let Some(xid) = x11_window_id(w) else {
         use raw_window_handle::HasWindowHandle;
         return if w.window_handle().is_err() { RegionResult::Retry } else { RegionResult::Unsupported };
     };
-    type LastShapeCache = Mutex<Option<(u64, Vec<XRectangle>)>>;
+    type LastShapeCache = Mutex<HashMap<u64, Vec<XRectangle>>>;
     static LAST_SHAPE: OnceLock<LastShapeCache> = OnceLock::new();
-    let cache = LAST_SHAPE.get_or_init(|| Mutex::new(None));
+    let cache = LAST_SHAPE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(g) = cache.lock() {
-        if let Some((prev_id, prev_rects)) = g.as_ref() {
-            if *prev_id == xid && prev_rects.as_slice() == rects {
-                return RegionResult::Matched;
-            }
+        if g.get(&xid).is_some_and(|prev| prev.as_slice() == rects) {
+            return RegionResult::Matched;
         }
     }
     let Some(fns) = linux_x11::load() else {
@@ -1562,7 +1626,10 @@ fn apply_x11_shape_rects(w: &winit::window::Window, rects: &[XRectangle]) -> Reg
         (fns.close_display)(dpy);
     }
     if let Ok(mut g) = cache.lock() {
-        *g = Some((xid, rects.to_vec()));
+        if g.len() >= 16 && !g.contains_key(&xid) {
+            g.clear();
+        }
+        g.insert(xid, rects.to_vec());
     }
     RegionResult::Submitted
 }

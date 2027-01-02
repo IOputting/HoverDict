@@ -135,6 +135,17 @@ pub async fn save_config(
             }
             return Err(format!("保存配置文件失败: {e}"));
         }
+        #[cfg(target_os = "linux")]
+        if desktop_env() == "gnome" {
+            let empty = HashMap::new();
+            let hk_for_gnome = if crate::platform::hotkeys::has_evdev_access() {
+                &empty
+            } else {
+                &cfg_for_disk.effective_hotkeys()
+            };
+            let _ = sync_gnome_hotkeys(hk_for_gnome, &exe_path);
+        }
+        #[cfg(not(target_os = "linux"))]
         if desktop_env() == "gnome" {
             let _ = sync_gnome_hotkeys(&cfg_for_disk.effective_hotkeys(), &exe_path);
         }
